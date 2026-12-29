@@ -36,10 +36,11 @@ import { cloneRepository, initRepository, openInTerminal, openRepository, termin
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { handleUpdateState, triggerUpdateAction } from '@renderer/state/actions/updater'
 import { trackPointer } from '@renderer/state/actions/drop'
+import { requestCommitGraphSearch, toggleCommitGraph } from '@renderer/state/actions/graphPane'
 import { activeWorktreeTerminal, worktreeTerminals, type RepoState } from '@renderer/state/repoStore'
-import { requestGraphSearch, requestLeftFilter, requestLeftPanelToggle, useUi } from '@renderer/state/uiStore'
+import { requestLeftFilter, requestLeftPanelToggle, useUi } from '@renderer/state/uiStore'
 import { samePath } from '@renderer/util/paths'
-import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut, type ShortcutId } from '@renderer/util/shortcuts'
+import { TERMINAL_SHORTCUTS, WHILE_TYPING, ZOOM_SHORTCUTS, matchShortcut, type ShortcutId } from '@renderer/util/shortcuts'
 import { stepZoom } from '@shared/settings'
 import { TabBar } from '@renderer/shell/TabBar'
 import { GitPrerequisiteBanner } from '@renderer/shell/GitPrerequisiteBanner'
@@ -150,6 +151,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
     case 'terminal':
       if (store) terminalCommand(store)
       break
+    case 'toggle-graph':
+      if (store) toggleCommitGraph(store)
+      break
     case 'agent-session':
       if (store) void startAgentSession(store)
       break
@@ -188,41 +192,6 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
     }
   }
 }
-
-/** Shortcuts that work while typing in a field: the ones a field has no use of its own for. */
-const WHILE_TYPING: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
-  'create-branch',
-  'fetch-all',
-  'stage-all',
-  'unstage-all',
-  'focus-commit-message',
-  'command-palette',
-  'search-commits',
-  'focus-left-filter',
-  'open-repo-palette',
-  'file-history',
-  'open-repo',
-  'new-tab',
-  'close-tab',
-  'close-view',
-  'next-tab',
-  'previous-tab',
-  'tab-n',
-  'favorite-n',
-  'toggle-left-panel',
-  'toggle-details-panel',
-  'toggle-explorer',
-  'toggle-terminal',
-  'new-terminal',
-  'close-terminal',
-  'next-terminal',
-  'previous-terminal',
-  'terminal-n',
-  'tabs-list',
-  'launchpad',
-  'preferences',
-  'shortcuts',
-])
 
 /** The tabs in the tab bar's order: Repo Management and Launchpad first, then the others as opened. */
 function tabOrder(app: AppState): string[] {
@@ -363,7 +332,7 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
       openInTerminal(state.path)
       return true
     case 'search-commits':
-      requestGraphSearch()
+      requestCommitGraphSearch(store)
       return true
     case 'focus-left-filter':
       requestLeftFilter()
@@ -379,6 +348,9 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
       return true
     case 'toggle-explorer':
       state.toggleExplorer()
+      return true
+    case 'toggle-graph':
+      toggleCommitGraph(store)
       return true
     case 'toggle-terminal':
       terminalCommand(store)

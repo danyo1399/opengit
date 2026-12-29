@@ -184,6 +184,16 @@
   max-width: 80%;
 }
 
+.og-repo__pane--fill {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+}
+
+.og-repo__pane--adjacent-left > .og-side--right {
+  border-left: 0;
+}
+
 .og-side__search {
   /* The icon is placed from these, so a variant changes them rather than the padding. */
   --search-pad-top: 8px;

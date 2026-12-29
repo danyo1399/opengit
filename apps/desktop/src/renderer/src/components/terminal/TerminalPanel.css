@@ -15,7 +15,8 @@
   outline: none;
 }
 
-.og-terminal--maximized {
+.og-terminal--maximized,
+.og-terminal--fill {
   flex: 1;
   height: auto;
   border-top: 0;

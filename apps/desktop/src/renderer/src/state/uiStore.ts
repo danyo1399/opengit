@@ -99,8 +99,14 @@ export interface LeftPanelForceExpand {
   repoPath?: string
 }
 
+export interface GraphSearchRequest {
+  id: number
+  repoPath?: string
+}
+
 const LEFT_PANEL_VIEW_KEY = 'opengit.left-panel'
 const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
+export const GRAPH_HIDDEN_KEY = 'opengit.graph-hidden'
 
 function readStorage(key: string): string | null {
   try {
@@ -126,6 +132,10 @@ function readLeftPanelCollapsed(): boolean {
   return readStorage(LEFT_COLLAPSED_KEY) === 'true'
 }
 
+export function readGraphHidden(): boolean {
+  return readStorage(GRAPH_HIDDEN_KEY) === 'true'
+}
+
 export interface UiState {
   menu: MenuState | null
   dialog: OpenDialog | null
@@ -139,8 +149,10 @@ export interface UiState {
   leftPanelCollapsed: boolean
   /** One-shot request for a repository view to expand the left panel, even over a file or diff view. */
   leftPanelForceExpand: LeftPanelForceExpand | null
-  /** Increases each time something asks for the commit history search to be focused. */
-  graphSearchRequests: number
+  /** Whether the user prefers to hide the center commit graph pane when a right-side panel is open. */
+  graphHidden: boolean
+  /** Consumable one-shot request to reveal the commit graph and focus its search input. */
+  graphSearchRequest: GraphSearchRequest | null
   /** Increases each time something asks for the left panel filter to be focused. */
   leftFilterRequests: number
   /** Increases each time something asks for the left panel to be folded away or opened again. */
@@ -158,11 +170,14 @@ export interface UiState {
   setLeftPanelView: (view: LeftPanelView) => void
   setLeftPanelCollapsed: (collapsed: boolean) => void
   clearLeftPanelForceExpand: (id: number) => void
+  setGraphHidden: (hidden: boolean) => void
+  clearGraphSearchRequest: (id: number) => void
 }
 
 let nextId = 1
 let nextDialogId = 1
 let nextLeftExpandId = 1
+let nextGraphSearchId = 1
 const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
 function clearToastTimer(id: number): void {
@@ -200,7 +215,8 @@ export const useUi = create<UiState>()((set, get) => ({
   leftPanelView: readLeftPanelView(),
   leftPanelCollapsed: readLeftPanelCollapsed(),
   leftPanelForceExpand: null,
-  graphSearchRequests: 0,
+  graphHidden: readGraphHidden(),
+  graphSearchRequest: null,
   leftFilterRequests: 0,
   leftPanelToggles: 0,
 
@@ -280,11 +296,25 @@ export const useUi = create<UiState>()((set, get) => ({
 
   clearLeftPanelForceExpand: (id) =>
     set((state) => (state.leftPanelForceExpand?.id === id ? { leftPanelForceExpand: null } : state)),
+
+  setGraphHidden: (graphHidden) => {
+    writeStorage(GRAPH_HIDDEN_KEY, String(graphHidden))
+    set({ graphHidden })
+  },
+
+  clearGraphSearchRequest: (id) =>
+    set((state) => (state.graphSearchRequest?.id === id ? { graphSearchRequest: null } : state)),
 }))
 
-/** Ask the commit history search to take focus. */
-export function requestGraphSearch(): void {
-  useUi.setState((state) => ({ graphSearchRequests: state.graphSearchRequests + 1 }))
+/** Reveal the commit graph and record a consumable request to focus its search box. */
+export function requestGraphSearch(repoPath?: string): number {
+  const id = nextGraphSearchId++
+  writeStorage(GRAPH_HIDDEN_KEY, 'false')
+  useUi.setState({
+    graphHidden: false,
+    graphSearchRequest: { id, ...(repoPath ? { repoPath } : {}) },
+  })
+  return id
 }
 
 /** Ask the left panel filter box to take focus. */

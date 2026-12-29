@@ -13,6 +13,7 @@ import {
   FolderTree,
   Download,
   GitBranch,
+  GitGraph,
   House,
   MessageSquare,
   Plus,
@@ -42,8 +43,10 @@ import { cloneRepository, initRepository, openRepository } from '@renderer/state
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
-import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
-import { openDropdown, requestGraphSearch, useUi, type MenuItem } from '@renderer/state/uiStore'
+import { isWorktreeTerminal, rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { requestCommitGraphSearch, toggleCommitGraph } from '@renderer/state/actions/graphPane'
+import { openDropdown, useUi, type MenuItem } from '@renderer/state/uiStore'
+import { deriveRepoVisibility } from '@renderer/util/repoLayout'
 import { shouldCollapseToolbarActions } from './toolbarOverflow'
 import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
@@ -224,9 +227,27 @@ export function Toolbar() {
   const stashes = useRepo((state) => state.stashes)
   const remotes = useRepo((state) => state.remotes)
   const operation = useRepo((state) => state.operation)
+  const centerView = useRepo((state) => state.view)
+  const panelOpen = useRepo((state) => state.panelOpen)
   const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
+  const repoTerminals = useRepo((state) => state.terminals)
+  const terminalOpen = useRepo((state) => state.terminalOpen)
+  const terminalMaximized = useRepo((state) => state.terminalMaximized)
   const botsOpen = useBots((state) => state.paneOpen)
+  const graphHidden = useUi((state) => state.graphHidden)
+  const hasWorktreeTerminals = repoTerminals.some((tab) => isWorktreeTerminal(tab, repoPath, worktrees))
+  const { graphExposed } = deriveRepoVisibility({
+    graphHidden,
+    centerViewKind: centerView?.kind ?? null,
+    panelOpen,
+    explorerOpen,
+    chatOpen,
+    botsOpen,
+    hasWorktreeTerminals,
+    terminalOpen,
+    terminalMaximized,
+  })
   const bots = useBots((state) => state.bots)
   const hasBusyBot = bots.some((bot) => bot.busy)
   const unreadBotsCount = bots.reduce(
@@ -476,6 +497,18 @@ export function Toolbar() {
 
   const rightTools: RightToolSpec[] = [
     {
+      id: 'graph',
+      icon: GitGraph,
+      label: 'Graph',
+      tip: graphExposed
+        ? `Hide commit graph (${shortcutLabel('Mod+Alt+G', p)})`
+        : `Show commit graph (${shortcutLabel('Mod+Alt+G', p)})`,
+      shortcut: shortcutLabel('Mod+Alt+G', p),
+      active: graphExposed,
+      testId: 'toolbar-graph',
+      onClick: () => toggleCommitGraph(store),
+    },
+    {
       id: 'files',
       icon: Files,
       label: 'Files',
@@ -530,7 +563,7 @@ export function Toolbar() {
       label: 'Search',
       tip: `Search the commit history (${shortcutLabel('Mod+F', p)})`,
       shortcut: shortcutLabel('Mod+F', p),
-      onClick: () => requestGraphSearch(),
+      onClick: () => requestCommitGraphSearch(store),
     },
   ]
 

@@ -358,7 +358,7 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
 }
 
 /** The panel: its tabs on top, the shell on show below them, and an edge to drag for height. */
-export function TerminalPanel({ hidden }: { hidden: boolean }) {
+export function TerminalPanel({ hidden, fillCenter = false }: { hidden: boolean; fillCenter?: boolean }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const worktrees = useRepo((state) => state.worktrees)
@@ -382,13 +382,19 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
 
   return (
     <section
-      className={cx('og-terminal', hidden && 'og-terminal--hidden', !hidden && maximized && 'og-terminal--maximized', dragging && 'og-terminal--dragging')}
+      className={cx(
+        'og-terminal',
+        hidden && 'og-terminal--hidden',
+        !hidden && maximized && 'og-terminal--maximized',
+        !hidden && !maximized && fillCenter && 'og-terminal--fill',
+        dragging && 'og-terminal--dragging',
+      )}
       style={{ '--og-terminal-height': `${height}px` } as CSSProperties}
       data-testid="terminal-panel"
       aria-label="Terminal"
       aria-hidden={hidden}
     >
-      {!hidden && !maximized && (
+      {!hidden && !maximized && !fillCenter && (
         <div
           className="og-terminal__edge"
           role="separator"

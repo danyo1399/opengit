@@ -22,6 +22,7 @@ import {
   GitBranchPlus,
   GitCommitHorizontal,
   GitCompareArrows,
+  GitGraph,
   Keyboard,
   ListTodo,
   Moon,
@@ -43,6 +44,9 @@ import type { EditorInfo, LiveServerInfo, TerminalInfo } from '@shared/types'
 import { api } from '@renderer/api/client'
 import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
+import { getRepoVisibility, hideCommitGraph, requestCommitGraphSearch, showCommitGraph } from '@renderer/state/actions/graphPane'
+import { useUi } from '@renderer/state/uiStore'
 import {
   checkout,
   commitStaged,
@@ -75,7 +79,6 @@ import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
 import { fetch, openRemoteInBrowser, remoteWebUrl } from '@renderer/state/actions/remote'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { triggerUpdateAction } from '@renderer/state/actions/updater'
-import { requestGraphSearch } from '@renderer/state/uiStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import type { StoreApi } from 'zustand'
 import { Kbd } from '@renderer/ui/Misc'
@@ -238,6 +241,7 @@ function commands(
           ]
         })
     : []
+  const graphExposed = store ? getRepoVisibility(store).graphExposed : false
   const repoCommands: Candidate[] = store
     ? [
         { key: 'fetch', group: 'Commands', label: 'Fetch', icon: CloudDownload, run: () => void fetch(store) },
@@ -248,6 +252,17 @@ function commands(
         { key: 'commit', group: 'Commands', label: 'Commit staged changes', icon: GitCommitHorizontal, run: () => void commitStaged(store) },
         { key: 'edit-file', group: 'Commands', label: 'Edit a file…', icon: FilePen, run: () => void editAnyFile(store) },
         { key: 'new-file', group: 'Commands', label: 'New file…', icon: FilePlus, run: () => void newFile(store) },
+        {
+          key: 'toggle-graph',
+          group: 'Commands',
+          label: graphExposed ? 'Hide Commit Graph' : 'Show Commit Graph',
+          keywords: 'commit graph pane toggle hide show layout',
+          icon: GitGraph,
+          run: () => {
+            if (graphExposed) hideCommitGraph(store)
+            else showCommitGraph(store)
+          },
+        },
         { key: 'terminal', group: 'Commands', label: 'Toggle terminal', icon: SquareTerminal, run: () => terminalCommand(store) },
         { key: 'agent', group: 'Commands', label: 'New agent session…', icon: Bot, run: () => void startAgentSession(store) },
         { key: 'agent-chat', group: 'Commands', label: 'Open agent chat', icon: Bot, run: () => store.getState().toggleChat() },
@@ -338,7 +353,7 @@ function commands(
         ...(diffToolRequest(store.getState().view, store.getState().status, '')
           ? [{ key: 'external-diff', group: 'Commands', label: 'Open file in external diff / merge tool', icon: ExternalLink, run: () => void openInDiffTool(store) }]
           : []),
-        { key: 'history-search', group: 'Commands', label: 'Search the commit history', icon: Search, run: () => requestGraphSearch() },
+        { key: 'history-search', group: 'Commands', label: 'Search the commit history', icon: Search, run: () => void requestCommitGraphSearch(store) },
         {
           key: 'compare-branches',
           group: 'Commands',
@@ -580,6 +595,8 @@ export function FuzzyFinder() {
   const liveServerRoots = useApp((state) => state.settings.liveServerRoots)
   const repoAliases = useApp((state) => state.settings.repoAliases)
   const repoCommonDirs = useApp((state) => state.repoCommonDirs)
+  const graphHidden = useUi((state) => state.graphHidden)
+  const botsOpen = useBots((state) => state.paneOpen)
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])
   const [files, setFiles] = useState<string[]>([])
@@ -627,7 +644,7 @@ export function FuzzyFinder() {
     if (mode === 'tabs') return tabCandidates(repoAliases, repoCommonDirs)
     if (mode === 'files') return store ? fileCandidates(store, files) : []
     return [...commands(store, editors, terminals, updateReadyVersion, liveServers), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, liveServerRoots, repoAliases, repoCommonDirs])
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, liveServerRoots, repoAliases, repoCommonDirs, graphHidden, botsOpen])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {

@@ -11,7 +11,7 @@ afterEach(async () => {
 })
 
 describe('toolbar right-hand menu overflow collapse', () => {
-  test('collapses all six right buttons into a More menu when narrow and restores them when wide', async () => {
+  test('collapses all seven right buttons into a More menu when narrow and restores them when wide', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -27,21 +27,23 @@ describe('toolbar right-hand menu overflow collapse', () => {
     const centerToolbar = page.locator('.og-toolbar__center')
     const overflowButton = rightToolbar.getByTestId('toolbar-right-overflow')
 
-    // At default width, all 6 buttons render in order and the overflow button is absent.
+    // At default width, all 7 buttons render in order and the overflow button is absent.
     await expect
       .poll(() =>
         rightToolbar
           .locator('button.og-tool__main')
           .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label'))),
       )
-      .toEqual(['Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+      .toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
     expect(await overflowButton.count()).toBe(0)
+    expect(await rightToolbar.getByTestId('toolbar-graph').getAttribute('aria-pressed')).toBe('true')
 
-    // Resize narrow so the right toolbar section cannot fit all 6 buttons.
+    // Resize narrow so the right toolbar section cannot fit all 7 buttons.
     const browserWindow = await app.electron.browserWindow(page)
     await browserWindow.evaluate((win) => win.setContentSize(960, 800))
 
     await overflowButton.waitFor({ state: 'visible' })
+    expect(await rightToolbar.getByTestId('toolbar-graph').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-explorer').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-chat').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-bots').count()).toBe(0)
@@ -70,7 +72,7 @@ describe('toolbar right-hand menu overflow collapse', () => {
     await tooltip.waitFor({ state: 'visible' })
     await expect.poll(() => tooltip.innerText()).toBe('More tools')
 
-    // Clicking opens the menu within the viewport with all 6 items, icons, and shortcuts.
+    // Clicking opens the menu within the viewport with all 7 items, icons, and shortcuts.
     await overflowButton.click()
     const menu = page.locator('.og-menu')
     await menu.waitFor({ state: 'visible' })
@@ -79,7 +81,7 @@ describe('toolbar right-hand menu overflow collapse', () => {
     const labels = await menu
       .locator('.og-menu__item-label')
       .evaluateAll((items) => items.map((el) => el.textContent?.trim()))
-    expect(labels).toEqual(['Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+    expect(labels).toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
 
     const itemDetails = await menu.locator('[role="menuitem"]').evaluateAll((items) =>
       items.map((item) => ({
@@ -89,9 +91,11 @@ describe('toolbar right-hand menu overflow collapse', () => {
       })),
     )
     expect(itemDetails.every((item) => item.hasIcon)).toBe(true)
+    expect(itemDetails.find((item) => item.label === 'Graph')?.shortcut).not.toBe('')
     expect(itemDetails.find((item) => item.label === 'Files')?.shortcut).not.toBe('')
     expect(itemDetails.find((item) => item.label === 'Actions')?.shortcut).not.toBe('')
     expect(itemDetails.find((item) => item.label === 'Search')?.shortcut).not.toBe('')
+    expect(await menu.getByRole('menuitem', { name: /Graph/ }).locator('.og-menu__check').count()).toBe(1)
 
     const menuBox = await menu.boundingBox()
     const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
@@ -140,6 +144,18 @@ describe('toolbar right-hand menu overflow collapse', () => {
     await page.keyboard.press('Escape')
     await menu.waitFor({ state: 'hidden' })
 
+    // 2c. Graph: hides the commit graph pane when right panels are open and reflects unchecked state in the More menu.
+    await overflowButton.click()
+    await menu.waitFor({ state: 'visible' })
+    await menu.getByRole('menuitem', { name: /Graph/ }).click()
+    await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
+
+    await overflowButton.click()
+    await menu.waitFor({ state: 'visible' })
+    expect(await menu.getByRole('menuitem', { name: /Graph/ }).locator('.og-menu__check').count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+
     // 3. Agent: opens Start an Agent Session dialog.
     await overflowButton.click()
     await menu.waitFor({ state: 'visible' })
@@ -163,10 +179,11 @@ describe('toolbar right-hand menu overflow collapse', () => {
     await page.keyboard.press('Escape')
     await fuzzyDialog.waitFor({ state: 'hidden' })
 
-    // 5. Search: focuses the commit history search input.
+    // 5. Search: reveals the commit graph and focuses the commit history search input.
     await overflowButton.click()
     await menu.waitFor({ state: 'visible' })
     await menu.getByRole('menuitem', { name: /Search/ }).click()
+    await expect.poll(() => page.locator('.og-graph').count()).toBe(1)
     await expect
       .poll(() =>
         page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
@@ -187,8 +204,9 @@ describe('toolbar right-hand menu overflow collapse', () => {
           .locator('button.og-tool__main')
           .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label'))),
       )
-      .toEqual(['Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+      .toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
 
+    expect(await rightToolbar.getByTestId('toolbar-graph').getAttribute('aria-pressed')).toBe('true')
     expect(await rightToolbar.getByTestId('toolbar-explorer').getAttribute('aria-pressed')).toBe('true')
     expect(await rightToolbar.getByTestId('toolbar-chat').getAttribute('aria-pressed')).toBe('true')
     expect(await rightToolbar.getByTestId('toolbar-bots').getAttribute('aria-pressed')).toBe('true')

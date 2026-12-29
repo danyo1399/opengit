@@ -1082,6 +1082,7 @@ export type MenuAction =
   | 'select-all'
   | 'fuzzy'
   | 'terminal'
+  | 'toggle-graph'
   | 'agent-session'
   | 'new-file'
   | 'zoom-in'

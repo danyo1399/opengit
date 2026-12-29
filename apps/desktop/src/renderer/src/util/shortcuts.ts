@@ -53,6 +53,7 @@ export type ShortcutId =
   | 'toggle-left-panel'
   | 'toggle-details-panel'
   | 'toggle-explorer'
+  | 'toggle-graph'
   | 'toggle-terminal'
   | 'new-terminal'
   | 'close-terminal'
@@ -108,6 +109,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'toggle-left-panel', group: 'UI', label: 'Toggle Left Panel', keys: ['Mod+J'] },
   { id: 'toggle-details-panel', group: 'UI', label: 'Toggle Commit Details Panel', keys: ['Mod+K'] },
   { id: 'toggle-explorer', group: 'UI', label: 'Toggle File Explorer', keys: ['Mod+Shift+E'] },
+  { id: 'toggle-graph', group: 'UI', label: 'Toggle Commit Graph', keys: ['Mod+Alt+G'] },
   { id: 'toggle-terminal', group: 'UI', label: 'Toggle Terminal Panel', keys: ['Ctrl+`'] },
   { id: 'new-terminal', group: 'UI', label: 'New terminal tab', keys: ['Mod+Alt+N'] },
   { id: 'close-terminal', group: 'UI', label: 'Close terminal tab', keys: ['Mod+Alt+W'] },
@@ -192,6 +194,42 @@ export const TERMINAL_SHORTCUTS: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'terminal-n',
   'next-tab',
   'previous-tab',
+])
+
+/** Shortcuts that work while typing in a field: the ones a field has no use of its own for. */
+export const WHILE_TYPING: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
+  'create-branch',
+  'fetch-all',
+  'stage-all',
+  'unstage-all',
+  'focus-commit-message',
+  'command-palette',
+  'search-commits',
+  'focus-left-filter',
+  'open-repo-palette',
+  'file-history',
+  'open-repo',
+  'new-tab',
+  'close-tab',
+  'close-view',
+  'next-tab',
+  'previous-tab',
+  'tab-n',
+  'favorite-n',
+  'toggle-left-panel',
+  'toggle-details-panel',
+  'toggle-explorer',
+  'toggle-graph',
+  'toggle-terminal',
+  'new-terminal',
+  'close-terminal',
+  'next-terminal',
+  'previous-terminal',
+  'terminal-n',
+  'tabs-list',
+  'launchpad',
+  'preferences',
+  'shortcuts',
 ])
 
 /** The shortcut a keyboard event presses on this platform, and the digit it carries for a `1-9` key. */

@@ -19,6 +19,16 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
+import {
+  clampPanelWidth,
+  computeResizedPanelWidths,
+  DEFAULT_PANEL_WIDTHS,
+  deriveRepoVisibility,
+  getRightPaneResizer,
+  pickFillPane,
+  pickFirstRightPane,
+  type PanelSide,
+} from '@renderer/util/repoLayout'
 import { BlameView } from './BlameView'
 import { BranchCleanupView } from './BranchCleanupView'
 import { CompareView } from './CompareView'
@@ -43,35 +53,21 @@ import '../styles/views.css'
 const WIDTHS_KEY = 'opengit.panel-widths'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
 const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare', 'branchCleanup', 'todoScan'])
-const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380, bots: 380 }
-const WIDTH_BOUNDS = {
-  left: { min: 180, max: 640 },
-  right: { min: 180, max: 640 },
-  explorer: { min: 200, max: 640 },
-  chat: { min: 260, max: 1050 },
-  bots: { min: 260, max: 1050 },
-} as const
-const MIN_CENTER_WIDTH = 160
 
-type PanelSide = keyof typeof DEFAULT_WIDTHS
-
-export function clampPanelWidth(side: PanelSide, width: number, max: number = WIDTH_BOUNDS[side].max): number {
-  const { min } = WIDTH_BOUNDS[side]
-  return Math.min(Math.max(min, max), Math.max(min, width))
-}
+export { clampPanelWidth }
 
 export function readPanelWidths(): Record<PanelSide, number> {
   try {
     const saved = JSON.parse(localStorage.getItem(WIDTHS_KEY) ?? 'null') as Partial<Record<PanelSide, unknown>> | null
     return {
-      left: typeof saved?.left === 'number' ? clampPanelWidth('left', saved.left) : DEFAULT_WIDTHS.left,
-      right: typeof saved?.right === 'number' ? clampPanelWidth('right', saved.right) : DEFAULT_WIDTHS.right,
-      explorer: typeof saved?.explorer === 'number' ? clampPanelWidth('explorer', saved.explorer) : DEFAULT_WIDTHS.explorer,
-      chat: typeof saved?.chat === 'number' ? clampPanelWidth('chat', saved.chat) : DEFAULT_WIDTHS.chat,
-      bots: typeof saved?.bots === 'number' ? clampPanelWidth('bots', saved.bots) : DEFAULT_WIDTHS.bots,
+      left: typeof saved?.left === 'number' ? clampPanelWidth('left', saved.left) : DEFAULT_PANEL_WIDTHS.left,
+      right: typeof saved?.right === 'number' ? clampPanelWidth('right', saved.right) : DEFAULT_PANEL_WIDTHS.right,
+      explorer: typeof saved?.explorer === 'number' ? clampPanelWidth('explorer', saved.explorer) : DEFAULT_PANEL_WIDTHS.explorer,
+      chat: typeof saved?.chat === 'number' ? clampPanelWidth('chat', saved.chat) : DEFAULT_PANEL_WIDTHS.chat,
+      bots: typeof saved?.bots === 'number' ? clampPanelWidth('bots', saved.bots) : DEFAULT_PANEL_WIDTHS.bots,
     }
   } catch {
-    return DEFAULT_WIDTHS
+    return { ...DEFAULT_PANEL_WIDTHS }
   }
 }
 
@@ -228,7 +224,21 @@ function RepoLayout() {
   )
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const terminalMaximized = useRepo((state) => state.terminalMaximized)
-  const terminalIsMaximized = hasWorktreeTerminals && terminalOpen && terminalMaximized
+  const graphHidden = useUi((state) => state.graphHidden)
+  const graphSearchRequest = useUi((state) => state.graphSearchRequest)
+  const { graphSuppressed, centerHidden, terminalIsMaximized } = deriveRepoVisibility({
+    graphHidden,
+    centerViewKind: centerView?.kind ?? null,
+    panelOpen,
+    explorerOpen,
+    chatOpen,
+    botsOpen,
+    hasWorktreeTerminals,
+    terminalOpen,
+    terminalMaximized,
+  })
+  const fillPane = pickFillPane({ centerHidden, panelOpen, explorerOpen, chatOpen, botsOpen })
+  const firstRightPane = pickFirstRightPane({ centerHidden, panelOpen, explorerOpen, chatOpen, botsOpen })
   const [widths, setWidths] = useState(readPanelWidths)
   const columnsRef = useRef<HTMLDivElement>(null)
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
@@ -249,6 +259,13 @@ function RepoLayout() {
     if (fileView) setOverFileView(false)
     clearLeftPanelForceExpand(leftPanelForceExpand.id)
   }, [loaded, matchesForceExpand, leftPanelForceExpand, fileView, clearLeftPanelForceExpand])
+  useEffect(() => {
+    if (!loaded || !graphSearchRequest) return
+    if (graphSearchRequest.repoPath && !samePath(graphSearchRequest.repoPath, repoPath)) return
+    const state = store.getState()
+    if (state.view && state.view.kind !== 'graph') state.closeView()
+    if (state.terminalMaximized) store.setState({ terminalMaximized: false })
+  }, [loaded, graphSearchRequest, repoPath, store])
   const leftCollapsed = fileView ? (overFileView ?? true) : collapsedByHand
   const setLeftCollapsed = (collapsed: boolean) => {
     if (fileView) {
@@ -277,17 +294,20 @@ function RepoLayout() {
 
   const resize = (side: PanelSide) => (delta: number) =>
     setWidths((current) => {
-      const container = columnsRef.current?.clientWidth
-      const otherLeft = side === 'left' ? 0 : leftCollapsed ? 38 : current.left
-      const otherRight = side === 'right' || !panelOpen ? 0 : current.right
-      const otherExplorer = side === 'explorer' || !explorerOpen ? 0 : current.explorer
-      const otherChat = side === 'chat' || !chatOpen ? 0 : current.chat
-      const otherBots = side === 'bots' || !botsOpen ? 0 : current.bots
-      const max = container
-        ? Math.min(WIDTH_BOUNDS[side].max, container - otherLeft - otherRight - otherExplorer - otherChat - otherBots - MIN_CENTER_WIDTH)
-        : WIDTH_BOUNDS[side].max
-      const next = { ...current, [side]: clampPanelWidth(side, current[side] + delta, max) }
-      savePanelWidths(next)
+      const next = computeResizedPanelWidths({
+        side,
+        delta,
+        current,
+        containerWidth: columnsRef.current?.clientWidth,
+        leftCollapsed,
+        panelOpen,
+        explorerOpen,
+        chatOpen,
+        botsOpen,
+        centerHidden,
+        fillPane,
+      })
+      if (next !== current) savePanelWidths(next)
       return next
     })
 
@@ -304,6 +324,10 @@ function RepoLayout() {
   }
 
   const view = centerView ?? { kind: 'graph' as const }
+  const detailsResizer = getRightPaneResizer('right', { centerHidden, fillPane })
+  const explorerResizer = getRightPaneResizer('explorer', { centerHidden, fillPane })
+  const chatResizer = getRightPaneResizer('chat', { centerHidden, fillPane })
+  const botsResizer = getRightPaneResizer('bots', { centerHidden, fillPane })
 
   return (
     <div className="og-repo" data-testid="repo-view">
@@ -328,19 +352,36 @@ function RepoLayout() {
               <div className="og-repo__pane" style={{ width: widths.left }}>
                 <LeftPanel onCollapse={() => setLeftCollapsed(true)} />
               </div>
-              <Resizer side="left" label="Resize left panel" onResize={resize('left')} />
+              <Resizer side="left" label="Resize left panel" testId="left-resizer" onResize={resize('left')} />
             </>
           )}
-          <main className={cx('og-repo__center', terminalIsMaximized && 'og-repo__center--terminal-max')}>
-            <Center view={view} />
+          <main
+            className={cx(
+              'og-repo__center',
+              centerHidden && 'og-repo__center--hidden',
+              terminalIsMaximized && 'og-repo__center--terminal-max',
+            )}
+            data-testid="repo-center"
+          >
+            {!graphSuppressed && <Center view={view} />}
             {/* It stays in place while hidden, so that a shell's output is not lost. */}
-            {hasWorktreeTerminals && <TerminalPanel hidden={!terminalOpen} />}
+            {hasWorktreeTerminals && <TerminalPanel hidden={!terminalOpen} fillCenter={graphSuppressed} />}
           </main>
           {/* Closed until a row of the graph is clicked. */}
           {panelOpen && (
             <>
-              <Resizer side="right" label="Resize details panel" onResize={resize('right')} />
-              <div className="og-repo__pane" style={{ width: widths.right }}>
+              {detailsResizer?.placement === 'before' && (
+                <Resizer side={detailsResizer.side} label="Resize details panel" testId="details-resizer" onResize={resize(detailsResizer.target)} />
+              )}
+              <div
+                className={cx(
+                  'og-repo__pane og-repo__pane--details',
+                  fillPane === 'right' && 'og-repo__pane--fill',
+                  firstRightPane === 'right' && 'og-repo__pane--adjacent-left',
+                )}
+                style={fillPane === 'right' ? undefined : { width: widths.right }}
+                data-testid="details-panel"
+              >
                 {/* Keyed by commit: another one starts with its own parent, explanation and files. */}
                 {/* Several commits selected show the changes across them. */}
                 {inspected && selected.length > 1 ? (
@@ -351,33 +392,75 @@ function RepoLayout() {
                   <RightPanel />
                 )}
               </div>
+              {detailsResizer?.placement === 'after' && (
+                <Resizer side={detailsResizer.side} label="Resize details panel" testId="details-resizer" onResize={resize(detailsResizer.target)} />
+              )}
             </>
           )}
           {/* File explorer panel, toggled from the top-right Files button. */}
           {explorerOpen && (
             <>
-              <Resizer side="right" label="Resize file explorer" testId="explorer-resizer" onResize={resize('explorer')} />
-              <div className="og-repo__pane og-repo__pane--explorer" style={{ width: widths.explorer }} data-testid="explorer-panel">
+              {explorerResizer?.placement === 'before' && (
+                <Resizer side={explorerResizer.side} label="Resize file explorer" testId="explorer-resizer" onResize={resize(explorerResizer.target)} />
+              )}
+              <div
+                className={cx(
+                  'og-repo__pane og-repo__pane--explorer',
+                  fillPane === 'explorer' && 'og-repo__pane--fill',
+                  firstRightPane === 'explorer' && 'og-repo__pane--adjacent-left',
+                )}
+                style={fillPane === 'explorer' ? undefined : { width: widths.explorer }}
+                data-testid="explorer-panel"
+              >
                 <FileExplorerPanel onClose={() => store.getState().toggleExplorer(false)} />
               </div>
+              {explorerResizer?.placement === 'after' && (
+                <Resizer side={explorerResizer.side} label="Resize file explorer" testId="explorer-resizer" onResize={resize(explorerResizer.target)} />
+              )}
             </>
           )}
           {/* Second right panel: built-in agent chat, toggled from the top-right toolbar. */}
           {chatOpen && (
             <>
-              <Resizer side="right" label="Resize agent chat" testId="chat-resizer" onResize={resize('chat')} />
-              <div className="og-repo__pane og-repo__pane--chat" style={{ width: widths.chat }} data-testid="chat-panel">
+              {chatResizer?.placement === 'before' && (
+                <Resizer side={chatResizer.side} label="Resize agent chat" testId="chat-resizer" onResize={resize(chatResizer.target)} />
+              )}
+              <div
+                className={cx(
+                  'og-repo__pane og-repo__pane--chat',
+                  fillPane === 'chat' && 'og-repo__pane--fill',
+                  firstRightPane === 'chat' && 'og-repo__pane--adjacent-left',
+                )}
+                style={fillPane === 'chat' ? undefined : { width: widths.chat }}
+                data-testid="chat-panel"
+              >
                 <AgentChatView onClose={() => store.getState().toggleChat(false)} />
               </div>
+              {chatResizer?.placement === 'after' && (
+                <Resizer side={chatResizer.side} label="Resize agent chat" testId="chat-resizer" onResize={resize(chatResizer.target)} />
+              )}
             </>
           )}
           {/* Profile-scoped persistent AI bots pane, toggled from the top-right toolbar. */}
           {botsOpen && (
             <>
-              <Resizer side="right" label="Resize bots panel" testId="bots-resizer" onResize={resize('bots')} />
-              <div className="og-repo__pane og-repo__pane--bots" style={{ width: widths.bots }} data-testid="bots-panel">
+              {botsResizer?.placement === 'before' && (
+                <Resizer side={botsResizer.side} label="Resize bots panel" testId="bots-resizer" onResize={resize(botsResizer.target)} />
+              )}
+              <div
+                className={cx(
+                  'og-repo__pane og-repo__pane--bots',
+                  fillPane === 'bots' && 'og-repo__pane--fill',
+                  firstRightPane === 'bots' && 'og-repo__pane--adjacent-left',
+                )}
+                style={fillPane === 'bots' ? undefined : { width: widths.bots }}
+                data-testid="bots-panel"
+              >
                 <BotsPane onClose={() => useBots.getState().togglePane(false)} />
               </div>
+              {botsResizer?.placement === 'after' && (
+                <Resizer side={botsResizer.side} label="Resize bots panel" testId="bots-resizer" onResize={resize(botsResizer.target)} />
+              )}
             </>
           )}
         </div>

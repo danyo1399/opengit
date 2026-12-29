@@ -93,6 +93,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean; app
         // Control on every platform. It works while the terminal has every other
         // key: the terminal lets this one through.
         shortcut('Terminal', 'Ctrl+`', 'terminal'),
+        shortcut('Toggle Commit Graph', 'CmdOrCtrl+Alt+G', 'toggle-graph'),
         { label: 'Activity log', click: send('activity') },
         { label: 'Background jobs', click: send('jobs') },
         { label: 'Bots Dashboard', click: send('bots-dashboard') },

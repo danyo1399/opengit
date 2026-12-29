@@ -14,15 +14,17 @@ import { createBranch, handleDrop, pull, push, shouldShowWipRow, switchToBranch 
 import { showAllRefs, toggleAutoMode } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, covers, resolveAutoRefs } from '@renderer/state/refVisibility'
 import { fetch } from '@renderer/state/actions/remote'
+import { hideCommitGraph } from '@renderer/state/actions/graphPane'
 import { localBranchMenu, openCommitMenu, remoteBranchMenu, stashMenu, tagMenu } from '@renderer/state/actions/menus'
 import { worktreeMenu } from '@renderer/state/actions/fileMenus'
 import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
-import { rebasingBranch, useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
+import { platform } from '@renderer/util/platform'
+import { isWorktreeTerminal, rebasingBranch, useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { useAuthorAvatars, useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { openProposal } from '@renderer/state/actions/github'
-import { EmptyState } from '@renderer/ui/Misc'
+import { EmptyState, shortcutLabel } from '@renderer/ui/Misc'
 import { IconButton } from '@renderer/ui/Button'
 import { fullDateTime, relativeTime } from '@renderer/util/format'
 
@@ -51,6 +53,7 @@ function graphBackgroundMenu(store: StoreApi<RepoState>): MenuItem[] {
       ? [{ label: 'Show all refs in the graph', onSelect: () => showAllRefs(store) }]
       : []),
     { type: 'separator' },
+    { label: 'Hide commit graph', shortcut: shortcutLabel('Mod+Alt+G', platform()), onSelect: () => hideCommitGraph(store) },
     { label: 'Commit graph preferences…', onSelect: () => useApp.getState().showPreferences('graph') },
   ]
 }
@@ -95,7 +98,14 @@ export function GraphView() {
   // Which branches have an open or recently merged pull request, asked for again as the current commit changes.
   const { byBranch: pullRequests } = useRepoPullRequests()
   const colorOf = useBranchColors()
-  const searchRequests = useUi((state) => state.graphSearchRequests)
+  const graphSearchRequest = useUi((state) => state.graphSearchRequest)
+  const clearGraphSearchRequest = useUi((state) => state.clearGraphSearchRequest)
+  const terminalIsMaximized = useRepo(
+    (state) =>
+      state.terminalOpen &&
+      state.terminalMaximized &&
+      state.terminals.some((tab) => isWorktreeTerminal(tab, state.path, state.worktrees)),
+  )
   const searchBox = useRef<HTMLInputElement | null>(null)
   const now = useNow()
 
@@ -344,13 +354,16 @@ export function GraphView() {
     if (nextSha) store.getState().focusCommit(nextSha)
   }
 
-  const seenSearchRequests = useRef(searchRequests)
   useEffect(() => {
-    if (searchRequests === seenSearchRequests.current) return
-    seenSearchRequests.current = searchRequests
-    searchBox.current?.focus()
-    searchBox.current?.select()
-  }, [searchRequests])
+    if (!graphSearchRequest) return
+    if (graphSearchRequest.repoPath && !samePath(graphSearchRequest.repoPath, path)) return
+    if (terminalIsMaximized) return
+    const input = searchBox.current
+    if (!input) return
+    input.focus()
+    input.select()
+    clearGraphSearchRequest(graphSearchRequest.id)
+  }, [graphSearchRequest, path, terminalIsMaximized, clearGraphSearchRequest])
 
   // The graph draws each commit as its author's avatar unless the graph is hidden or compact mode is active.
   const avatars = useAuthorAvatars(path, shown, graphSettings.showGraph && !graphSettings.compactGraph)

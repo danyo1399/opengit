@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SHORTCUTS, keysOf, matchShortcut } from '../src/renderer/src/util/shortcuts'
+import { SHORTCUTS, TERMINAL_SHORTCUTS, WHILE_TYPING, keysOf, matchShortcut } from '../src/renderer/src/util/shortcuts'
 
 /** A keydown as the browser reports it. */
 function key(init: { key: string; code?: string; meta?: boolean; ctrl?: boolean; alt?: boolean; shift?: boolean; altGraph?: boolean }): KeyboardEvent {
@@ -38,6 +38,11 @@ describe('matchShortcut', () => {
     expect(matchShortcut(key({ key: 'y', meta: true }), true)?.id).toBe('redo')
     expect(matchShortcut(key({ key: 'ƒ', code: 'KeyF', meta: true, alt: true }), true)?.id).toBe('focus-left-filter')
     expect(matchShortcut(key({ key: 'f', code: 'KeyF', ctrl: true, alt: true }), false)?.id).toBe('focus-left-filter')
+    expect(matchShortcut(key({ key: '©', code: 'KeyG', meta: true, alt: true }), true)?.id).toBe('toggle-graph')
+    expect(matchShortcut(key({ key: 'g', code: 'KeyG', meta: true, alt: true }), true)?.id).toBe('toggle-graph')
+    expect(matchShortcut(key({ key: 'g', code: 'KeyG', ctrl: true, alt: true }), true)).toBeNull()
+    expect(matchShortcut(key({ key: 'g', code: 'KeyG', ctrl: true, alt: true }), false)?.id).toBe('toggle-graph')
+    expect(matchShortcut(key({ key: 'g', code: 'KeyG', meta: true, alt: true }), false)).toBeNull()
   })
 
   it('carries the digit of a range', () => {
@@ -89,5 +94,15 @@ describe('SHORTCUTS', () => {
     const fullScreen = SHORTCUTS.find((shortcut) => shortcut.id === 'full-screen')!
     expect(keysOf(fullScreen, true)).toEqual(['Ctrl+Mod+F'])
     expect(keysOf(fullScreen, false)).toEqual(['F11'])
+  })
+
+  it('includes toggle-graph in WHILE_TYPING and excludes it from TERMINAL_SHORTCUTS', () => {
+    expect(WHILE_TYPING.has('toggle-graph')).toBe(true)
+    expect(WHILE_TYPING.has('toggle-left-panel')).toBe(true)
+    expect(WHILE_TYPING.has('toggle-details-panel')).toBe(true)
+    expect(WHILE_TYPING.has('toggle-explorer')).toBe(true)
+    expect(WHILE_TYPING.has('toggle-terminal')).toBe(true)
+    expect(TERMINAL_SHORTCUTS.has('toggle-graph')).toBe(false)
+    expect(TERMINAL_SHORTCUTS.has('toggle-terminal')).toBe(true)
   })
 })
