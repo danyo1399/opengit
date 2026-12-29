@@ -673,6 +673,10 @@ function formatCatalogRefreshError(error: unknown): string {
   return text || 'Unknown error'
 }
 
+function providersConfigFingerprint(providers: readonly AiSettings['providers'][number][]): string {
+  return JSON.stringify(providers)
+}
+
 function catalogModelsFingerprint(modelsByProvider: ReadonlyMap<string, RawModelLike[]>): string {
   const entries = [...modelsByProvider.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -718,6 +722,10 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
   let syncQueue: Promise<void> = Promise.resolve()
   let shutDown = false
+  /** Monotonic counter incremented whenever `applySettingsToRuntime` mutates/refreshes the runtime. */
+  let runtimeSyncSeq = 0
+  /** Fingerprint of `ai.providers` last applied to `ModelRuntime`. */
+  let appliedProvidersFingerprint: string | null = null
 
   const credentialStore = new AppCredentialStore()
   /** Provider ids registered via `runtime.registerProvider`, tracked so removals can unregister cleanly. */
@@ -745,6 +753,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     providers: ReadonlySet<string>
     controller: AbortController
     superseded: boolean
+    supersededBy: Promise<AiCatalogRefreshStatus> | null
     promise: Promise<AiCatalogRefreshStatus>
   } | null = null
 
@@ -889,6 +898,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   }
 
   async function applySettingsToRuntime(runtime: ModelRuntime, ai: AiSettings): Promise<void> {
+    runtimeSyncSeq++
     const nextKeys = new Map<string, string>()
     const nextRegistered = new Set<string>()
     const nextActive = new Set<string>()
@@ -982,6 +992,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     credentialStore.replace(nextKeys)
     await runtime.refresh({ allowNetwork: false })
+    appliedProvidersFingerprint = providersConfigFingerprint(ai.providers)
+    runtimeSyncSeq++
   }
 
   function getAppModels(runtime: ModelRuntime): RawModelLike[] {
@@ -1024,6 +1036,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     if (!runtimePromise) return
     const task = syncQueue.then(async () => {
       const runtime = await runtimePromise!
+      const nextFingerprint = providersConfigFingerprint(currentSettings.providers)
+      if (appliedProvidersFingerprint === nextFingerprint) return
       await applySettingsToRuntime(runtime, currentSettings)
     })
     syncQueue = task.catch((error) => {
@@ -1052,13 +1066,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const configuredBuiltins = currentSettings.providers
       .filter((p) => p.kind === 'builtin' && isProviderUsable(p) && builtinCatalogModels.has(p.id))
       .map((p) => p.id)
+    const configuredBuiltinSet = new Set(configuredBuiltins)
 
     const requested = refreshOptions.providers ? new Set(refreshOptions.providers) : null
-    const targetProviders = requested
+    const requestedTargetProviders = requested
       ? configuredBuiltins.filter((id) => requested.has(id))
       : configuredBuiltins
 
-    if (targetProviders.length === 0) {
+    if (requestedTargetProviders.length === 0) {
       if (force) {
         catalogStatus = {
           state: 'idle',
@@ -1093,18 +1108,28 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       return cloneCatalogStatus()
     }
 
+    let effectiveForce = force
+    let effectiveTargetProviders = [...requestedTargetProviders]
+    let supersededRefresh: typeof activeCatalogRefresh = null
+
     if (activeCatalogRefresh) {
-      const coversAllTargets = targetProviders.every((id) => activeCatalogRefresh!.providers.has(id))
-      if (!force && coversAllTargets) {
+      const coversAllTargets = effectiveTargetProviders.every((id) => activeCatalogRefresh!.providers.has(id))
+      if (!effectiveForce && coversAllTargets) {
         return activeCatalogRefresh.promise
       }
-      if (force && activeCatalogRefresh.force && coversAllTargets) {
+      if (effectiveForce && activeCatalogRefresh.force && coversAllTargets) {
         return activeCatalogRefresh.promise
       }
-      // Supersede an in-flight non-forced or narrower refresh so a forced manual refresh
-      // always runs a fresh check across all target providers.
-      activeCatalogRefresh.superseded = true
-      activeCatalogRefresh.controller.abort(new Error('Superseded by newer catalog refresh'))
+      // Merge still-configured built-in providers from the superseded refresh and
+      // preserve `force` semantics so neither earlier providers nor a forced check
+      // are silently dropped when refreshes overlap.
+      effectiveForce = effectiveForce || activeCatalogRefresh.force
+      const mergedProviders = new Set<string>(effectiveTargetProviders)
+      for (const prevId of activeCatalogRefresh.providers) {
+        if (configuredBuiltinSet.has(prevId)) mergedProviders.add(prevId)
+      }
+      effectiveTargetProviders = [...mergedProviders]
+      supersededRefresh = activeCatalogRefresh
     }
 
     const controller = new AbortController()
@@ -1112,13 +1137,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       100,
       refreshOptions.timeoutMs ?? options.catalogRefreshTimeoutMs ?? DEFAULT_CATALOG_REFRESH_TIMEOUT_MS,
     )
+    const deadlineAt = Date.now() + timeoutMs
     let timedOut = false
 
-    const refreshEntry = {
-      force,
-      providers: new Set(targetProviders),
+    const refreshEntry: NonNullable<typeof activeCatalogRefresh> = {
+      force: effectiveForce,
+      providers: new Set(effectiveTargetProviders),
       controller,
       superseded: false,
+      supersededBy: null,
       promise: Promise.resolve(cloneCatalogStatus()),
     }
 
@@ -1138,25 +1165,75 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         controller.abort(new Error(`Model catalog refresh timed out after ${timeoutMs}ms`))
       }, timeoutMs)
 
+      const MAX_SYNC_RETRIES = 5
+      let syncRetries = 0
+      let interruptedWithoutCompletion = false
+      let attemptProviders = [...effectiveTargetProviders]
       let resultErrors: ReadonlyMap<string, Error> = new Map()
       let aborted = false
       let unexpectedError: unknown = null
 
       try {
-        const result = await runtime.refresh({
-          allowNetwork: true,
-          force,
-          providers: targetProviders,
-          signal: controller.signal,
-        })
-        resultErrors = result.errors
-        aborted = result.aborted
-      } catch (error) {
-        unexpectedError = error
+        while (true) {
+          await syncQueue
+          if (shutDown || refreshEntry.superseded || timedOut || controller.signal.aborted) break
+
+          const stillConfigured = new Set(
+            currentSettings.providers
+              .filter((p) => p.kind === 'builtin' && isProviderUsable(p) && builtinCatalogModels.has(p.id))
+              .map((p) => p.id),
+          )
+          attemptProviders = attemptProviders.filter((id) => stillConfigured.has(id))
+          if (attemptProviders.length === 0) {
+            resultErrors = new Map()
+            aborted = false
+            break
+          }
+
+          if (deadlineAt - Date.now() <= 0) {
+            timedOut = true
+            break
+          }
+
+          const seqBefore = runtimeSyncSeq
+          try {
+            const result = await runtime.refresh({
+              allowNetwork: true,
+              force: effectiveForce,
+              providers: attemptProviders,
+              signal: controller.signal,
+            })
+            resultErrors = result.errors
+            aborted = result.aborted
+          } catch (error) {
+            unexpectedError = error
+            break
+          }
+
+          if (shutDown || refreshEntry.superseded || timedOut || controller.signal.aborted) break
+
+          // Pi SDK's `applySettingsToRuntime()` -> `runtime.refresh({ allowNetwork: false })`
+          // calls `clearProviders()` -> `supersedeProviderRefresh()`, which silently aborts
+          // an in-flight network refresh while returning `{ aborted: false, errors: Map(0) }`.
+          // Detect that via `runtimeSyncSeq` and retry within the remaining timeout budget.
+          if (runtimeSyncSeq !== seqBefore) {
+            if (syncRetries < MAX_SYNC_RETRIES && deadlineAt - Date.now() > 0) {
+              syncRetries++
+              continue
+            }
+            interruptedWithoutCompletion = true
+            break
+          }
+
+          break
+        }
       } finally {
         clearTimeout(timer)
       }
 
+      if (refreshEntry.supersededBy) {
+        return refreshEntry.supersededBy
+      }
       if (shutDown || refreshEntry.superseded) {
         return cloneCatalogStatus()
       }
@@ -1164,9 +1241,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       // Synchronize refreshed built-in models (if any provider succeeded or updated)
       // while preserving all user overrides, custom models, and custom providers.
       let catalogChanged = false
-      const succeededProviders = targetProviders.filter((id) => !resultErrors.has(id))
-      if (!unexpectedError && (succeededProviders.length > 0 || !aborted)) {
-        const providersToCapture = timedOut ? targetProviders : succeededProviders
+      const succeededProviders = attemptProviders.filter((id) => !resultErrors.has(id))
+      if (!unexpectedError && !interruptedWithoutCompletion && (succeededProviders.length > 0 || !aborted)) {
+        const providersToCapture = timedOut ? attemptProviders : succeededProviders
         if (providersToCapture.length > 0) {
           const task = syncQueue.then(async () => {
             if (shutDown) return
@@ -1185,6 +1262,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       }
 
+      if (refreshEntry.supersededBy) {
+        return refreshEntry.supersededBy
+      }
       if (shutDown || refreshEntry.superseded) {
         return cloneCatalogStatus()
       }
@@ -1208,7 +1288,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
       if (timedOut || (aborted && !refreshEntry.superseded && !shutDown)) {
         const message = `Model catalog refresh timed out. Using ${fallbackLabel} built-in models.`
-        log.warn('built-in model catalog refresh timed out', { timeoutMs, providers: targetProviders })
+        log.warn('built-in model catalog refresh timed out', { timeoutMs, providers: attemptProviders })
         catalogStatus = {
           state: 'error',
           refreshing: false,
@@ -1219,10 +1299,22 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           error: message,
           ...(providerErrors.length > 0 ? { providerErrors } : {}),
         }
+      } else if (interruptedWithoutCompletion) {
+        const message = `Built-in model catalog refresh was interrupted by settings changes. Using ${fallbackLabel} built-in models.`
+        log.warn('built-in model catalog refresh interrupted by concurrent settings sync', { providers: attemptProviders })
+        catalogStatus = {
+          state: 'error',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: catalogStatus.lastSuccessAt ?? summary.lastSuccessAt,
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message,
+          error: message,
+        }
       } else if (unexpectedError) {
         const detail = formatCatalogRefreshError(unexpectedError)
         const message = `Could not refresh built-in model catalog (${detail}). Using ${fallbackLabel} built-in models.`
-        log.warn('built-in model catalog refresh failed', { error: unexpectedError, providers: targetProviders })
+        log.warn('built-in model catalog refresh failed', { error: unexpectedError, providers: attemptProviders })
         catalogStatus = {
           state: 'error',
           refreshing: false,
@@ -1248,6 +1340,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           error: message,
           providerErrors,
         }
+      } else if (attemptProviders.length === 0) {
+        catalogStatus = {
+          state: 'idle',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: catalogStatus.lastSuccessAt ?? summary.lastSuccessAt,
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message: 'No built-in providers configured to refresh.',
+          error: null,
+        }
       } else {
         const message = catalogChanged ? 'Built-in model catalog updated.' : 'Built-in model catalog is up to date.'
         catalogStatus = {
@@ -1271,6 +1373,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     refreshEntry.promise = run
     activeCatalogRefresh = refreshEntry
+    if (supersededRefresh) {
+      supersededRefresh.superseded = true
+      supersededRefresh.supersededBy = run
+      supersededRefresh.controller.abort(new Error('Superseded by newer catalog refresh'))
+    }
     return run
   }
 

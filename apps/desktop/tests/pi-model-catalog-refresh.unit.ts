@@ -46,6 +46,21 @@ function makeAnthropicCatalogModel(id: string, name: string): StandInCatalogMode
   }
 }
 
+function makeOpenAiCatalogModel(id: string, name: string): StandInCatalogModel {
+  return {
+    id,
+    name,
+    api: 'openai-responses',
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    reasoning: true,
+    input: ['text', 'image'],
+    cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+  }
+}
+
 interface CatalogRequestRecord {
   providerId: string
   url: string
@@ -623,5 +638,262 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     backend.shutdown()
     await refreshPromise
     expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  it('does not silently cancel or falsely report ready when syncSettings runs during an in-flight refresh', async () => {
+    delete process.env.PI_OFFLINE
+    const agentDir = await makeTempDir('opengit-catalog-concurrent-sync-')
+
+    let anthropicAttempt = 0
+    let firstAttemptStarted!: () => void
+    const firstAttemptSeen = new Promise<void>((resolve) => {
+      firstAttemptStarted = resolve
+    })
+    let releaseFirstAttempt!: () => void
+    const firstAttemptGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve
+    })
+
+    const server = await startStandInCatalogServer(async (providerId, _req, res) => {
+      if (providerId !== 'anthropic') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      anthropicAttempt++
+      const attempt = anthropicAttempt
+      if (attempt === 1) {
+        firstAttemptStarted()
+        await firstAttemptGate
+      }
+      if (res.writableEnded || res.destroyed) return
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': FUTURE_LAST_MODIFIED,
+        etag: `"sync-v${attempt}"`,
+      })
+      res.end(JSON.stringify([makeAnthropicCatalogModel('claude-after-sync', 'Claude After Sync')]))
+    })
+
+    const initialAi: AiSettings = {
+      providers: [
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-ant-test',
+          models: [],
+        },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: initialAi,
+      catalogBaseUrl: server.url,
+      catalogRefreshTimeoutMs: 5_000,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    // Case 1: Non-provider settings sync mid-flight does not interrupt the in-flight refresh at all.
+    const refresh1Promise = backend.refreshModelCatalog!({ force: true })
+    await firstAttemptSeen
+    await backend.syncSettings({
+      ...initialAi,
+      reasoningEffort: 'high',
+      chatDisabledModels: ['anthropic/claude-after-sync'],
+    })
+    releaseFirstAttempt()
+    const status1 = await refresh1Promise
+    expect(status1.state).toBe('ready')
+    expect(anthropicAttempt).toBe(1)
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-after-sync')).toBe(true)
+
+    // Case 2: Provider-mutating syncSettings mid-flight triggers applySettingsToRuntime (which
+    // supersedes Pi's in-flight refresh), so refreshModelCatalog detects the interruption and
+    // retries within the timeout budget instead of falsely reporting ready with stale models.
+    let providerSyncAttempt = 0
+    let secondStarted!: () => void
+    const secondSeen = new Promise<void>((resolve) => {
+      secondStarted = resolve
+    })
+    let releaseSecond!: () => void
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+
+    const server2 = await startStandInCatalogServer(async (providerId, _req, res) => {
+      if (providerId !== 'anthropic') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      providerSyncAttempt++
+      const attempt = providerSyncAttempt
+      if (attempt === 1) {
+        secondStarted()
+        await secondGate
+      }
+      if (res.writableEnded || res.destroyed) return
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': FUTURE_LAST_MODIFIED,
+        etag: `"provider-sync-v${attempt}"`,
+      })
+      res.end(JSON.stringify([makeAnthropicCatalogModel('claude-retried-after-provider-sync', 'Claude Retried')]))
+    })
+
+    const agentDir2 = await makeTempDir('opengit-catalog-provider-sync-')
+    const backend2 = createPiBackend({
+      agentDir: () => agentDir2,
+      initialSettings: initialAi,
+      catalogBaseUrl: server2.url,
+      catalogRefreshTimeoutMs: 5_000,
+    })
+    cleanups.push(async () => backend2.shutdown())
+
+    const refresh2Promise = backend2.refreshModelCatalog!({ force: true })
+    await secondSeen
+
+    // Mutate providers mid-flight (add a custom provider + add a custom model under anthropic).
+    await backend2.syncSettings({
+      ...initialAi,
+      providers: [
+        {
+          ...initialAi.providers[0],
+          models: [{ id: 'my-midflight-model', name: 'My Midflight Model', images: true }],
+        },
+        {
+          id: 'local-midflight',
+          name: 'Local Midflight',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          apiKey: '',
+          models: [{ id: 'llama-midflight' }],
+        },
+      ],
+    })
+    releaseSecond()
+
+    const status2 = await refresh2Promise
+    expect(status2.state).toBe('ready')
+    expect(status2.error).toBeNull()
+    expect(providerSyncAttempt).toBeGreaterThanOrEqual(2)
+    const models2 = await backend2.listAvailableModels()
+    expect(models2.some((m) => m.provider === 'anthropic' && m.id === 'claude-retried-after-provider-sync')).toBe(true)
+    expect(models2.some((m) => m.provider === 'anthropic' && m.id === 'my-midflight-model')).toBe(true)
+    expect(models2.some((m) => m.provider === 'local-midflight' && m.id === 'llama-midflight')).toBe(true)
+  })
+
+  it('merges superseded providers and preserves force semantics when refreshes overlap', async () => {
+    delete process.env.PI_OFFLINE
+    const agentDir = await makeTempDir('opengit-catalog-overlap-')
+
+    let anthropicVersion = 1
+    let holdFirstForcedAnthropic = false
+    let forcedAnthropicStarted!: () => void
+    const forcedAnthropicSeen = new Promise<void>((resolve) => {
+      forcedAnthropicStarted = resolve
+    })
+    let releaseForcedAnthropic!: () => void
+    const forcedAnthropicGate = new Promise<void>((resolve) => {
+      releaseForcedAnthropic = resolve
+    })
+
+    const server = await startStandInCatalogServer(async (providerId, _req, res) => {
+      if (providerId === 'anthropic') {
+        if (holdFirstForcedAnthropic) {
+          holdFirstForcedAnthropic = false
+          forcedAnthropicStarted()
+          await forcedAnthropicGate
+          if (res.writableEnded || res.destroyed) return
+        }
+        const id = anthropicVersion === 1 ? 'claude-overlap-v1' : 'claude-overlap-v2'
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'last-modified': FUTURE_LAST_MODIFIED,
+          etag: `"ant-v${anthropicVersion}"`,
+        })
+        res.end(JSON.stringify([makeAnthropicCatalogModel(id, `Claude Overlap V${anthropicVersion}`)]))
+        return
+      }
+      if (providerId === 'openai') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'last-modified': FUTURE_LAST_MODIFIED,
+          etag: '"oai-v1"',
+        })
+        res.end(JSON.stringify([makeOpenAiCatalogModel('gpt-overlap-v1', 'GPT Overlap V1')]))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const initialAi: AiSettings = {
+      providers: [
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-ant-test',
+          models: [],
+        },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: initialAi,
+      catalogBaseUrl: server.url,
+      catalogRefreshTimeoutMs: 5_000,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    // Seed anthropic v1 so it is inside Pi's 4-hour freshness window.
+    await backend.refreshModelCatalog!({ force: false })
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-overlap-v1')).toBe(true)
+
+    // Advance anthropic to v2 and start a forced refresh for anthropic (held open on the server).
+    anthropicVersion = 2
+    holdFirstForcedAnthropic = true
+    const forcedAnthropicPromise = backend.refreshModelCatalog!({ force: true, providers: ['anthropic'] })
+    await forcedAnthropicSeen
+
+    // While the forced anthropic refresh is in flight, enable openai and trigger a non-forced
+    // refresh scoped only to openai (simulating adding a second built-in provider mid-refresh).
+    await backend.syncSettings({
+      ...initialAi,
+      providers: [
+        ...initialAi.providers,
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-openai-test',
+          models: [],
+        },
+      ],
+    })
+    const openaiOverlapPromise = backend.refreshModelCatalog!({ force: false, providers: ['openai'] })
+    releaseForcedAnthropic()
+
+    const [statusA, statusB] = await Promise.all([forcedAnthropicPromise, openaiOverlapPromise])
+    expect(statusA.state).toBe('ready')
+    expect(statusB.state).toBe('ready')
+
+    // Both openai AND forced anthropic v2 (bypassing freshness window!) must be present.
+    const models = await backend.listAvailableModels()
+    expect(models.some((m) => m.provider === 'openai' && m.id === 'gpt-overlap-v1')).toBe(true)
+    expect(models.some((m) => m.provider === 'anthropic' && m.id === 'claude-overlap-v2')).toBe(true)
   })
 })
