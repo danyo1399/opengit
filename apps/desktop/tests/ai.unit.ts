@@ -358,6 +358,61 @@ describe('forking a chat session into another checkout', () => {
     // The source is read, never written: it stays where it was, as it was.
     expect(await fs.readFile(sourceFile, 'utf8')).toBe(sourceContent)
   })
+
+  it('opens fixed session files with explicit sessionDir derived from the file path and never writes under ~/.pi', async () => {
+    const botHome = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-open-session-'))
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-open-home-'))
+    cleanups.push(() => fs.rm(botHome, { recursive: true, force: true }))
+    cleanups.push(() => fs.rm(fakeHome, { recursive: true, force: true }))
+
+    const prevHome = process.env.HOME
+    process.env.HOME = fakeHome
+    cleanups.push(async () => {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+    })
+
+    const url = await startEndpoint(() => ({
+      body: sseChunks([
+        { choices: [{ index: 0, delta: { role: 'assistant', content: 'Persisted reply' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ]),
+    }))
+
+    const backend = await makeBackend({
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in' }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    })
+
+    const fixedSessionFile = path.join(botHome, 'chat-history.jsonl')
+    const session = await backend.createChatSession({
+      cwd: botHome,
+      sessionFile: fixedSessionFile,
+      sessionId: 'bot-fixed-1',
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => session.dispose())
+
+    expect(session.sessionFile).toBe(fixedSessionFile)
+    await session.prompt('Hello fixed session')
+
+    const saved = (await fs.readFile(fixedSessionFile, 'utf8')).trim().split('\n')
+    const header = JSON.parse(saved[0]) as { type: string; id: string; cwd: string }
+    expect(header).toMatchObject({ type: 'session', id: 'bot-fixed-1', cwd: botHome })
+    await expect(fs.access(path.join(fakeHome, '.pi'))).rejects.toThrow()
+  })
 })
 
 describe('agentSessionMeta generation and sanitization', () => {
@@ -1551,19 +1606,19 @@ describe('reasoning effort configuration for AI tasks', () => {
           models: [{ id: 'custom-thinker', name: 'Custom Thinker', reasoning: true }],
         },
       ],
-      defaultModel: { provider: 'openai', id: 'gpt-5' },
+      defaultModel: { provider: 'openai', id: 'gpt-6.3-astra' },
       chatModel: null,
     }
     const backend = await makeBackend(ai)
     const models = await backend.listAvailableModels()
-    const gpt5 = models.find((m) => m.provider === 'openai' && m.id === 'gpt-5')
-    expect(gpt5?.reasoning).toBe(true)
-    // gpt-5's built-in thinkingLevelMap omits 'off', 'xhigh', 'max'
-    expect(gpt5?.reasoningLevels).toEqual(['minimal', 'low', 'medium', 'high'])
+    const astra = models.find((m) => m.provider === 'openai' && m.id === 'gpt-6.3-astra')
+    expect(astra?.reasoning).toBe(true)
+    // gpt-6.3-astra's built-in thinkingLevelMap omits 'off' and 'minimal' and supports up to 'max'
+    expect(astra?.reasoningLevels).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
 
-    const gpt5Pro = models.find((m) => m.provider === 'openai' && m.id === 'gpt-5-pro')
-    expect(gpt5Pro?.reasoning).toBe(true)
-    expect(gpt5Pro?.reasoningLevels).toEqual(['high'])
+    const gpt54Pro = models.find((m) => m.provider === 'openai' && m.id === 'gpt-5.4-pro')
+    expect(gpt54Pro?.reasoning).toBe(true)
+    expect(gpt54Pro?.reasoningLevels).toEqual(['medium', 'high', 'xhigh'])
 
     const customThinker = models.find((m) => m.provider === 'openai' && m.id === 'custom-thinker')
     expect(customThinker?.reasoning).toBe(true)
@@ -1871,12 +1926,18 @@ describe('reasoning effort configuration for AI tasks', () => {
           ],
         },
       ],
-      defaultModel: { provider: 'openai', id: 'gpt-5' },
+      defaultModel: { provider: 'openai', id: 'gpt-6.3-astra' },
       chatModel: null,
     }
     const backend = await makeBackend(ai)
     const models = await backend.listAvailableModels()
-    expect(models.find((m) => m.provider === 'openai' && m.id === 'gpt-5')?.reasoningLevels).toEqual(['minimal', 'low', 'medium', 'high'])
+    expect(models.find((m) => m.provider === 'openai' && m.id === 'gpt-6.3-astra')?.reasoningLevels).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
     expect(models.find((m) => m.provider === 'openai' && m.id === 'custom-ext')?.reasoningLevels).toEqual([
       'off',
       'minimal',

@@ -719,6 +719,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const modelsStore = createFileModelsStore(() => path.join(options.agentDir(), 'models-store.json'))
   let sdkPromise: Promise<PiSdk> | null = null
   let runtimePromise: Promise<ModelRuntime> | null = null
+  let activeRuntime: ModelRuntime | null = null
   let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
   let syncQueue: Promise<void> = Promise.resolve()
   let shutDown = false
@@ -856,6 +857,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return before !== catalogModelsFingerprint(builtinCatalogModels)
   }
 
+  const disposedRuntimes = new WeakSet<ModelRuntime>()
+  const disposeRuntime = (runtime: ModelRuntime | null): void => {
+    if (!runtime || typeof runtime.dispose !== 'function' || disposedRuntimes.has(runtime)) return
+    disposedRuntimes.add(runtime)
+    void runtime.dispose().catch((error) => {
+      log.debug('failed to dispose Pi ModelRuntime on shutdown', { error })
+    })
+  }
+
   async function initRuntime(): Promise<ModelRuntime> {
     const sdk = await loadSdk()
     const summary = await modelsStore.inspectSummary().catch(() => ({
@@ -878,21 +888,32 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       ...(options.catalogBaseUrl ? { catalogBaseUrl: options.catalogBaseUrl } : {}),
     })
 
+    if (shutDown) {
+      disposeRuntime(runtime)
+      return runtime
+    }
+    activeRuntime = runtime
+
     // Capture the unmodified built-in catalog (including any cached models restored
     // from OpenGit's profile `agent-runtime/models-store.json`) before applying user overrides.
     captureBuiltinCatalog(runtime)
 
     await applySettingsToRuntime(runtime, currentSettings)
+    if (shutDown) {
+      if (activeRuntime === runtime) activeRuntime = null
+      disposeRuntime(runtime)
+    }
     return runtime
   }
 
   const ensureRuntime = async (): Promise<ModelRuntime> => {
     await syncQueue
     if (!runtimePromise) {
-      runtimePromise = initRuntime().catch((error) => {
-        runtimePromise = null
+      const pending = initRuntime().catch((error) => {
+        if (runtimePromise === pending) runtimePromise = null
         throw error
       })
+      runtimePromise = pending
     }
     return runtimePromise
   }
@@ -1033,9 +1054,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
   async function syncSettings(ai: AiSettings): Promise<void> {
     currentSettings = ai
-    if (!runtimePromise) return
+    const pendingRuntime = runtimePromise
+    if (!pendingRuntime || shutDown) return
     const task = syncQueue.then(async () => {
-      const runtime = await runtimePromise!
+      if (shutDown) return
+      const runtime = await pendingRuntime
+      if (shutDown) return
       const nextFingerprint = providersConfigFingerprint(currentSettings.providers)
       if (appliedProvidersFingerprint === nextFingerprint) return
       await applySettingsToRuntime(runtime, currentSettings)
@@ -2780,6 +2804,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         activeCatalogRefresh.superseded = true
         activeCatalogRefresh.controller.abort(new Error('AI backend shutting down'))
         activeCatalogRefresh = null
+      }
+      const runtime = activeRuntime
+      activeRuntime = null
+      const pending = runtimePromise
+      runtimePromise = null
+      if (runtime) {
+        disposeRuntime(runtime)
+      } else if (pending) {
+        void pending.then((rt) => disposeRuntime(rt)).catch(() => undefined)
       }
     },
   }

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAiApi } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
 import { createFileModelsStore } from '../src/main/piModelsStore'
@@ -156,6 +156,7 @@ describe('OpenGit persistent Pi ModelsStore', () => {
         lastModified: Date.parse(FUTURE_LAST_MODIFIED),
         checkedAt: 1_700_000_000_000,
         etag: '"a1"',
+        source: 'https://catalog.example.test',
       }),
       store.write('openai', {
         models: [{ id: 'gpt-future', provider: 'openai' }],
@@ -172,7 +173,9 @@ describe('OpenGit persistent Pi ModelsStore', () => {
     const openai = await store.read('openai')
     expect(anthropic?.models).toHaveLength(1)
     expect(anthropic?.etag).toBe('"a1"')
+    expect(anthropic?.source).toBe('https://catalog.example.test')
     expect(openai?.models).toHaveLength(1)
+    expect(openai?.source).toBeUndefined()
 
     expect(await store.inspectSummary()).toEqual({
       hasCachedCatalog: true,
@@ -895,5 +898,33 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     const models = await backend.listAvailableModels()
     expect(models.some((m) => m.provider === 'openai' && m.id === 'gpt-overlap-v1')).toBe(true)
     expect(models.some((m) => m.provider === 'anthropic' && m.id === 'claude-overlap-v2')).toBe(true)
+  })
+
+  it('disposes the underlying Pi ModelRuntime when the backend shuts down', async () => {
+    const { ModelRuntime } = await import('@earendil-works/pi-coding-agent')
+    const disposeSpy = vi.spyOn(ModelRuntime.prototype, 'dispose')
+    cleanups.push(async () => {
+      disposeSpy.mockRestore()
+    })
+
+    const agentDir = await makeTempDir('opengit-runtime-dispose-')
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: {
+        providers: [],
+        defaultModel: null,
+        chatModel: null,
+      },
+    })
+
+    await backend.listCatalogProviders()
+    expect(disposeSpy).not.toHaveBeenCalled()
+
+    backend.shutdown()
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
+
+    // Subsequent shutdown calls are safe no-ops.
+    backend.shutdown()
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
   })
 })

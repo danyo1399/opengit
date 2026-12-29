@@ -20,6 +20,7 @@ export interface PiModelsStoreEntry {
   lastModified?: number
   checkedAt?: number
   etag?: string
+  source?: string
 }
 
 /** Structural match for `@earendil-works/pi-ai`'s `ModelsStoreOperationOptions`. */
@@ -58,6 +59,9 @@ function sanitizeEntry(raw: unknown): PiModelsStoreEntry | undefined {
   }
   if (typeof raw.etag === 'string' && raw.etag.length > 0) {
     entry.etag = raw.etag
+  }
+  if (typeof raw.source === 'string' && raw.source.length > 0) {
+    entry.source = raw.source
   }
   return entry
 }
