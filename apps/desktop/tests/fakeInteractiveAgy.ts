@@ -45,6 +45,12 @@ export interface FakeInteractiveAgyScript {
   omitTranscript?: boolean
   /** Execute the generated `.agents/plugins/opengit-bot/hook-relay.sh` (or `.cmd`) for every hook and assert valid JSON output. */
   useHookRelay?: boolean
+  /** Skip emitting the startup `SessionStart` hook (simulates Antigravity 1.6.5 cold `--conversation` resume). */
+  omitSessionStart?: boolean
+  /** Skip printing the startup `Antigravity CLI ready\r\n❯ ` banner (forces fallback timer or hook readiness). */
+  omitReadyPrompt?: boolean
+  /** Delay (ms) before printing startup banner / hooks. */
+  startupDelayMs?: number
   emitServerRestartBanner?: boolean
   startupExitCode?: number
   defaultTurn?: FakeInteractiveAgyTurnScript
@@ -61,6 +67,12 @@ export interface FakeInteractiveAgyNativeCall {
   output?: string
   isError?: boolean
   exitCode?: number
+  /** Simulate dropped input: echo locally if requested and emit no hooks or transcript entries. */
+  dropPrompt?: boolean
+  /** Echo submitted prompt text locally to PTY stdout (even when `dropPrompt` is true). */
+  echoPrompt?: boolean
+  /** Emit `PreInvocation` without `SessionStart` and without `lastUserInput` if requested. */
+  omitPreInvocation?: boolean
   delayMs?: number
   /** Omit GENERIC result and PostToolUse to simulate a genuinely unresolved call. */
   leaveUnresolved?: boolean
@@ -85,6 +97,12 @@ export interface FakeInteractiveAgyTurnScript {
   omitConversationId?: boolean
   omitTranscript?: boolean
   useHookRelay?: boolean
+  /** Simulate dropped input: echo locally if requested and emit no hooks or transcript entries. */
+  dropPrompt?: boolean
+  /** Echo submitted prompt text locally to PTY stdout (even when `dropPrompt` is true). */
+  echoPrompt?: boolean
+  /** Emit `PreInvocation` without `SessionStart` and without `lastUserInput` if requested. */
+  omitPreInvocation?: boolean
   delayMs?: number
   ignoreEsc?: boolean
   thinking?: string
@@ -108,6 +126,12 @@ export interface FakeInteractiveAgyTurnScript {
 }
 
 export interface FakeInteractiveAgyCompactScript {
+  /** Simulate dropped input: echo locally if requested and emit no hooks or transcript entries. */
+  dropPrompt?: boolean
+  /** Echo submitted prompt text locally to PTY stdout (even when `dropPrompt` is true). */
+  echoPrompt?: boolean
+  /** Emit `PreInvocation` without `SessionStart` and without `lastUserInput` if requested. */
+  omitPreInvocation?: boolean
   delayMs?: number
   ignoreEsc?: boolean
   fail?: string
@@ -314,16 +338,26 @@ if (initialScript.emitServerRestartBanner && conversationArg) {
 }
 
 // Announce interactive TUI readiness and SessionStart hook.
-emitHook(
-  {
-    hookEventName: 'SessionStart',
-    ...(activeConvId ? { conversationId: activeConvId } : {}),
-    ...(!omitTranscriptGlobal ? { transcriptPath } : {}),
-    cwd,
-  },
-  useHookRelayGlobal,
-)
-process.stdout.write('Antigravity CLI ready (pid ' + process.pid + ')\\r\\n❯ ')
+async function emitStartupReadiness() {
+  if (typeof initialScript.startupDelayMs === 'number' && initialScript.startupDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, initialScript.startupDelayMs))
+  }
+  if (!initialScript.omitSessionStart) {
+    emitHook(
+      {
+        hookEventName: 'SessionStart',
+        ...(activeConvId ? { conversationId: activeConvId } : {}),
+        ...(!omitTranscriptGlobal ? { transcriptPath } : {}),
+        cwd,
+      },
+      useHookRelayGlobal,
+    )
+  }
+  if (!initialScript.omitReadyPrompt) {
+    process.stdout.write('Antigravity CLI ready (pid ' + process.pid + ')\\r\\n❯ ')
+  }
+}
+void emitStartupReadiness()
 
 async function callMcp(toolName, args) {
   if (!mcpUrl || !mcpToken) throw new Error('Missing MCP config in bot home')
@@ -479,6 +513,13 @@ async function handlePromptTurn(promptText) {
   const turnUseHookRelay = turn.useHookRelay === true || useHookRelayGlobal
   const hookTranscriptField = !turnOmitTranscript ? { transcriptPath } : {}
 
+  if (turn.echoPrompt) {
+    process.stdout.write('\\x1b[36m❯ ' + promptText.replace(/\\n/g, '\\r\\n') + '\\x1b[0m\\r\\n❯ ')
+  }
+  if (turn.dropPrompt) {
+    return
+  }
+
   busy = true
   currentIgnoreEsc = Boolean(turn.ignoreEsc)
   process.stdout.write('\\r\\nWorking on: ' + promptText.split('\\n')[0].slice(0, 60) + '\\r\\n')
@@ -490,17 +531,19 @@ async function handlePromptTurn(promptText) {
       content: '<USER_REQUEST>\\n' + promptText + '\\n</USER_REQUEST>',
     })
   }
-  emitHook(
-    {
-      hookEventName: 'PreInvocation',
-      invocationNum: 0,
-      lastUserInput: promptText,
-      ...(activeConvId ? { conversationId: activeConvId } : {}),
-      ...hookTranscriptField,
-      cwd,
-    },
-    turnUseHookRelay,
-  )
+  if (!turn.omitPreInvocation) {
+    emitHook(
+      {
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        lastUserInput: promptText,
+        ...(activeConvId ? { conversationId: activeConvId } : {}),
+        ...hookTranscriptField,
+        cwd,
+      },
+      turnUseHookRelay,
+    )
+  }
 
   if (typeof turn.delayMs === 'number' && turn.delayMs > 0) {
     const cancelled = await sleepCancellable(turn.delayMs)

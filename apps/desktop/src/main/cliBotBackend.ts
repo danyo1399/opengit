@@ -17,7 +17,17 @@
  *   interactive `Esc` cancellation, per-bot `--log-file`, and incremental
  *   hook + transcript JSONL reconciliation without duplicates.
  */
-import { existsSync, promises as fs, rmSync, watch as watchFs, type FSWatcher } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  promises as fs,
+  renameSync,
+  rmSync,
+  statSync,
+  watch as watchFs,
+  type FSWatcher,
+} from 'node:fs'
 import path from 'node:path'
 import {
   COMPACTION_START_NOTICE_TEXT,
@@ -67,8 +77,10 @@ import {
   type PendingTranscriptToolCall,
 } from './cliAgentTranscript'
 import { logger } from './log'
+import { redact } from './logFile'
 import {
   createHiddenPtySession,
+  formatPtyPromptPayload,
   type CreateHiddenPtyOptions,
   type HiddenPtySession,
   type SessionExitInfo,
@@ -92,12 +104,15 @@ const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
 const EXECUTABLE_CACHE_TTL_MS = 10_000
 const DEFAULT_READY_FALLBACK_MS = 2_500
 const DEFAULT_READY_AFTER_OUTPUT_MS = 450
+export const DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS = 30_000
 const DEFAULT_CANCEL_GRACE_MS = 2_500
 const DEFAULT_COMPACTION_TIMEOUT_MS = 120_000
 const DEFAULT_SLASH_COMMAND_SETTLE_MS = 800
 const DEFAULT_ACTIVE_SYNC_POLL_MS = 250
 const DEFAULT_SUBMIT_DELAY_MS = 40
 const MAX_RECONCILED_KEYS = 2_000
+const MAX_PRIOR_TOOL_CALL_IDS = 2_000
+const MAX_LIFECYCLE_LOG_BYTES = 2 * 1024 * 1024
 
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
@@ -124,6 +139,118 @@ export function stripAnsiSequences(raw: string): string {
 /** Canonical per-bot diagnostic log file path under `<botHome>/logs/`. */
 export function cliBotLogFilePath(homeDir: string, harnessId: BotCliHarnessId = 'antigravity'): string {
   return path.join(homeDir, 'logs', `${harnessId}.log`)
+}
+
+/**
+ * Append-only OpenGit-owned per-bot CLI lifecycle diagnostic log path under `<botHome>/logs/`.
+ * Persists structured, non-sensitive launch/readiness/write/acceptance/failure events across
+ * CLI restarts without relying on Antigravity's overwritten per-launch `--log-file` or hook spool.
+ */
+export function cliBotLifecycleLogFilePath(homeDir: string): string {
+  return path.join(homeDir, 'logs', 'cli-lifecycle.jsonl')
+}
+
+export type CliBotReadinessSource = 'cli_hook' | 'pty_output' | 'fallback_timer'
+
+export type CliBotAcceptanceSignal =
+  | 'PreInvocation'
+  | 'PreToolUse'
+  | 'Stop'
+  | 'assistant_output'
+  | 'transcript_growth'
+
+export type CliBotLifecycleEventType =
+  | 'launch_start'
+  | 'pty_live'
+  | 'readiness_resolved'
+  | 'prompt_write'
+  | 'prompt_accepted'
+  | 'acceptance_timeout'
+  | 'terminal_failure'
+
+export type CliBotLifecycleFailureKind =
+  | 'launch_failed'
+  | 'write_failed'
+  | 'acceptance_timeout'
+  | 'process_exit'
+  | 'turn_error'
+  | 'aborted'
+  | 'disposed'
+
+export interface CliBotLifecycleDiagnosticEvent {
+  type: CliBotLifecycleEventType
+  at: number
+  botId: string
+  harnessId: BotCliHarnessId
+  launchAttempt: number
+  turnId: string | null
+  requestId: string | null
+  dispatchAttempt?: number
+  pid?: number | null
+  resumed?: boolean
+  conversationId?: string | null
+  readinessSource?: CliBotReadinessSource
+  readinessDetail?: string
+  sessionStartObserved?: boolean
+  written?: boolean
+  promptBytes?: number
+  acceptanceSignal?: CliBotAcceptanceSignal
+  acceptanceDetail?: string
+  timeoutMs?: number
+  elapsedMs?: number
+  failureKind?: CliBotLifecycleFailureKind
+  reason?: string
+  exitCode?: number | null
+  signal?: number
+}
+
+function normalizePromptForMatch(text: string): string {
+  return text.replace(/\r\n?/g, '\n').trim()
+}
+
+function doesPromptTextMatch(candidate: string, expectedNormalized: string): boolean {
+  const cand = normalizePromptForMatch(candidate)
+  if (!cand || !expectedNormalized) return false
+  if (cand === expectedNormalized) return true
+  if (cand.length >= 16 && expectedNormalized.startsWith(cand)) return true
+  if (expectedNormalized.length >= 16 && cand.startsWith(expectedNormalized)) return true
+  if (expectedNormalized.length >= 16 && cand.includes(expectedNormalized)) return true
+  return false
+}
+
+function formatAcceptanceTimeoutLabel(ms: number): string {
+  if (ms >= 1_000) {
+    return ms % 1_000 === 0 ? `${ms / 1_000}s` : `${(ms / 1_000).toFixed(1)}s`
+  }
+  return `${ms}ms`
+}
+
+function sanitizeDiagnosticReason(reason: string | undefined, activeToken: string | null): string | undefined {
+  if (!reason) return undefined
+  let clean = reason
+  if (activeToken && clean.includes(activeToken)) {
+    clean = clean.replaceAll(activeToken, '[REDACTED]')
+  }
+  clean = redact(clean).replace(/[\r\n]+/g, ' ').trim()
+  if (!clean) return undefined
+  return clean.length > 240 ? `${clean.slice(0, 239)}…` : clean
+}
+
+function appendPerBotLifecycleDiagnostic(filePath: string, event: CliBotLifecycleDiagnosticEvent): void {
+  try {
+    mkdirSync(path.dirname(filePath), { recursive: true })
+    try {
+      const st = statSync(filePath)
+      if (st.size >= MAX_LIFECYCLE_LOG_BYTES) {
+        renameSync(filePath, `${filePath}.1`)
+      }
+    } catch {
+      // File does not exist yet or cannot be rotated; append creates it cleanly.
+    }
+    appendFileSync(filePath, `${JSON.stringify(event)}\n`, { encoding: 'utf8', mode: 0o600 })
+  } catch {
+    // Best-effort diagnostics persistence; never disrupt bot turns.
+  }
 }
 
 /** Per-bot persisted transcript sync state path (survives idle disposal & app restart). */
@@ -1160,6 +1287,7 @@ export function createCliBotBackendRegistry(options: CliBotAdapterResolverOption
 export interface CliBotTimingOptions {
   readyFallbackMs?: number
   readyAfterOutputMs?: number
+  promptAcceptanceTimeoutMs?: number
   cancelGraceMs?: number
   compactionTimeoutMs?: number
   slashCommandSettleMs?: number
@@ -1181,6 +1309,10 @@ export interface CreateCliBotSessionHandleOptions {
   initialConversationId: string | null
   /** Local SQLite-derived context stats for CLI compaction eligibility (never calls a provider). */
   getLocalContextStats?: () => AgentSessionContextStats
+  /** Optional provider returning current OpenGit turn/request correlation metadata for lifecycle diagnostics. */
+  getActiveTurnCorrelation?: () => { turnId?: string | null; requestId?: string | null } | null
+  /** Optional structured lifecycle diagnostics sink (in addition to persistent OpenGit logs). */
+  onLifecycleDiagnostic?: (event: CliBotLifecycleDiagnosticEvent) => void
   /** Injectable hidden PTY factory for tests; defaults to `createHiddenPtySession`. */
   createPty?: (options: CreateHiddenPtyOptions) => HiddenPtySession
   timings?: CliBotTimingOptions
@@ -1256,6 +1388,10 @@ export async function createCliBotSessionHandle(
   const createPty = options.createPty ?? createHiddenPtySession
   const readyFallbackMs = Math.max(50, options.timings?.readyFallbackMs ?? DEFAULT_READY_FALLBACK_MS)
   const readyAfterOutputMs = Math.max(20, options.timings?.readyAfterOutputMs ?? DEFAULT_READY_AFTER_OUTPUT_MS)
+  const promptAcceptanceTimeoutMs = Math.max(
+    20,
+    options.timings?.promptAcceptanceTimeoutMs ?? DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS,
+  )
   const cancelGraceMs = Math.max(50, options.timings?.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS)
   const compactionTimeoutMs = Math.max(200, options.timings?.compactionTimeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS)
   const slashCommandSettleMs = Math.max(50, options.timings?.slashCommandSettleMs ?? DEFAULT_SLASH_COMMAND_SETTLE_MS)
@@ -1264,6 +1400,7 @@ export async function createCliBotSessionHandle(
 
   const availability = await options.adapter.checkAvailability()
   const logFilePath = options.adapter.getLogFilePath(options.homeDir)
+  const lifecycleLogPath = cliBotLifecycleLogFilePath(options.homeDir)
   let cliModel: string | null = options.initialModel?.trim() || null
   let cliReasoningEffort: string | null = options.initialReasoningEffort?.trim() || null
   let launchedModel: string | null = null
@@ -1285,11 +1422,47 @@ export async function createCliBotSessionHandle(
   let activePty: HiddenPtySession | null = null
   let launchPromise: Promise<HiddenPtySession> | null = null
   let restartPromise: Promise<void> | null = null
+  let activeReadyPromise: Promise<void> | null = null
   let ptyReady = false
   let ptyCols = 120
   let ptyRows = 36
   let intentionalKillInProgress = false
   let lastInterruptWasUserInitiated = false
+
+  // Per-launch & dispatch lifecycle correlation state
+  let launchAttemptSeq = 0
+  let currentLaunchAttempt = 0
+  let currentLaunchStartedAt = 0
+  let currentLaunchResumed = false
+  let currentLaunchSessionStartObserved = false
+  let currentLaunchReadinessSource: CliBotReadinessSource | null = null
+  let currentLaunchReadinessDetail: string | null = null
+  let dispatchAttemptSeq = 0
+
+  // Stale-event guards across attempts/restarts
+  const priorAttemptToolCallIds = new Set<string>()
+  const staleConversationIds = new Set<string>()
+  let ignoringStaleTurnDepth = 0
+
+  interface ActiveTurnAttempt {
+    dispatchAttempt: number
+    launchAttempt: number
+    turnId: string
+    requestId: string
+    promptNormalized: string
+    promptBytes: number
+    startedAt: number
+    writeCompletedAt: number | null
+    accepted: boolean
+    acceptanceSignal: CliBotAcceptanceSignal | null
+    acceptanceDetail: string | null
+    acceptedAt: number | null
+    acceptanceTimer: NodeJS.Timeout | null
+    baselineTranscriptPath: string | null
+    baselineByteOffset: number
+    baselineLineCount: number
+  }
+  let activeTurnAttempt: ActiveTurnAttempt | null = null
 
   const activeAttachmentIds = new Set<string>()
   const cancelledAttachmentIds = new Set<string>()
@@ -1380,7 +1553,12 @@ export async function createCliBotSessionHandle(
   let readyFallbackTimer: NodeJS.Timeout | null = null
 
   interface ActiveTurnWaiter {
-    resolve: (result: { aborted: boolean; error: string | null; fallbackText?: string }) => void
+    resolve: (result: {
+      aborted: boolean
+      error: string | null
+      fallbackText?: string
+      failureKind?: CliBotLifecycleFailureKind
+    }) => void
   }
   let activeTurnWaiter: ActiveTurnWaiter | null = null
 
@@ -1438,6 +1616,91 @@ export async function createCliBotSessionHandle(
     }
   }
 
+  function resolveTurnCorrelation(fallback?: { turnId?: string | null; requestId?: string | null }): {
+    turnId: string | null
+    requestId: string | null
+  } {
+    let external: { turnId?: string | null; requestId?: string | null } | null | undefined
+    try {
+      external = options.getActiveTurnCorrelation?.()
+    } catch {
+      external = null
+    }
+    return {
+      turnId: external?.turnId ?? fallback?.turnId ?? null,
+      requestId: external?.requestId ?? fallback?.requestId ?? null,
+    }
+  }
+
+  function emitLifecycleDiagnostic(
+    input: Omit<CliBotLifecycleDiagnosticEvent, 'at' | 'botId' | 'harnessId'>,
+  ): void {
+    const activeToken = mcpBinding?.token ?? null
+    const cleanReason = sanitizeDiagnosticReason(input.reason, activeToken)
+    const event: CliBotLifecycleDiagnosticEvent = {
+      ...input,
+      at: now(),
+      botId: options.botId,
+      harnessId: options.harnessId,
+      ...(cleanReason !== undefined ? { reason: cleanReason } : {}),
+    }
+    if (cleanReason === undefined && 'reason' in event) {
+      delete event.reason
+    }
+    if (
+      event.type === 'acceptance_timeout' ||
+      (event.type === 'terminal_failure' &&
+        event.failureKind !== 'aborted' &&
+        event.failureKind !== 'disposed')
+    ) {
+      log.warn(`cli bot ${event.type}`, event)
+    } else {
+      log.info(`cli bot ${event.type}`, event)
+    }
+    appendPerBotLifecycleDiagnostic(lifecycleLogPath, event)
+    try {
+      options.onLifecycleDiagnostic?.(event)
+    } catch (error) {
+      log.warn('CLI bot lifecycle diagnostic observer threw', { botId: options.botId, error })
+    }
+  }
+
+  function clearAcceptanceTimer(attempt: ActiveTurnAttempt | null = activeTurnAttempt): void {
+    if (attempt?.acceptanceTimer) {
+      clearTimeout(attempt.acceptanceTimer)
+      attempt.acceptanceTimer = null
+    }
+  }
+
+  function clearActiveTurnAttempt(): void {
+    if (!activeTurnAttempt) return
+    clearAcceptanceTimer(activeTurnAttempt)
+    activeTurnAttempt = null
+  }
+
+  function markTurnAccepted(signal: CliBotAcceptanceSignal, detail?: string): void {
+    const attempt = activeTurnAttempt
+    if (!attempt || attempt.accepted || disposed) return
+    attempt.accepted = true
+    attempt.acceptanceSignal = signal
+    attempt.acceptanceDetail = detail ?? signal
+    attempt.acceptedAt = now()
+    clearAcceptanceTimer(attempt)
+    const baseAt = attempt.writeCompletedAt ?? attempt.startedAt
+    emitLifecycleDiagnostic({
+      type: 'prompt_accepted',
+      launchAttempt: attempt.launchAttempt,
+      turnId: attempt.turnId,
+      requestId: attempt.requestId,
+      dispatchAttempt: attempt.dispatchAttempt,
+      pid: activePty?.isLive() ? activePty.pid : null,
+      conversationId,
+      acceptanceSignal: signal,
+      acceptanceDetail: detail ?? signal,
+      elapsedMs: Math.max(0, attempt.acceptedAt - baseAt),
+    })
+  }
+
   function clearReadyTimers(): void {
     if (readyOutputTimer) {
       clearTimeout(readyOutputTimer)
@@ -1449,13 +1712,34 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  function markPtyReady(): void {
+  function markPtyReady(source: CliBotReadinessSource, detail: string): void {
     if (ptyReady) return
     ptyReady = true
+    currentLaunchReadinessSource = source
+    currentLaunchReadinessDetail = detail
     clearReadyTimers()
+    const corr = resolveTurnCorrelation(
+      activeTurnAttempt
+        ? { turnId: activeTurnAttempt.turnId, requestId: activeTurnAttempt.requestId }
+        : undefined,
+    )
+    emitLifecycleDiagnostic({
+      type: 'readiness_resolved',
+      launchAttempt: currentLaunchAttempt,
+      turnId: corr.turnId,
+      requestId: corr.requestId,
+      pid: activePty?.isLive() ? activePty.pid : null,
+      resumed: currentLaunchResumed,
+      conversationId,
+      readinessSource: source,
+      readinessDetail: detail,
+      sessionStartObserved: currentLaunchSessionStartObserved,
+      elapsedMs: currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : 0,
+    })
     const resolve = readyResolve
     readyResolve = null
     readyReject = null
+    activeReadyPromise = null
     resolve?.()
   }
 
@@ -1464,6 +1748,7 @@ export async function createCliBotSessionHandle(
     const reject = readyReject
     readyResolve = null
     readyReject = null
+    activeReadyPromise = null
     reject?.(err)
   }
 
@@ -1627,6 +1912,25 @@ export async function createCliBotSessionHandle(
     await fs.rm(cliSyncStatePath(options.homeDir), { force: true }).catch(() => undefined)
   }
 
+  function startTranscriptWatcher(resolved: string): void {
+    stopTranscriptWatcher()
+    try {
+      const watchTarget = existsSync(resolved) ? resolved : path.dirname(resolved)
+      if (existsSync(watchTarget)) {
+        transcriptWatcher = watchFs(watchTarget, () => {
+          if (!disposed && transcriptPath) {
+            void syncTranscript(false)
+          }
+        })
+        transcriptWatcher.on('error', () => {
+          stopTranscriptWatcher()
+        })
+      }
+    } catch {
+      // Polling + hook flush still keep transcript reconciled.
+    }
+  }
+
   async function attachTranscriptPath(reportedPath: string, opts: { fastForwardIfResumed?: boolean } = {}): Promise<void> {
     const adapter = getTranscriptAdapter(options.harnessId)
     const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
@@ -1659,22 +1963,7 @@ export async function createCliBotSessionHandle(
       }
     }
 
-    stopTranscriptWatcher()
-    try {
-      const watchTarget = existsSync(resolved) ? resolved : path.dirname(resolved)
-      if (existsSync(watchTarget)) {
-        transcriptWatcher = watchFs(watchTarget, () => {
-          if (!disposed && transcriptPath) {
-            void syncTranscript(false)
-          }
-        })
-        transcriptWatcher.on('error', () => {
-          stopTranscriptWatcher()
-        })
-      }
-    } catch {
-      // Polling + hook flush still keep transcript reconciled.
-    }
+    startTranscriptWatcher(resolved)
   }
 
   function resolveTrackedToolById(id: string | null | undefined): TrackedToolCall | undefined {
@@ -1859,16 +2148,35 @@ export async function createCliBotSessionHandle(
     claimedMcpToolCallIds.clear()
   }
 
+  interface TranscriptBatchSummary {
+    sawNewValidItem: boolean
+    sawStaleUserMessage: boolean
+  }
+
   function applyCanonicalTranscriptItem(
     item: CanonicalTimelineItem,
     preBoundTranscriptMatches?: ReadonlyMap<string, TrackedToolCall>,
     preBoundReserved?: ReadonlySet<TrackedToolCall>,
+    batchSummary?: TranscriptBatchSummary,
   ): void {
     if (disposed) return
     if (reconciledKeys.has(item.sourceKey)) return
     recordReconciledKey(item.sourceKey)
 
     if (item.kind === 'user_message') {
+      if (activeTurnAttempt && !activeTurnAttempt.accepted) {
+        if (doesPromptTextMatch(item.text, activeTurnAttempt.promptNormalized)) {
+          markTurnAccepted('transcript_growth', 'user_message')
+          if (batchSummary) batchSummary.sawNewValidItem = true
+        } else {
+          if (batchSummary) batchSummary.sawStaleUserMessage = true
+          if (suppressNextUserInputCount > 0) {
+            // Stale mismatched USER_INPUT from an earlier attempt: ignore without consuming
+            // automated-turn suppression or emitting a bogus manual user message.
+            return
+          }
+        }
+      }
       if (suppressNextUserInputCount > 0) {
         suppressNextUserInputCount--
         return
@@ -1886,6 +2194,10 @@ export async function createCliBotSessionHandle(
 
     if (item.kind === 'thinking') {
       if (!item.text) return
+      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+        markTurnAccepted('assistant_output', 'thinking')
+      }
+      if (batchSummary) batchSummary.sawNewValidItem = true
       currentTurnEmittedThinking = true
       currentTurnLastEventKind = 'thinking'
       emitEvent({ type: 'thinking', delta: item.text, at: item.at })
@@ -1894,6 +2206,10 @@ export async function createCliBotSessionHandle(
 
     if (item.kind === 'assistant_message') {
       if (!item.text) return
+      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+        markTurnAccepted('assistant_output', 'assistant_message')
+      }
+      if (batchSummary) batchSummary.sawNewValidItem = true
       const needsSeparator = currentTurnLastEventKind === 'text' && currentTurnEmittedAssistant
       currentTurnEmittedAssistant = true
       currentTurnLastEventKind = 'text'
@@ -1905,6 +2221,13 @@ export async function createCliBotSessionHandle(
       const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
       const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
       const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
+      if (!transcriptCallIdSynthetic && priorAttemptToolCallIds.has(transcriptCallId)) {
+        return
+      }
+      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+        markTurnAccepted('transcript_growth', 'tool_call')
+      }
+      if (batchSummary) batchSummary.sawNewValidItem = true
       const canonicalArgs = canonicalizeToolInputForCorrelation(normalized.input)
 
       const matched =
@@ -1966,6 +2289,10 @@ export async function createCliBotSessionHandle(
         tracked = turnTools.find((entry) => !entry.completed)
       }
       if (!tracked) return
+      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+        markTurnAccepted('transcript_growth', 'tool_result')
+      }
+      if (batchSummary) batchSummary.sawNewValidItem = true
       if (item.toolCallId) {
         idToRowId.set(item.toolCallId, tracked.rowId)
       }
@@ -1981,8 +2308,19 @@ export async function createCliBotSessionHandle(
 
     if (item.kind === 'turn_completed') {
       if (activeTurnWaiter) {
+        if (activeTurnAttempt && !activeTurnAttempt.accepted) {
+          if (ignoringStaleTurnDepth > 0) {
+            ignoringStaleTurnDepth--
+            return
+          }
+          if (item.status !== 'aborted') {
+            markTurnAccepted('transcript_growth', 'turn_completed')
+          }
+        }
+        if (batchSummary) batchSummary.sawNewValidItem = true
         const waiter = activeTurnWaiter
         activeTurnWaiter = null
+        clearAcceptanceTimer()
         waiter.resolve({
           aborted: item.status === 'aborted',
           error: item.status === 'failed' ? (item.error || 'Antigravity turn failed.') : null,
@@ -2001,7 +2339,11 @@ export async function createCliBotSessionHandle(
    * matches for parallel tool calls before fallback matching so out-of-order hook arrival
    * never swaps two parallel calls of the same tool.
    */
-  function applyCanonicalTranscriptBatch(items: readonly CanonicalTimelineItem[]): void {
+  function applyCanonicalTranscriptBatch(items: readonly CanonicalTimelineItem[]): TranscriptBatchSummary {
+    const batchSummary: TranscriptBatchSummary = {
+      sawNewValidItem: false,
+      sawStaleUserMessage: false,
+    }
     const preBound = new Map<string, TrackedToolCall>()
     const reserved = new Set<TrackedToolCall>()
     for (const item of items) {
@@ -2009,6 +2351,7 @@ export async function createCliBotSessionHandle(
       const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
       const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
       const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
+      if (!transcriptCallIdSynthetic && priorAttemptToolCallIds.has(transcriptCallId)) continue
       const canonicalArgs = canonicalizeToolInputForCorrelation(normalized.input)
       const match = findCorrelatedTrackedTool({
         source: 'transcript',
@@ -2026,13 +2369,22 @@ export async function createCliBotSessionHandle(
       }
     }
     for (const item of items) {
-      applyCanonicalTranscriptItem(item, preBound, reserved)
+      applyCanonicalTranscriptItem(item, preBound, reserved, batchSummary)
     }
+    return batchSummary
   }
 
   /** Inspect newly appended raw transcript lines for compaction markers (not emitted as prose). */
-  async function scanRawTranscriptForCompaction(filePath: string, startOffset: number, endOffset: number): Promise<void> {
-    if (endOffset <= startOffset) return
+  async function scanRawTranscriptForCompaction(
+    filePath: string,
+    startOffset: number,
+    endOffset: number,
+  ): Promise<{ sawCompactionEntry: boolean; sawNonCompactionJsonLine: boolean }> {
+    let sawCompactionEntry = false
+    let sawNonCompactionJsonLine = false
+    if (endOffset <= startOffset) {
+      return { sawCompactionEntry, sawNonCompactionJsonLine }
+    }
     try {
       const length = endOffset - startOffset
       const handle = await fs.open(filePath, 'r')
@@ -2062,6 +2414,7 @@ export async function createCliBotSessionHandle(
         if (!rec) continue
         const rawType = (asNonEmptyString(rec.type) ?? asNonEmptyString(rec.kind) ?? '').toUpperCase()
         if (rawType === 'COMPACTION' || rawType === 'CONTEXT_COMPACTION' || rawType === 'COMPACTION_END') {
+          sawCompactionEntry = true
           const status = (asNonEmptyString(rec.status) ?? 'SUCCESS').toUpperCase()
           const summary = asNonEmptyString(rec.summary) ?? asNonEmptyString(rec.content) ?? undefined
           const err = asNonEmptyString(rec.error) ?? undefined
@@ -2073,12 +2426,16 @@ export async function createCliBotSessionHandle(
             resolveCompactionOutcome({ outcome: 'succeeded', summary })
           }
         } else if (rawType === 'COMPACTION_START') {
+          sawCompactionEntry = true
           if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
+        } else {
+          sawNonCompactionJsonLine = true
         }
       }
     } catch {
       // Best-effort scan.
     }
+    return { sawCompactionEntry, sawNonCompactionJsonLine }
   }
 
   async function syncTranscript(isFinal: boolean): Promise<void> {
@@ -2105,6 +2462,7 @@ export async function createCliBotSessionHandle(
           if (!transcriptPath) break
         }
         const prevOffset = transcriptByteOffset
+        const prevLineCount = transcriptLineCount
         const chunk = await readTranscriptIncremental(
           options.harnessId,
           transcriptPath,
@@ -2126,8 +2484,20 @@ export async function createCliBotSessionHandle(
           if (chunk.nextPendingToolCalls !== undefined) {
             transcriptPendingToolCalls = chunk.nextPendingToolCalls
           }
-          applyCanonicalTranscriptBatch(chunk.items)
-          await scanRawTranscriptForCompaction(resolvedPath, prevOffset, nextOffset)
+          const batchSummary = applyCanonicalTranscriptBatch(chunk.items)
+          const rawScan = await scanRawTranscriptForCompaction(resolvedPath, prevOffset, nextOffset)
+          if (
+            activeTurnAttempt &&
+            !activeTurnAttempt.accepted &&
+            ignoringStaleTurnDepth === 0 &&
+            !batchSummary.sawStaleUserMessage &&
+            nextOffset > prevOffset &&
+            chunk.nextLineCount > prevLineCount &&
+            rawScan.sawNonCompactionJsonLine &&
+            chunk.items.length === 0
+          ) {
+            markTurnAccepted('transcript_growth', 'transcript_lines')
+          }
           await savePersistedSyncState()
         } else if (chunk.status === 'missing' || chunk.status === 'error') {
           transcriptUsable = false
@@ -2225,7 +2595,24 @@ export async function createCliBotSessionHandle(
     }
   }
 
+  function rememberTurnToolCallIds(): void {
+    for (const tracked of turnTools) {
+      if (tracked.hookCallId && !tracked.hookCallIdSynthetic) {
+        priorAttemptToolCallIds.add(tracked.hookCallId)
+      }
+      if (tracked.transcriptCallId && !tracked.transcriptCallIdSynthetic) {
+        priorAttemptToolCallIds.add(tracked.transcriptCallId)
+      }
+    }
+    while (priorAttemptToolCallIds.size > MAX_PRIOR_TOOL_CALL_IDS) {
+      const oldest = priorAttemptToolCallIds.values().next().value
+      if (oldest === undefined) break
+      priorAttemptToolCallIds.delete(oldest)
+    }
+  }
+
   function resetPerTurnTracking(): void {
+    rememberTurnToolCallIds()
     currentTurnEmittedAssistant = false
     currentTurnEmittedThinking = false
     currentTurnEmittedUserManual = false
@@ -2241,6 +2628,10 @@ export async function createCliBotSessionHandle(
 
   async function handleHookEvent(ev: CliBotHookEvent): Promise<void> {
     if (disposed) return
+
+    if (ev.conversationId && staleConversationIds.has(ev.conversationId)) {
+      return
+    }
 
     if (ev.conversationId && ev.conversationId !== conversationId) {
       const wasNull = conversationId === null
@@ -2283,15 +2674,40 @@ export async function createCliBotSessionHandle(
     }
 
     if (ev.eventName === 'SessionStart') {
-      markPtyReady()
+      currentLaunchSessionStartObserved = true
+      markPtyReady('cli_hook', 'SessionStart')
       return
     }
 
     if (ev.eventName === 'PreInvocation') {
-      markPtyReady()
+      const wasReady = ptyReady
+      markPtyReady('cli_hook', 'PreInvocation')
       clearManualTimers()
-      // If a turn started while not dispatched by `prompt()`, it's a manual user turn from the interactive terminal!
-      if (!streaming && !compacting && !manualCompactionActive) {
+      if (activeTurnAttempt) {
+        if (ev.lastUserInput && !doesPromptTextMatch(ev.lastUserInput, activeTurnAttempt.promptNormalized)) {
+          if (!activeTurnAttempt.accepted) {
+            ignoringStaleTurnDepth++
+          }
+          return
+        }
+        markTurnAccepted('PreInvocation', 'PreInvocation')
+        if (manualInterventionActive && pendingQueuedManualInputs > 0 && ev.lastUserInput) {
+          pendingQueuedManualInputs--
+        }
+        setStatus('working')
+        return
+      }
+      // Startup PreInvocation while `prompt()` is awaiting launch readiness (before writePrompt):
+      // readiness was already marked above; do not treat it as manual input or prompt acceptance.
+      if (streaming) {
+        return
+      }
+      // If a turn started while not dispatched by `prompt()`, it's a manual user turn from the interactive terminal —
+      // unless it's a resumed-conversation startup PreInvocation with no manual input.
+      if (!compacting && !manualCompactionActive) {
+        if (!wasReady && !manualControlActive && !manualTurnActive && !ev.lastUserInput) {
+          return
+        }
         if (pendingQueuedManualInputs > 0) {
           pendingQueuedManualInputs--
         }
@@ -2311,16 +2727,21 @@ export async function createCliBotSessionHandle(
             options.onManualUserMessage?.(ev.lastUserInput, now())
           }
         }
-      } else if (streaming) {
-        if (manualInterventionActive && pendingQueuedManualInputs > 0 && ev.lastUserInput) {
-          pendingQueuedManualInputs--
-        }
-        setStatus('working')
       }
       return
     }
 
     if (ev.eventName === 'PreToolUse' && ev.toolName) {
+      markPtyReady('cli_hook', 'PreToolUse')
+      if (ev.toolCallId && priorAttemptToolCallIds.has(ev.toolCallId)) {
+        return
+      }
+      if (activeTurnAttempt) {
+        if (!activeTurnAttempt.accepted && ignoringStaleTurnDepth > 0) {
+          return
+        }
+        markTurnAccepted('PreToolUse', 'PreToolUse')
+      }
       // Sync transcript first so canonical transcript entries take priority (preserving
       // thinking -> intermediate text -> tool_call order and authoritative transcript IDs).
       if (transcriptPath) {
@@ -2365,6 +2786,12 @@ export async function createCliBotSessionHandle(
     }
 
     if (ev.eventName === 'PostToolUse') {
+      if (ev.toolCallId && priorAttemptToolCallIds.has(ev.toolCallId)) {
+        return
+      }
+      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth > 0) {
+        return
+      }
       if (transcriptPath) {
         await syncTranscript(false)
       }
@@ -2407,7 +2834,7 @@ export async function createCliBotSessionHandle(
 
     if (ev.eventName === 'Stop') {
       if (ev.fullyIdle === false) return
-      await syncTranscript(true)
+      markPtyReady('cli_hook', 'Stop')
       const isCancelled =
         ev.terminationReason === 'USER_CANCELED' ||
         ev.terminationReason === 'ABORTED' ||
@@ -2418,6 +2845,7 @@ export async function createCliBotSessionHandle(
           : null
 
       if (activeCompactionWaiter || manualCompactionActive) {
+        await syncTranscript(true)
         if (isCancelled || compactionAbortRequested) {
           resolveCompactionOutcome({ outcome: 'cancelled' })
         } else if (turnError) {
@@ -2429,16 +2857,43 @@ export async function createCliBotSessionHandle(
       }
 
       if (activeTurnWaiter) {
-        const waiter = activeTurnWaiter
-        activeTurnWaiter = null
-        waiter.resolve({
-          aborted: isCancelled,
-          error: turnError,
-          ...(ev.lastAssistantMessage ? { fallbackText: ev.lastAssistantMessage } : {}),
-        })
+        if (activeTurnAttempt && !activeTurnAttempt.accepted) {
+          if (ev.lastUserInput && !doesPromptTextMatch(ev.lastUserInput, activeTurnAttempt.promptNormalized)) {
+            return
+          }
+          if (ignoringStaleTurnDepth > 0) {
+            ignoringStaleTurnDepth--
+            return
+          }
+          if (
+            !abortRequested &&
+            !manualInterventionActive &&
+            (ev.terminationReason === 'USER_CANCELED' || ev.terminationReason === 'ABORTED')
+          ) {
+            return
+          }
+          if (!isCancelled) {
+            markTurnAccepted('Stop', ev.terminationReason ?? 'Stop')
+          } else {
+            clearAcceptanceTimer()
+          }
+        }
+        await syncTranscript(true)
+        if (activeTurnWaiter) {
+          const waiter = activeTurnWaiter
+          activeTurnWaiter = null
+          clearAcceptanceTimer()
+          waiter.resolve({
+            aborted: isCancelled,
+            error: turnError,
+            ...(ev.lastAssistantMessage ? { fallbackText: ev.lastAssistantMessage } : {}),
+            ...(turnError ? { failureKind: 'turn_error' } : isCancelled ? { failureKind: 'aborted' } : {}),
+          })
+        }
         return
       }
 
+      await syncTranscript(true)
       if (manualTurnActive) {
         await finishManualTurn({
           aborted: isCancelled,
@@ -2532,11 +2987,11 @@ export async function createCliBotSessionHandle(
 
     if (!ptyReady && chunk.trim().length > 0) {
       if (signals.some((s) => s.type === 'ready')) {
-        markPtyReady()
+        markPtyReady('pty_output', 'ready_signal')
       } else if (!readyOutputTimer) {
         readyOutputTimer = setTimeout(() => {
           readyOutputTimer = null
-          markPtyReady()
+          markPtyReady('pty_output', 'output_settle')
         }, readyAfterOutputMs)
         readyOutputTimer.unref?.()
       }
@@ -2588,6 +3043,7 @@ export async function createCliBotSessionHandle(
     activePty = null
     ptyReady = false
     clearReadyTimers()
+    clearAcceptanceTimer()
     stopActiveSyncPolling()
 
     const wasIntentional = intentionalKillInProgress || disposed
@@ -2599,11 +3055,26 @@ export async function createCliBotSessionHandle(
           : 'process exited'
 
     if (readyReject) {
-      failPtyReady(
-        new Error(
-          `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: process exited before becoming ready (${exitDetail}).`,
-        ),
+      const corr = resolveTurnCorrelation(
+        activeTurnAttempt
+          ? { turnId: activeTurnAttempt.turnId, requestId: activeTurnAttempt.requestId }
+          : undefined,
       )
+      const readyErrMsg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: process exited before becoming ready (${exitDetail}).`
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId: corr.turnId,
+        requestId: corr.requestId,
+        pid: pty.pid,
+        resumed: currentLaunchResumed,
+        conversationId,
+        failureKind: 'process_exit',
+        exitCode: info.exitCode ?? null,
+        ...(info.signal !== undefined ? { signal: info.signal } : {}),
+        reason: readyErrMsg,
+      })
+      failPtyReady(new Error(readyErrMsg))
     }
 
     // Drain any final hook events before settling waiters.
@@ -2625,11 +3096,13 @@ export async function createCliBotSessionHandle(
       if (activeTurnWaiter) {
         const waiter = activeTurnWaiter
         activeTurnWaiter = null
+        clearAcceptanceTimer()
         waiter.resolve({
           aborted: abortRequested,
           error: abortRequested
             ? null
             : `${cliBotHarnessDisplayName(options.harnessId)} exited unexpectedly (${exitDetail}).`,
+          failureKind: abortRequested ? 'aborted' : 'process_exit',
         })
       } else if (manualTurnActive) {
         await finishManualTurn({
@@ -2718,6 +3191,15 @@ export async function createCliBotSessionHandle(
     activePty = null
     ptyReady = false
     clearReadyTimers()
+    if (readyReject) {
+      failPtyReady(
+        new Error(
+          opts?.userInitiated
+            ? `${cliBotHarnessDisplayName(options.harnessId)} launch was cancelled.`
+            : `${cliBotHarnessDisplayName(options.harnessId)} process was stopped before becoming ready.`,
+        ),
+      )
+    }
     intentionalKillInProgress = true
     if (opts?.userInitiated) {
       lastInterruptWasUserInitiated = true
@@ -2737,61 +3219,145 @@ export async function createCliBotSessionHandle(
     if (size?.cols) ptyCols = Math.max(20, Math.trunc(size.cols))
     if (size?.rows) ptyRows = Math.max(8, Math.trunc(size.rows))
 
-    if (!opts?.skipRestartWait && restartPromise) {
-      await restartPromise
+    while (true) {
       if (disposed) throw new Error('CLI bot session has been disposed.')
-    }
-
-    if (activePty?.isLive()) {
-      if (pendingConfigRestart && !streaming && !compacting && !manualControlActive) {
-        await restartProcessCleanly()
+      if (!opts?.skipRestartWait && restartPromise) {
+        await restartPromise
+        continue
       }
-      if (activePty?.isLive()) {
-        if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
-          activePty.resize(ptyCols, ptyRows)
+
+      // FR-1: Never allow a live `activePty` to bypass an in-flight `launchPromise` or unresolved readiness wait.
+      if (launchPromise) {
+        await launchPromise
+        if (disposed) throw new Error('CLI bot session has been disposed.')
+        if (
+          !opts?.skipRestartWait &&
+          pendingConfigRestart &&
+          (cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort) &&
+          !streaming &&
+          !compacting &&
+          !manualControlActive
+        ) {
+          await restartProcessCleanly()
+          continue
         }
-        return activePty
+        if (activePty?.isLive() && ptyReady) {
+          if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+            activePty.resize(ptyCols, ptyRows)
+          }
+          return activePty
+        }
+        continue
       }
-    }
 
-    if (launchPromise) {
-      const pty = await launchPromise
-      if (
-        !opts?.skipRestartWait &&
-        !disposed &&
-        pendingConfigRestart &&
-        (cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort) &&
-        !streaming &&
-        !compacting &&
-        !manualControlActive
-      ) {
-        await restartProcessCleanly()
-        if (activePty?.isLive()) return activePty
+      if (activePty?.isLive()) {
+        if (!ptyReady && activeReadyPromise) {
+          await activeReadyPromise
+          continue
+        }
+        if (
+          !opts?.skipRestartWait &&
+          pendingConfigRestart &&
+          !streaming &&
+          !compacting &&
+          !manualControlActive
+        ) {
+          await restartProcessCleanly()
+          continue
+        }
+        if (activePty?.isLive() && ptyReady) {
+          if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+            activePty.resize(ptyCols, ptyRows)
+          }
+          return activePty
+        }
+        continue
       }
-      return pty
+
+      break
     }
 
     launchPromise = (async () => {
+      const attemptNo = ++launchAttemptSeq
+      currentLaunchAttempt = attemptNo
+      currentLaunchStartedAt = now()
+      currentLaunchResumed = Boolean(conversationId?.trim())
+      currentLaunchSessionStartObserved = false
+      currentLaunchReadinessSource = null
+      currentLaunchReadinessDetail = null
+      ignoringStaleTurnDepth = 0
+      ptySignalWindow = ''
+
+      const launchCorr = resolveTurnCorrelation()
+      emitLifecycleDiagnostic({
+        type: 'launch_start',
+        launchAttempt: attemptNo,
+        turnId: launchCorr.turnId,
+        requestId: launchCorr.requestId,
+        resumed: currentLaunchResumed,
+        conversationId,
+      })
+
       const avail = await options.adapter.checkAvailability()
       if (!avail.available || !avail.commandPath) {
         const reason =
           avail.reason ?? `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
         currentModel = null
         setStatus('error')
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: attemptNo,
+          turnId: launchCorr.turnId,
+          requestId: launchCorr.requestId,
+          resumed: currentLaunchResumed,
+          conversationId,
+          failureKind: 'launch_failed',
+          reason,
+        })
         throw new Error(reason)
       }
       if (path.isAbsolute(avail.commandPath) && !existsSync(avail.commandPath)) {
         const reason = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: executable not found at ${avail.commandPath}`
         setStatus('error')
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: attemptNo,
+          turnId: launchCorr.turnId,
+          requestId: launchCorr.requestId,
+          resumed: currentLaunchResumed,
+          conversationId,
+          failureKind: 'launch_failed',
+          reason,
+        })
         throw new Error(reason)
       }
       currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
       await fs.mkdir(path.dirname(logFilePath), { recursive: true })
       const wired = await ensureMcpAndHooksWired()
       if (disposed) throw new Error('CLI bot session has been disposed.')
+      if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+      }
+
+      // Discard any unread stale hook bytes left in a reused spool file from a prior process.
+      if (spoolPath) {
+        try {
+          const st = await fs.stat(spoolPath)
+          if (st.size !== spoolOffset || spoolRemainder) {
+            spoolOffset = st.size
+            spoolRemainder = ''
+          }
+        } catch {
+          spoolOffset = 0
+          spoolRemainder = ''
+        }
+      }
 
       if (conversationId) {
         await loadPersistedSyncState(conversationId)
+        if (transcriptPath && !transcriptWatcher) {
+          startTranscriptWatcher(transcriptPath)
+        }
       }
 
       setStatus('starting')
@@ -2809,6 +3375,7 @@ export async function createCliBotSessionHandle(
       launchedModel = spec.effectiveModel
       launchedReasoningEffort = spec.effectiveReasoningEffort
       pendingConfigRestart = false
+      currentLaunchResumed = spec.resumed
 
       const snapshot = options.adapter.buildRedactedLaunchSnapshot(spec, now())
       options.onLaunchConfig?.(snapshot)
@@ -2824,9 +3391,10 @@ export async function createCliBotSessionHandle(
         readyResolve = resolve
         readyReject = reject
       })
+      activeReadyPromise = readyPromise
       readyFallbackTimer = setTimeout(() => {
         readyFallbackTimer = null
-        markPtyReady()
+        markPtyReady('fallback_timer', 'fallback_timer')
       }, readyFallbackMs)
       readyFallbackTimer.unref?.()
 
@@ -2842,19 +3410,38 @@ export async function createCliBotSessionHandle(
           sanitizeOutput,
         })
       } catch (err) {
+        const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: attemptNo,
+          turnId: launchCorr.turnId,
+          requestId: launchCorr.requestId,
+          resumed: spec.resumed,
+          conversationId: spec.conversationId,
+          failureKind: 'launch_failed',
+          reason: msg,
+        })
         failPtyReady(err instanceof Error ? err : new Error(String(err)))
         setStatus('error')
-        throw new Error(
-          `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`,
-        )
+        throw new Error(msg)
       }
 
       activePty = pty
       pty.onData((data) => handlePtyChunk(data))
       pty.onExit((info) => handlePtyExit(pty, info))
       emitTerminalState()
+      emitLifecycleDiagnostic({
+        type: 'pty_live',
+        launchAttempt: attemptNo,
+        turnId: launchCorr.turnId,
+        requestId: launchCorr.requestId,
+        pid: pty.pid,
+        resumed: spec.resumed,
+        conversationId: spec.conversationId,
+        elapsedMs: Math.max(0, now() - currentLaunchStartedAt),
+      })
 
-      // Poll spool briefly during startup so SessionStart is picked up immediately even if fs.watch lags.
+      // Poll spool briefly during startup so SessionStart/PreInvocation hooks are picked up promptly even if fs.watch lags.
       const startupPoll = setInterval(() => {
         void drainSpool()
       }, 50)
@@ -2885,7 +3472,7 @@ export async function createCliBotSessionHandle(
       !manualControlActive
     ) {
       await restartProcessCleanly()
-      if (activePty?.isLive()) return activePty
+      if (activePty?.isLive() && ptyReady) return activePty
     }
     return launchedPty
   }
@@ -2934,11 +3521,44 @@ export async function createCliBotSessionHandle(
     receivedConversationId: string | null
     emittedAnyAssistantOutput: boolean
   }> {
+    const dispatchAttempt = ++dispatchAttemptSeq
+    const baseCorr = resolveTurnCorrelation()
+    const turnId = baseCorr.turnId ?? `cli-turn-${dispatchAttempt}`
+    const requestId = baseCorr.requestId ?? `cli-req-${dispatchAttempt}`
+
     let pty: HiddenPtySession
     try {
       pty = await ensureProcessRunning()
     } catch (err) {
+      if (disposed || abortRequested) {
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          conversationId,
+          failureKind: disposed ? 'disposed' : 'aborted',
+          reason: disposed ? 'Session disposed during launch.' : 'Turn aborted during launch.',
+        })
+        return {
+          aborted: true,
+          error: null,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+        }
+      }
       const msg = err instanceof Error ? err.message : String(err)
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId,
+        requestId,
+        dispatchAttempt,
+        conversationId,
+        failureKind: 'launch_failed',
+        reason: msg,
+      })
       emitEvent({ type: 'message_end', error: msg, at: now() })
       return {
         aborted: false,
@@ -2949,9 +3569,69 @@ export async function createCliBotSessionHandle(
     }
 
     if (disposed || abortRequested) {
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId,
+        requestId,
+        dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        conversationId,
+        failureKind: disposed ? 'disposed' : 'aborted',
+        reason: disposed ? 'Session disposed before prompt write.' : 'Turn aborted before prompt write.',
+      })
       return {
         aborted: true,
         error: null,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+      }
+    }
+
+    // Flush any pre-existing spool/transcript entries before creating this turn attempt so
+    // late events from prior attempts cannot satisfy acceptance for this prompt.
+    await drainSpool()
+    if (transcriptPath) {
+      await syncTranscript(false)
+    }
+
+    if (disposed || abortRequested) {
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId,
+        requestId,
+        dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        conversationId,
+        failureKind: disposed ? 'disposed' : 'aborted',
+        reason: disposed ? 'Session disposed before prompt write.' : 'Turn aborted before prompt write.',
+      })
+      return {
+        aborted: true,
+        error: null,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+      }
+    }
+
+    if (activePty !== pty || !pty.isLive() || !ptyReady) {
+      const msg = `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId,
+        requestId,
+        dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        conversationId,
+        failureKind: 'write_failed',
+        reason: msg,
+      })
+      emitEvent({ type: 'message_end', error: msg, at: now() })
+      return {
+        aborted: false,
+        error: msg,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
       }
@@ -2962,26 +3642,145 @@ export async function createCliBotSessionHandle(
     setStatus('working')
     startActiveSyncPolling()
 
-    const turnDone = new Promise<{ aborted: boolean; error: string | null; fallbackText?: string }>((resolve) => {
+    const { normalized: formattedPrompt } = formatPtyPromptPayload(promptText)
+    const attempt: ActiveTurnAttempt = {
+      dispatchAttempt,
+      launchAttempt: currentLaunchAttempt,
+      turnId,
+      requestId,
+      promptNormalized: normalizePromptForMatch(formattedPrompt),
+      promptBytes: Buffer.byteLength(promptText, 'utf8'),
+      startedAt: now(),
+      writeCompletedAt: null,
+      accepted: false,
+      acceptanceSignal: null,
+      acceptanceDetail: null,
+      acceptedAt: null,
+      acceptanceTimer: null,
+      baselineTranscriptPath: transcriptPath,
+      baselineByteOffset: transcriptByteOffset,
+      baselineLineCount: transcriptLineCount,
+    }
+    activeTurnAttempt = attempt
+
+    const turnDone = new Promise<{
+      aborted: boolean
+      error: string | null
+      fallbackText?: string
+      failureKind?: CliBotLifecycleFailureKind
+    }>((resolve) => {
       activeTurnWaiter = { resolve }
     })
 
-    const written = await pty.writePrompt(promptText, { submitDelayMs })
+    let written = false
+    let writeErrorMsg: string | null = null
+    try {
+      written = await pty.writePrompt(promptText, { submitDelayMs })
+    } catch (err) {
+      written = false
+      writeErrorMsg = err instanceof Error ? err.message : String(err)
+    }
+    attempt.writeCompletedAt = now()
+
+    emitLifecycleDiagnostic({
+      type: 'prompt_write',
+      launchAttempt: attempt.launchAttempt,
+      turnId: attempt.turnId,
+      requestId: attempt.requestId,
+      dispatchAttempt: attempt.dispatchAttempt,
+      pid: pty.isLive() ? pty.pid : null,
+      conversationId,
+      ...(currentLaunchReadinessSource ? { readinessSource: currentLaunchReadinessSource } : {}),
+      ...(currentLaunchReadinessDetail ? { readinessDetail: currentLaunchReadinessDetail } : {}),
+      sessionStartObserved: currentLaunchSessionStartObserved,
+      written,
+      promptBytes: attempt.promptBytes,
+      elapsedMs: Math.max(0, attempt.writeCompletedAt - attempt.startedAt),
+      ...(writeErrorMsg ? { reason: writeErrorMsg } : {}),
+    })
+
     if (!written) {
+      clearActiveTurnAttempt()
       activeTurnWaiter = null
       suppressNextUserInputCount = 0
       stopActiveSyncPolling()
-      const msg = `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
-      emitEvent({ type: 'message_end', error: msg, at: now() })
+      const msg = writeErrorMsg || `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: attempt.launchAttempt,
+        turnId: attempt.turnId,
+        requestId: attempt.requestId,
+        dispatchAttempt: attempt.dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        conversationId,
+        failureKind: disposed ? 'disposed' : abortRequested ? 'aborted' : 'write_failed',
+        reason: msg,
+      })
+      if (!abortRequested && !disposed) {
+        emitEvent({ type: 'message_end', error: msg, at: now() })
+      }
       return {
-        aborted: abortRequested,
-        error: abortRequested ? null : msg,
+        aborted: abortRequested || disposed,
+        error: abortRequested || disposed ? null : msg,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
       }
     }
 
+    // FR-3: Observe a bounded prompt-acceptance window after a successful write.
+    // Never resend automatically on timeout; resolve with a clear error instead.
+    if (
+      activeTurnAttempt === attempt &&
+      !attempt.accepted &&
+      activeTurnWaiter &&
+      !disposed &&
+      !abortRequested
+    ) {
+      attempt.acceptanceTimer = setTimeout(() => {
+        attempt.acceptanceTimer = null
+        void (async () => {
+          if (disposed || abortRequested || activeTurnAttempt !== attempt || attempt.accepted || !activeTurnWaiter) {
+            return
+          }
+          await drainSpool()
+          if (transcriptPath && !disposed && activeTurnAttempt === attempt && !attempt.accepted) {
+            await syncTranscript(false)
+          }
+          if (disposed || abortRequested || activeTurnAttempt !== attempt || attempt.accepted || !activeTurnWaiter) {
+            return
+          }
+          const elapsedMs = Math.max(0, now() - (attempt.writeCompletedAt ?? attempt.startedAt))
+          const timeoutLabel = formatAcceptanceTimeoutLabel(promptAcceptanceTimeoutMs)
+          const msg = `${cliBotHarnessDisplayName(options.harnessId)} did not accept the prompt within ${timeoutLabel}. The prompt was not resent automatically.`
+          emitLifecycleDiagnostic({
+            type: 'acceptance_timeout',
+            launchAttempt: attempt.launchAttempt,
+            turnId: attempt.turnId,
+            requestId: attempt.requestId,
+            dispatchAttempt: attempt.dispatchAttempt,
+            pid: activePty?.isLive() ? activePty.pid : null,
+            conversationId,
+            ...(currentLaunchReadinessSource ? { readinessSource: currentLaunchReadinessSource } : {}),
+            ...(currentLaunchReadinessDetail ? { readinessDetail: currentLaunchReadinessDetail } : {}),
+            sessionStartObserved: currentLaunchSessionStartObserved,
+            timeoutMs: promptAcceptanceTimeoutMs,
+            elapsedMs,
+            reason: msg,
+          })
+          const waiter = activeTurnWaiter
+          activeTurnWaiter = null
+          waiter.resolve({
+            aborted: false,
+            error: msg,
+            failureKind: 'acceptance_timeout',
+          })
+        })()
+      }, promptAcceptanceTimeoutMs)
+      attempt.acceptanceTimer.unref?.()
+    }
+
     const result = await turnDone
+    clearActiveTurnAttempt()
     stopActiveSyncPolling()
     await drainSpool()
     await syncTranscript(true)
@@ -2994,6 +3793,24 @@ export async function createCliBotSessionHandle(
 
     finalizePostToolUsePendingTools()
     closeDanglingTools(result.aborted ? 'Stopped.' : result.error ?? 'Interrupted.')
+
+    if (result.error || result.aborted || abortRequested || disposed) {
+      const failureKind: CliBotLifecycleFailureKind =
+        result.failureKind ??
+        (disposed ? 'disposed' : result.aborted || abortRequested ? 'aborted' : 'turn_error')
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: attempt.launchAttempt,
+        turnId: attempt.turnId,
+        requestId: attempt.requestId,
+        dispatchAttempt: attempt.dispatchAttempt,
+        pid: activePty?.isLive() ? activePty.pid : null,
+        conversationId,
+        failureKind,
+        elapsedMs: Math.max(0, now() - attempt.startedAt),
+        ...(result.error ? { reason: result.error } : {}),
+      })
+    }
 
     if (!result.aborted && (currentTurnEmittedAssistant || currentTurnEmittedThinking || result.error)) {
       emitEvent({
@@ -3020,6 +3837,12 @@ export async function createCliBotSessionHandle(
     const preCompactTokens = options.getLocalContextStats?.().estimatedTokens ?? 0
     const pty = await ensureProcessRunning()
     if (disposed) throw new Error('CLI bot session has been disposed.')
+    if (streaming || compacting || manualControlActive) {
+      throw new Error('Wait for the current turn or manual session activity to finish before compacting.')
+    }
+    if (activePty !== pty || !pty.isLive() || !ptyReady) {
+      throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer ready for compaction.`)
+    }
 
     ptySignalWindow = ''
     compacting = true
@@ -3409,6 +4232,24 @@ export async function createCliBotSessionHandle(
         compactionAbortRequested = true
       }
       activeTurnAbortController?.abort()
+      clearAcceptanceTimer()
+
+      if ((streaming || compacting) && !ptyReady && (readyReject || launchPromise)) {
+        failPtyReady(new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`))
+        if (activePty?.isLive()) {
+          await stopLivePty({ force: false, userInitiated: true })
+        }
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+        }
+        if (activeTurnWaiter) {
+          const waiter = activeTurnWaiter
+          activeTurnWaiter = null
+          clearActiveTurnAttempt()
+          waiter.resolve({ aborted: true, error: null, failureKind: 'aborted' })
+        }
+        return
+      }
 
       const pty = activePty
       if (!pty || !pty.isLive()) {
@@ -3418,7 +4259,8 @@ export async function createCliBotSessionHandle(
         if (activeTurnWaiter) {
           const waiter = activeTurnWaiter
           activeTurnWaiter = null
-          waiter.resolve({ aborted: true, error: null })
+          clearActiveTurnAttempt()
+          waiter.resolve({ aborted: true, error: null, failureKind: 'aborted' })
         }
         manualInputBuffer = ''
         manualBracketedPasteActive = false
@@ -3477,7 +4319,8 @@ export async function createCliBotSessionHandle(
         if (activeTurnWaiter) {
           const waiter = activeTurnWaiter
           activeTurnWaiter = null
-          waiter.resolve({ aborted: true, error: null })
+          clearActiveTurnAttempt()
+          waiter.resolve({ aborted: true, error: null, failureKind: 'aborted' })
         } else if (manualTurnActive) {
           await finishManualTurn({ aborted: true, error: null })
         }
@@ -3662,10 +4505,15 @@ export async function createCliBotSessionHandle(
         throw new Error('Wait for the bot to become idle before resetting the conversation.')
       }
       const previousConversationId = conversationId
+      if (previousConversationId) {
+        staleConversationIds.add(previousConversationId)
+      }
       conversationId = null
       hasCompletedUnresumableTurn = false
       suppressNextUserInputCount = 0
       lastAbortWasManualTerminalCancel = false
+      ignoringStaleTurnDepth = 0
+      priorAttemptToolCallIds.clear()
       options.onConversationId?.(null)
       await clearPersistedSyncState()
       if (activePty?.isLive()) {
@@ -3686,7 +4534,9 @@ export async function createCliBotSessionHandle(
       abortRequested = true
       compactionAbortRequested = true
       activeTurnAbortController?.abort()
+      clearActiveTurnAttempt()
       clearReadyTimers()
+      failPtyReady(new Error('CLI bot session has been disposed.'))
       clearManualTimers()
       stopActiveSyncPolling()
       stopSpoolWatcher()
@@ -3700,7 +4550,7 @@ export async function createCliBotSessionHandle(
       if (activeTurnWaiter) {
         const waiter = activeTurnWaiter
         activeTurnWaiter = null
-        waiter.resolve({ aborted: true, error: null })
+        waiter.resolve({ aborted: true, error: null, failureKind: 'disposed' })
       }
       activeAttachmentIds.clear()
       cancelledAttachmentIds.clear()

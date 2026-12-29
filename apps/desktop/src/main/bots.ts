@@ -354,6 +354,7 @@ import {
   createCliBotBackendRegistry,
   createCliBotSessionHandle,
   type CliBotBackendRegistry,
+  type CliBotLifecycleDiagnosticEvent,
   type CliBotSessionHandle,
   type CliBotTimingOptions,
 } from './cliBotBackend'
@@ -674,6 +675,8 @@ export interface CreateBotsApiOptions {
   cliBotTimings?: CliBotTimingOptions
   /** Optional hidden PTY factory override for CLI bot tests. */
   createCliPty?: (options: CreateHiddenPtyOptions) => HiddenPtySession
+  /** Optional lifecycle diagnostics observer for CLI-backed bots (in addition to persistent logs). */
+  onCliLifecycleDiagnostic?: (event: CliBotLifecycleDiagnosticEvent) => void
   /** Optional bot ID slug generator override (defaults to coolname pattern 2; used for collision/fallback tests). */
   generateBotIdSlug?: () => string
 }
@@ -9190,6 +9193,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             alreadyCompacted: false,
             hasHistory: false,
           },
+        getActiveTurnCorrelation: () => {
+          const currentSession = session
+          if (!currentSession) return null
+          return {
+            turnId: currentSession.activeLineage?.turnId ?? null,
+            requestId: currentSession.activeTurnUserMessageId ?? null,
+          }
+        },
+        onLifecycleDiagnostic: options.onCliLifecycleDiagnostic,
         createPty: options.createCliPty,
         timings: options.cliBotTimings,
         beforeToolCall: beforeToolCallHook,

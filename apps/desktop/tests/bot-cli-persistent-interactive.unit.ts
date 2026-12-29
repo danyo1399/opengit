@@ -17,10 +17,24 @@ import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
 import type { AiBackend, AgentChatSessionHandle } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
-import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
+import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
+import {
+  cliBotLifecycleLogFilePath,
+  createAntigravityCliBotAdapter,
+  createCliBotSessionHandle,
+  DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS,
+  type CliBotLifecycleDiagnosticEvent,
+  type CliBotTimingOptions,
+} from '../src/main/cliBotBackend'
 import { createCliAgentsService } from '../src/main/cliAgents'
 import { createSharedOpengitDb } from '../src/main/db/opengitDb'
-import { createHiddenPtySession } from '../src/main/terminal'
+import {
+  createHiddenPtySession,
+  type CreateHiddenPtyOptions,
+  type HiddenPtySession,
+  type SessionExitInfo,
+} from '../src/main/terminal'
 import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 
 const tempDirs: string[] = []
@@ -1393,5 +1407,994 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
       expect(receivedSeqs[i].seq).toBeGreaterThan(receivedSeqs[i - 1].seq)
     }
     await svc.api.detachCliTerminal(bot.id, 'seq-win-1')
+  })
+})
+
+interface ControlledFakePty {
+  pty: HiddenPtySession
+  launchOptions: CreateHiddenPtyOptions
+  spoolPath: string
+  writes: string[]
+  promptWrites: Array<{ text: string; at: number }>
+  emitData: (chunk: string) => void
+  emitExit: (info?: SessionExitInfo) => void
+  appendHook: (payload: Record<string, unknown>) => Promise<void>
+}
+
+async function createControlledSessionFixture(opts?: {
+  botId?: string
+  initialConversationId?: string | null
+  timings?: CliBotTimingOptions
+  correlation?: { turnId?: string | null; requestId?: string | null }
+  writePromptImpl?: (
+    text: string,
+    promptOpts: { submitDelayMs?: number } | undefined,
+    ctrl: ControlledFakePty,
+  ) => Promise<boolean>
+}) {
+  const homeDir = await makeTempDir('opengit-cli-dispatch-212-')
+  const mcpBridge = createBotMcpBridgeServer()
+  closeables.push(() => mcpBridge.close())
+  const registry = new BotToolRegistry()
+  const adapter = createAntigravityCliBotAdapter({ antigravityBin: process.execPath })
+  const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+  const events: AgentChatEvent[] = []
+  const terminalChunks: string[] = []
+  const spawned: ControlledFakePty[] = []
+  let pidSeq = 50_000
+
+  const handle = await createCliBotSessionHandle({
+    botId: opts?.botId ?? 'bot-dispatch-212',
+    getBotName: () => 'Dispatch Bot',
+    homeDir,
+    harnessId: 'antigravity',
+    adapter,
+    mcpBridge,
+    registry,
+    getProfileIdentity: () => defaultBotProfileIdentity(),
+    initialModel: 'gemini-2.5-pro',
+    initialReasoningEffort: 'medium',
+    initialConversationId: opts?.initialConversationId ?? null,
+    getActiveTurnCorrelation: opts?.correlation ? () => opts.correlation! : undefined,
+    onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+    onTerminalData: (chunk) => terminalChunks.push(chunk),
+    timings: {
+      readyFallbackMs: 600,
+      readyAfterOutputMs: 120,
+      promptAcceptanceTimeoutMs: 220,
+      cancelGraceMs: 200,
+      compactionTimeoutMs: 1_500,
+      activeSyncPollMs: 30,
+      submitDelayMs: 5,
+      ...opts?.timings,
+    },
+    createPty: (launchOptions) => {
+      const pid = ++pidSeq
+      let live = true
+      let cols = launchOptions.cols ?? 120
+      let rows = launchOptions.rows ?? 36
+      let scrollback = ''
+      let seq = 0
+      const dataListeners = new Set<(data: string, seq: number) => void>()
+      const exitListeners = new Set<(info: SessionExitInfo) => void>()
+      const writes: string[] = []
+      const promptWrites: Array<{ text: string; at: number }> = []
+      const spoolPath = launchOptions.env?.OPENGIT_CLI_BOT_SPOOL ?? ''
+
+      const ctrl: ControlledFakePty = {
+        pty: null as unknown as HiddenPtySession,
+        launchOptions,
+        spoolPath,
+        writes,
+        promptWrites,
+        emitData(chunk: string) {
+          if (!live) return
+          const sanitized = launchOptions.sanitizeOutput ? launchOptions.sanitizeOutput(chunk) : chunk
+          scrollback += sanitized
+          seq += 1
+          for (const cb of [...dataListeners]) cb(sanitized, seq)
+        },
+        emitExit(info: SessionExitInfo = { exitCode: 0 }) {
+          if (!live) return
+          live = false
+          for (const cb of [...exitListeners]) cb(info)
+        },
+        async appendHook(payload: Record<string, unknown>) {
+          if (!spoolPath) throw new Error('Missing spoolPath on fake PTY')
+          await fs.appendFile(spoolPath, `${JSON.stringify(payload)}\n`, 'utf8')
+        },
+      }
+
+      const pty: HiddenPtySession = {
+        get pid() {
+          return pid
+        },
+        get cols() {
+          return cols
+        },
+        get rows() {
+          return rows
+        },
+        isLive: () => live,
+        write(data: string) {
+          if (!live) return
+          writes.push(data)
+        },
+        async writePrompt(text: string, promptOpts?: { submitDelayMs?: number }): Promise<boolean> {
+          if (opts?.writePromptImpl) {
+            return opts.writePromptImpl(text, promptOpts, ctrl)
+          }
+          if (!live) return false
+          promptWrites.push({ text, at: Date.now() })
+          return true
+        },
+        resize(nextCols: number, nextRows: number) {
+          cols = nextCols
+          rows = nextRows
+        },
+        getScrollback: () => scrollback,
+        getScrollbackSnapshot: () => ({ data: scrollback, seq }),
+        onData(cb) {
+          dataListeners.add(cb)
+          return () => dataListeners.delete(cb)
+        },
+        onExit(cb) {
+          exitListeners.add(cb)
+          return () => exitListeners.delete(cb)
+        },
+        async kill() {
+          if (!live) return
+          live = false
+          for (const cb of [...exitListeners]) cb({ exitCode: 0 })
+        },
+      }
+      ctrl.pty = pty
+      spawned.push(ctrl)
+      return pty
+    },
+  })
+  closeables.push(() => handle.dispose())
+  handle.subscribe((ev) => {
+    if ('type' in ev && ev.type !== 'settled' && ev.type !== 'steer_delivered') {
+      events.push(ev as AgentChatEvent)
+    }
+  })
+  return { homeDir, handle, diagnostics, events, terminalChunks, spawned }
+}
+
+describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue #212)', () => {
+  it('exposes a 30-second default prompt-acceptance timeout constant', () => {
+    expect(DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS).toBe(30_000)
+  })
+
+  it('1. serializes concurrent prompt and compact callers behind in-flight launch readiness while streaming startup output to attached terminals (FR-1, FR-4)', async () => {
+    const fixture = await createControlledSessionFixture({
+      correlation: { turnId: 'turn-concurrent-1', requestId: 'req-1001' },
+      timings: {
+        readyFallbackMs: 2_000,
+        readyAfterOutputMs: 600,
+        promptAcceptanceTimeoutMs: 1_000,
+      },
+    })
+
+    // Caller A starts launch via attachTerminal (activePty becomes live immediately, but NOT ready yet).
+    const attachPromise = fixture.handle.attachTerminal({ attachmentId: 'att-1' })
+    await vi.waitFor(() => expect(fixture.spawned).toHaveLength(1))
+    const ptyCtrl = fixture.spawned[0]
+
+    // Emit startup banner (no ready glyph yet) -> terminal viewer receives startup output live!
+    ptyCtrl.emitData('Booting Antigravity workspace...\r\n')
+    expect(fixture.terminalChunks.join('')).toContain('Booting Antigravity workspace...')
+
+    // Caller B concurrently dispatches an automated prompt while launchPromise / readiness is still in flight.
+    const promptPromise = fixture.handle.prompt('Automated prompt during launch')
+
+    // Give microtasks & timers time to run — automated prompt MUST NOT write before readiness resolves!
+    await new Promise((r) => setTimeout(r, 120))
+    expect(ptyCtrl.promptWrites).toHaveLength(0)
+    expect(fixture.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+    // Now resolve readiness via explicit CLI hook (`SessionStart`).
+    await ptyCtrl.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-concurrent-1' })
+
+    const snap = await attachPromise
+    expect(snap.attached).toBe(true)
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+
+    // Verify readiness_resolved strictly preceded prompt_write.
+    const readyIdx = fixture.diagnostics.findIndex((d) => d.type === 'readiness_resolved')
+    const writeIdx = fixture.diagnostics.findIndex((d) => d.type === 'prompt_write')
+    expect(readyIdx).toBeGreaterThanOrEqual(0)
+    expect(writeIdx).toBeGreaterThan(readyIdx)
+    expect(fixture.diagnostics[readyIdx].readinessSource).toBe('cli_hook')
+    expect(fixture.diagnostics[readyIdx].sessionStartObserved).toBe(true)
+
+    // Finish the turn cleanly.
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-concurrent-1',
+      lastUserInput: 'Automated prompt during launch',
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-concurrent-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Serialized after readiness.',
+    })
+    await promptPromise
+    fixture.handle.detachTerminal('att-1')
+
+    // Also verify concurrent `compact()` behind an in-flight launch cannot write `/compact` early.
+    const compactFixture = await createControlledSessionFixture({
+      timings: { readyFallbackMs: 2_000, readyAfterOutputMs: 600, compactionTimeoutMs: 2_000 },
+    })
+    const attach2 = compactFixture.handle.attachTerminal({ attachmentId: 'att-2' })
+    await vi.waitFor(() => expect(compactFixture.spawned).toHaveLength(1))
+    const ptyCtrl2 = compactFixture.spawned[0]
+    const compactPromise = compactFixture.handle.compact!()
+
+    await new Promise((r) => setTimeout(r, 100))
+    expect(ptyCtrl2.promptWrites).toHaveLength(0)
+
+    ptyCtrl2.emitData('Antigravity ready\r\n❯ ')
+    await attach2
+    await vi.waitFor(() => expect(ptyCtrl2.promptWrites).toHaveLength(1))
+    expect(ptyCtrl2.promptWrites[0].text).toBe('/compact')
+
+    ptyCtrl2.emitData('\r\nConversation compacted\r\n❯ ')
+    await compactPromise
+    compactFixture.handle.detachTerminal('att-2')
+  })
+
+  it('2. supports cold --conversation resume without SessionStart across PTY-signal, fallback-timer, and PreInvocation readiness (FR-2, FR-4)', async () => {
+    // (a) Full createBotsApi + real node-pty fake CLI cold resume with omitSessionStart: true & omitReadyPrompt: true (fallback timer)
+    const dir = await makeTempDir('opengit-cli-cold-resume-')
+    const binDir = await makeTempDir('opengit-fake-agy-cold-resume-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const lifecycleEvents: CliBotLifecycleDiagnosticEvent[] = []
+
+    await fakeCli.setScript({
+      conversationId: 'agy-cold-resume-165',
+      omitSessionStart: true,
+      omitReadyPrompt: true,
+      turns: [{ response: 'Resumed cleanly without SessionStart.' }],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: {
+        ...FAST_TIMINGS,
+        readyFallbackMs: 180,
+        promptAcceptanceTimeoutMs: 2_000,
+      },
+      onCliLifecycleDiagnostic: (ev) => lifecycleEvents.push(ev),
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Cold Resume Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+    // Seed persisted conversationId to simulate cold restart resume with `--conversation`.
+    svc.getDb()!.updateBot(bot.id, { cliSessionId: 'agy-cold-resume-165', updatedAt: Date.now() })
+
+    await svc.api.prompt(bot.id, 'Continue resumed conversation')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Resumed cleanly without SessionStart.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    const procs = await fakeCli.readProcesses()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].conversationArg).toBe('agy-cold-resume-165')
+
+    const readinessEvent = lifecycleEvents.find((e) => e.type === 'readiness_resolved')
+    expect(readinessEvent).toBeDefined()
+    expect(readinessEvent?.readinessSource).toBe('fallback_timer')
+    expect(readinessEvent?.sessionStartObserved).toBe(false)
+    expect(readinessEvent?.resumed).toBe(true)
+
+    const acceptedEvent = lifecycleEvents.find((e) => e.type === 'prompt_accepted')
+    expect(acceptedEvent).toBeDefined()
+    expect(acceptedEvent?.acceptanceSignal).toBe('PreInvocation')
+    expect(acceptedEvent?.turnId).toBeTruthy()
+    expect(acceptedEvent?.requestId).toBeTruthy()
+
+    // (b) Cold resume where readiness resolves via startup PreInvocation without SessionStart (Antigravity 1.6.5 pattern)
+    const hookFixture = await createControlledSessionFixture({
+      initialConversationId: 'agy-cold-preinv-165',
+      timings: { readyFallbackMs: 2_000, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+    })
+    const promptP = hookFixture.handle.prompt('Resumed prompt after PreInvocation startup')
+    await vi.waitFor(() => expect(hookFixture.spawned).toHaveLength(1))
+    const ptyCtrl = hookFixture.spawned[0]
+    expect(ptyCtrl.launchOptions.args).toContain('--conversation')
+    expect(ptyCtrl.launchOptions.args).toContain('agy-cold-preinv-165')
+
+    // Emit startup PreInvocation without SessionStart before prompt is written -> resolves readiness cleanly!
+    await ptyCtrl.appendHook({ hookEventName: 'PreInvocation', conversationId: 'agy-cold-preinv-165', invocationNum: 0 })
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+
+    const hookReady = hookFixture.diagnostics.find((d) => d.type === 'readiness_resolved')
+    expect(hookReady?.readinessSource).toBe('cli_hook')
+    expect(hookReady?.readinessDetail).toBe('PreInvocation')
+    expect(hookReady?.sessionStartObserved).toBe(false)
+    // Startup PreInvocation must NOT have prematurely counted as prompt_accepted before writePrompt!
+    expect(hookFixture.diagnostics.some((d) => d.type === 'prompt_accepted')).toBe(false)
+
+    // Now accept the actual prompt via PreInvocation + Stop.
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'agy-cold-preinv-165',
+      lastUserInput: 'Resumed prompt after PreInvocation startup',
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'agy-cold-preinv-165',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Accepted after startup PreInvocation.',
+    })
+    await promptP
+    expect(hookFixture.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('PreInvocation')
+  })
+
+  it('3. clears the acceptance timer on every supported acceptance signal while ignoring stale events and local PTY echo (FR-2, FR-3, FR-4)', async () => {
+    const ACCEPT_TIMEOUT_MS = 180
+    const PAST_TIMEOUT_WAIT_MS = 260
+
+    // Helper: create a ready session with a known transcript path so all 5 signals can be verified cleanly.
+    const setupReady = async () => {
+      const fixture = await createControlledSessionFixture({
+        initialConversationId: 'conv-signals-1',
+        timings: {
+          readyFallbackMs: 500,
+          readyAfterOutputMs: 60,
+          promptAcceptanceTimeoutMs: ACCEPT_TIMEOUT_MS,
+          activeSyncPollMs: 25,
+          submitDelayMs: 5,
+        },
+      })
+      const transcriptPath = path.join(fixture.homeDir, '.fake-transcript', 'transcript_full.jsonl')
+      await fs.mkdir(path.dirname(transcriptPath), { recursive: true })
+      await fs.writeFile(transcriptPath, '', 'utf8')
+
+      const attachP = fixture.handle.attachTerminal({ attachmentId: 'sig-att' })
+      await vi.waitFor(() => expect(fixture.spawned).toHaveLength(1))
+      const ptyCtrl = fixture.spawned[0]
+      await ptyCtrl.appendHook({
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-signals-1',
+        transcriptPath,
+      })
+      await attachP
+      fixture.handle.detachTerminal('sig-att')
+      return { ...fixture, ptyCtrl, transcriptPath }
+    }
+
+    // (a) PreInvocation clears acceptance timer
+    {
+      const f = await setupReady()
+      const p = f.handle.prompt('Signal test PreInvocation')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-signals-1',
+        lastUserInput: 'Signal test PreInvocation',
+      })
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'prompt_accepted')).toBe(true))
+      expect(f.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('PreInvocation')
+      // Wait well past ACCEPT_TIMEOUT_MS to prove timer was cleared!
+      await new Promise((r) => setTimeout(r, PAST_TIMEOUT_WAIT_MS))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Done PreInvocation',
+      })
+      await p
+    }
+
+    // (b) PreToolUse clears acceptance timer (without PreInvocation)
+    {
+      const f = await setupReady()
+      const p = f.handle.prompt('Signal test PreToolUse')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-signals-1',
+        toolCall: { id: 'call-fresh-1', name: 'read_file', args: { Path: '/tmp/a.txt' } },
+      })
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'prompt_accepted')).toBe(true))
+      expect(f.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('PreToolUse')
+      await new Promise((r) => setTimeout(r, PAST_TIMEOUT_WAIT_MS))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-signals-1',
+        toolCall: { id: 'call-fresh-1', name: 'read_file', args: { Path: '/tmp/a.txt' } },
+        output: 'ok',
+      })
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Done PreToolUse',
+      })
+      await p
+    }
+
+    // (c) Stop clears acceptance timer (without PreInvocation/PreToolUse)
+    {
+      const f = await setupReady()
+      const p = f.handle.prompt('Signal test Stop')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Fast stop reply',
+      })
+      await p
+      expect(f.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('Stop')
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    // (d) Genuine assistant output in transcript clears acceptance timer (without hooks)
+    {
+      const f = await setupReady()
+      const p = f.handle.prompt('Signal test assistant output')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await fs.appendFile(
+        f.transcriptPath,
+        `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'Streaming answer from transcript.' })}\n`,
+        'utf8',
+      )
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'prompt_accepted')).toBe(true))
+      expect(f.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('assistant_output')
+      await new Promise((r) => setTimeout(r, PAST_TIMEOUT_WAIT_MS))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      })
+      await p
+    }
+
+    // (e) Transcript growth (matching USER_INPUT) clears acceptance timer (without hooks or assistant output yet)
+    {
+      const f = await setupReady()
+      const p = f.handle.prompt('Signal test transcript growth')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await fs.appendFile(
+        f.transcriptPath,
+        `${JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          content: '<USER_REQUEST>\nSignal test transcript growth\n</USER_REQUEST>',
+        })}\n`,
+        'utf8',
+      )
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'prompt_accepted')).toBe(true))
+      expect(f.diagnostics.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('transcript_growth')
+      await new Promise((r) => setTimeout(r, PAST_TIMEOUT_WAIT_MS))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Done after transcript growth',
+      })
+      await p
+    }
+
+    // (f) Local PTY echo, late SessionStart, stale PreInvocation+Stop, stale PreToolUse ID,
+    // stale fullyIdle:false Stop, stale USER_CANCELED Stop, and stale transcript USER_INPUT MUST NOT accept!
+    {
+      const f = await setupReady()
+
+      // Seed a completed Turn 1 with tool call ID `call-stale-prior` so it enters priorAttemptToolCallIds.
+      const seedP = f.handle.prompt('Prior turn one prompt')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(1))
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-signals-1',
+        toolCall: { id: 'call-stale-prior', name: 'read_file', args: { Path: '/tmp/old.txt' } },
+      })
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-signals-1',
+        toolCall: { id: 'call-stale-prior', name: 'read_file', args: { Path: '/tmp/old.txt' } },
+        output: 'old',
+      })
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Seed complete.',
+      })
+      await seedP
+
+      const diagCountBefore = f.diagnostics.length
+      const p2 = f.handle.prompt('Current dropped prompt two')
+      await vi.waitFor(() => expect(f.ptyCtrl.promptWrites).toHaveLength(2))
+
+      // 1) Local PTY echo of submitted prompt + ANSI redraws + idle prompt glyph
+      f.ptyCtrl.emitData('\x1b[36m❯ Current dropped prompt two\x1b[0m\r\n❯ ')
+      // 2) Late SessionStart
+      await f.ptyCtrl.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-signals-1' })
+      // 3) Stale PreInvocation from prior attempt followed by its trailing Stop
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-signals-1',
+        lastUserInput: 'Prior turn one prompt',
+      })
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      })
+      // 4) Stale PreToolUse reusing prior tool call ID
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-signals-1',
+        toolCall: { id: 'call-stale-prior', name: 'read_file', args: { Path: '/tmp/old.txt' } },
+      })
+      // 5) Stop with fullyIdle: false
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        fullyIdle: false,
+      })
+      // 6) Stale USER_CANCELED Stop when current attempt was not aborted/manually cancelled
+      await f.ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-signals-1',
+        terminationReason: 'USER_CANCELED',
+        fullyIdle: true,
+      })
+      // 7) Stale USER_INPUT in transcript for prior prompt
+      await fs.appendFile(
+        f.transcriptPath,
+        `${JSON.stringify({
+          step_index: 99,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          content: '<USER_REQUEST>\nPrior turn one prompt\n</USER_REQUEST>',
+        })}\n`,
+        'utf8',
+      )
+
+      // Turn 2 MUST still time out — none of the above may accept it!
+      await p2
+      const turn2Diags = f.diagnostics.slice(diagCountBefore)
+      expect(turn2Diags.some((d) => d.type === 'prompt_accepted')).toBe(false)
+      expect(turn2Diags.some((d) => d.type === 'acceptance_timeout')).toBe(true)
+      expect(turn2Diags.some((d) => d.type === 'terminal_failure' && d.failureKind === 'acceptance_timeout')).toBe(true)
+      expect(f.handle.isStreaming).toBe(false)
+      // Must NOT have resent the prompt!
+      expect(f.ptyCtrl.promptWrites).toHaveLength(2)
+    }
+  })
+
+  it('4. times out dropped input with a clear error without resending, preserves durable-inbox/direct-response semantics, and persists non-sensitive diagnostics across CLI restarts (FR-3, FR-4)', async () => {
+    const dir = await makeTempDir('opengit-cli-dropped-input-')
+    const binDir = await makeTempDir('opengit-fake-agy-dropped-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const lifecycleEvents: CliBotLifecycleDiagnosticEvent[] = []
+
+    const SECRET_PROMPT = 'SUPER_SECRET_USER_PROMPT_VALUE_98765'
+    const SECRET_ATTACHMENT = 'TOP_SECRET_ATTACHMENT_BODY_54321'
+
+    await fakeCli.setScript({
+      conversationId: 'agy-dropped-conv-1',
+      turns: [
+        { dropPrompt: true, echoPrompt: true }, // Turn 0: echoed locally, never accepted -> times out!
+        { response: 'Follow-up turn succeeded after earlier timeout.' }, // Turn 1: proves session/inbox stays healthy
+        { response: 'Reply after CLI restart (launch attempt 2).' }, // Turn 2: runs on restarted PTY
+      ],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: {
+        ...FAST_TIMINGS,
+        promptAcceptanceTimeoutMs: 220,
+      },
+      onCliLifecycleDiagnostic: (ev) => lifecycleEvents.push(ev),
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Dropped Input Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+      cliModel: 'gemini-2.5-pro',
+    })
+
+    // Send prompt with sensitive body + attachment -> fake CLI echoes it and drops submission.
+    await svc.api.prompt(bot.id, SECRET_PROMPT, {
+      attachments: [
+        {
+          name: 'secret-doc.txt',
+          mimeType: 'text/plain',
+          data: Buffer.from(SECRET_ATTACHMENT).toString('base64'),
+        },
+      ],
+    })
+
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.cliSessionStatus).toBe('idle')
+        expect(
+          d.transcript.items.some(
+            (i) =>
+              i.kind === 'assistant' &&
+              typeof i.error === 'string' &&
+              /did not accept the prompt within/i.test(i.error) &&
+              /not resent automatically/i.test(i.error),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    // Verify prompt was written ONCE and NEVER automatically resent!
+    const turnsAfterTimeout = await fakeCli.readTurns()
+    expect(turnsAfterTimeout).toHaveLength(1)
+
+    // Subsequent prompt on the same bot must still succeed cleanly!
+    await svc.api.prompt(bot.id, 'Next prompt after timeout')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Follow-up turn succeeded after earlier timeout.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    // Trigger a CLI restart via model update -> launchAttempt increments to 2.
+    await svc.api.update(bot.id, { cliModel: 'gemini-2.5-flash' })
+    await svc.api.prompt(bot.id, 'Turn after restart')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Reply after CLI restart (launch attempt 2).'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    // Inspect persistent per-bot lifecycle diagnostics file on disk across CLI restarts!
+    const lifecyclePath = cliBotLifecycleLogFilePath(bot.homeDir)
+    expect(existsSync(lifecyclePath)).toBe(true)
+    const rawLifecycle = await fs.readFile(lifecyclePath, 'utf8')
+    const persistedEvents = rawLifecycle
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as CliBotLifecycleDiagnosticEvent)
+
+    // Must preserve BOTH launchAttempt 1 (including timeout) AND launchAttempt 2 after CLI restart!
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'launch_start')).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'pty_live')).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'readiness_resolved')).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'prompt_write' && e.written === true)).toBe(
+      true,
+    )
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'acceptance_timeout')).toBe(true)
+    expect(
+      persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'terminal_failure' && e.failureKind === 'acceptance_timeout'),
+    ).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 1 && e.type === 'prompt_accepted')).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 2 && e.type === 'launch_start')).toBe(true)
+    expect(persistedEvents.some((e) => e.launchAttempt === 2 && e.type === 'prompt_accepted')).toBe(true)
+
+    // Correlated by botId, turnId, requestId, and launchAttempt!
+    const timeoutEv = persistedEvents.find((e) => e.type === 'acceptance_timeout')!
+    expect(timeoutEv.botId).toBe(bot.id)
+    expect(timeoutEv.turnId).toBeTruthy()
+    expect(timeoutEv.requestId).toBeTruthy()
+    expect(timeoutEv.launchAttempt).toBe(1)
+
+    // Must NOT leak prompt text, attachment contents, MCP bearer tokens, or scrollback!
+    expect(rawLifecycle).not.toContain(SECRET_PROMPT)
+    expect(rawLifecycle).not.toContain(SECRET_ATTACHMENT)
+    expect(rawLifecycle).not.toMatch(/Bearer\s+[A-Za-z0-9_-]{12,}/)
+    expect(rawLifecycle).not.toContain('Antigravity CLI ready')
+
+    // Also verify direct-response obligation is NOT retried when a direct bot-origin turn times out.
+    let beforeSettleOutcome: string | null = null
+    const directFixture = await createControlledSessionFixture({
+      timings: { readyFallbackMs: 200, promptAcceptanceTimeoutMs: 120 },
+    })
+    const directMcpBridge = createBotMcpBridgeServer()
+    closeables.push(() => directMcpBridge.close())
+    const directHandle = await createCliBotSessionHandle({
+      botId: 'bot-direct-timeout',
+      getBotName: () => 'Direct Timeout Bot',
+      homeDir: directFixture.homeDir,
+      harnessId: 'antigravity',
+      adapter: createAntigravityCliBotAdapter({ antigravityBin: process.execPath }),
+      mcpBridge: directMcpBridge,
+      registry: new BotToolRegistry(),
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      initialModel: null,
+      initialReasoningEffort: null,
+      initialConversationId: null,
+      timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 120, activeSyncPollMs: 25, submitDelayMs: 5 },
+      beforeSettle: ({ outcome }) => {
+        beforeSettleOutcome = outcome
+        return { continueMessage: 'Should never be sent on timeout error!' }
+      },
+      createPty: () => {
+        let live = true
+        const dataCbs = new Set<(d: string, s: number) => void>()
+        const exitCbs = new Set<(i: SessionExitInfo) => void>()
+        setTimeout(() => {
+          for (const cb of dataCbs) cb('Antigravity ready\r\n❯ ', 1)
+        }, 10)
+        return {
+          pid: 60_001,
+          cols: 120,
+          rows: 36,
+          isLive: () => live,
+          write: () => {},
+          writePrompt: async () => true,
+          resize: () => {},
+          getScrollback: () => '',
+          getScrollbackSnapshot: () => ({ data: '', seq: 0 }),
+          onData: (cb) => {
+            dataCbs.add(cb)
+            return () => dataCbs.delete(cb)
+          },
+          onExit: (cb) => {
+            exitCbs.add(cb)
+            return () => exitCbs.delete(cb)
+          },
+          kill: async () => {
+            if (!live) return
+            live = false
+            for (const cb of exitCbs) cb({ exitCode: 0 })
+          },
+        }
+      },
+    })
+    closeables.push(() => directHandle.dispose())
+    await directHandle.prompt('Direct request whose input is dropped')
+    expect(beforeSettleOutcome).toBe('error')
+    expect(directHandle.isStreaming).toBe(false)
+  })
+
+  it('5. cleans up all timers and waiters on abort, cancellation, process exit, and disposal during startup, write, and acceptance (FR-3)', async () => {
+    // 5a. Abort during startup readiness wait settles promptly (does not wait for 10s readyFallbackMs)
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Abort during startup')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      await f.handle.abort()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'aborted')).toBe(true)
+    }
+
+    // 5b. Dispose during startup readiness wait settles promptly without hanging
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Dispose during startup')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      f.handle.dispose()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+    }
+
+    // 5c. Process exit during startup readiness wait fails promptly with clear error
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Exit during startup')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      f.spawned[0].emitExit({ exitCode: 17 })
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.events.some((e) => e.type === 'message_end' && /exited before becoming ready/i.test(e.error ?? ''))).toBe(
+        true,
+      )
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'process_exit')).toBe(true)
+    }
+
+    // 5d. Abort and dispose during in-flight writePrompt settle promptly without arming acceptance timer
+    {
+      let releaseWrite!: (val: boolean) => void
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 100, promptAcceptanceTimeoutMs: 120, cancelGraceMs: 100 },
+        writePromptImpl: () =>
+          new Promise<boolean>((resolve) => {
+            releaseWrite = resolve
+          }),
+      })
+      const p = f.handle.prompt('Abort during writePrompt')
+      await vi.waitFor(() => expect(typeof releaseWrite).toBe('function'))
+      const abortP = f.handle.abort()
+      releaseWrite(true)
+      await Promise.all([abortP, p])
+      expect(f.handle.isStreaming).toBe(false)
+      await new Promise((r) => setTimeout(r, 180))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    {
+      let releaseWrite!: (val: boolean) => void
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 100, promptAcceptanceTimeoutMs: 120 },
+        writePromptImpl: () =>
+          new Promise<boolean>((resolve) => {
+            releaseWrite = resolve
+          }),
+      })
+      const p = f.handle.prompt('Dispose during writePrompt')
+      await vi.waitFor(() => expect(typeof releaseWrite).toBe('function'))
+      f.handle.dispose()
+      releaseWrite(true)
+      await p
+      expect(f.handle.isStreaming).toBe(false)
+      await new Promise((r) => setTimeout(r, 180))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    // 5e. Abort during acceptance window clears acceptance timer and settles promptly
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 5_000, cancelGraceMs: 120 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Abort during acceptance')
+      await vi.waitFor(() => expect(f.spawned[0]?.promptWrites.length).toBe(1))
+      await f.handle.abort()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    // 5f. Manual terminal Esc cancellation during acceptance window clears acceptance timer and settles cleanly
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 200 },
+      })
+      const p = f.handle.prompt('Manual Esc during acceptance')
+      await vi.waitFor(() => expect(f.spawned[0]?.promptWrites.length).toBe(1))
+      f.handle.writeTerminal('\x1b')
+      await f.spawned[0].appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'USER_CANCELED',
+        fullyIdle: true,
+      })
+      await p
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.lastAbortWasManualTerminalCancel).toBe(true)
+      await new Promise((r) => setTimeout(r, 260))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    // 5g. Process exit during acceptance window clears acceptance timer and reports exit error promptly
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 5_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Exit during acceptance')
+      await vi.waitFor(() => expect(f.spawned[0]?.promptWrites.length).toBe(1))
+      f.spawned[0].emitExit({ exitCode: 9 })
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.events.some((e) => e.type === 'message_end' && /exited unexpectedly/i.test(e.error ?? ''))).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'process_exit')).toBe(true)
+    }
+
+    // 5h. Disposal during acceptance window clears acceptance timer and resolves waiter immediately
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 180 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Dispose during acceptance')
+      await vi.waitFor(() => expect(f.spawned[0]?.promptWrites.length).toBe(1))
+      f.handle.dispose()
+      await p
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(f.handle.isStreaming).toBe(false)
+      await new Promise((r) => setTimeout(r, 250))
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+  })
+
+  it('6. preserves prompt error reporting on unsuccessful writePrompt (returns false or throws) without waiting for acceptance timeout (FR-3, FR-4)', async () => {
+    // (a) writePrompt returns false
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 10_000 },
+        writePromptImpl: async () => false,
+      })
+      const started = Date.now()
+      await f.handle.prompt('Prompt with false write')
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.events.some((e) => e.type === 'message_end' && /no longer running/i.test(e.error ?? ''))).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'prompt_write' && d.written === false)).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'write_failed')).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    }
+
+    // (b) writePrompt throws synchronously/asynchronously
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 10_000 },
+        writePromptImpl: async () => {
+          throw new Error('EIO broken pipe')
+        },
+      })
+      const started = Date.now()
+      await f.handle.prompt('Prompt with throwing write')
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.events.some((e) => e.type === 'message_end' && /EIO broken pipe/i.test(e.error ?? ''))).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'prompt_write' && d.written === false)).toBe(true)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'write_failed')).toBe(true)
+    }
   })
 })
