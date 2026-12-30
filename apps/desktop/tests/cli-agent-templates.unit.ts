@@ -1874,10 +1874,14 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     for (const md of [piAgentsMd, cliAgentsMd]) {
       expect(md).toContain('list_cli_agent_templates')
       expect(md).toContain('start_cli_agent')
-      expect(md).toContain('`template`')
+      expect(md).toContain('`template` ID (preferred) or unique name')
+      expect(md).toMatch(/raw harness\/custom-command and per-call overrides are prohibited/i)
       expect(md).toContain('watch_cli_agent')
       expect(md).not.toContain('sk-ant-')
       expect(md).not.toContain('mcpServers')
+      const guidanceStart = md.indexOf('## Conversation history and rules')
+      const guidanceWords = md.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+      expect(guidanceWords.length).toBeLessThanOrEqual(275)
     }
 
     // Verify exact contract parity between Pi BotToolRegistry and CLI-backed botMcpBridge.

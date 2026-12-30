@@ -3160,10 +3160,10 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## Conversation history and rules',
       '',
-      '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for earlier details.',
+      '- Older turns may be summarized to keep context compact; use `bot_search_history`/`bot_read_message` for earlier details.',
       '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements for future unrelated sessions absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; revise in place (`list_rules`/`update_rule`) or delete (`remove_rule`).',
-      '- Memory holds on-demand long-form Markdown notes (never injected here); retrieve with `list_memories`/`get_memory` and manage with `save_memory`/`remove_memory`/`list_memory_tags`/`manage_memory_tags`.',
-      '- Skills are reusable procedures listed under `## Skills`; use `list_skills`, `get_skill`, `run_skill_script` (never shell), `add_skill`, and `remove_skill`.',
+      '- Memory holds on-demand Markdown notes (never injected): `list_memories`/`get_memory`, `save_memory`/`remove_memory`/`list_memory_tags`/`manage_memory_tags`.',
+      '- Skills listed under `## Skills`: `list_skills`, `get_skill`, `run_skill_script` (never shell), `add_skill`, `remove_skill`.',
     ].join('\n'),
   )
   sections.push(
@@ -3171,14 +3171,14 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Attachments',
           '',
-          '- Attached files live under `attachments/` in your home folder and appear in `<attachments-manifest>` (`id`, kind, MIME, size, `storedPath`).',
-          '- Inspect files at `storedPath` natively or call `bot_read_attachment` for metadata and extracted text.',
+          '- Files under `attachments/` in your home folder appear in `<attachments-manifest>` (`id`, kind, MIME, size, `storedPath`).',
+          '- Inspect `storedPath` natively or call `bot_read_attachment` for metadata/extracted text.',
         ].join('\n')
       : [
           '## Attachments',
           '',
-          '- User-attached files live under `attachments/` in your home folder and appear in `<attachments-manifest>` (`id`, path, MIME, size).',
-          '- Document text is never auto-inlined unless it is a small plain-text file; read attachments on demand.',
+          '- Files under `attachments/` in your home folder appear in `<attachments-manifest>` (`id`, path, MIME, size).',
+          '- Document text is never auto-inlined unless it is a small plain-text file; read on demand.',
         ].join('\n'),
   )
   sections.push(
@@ -3186,22 +3186,22 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, channel owner or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (channel-local `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
+          '- Direct requests (`message_bot`, channel owner or top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
+          '- Channels: `post_channel_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_channel_message` (or `{ noResponse: true }`), `read_channel`/`get_channel_event`/`search_channel`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (channel-local `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
+          '- Direct requests (`message_bot`, direct sub-bots/top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
+          '- Channels: `post_channel_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_channel_message` (or `{ noResponse: true }`), `read_channel`/`get_channel_event`/`search_channel`.',
         ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
     parentId
-      ? '- Flat channels (no nested sub-bots); discover channel members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Channel turns record `bot.turn.settled` without auto-publishing text.'
-      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous); manage via `update_bot`/`botId`. Channel turns record `bot.turn.settled` without auto-publishing text.',
+      ? '- Flat channels (no nested sub-bots); discover channel members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Channel turns record `bot.turn.settled` without auto-publishing.'
+      : '- Flat channels (no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Channel turns record `bot.turn.settled` without auto-publishing.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -3223,15 +3223,15 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- Tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), CLI agents (`list_cli_agent_templates`/`start_cli_agent`, preferring `watch_cli_agent` over polling), and tasks (`list_tasks`/`get_task`/`cancel_task`).',
-      '- Managed CLI agents: call `list_cli_agent_templates` to discover your currently assigned CLI Agent Templates, then launch with `start_cli_agent` using an assigned `template` ID (preferred) or unique name (never raw harness IDs, custom commands, or per-call model/effort/prompt/skill/MCP/`allowAllTools` overrides).',
+      '- Tools: repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), tasks (`list_tasks`/`get_task`/`cancel_task`), CLI agents (`watch_cli_agent` over polling).',
+      '- CLI agents: call `list_cli_agent_templates`, then `start_cli_agent` with an assigned `template` ID (preferred) or unique name; raw harness/custom-command and per-call overrides are prohibited.',
     ].join('\n'),
   )
   sections.push(
     [
       '## Scheduled routines',
       '',
-      '- Schedule one-off or cron routines in the user’s profile timezone; always finish routine turns with `complete_routine`.',
+      '- Schedule one-off/cron routines in user’s timezone; always finish with `complete_routine`.',
     ].join('\n'),
   )
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
