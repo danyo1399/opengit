@@ -640,13 +640,15 @@ function buildAgentTemplateEnvAndArgs(
     }
   }
 
-  if (mcpConfigFile) {
-    const mech = agent.templateCapabilities.mcp.mechanism
-    if (mech === 'claude-strict-mcp-config') {
+  const mcpMech = agent.templateCapabilities.mcp.mechanism
+  if (mcpMech === 'claude-strict-mcp-config') {
+    if (mcpConfigFile) {
       args.push('--mcp-config', shellQuote(mcpConfigFile))
       if (options.strictMcpConfig !== false) {
         args.push('--strict-mcp-config')
       }
+    } else if (options.strictMcpConfig === true) {
+      args.push('--strict-mcp-config')
     }
   }
 

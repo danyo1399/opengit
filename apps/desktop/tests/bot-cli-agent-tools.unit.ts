@@ -295,6 +295,7 @@ async function setupToolPlatform(options?: {
   const runtime = createCliAgentRuntime({
     cliAgents,
     templates,
+    profileDataDir: () => dataDir,
     terminal,
     repos,
     git,

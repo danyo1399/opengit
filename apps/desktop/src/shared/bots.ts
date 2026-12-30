@@ -3223,7 +3223,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- Tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), CLI agents (`watch_cli_agent` over polling), and tasks (`list_tasks`/`get_task`/`cancel_task`).',
+      '- Tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), CLI agents (`list_cli_agent_templates`/`start_cli_agent`, preferring `watch_cli_agent` over polling), and tasks (`list_tasks`/`get_task`/`cancel_task`).',
+      '- Managed CLI agents: call `list_cli_agent_templates` to discover your currently assigned CLI Agent Templates, then launch with `start_cli_agent` using an assigned `template` ID (preferred) or unique name (never raw harness IDs, custom commands, or per-call model/effort/prompt/skill/MCP/`allowAllTools` overrides).',
     ].join('\n'),
   )
   sections.push(

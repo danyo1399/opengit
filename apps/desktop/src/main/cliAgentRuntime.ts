@@ -66,6 +66,7 @@ import {
   materializeTemplateSessionArtifacts,
   preflightTemplateRevision,
   sweepOrphanedSessionRuntimeDirs,
+  templateNeedsSessionArtifacts,
   type MaterializedTemplateArtifacts,
   type PreflightedTemplatePlan,
   type TemplateResourceResolvers,
@@ -1053,9 +1054,27 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
   function allowedTemplateIdsForBotCaller(caller: Extract<CliAgentCaller, { kind: 'bot' }>): Set<string> {
     const templates = requireTemplatesService()
-    const ownIds = templates.listEffectiveTemplateIdsForBot(caller.botId)
+    let ownIds: Set<string>
+    try {
+      ownIds = templates.listEffectiveTemplateIdsForBot(caller.botId)
+    } catch (error) {
+      if (error instanceof CliAgentRuntimeError) throw error
+      throw new CliAgentRuntimeError(
+        'degraded',
+        `Unable to resolve assigned CLI Agent Templates: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
     if (caller.actorBotId && caller.actorBotId !== caller.botId) {
-      const actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      let actorIds: Set<string>
+      try {
+        actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      } catch (error) {
+        if (error instanceof CliAgentRuntimeError) throw error
+        throw new CliAgentRuntimeError(
+          'degraded',
+          `Unable to resolve actor bot CLI Agent Templates: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
       const intersection = new Set<string>()
       for (const id of ownIds) {
         if (actorIds.has(id)) intersection.add(id)
@@ -1067,13 +1086,31 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
   async function listAllowedTemplatesForCaller(caller: CliAgentCaller): Promise<BotAssignedCliAgentTemplateSummary[]> {
     const templates = requireTemplatesService()
-    const availableAgents = await deps.app.listAgents().catch(() => [] as AgentInfo[])
     if (caller.kind === 'owner') {
       return []
     }
-    const ownSummaries = await templates.listEffectiveTemplatesForBot(caller.botId, { availableAgents })
+    const availableAgents = await deps.app.listAgents().catch(() => [] as AgentInfo[])
+    let ownSummaries: BotAssignedCliAgentTemplateSummary[]
+    try {
+      ownSummaries = await templates.listEffectiveTemplatesForBot(caller.botId, { availableAgents })
+    } catch (error) {
+      if (error instanceof CliAgentRuntimeError) throw error
+      throw new CliAgentRuntimeError(
+        'degraded',
+        `Unable to load assigned CLI Agent Templates: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
     if (caller.actorBotId && caller.actorBotId !== caller.botId) {
-      const actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      let actorIds: Set<string>
+      try {
+        actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      } catch (error) {
+        if (error instanceof CliAgentRuntimeError) throw error
+        throw new CliAgentRuntimeError(
+          'degraded',
+          `Unable to verify actor bot CLI Agent Templates: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
       return ownSummaries.filter((t) => actorIds.has(t.id))
     }
     return ownSummaries
@@ -1141,11 +1178,14 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
   }
 
   async function assertBotAuthorizedForWorktreeSessions(
-    repoPath: string,
+    _repoPath: string,
     targetWorktreePath: string,
     caller: CliAgentCaller,
   ): Promise<void> {
     if (caller.kind === 'owner') return
+
+    // Fail closed immediately if template assignment state is unavailable.
+    requireTemplatesService()
 
     const checkedIds = new Set<string>()
 
@@ -1153,7 +1193,18 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const liveMatches = listLiveAgentsInWorktree(targetWorktreePath)
     for (const binding of liveMatches) {
       checkedIds.add(binding.cliAgentId)
-      const rec = await deps.cliAgents.cliAgentsApi.get(binding.cliAgentId)
+      let rec: CliAgentRecord | null
+      try {
+        rec = await deps.cliAgents.cliAgentsApi.get(binding.cliAgentId)
+      } catch (error) {
+        throw new CliAgentRuntimeError(
+          'degraded',
+          `Cannot verify active CLI agent session "${binding.cliAgentId}" in worktree "${targetWorktreePath}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { worktreePath: targetWorktreePath, cliAgentId: binding.cliAgentId },
+        )
+      }
       if (!rec) {
         throw new CliAgentRuntimeError(
           'access_denied',
@@ -1164,9 +1215,33 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       assertBotAuthorizedForRecord(rec, caller, 'remove worktree containing')
     }
 
-    // 2. Check all persisted live or resumable CLI agent sessions bound to this worktree.
-    const repoRecords = await deps.cliAgents.cliAgentsApi.list({ repoPath }).catch(() => [] as CliAgentRecord[])
-    for (const rec of repoRecords) {
+    // 2. Check ALL persisted live or resumable CLI agent sessions across the profile
+    // (never filtering by raw non-canonical repoPath and failing closed on DB outage/errors).
+    let allRecords: CliAgentRecord[]
+    try {
+      const snapshot = await deps.cliAgents.cliAgentsApi.snapshot()
+      if (snapshot.degraded !== null) {
+        const msg =
+          snapshot.degraded?.message ?? 'CLI agent database is degraded or unavailable.'
+        throw new CliAgentRuntimeError(
+          'degraded',
+          `Cannot verify CLI agent sessions in worktree "${targetWorktreePath}": ${msg}`,
+          { worktreePath: targetWorktreePath },
+        )
+      }
+      allRecords = snapshot.agents
+    } catch (error) {
+      if (error instanceof CliAgentRuntimeError) throw error
+      throw new CliAgentRuntimeError(
+        'degraded',
+        `Cannot verify CLI agent sessions in worktree "${targetWorktreePath}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { worktreePath: targetWorktreePath },
+      )
+    }
+
+    for (const rec of allRecords) {
       if (checkedIds.has(rec.id)) continue
       const inTarget =
         isSameOrSubpathCanonical(rec.cwd, targetWorktreePath) ||
@@ -1179,13 +1254,27 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       assertBotAuthorizedForRecord(rec, caller, 'remove worktree containing')
     }
 
-    // 3. Check saved paused sessions for this worktree (catches user/legacy paused sessions even without DB rows).
-    const saved = await deps.savedSessions.list().catch(() => [] as SavedAgentSession[])
+    // 3. Check saved paused sessions for this worktree, failing closed on storage read errors.
+    let saved: SavedAgentSession[]
+    try {
+      saved = await deps.savedSessions.list()
+    } catch (error) {
+      throw new CliAgentRuntimeError(
+        'operation_failed',
+        `Cannot verify paused CLI agent sessions in worktree "${targetWorktreePath}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { worktreePath: targetWorktreePath },
+      )
+    }
     for (const entry of saved) {
       if (!isSameOrSubpathCanonical(entry.cwd, targetWorktreePath)) continue
-      const candidates = deps.cliAgents
-        .findByHarnessSession(entry.agentId, entry.sessionId)
-        .filter((c) => sameCanonicalPath(c.cwd, entry.cwd))
+      const candidates = allRecords.filter(
+        (c) =>
+          c.harnessId === entry.agentId &&
+          c.harnessSessionId === entry.sessionId &&
+          sameCanonicalPath(c.cwd, entry.cwd),
+      )
       if (candidates.length === 0) {
         throw new CliAgentRuntimeError(
           'access_denied',
@@ -1535,7 +1624,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     let artifacts: MaterializedTemplateArtifacts | null = null
-    if (templatePlan && (templatePlan.systemPromptAddition || templatePlan.skills.length > 0 || templatePlan.mcpServers.length > 0)) {
+    if (templatePlan && templateNeedsSessionArtifacts(templatePlan)) {
       if (!deps.profileDataDir) {
         deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
         throw new CliAgentRuntimeError(
@@ -2119,12 +2208,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     let artifacts: MaterializedTemplateArtifacts | null = null
-    if (
-      frozenTemplatePlan &&
-      (frozenTemplatePlan.systemPromptAddition ||
-        frozenTemplatePlan.skills.length > 0 ||
-        frozenTemplatePlan.mcpServers.length > 0)
-    ) {
+    if (frozenTemplatePlan && templateNeedsSessionArtifacts(frozenTemplatePlan)) {
       if (!deps.profileDataDir) {
         deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
         throw new CliAgentRuntimeError(

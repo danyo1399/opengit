@@ -1980,7 +1980,9 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
   function cancelWatchesForTemplateRevocation(revocations: readonly TemplateAssignmentRevocation[]): number {
     if (!revocations.length) return 0
     const db = getRawDb()
-    if (!db) return 0
+    if (!db) {
+      throw new Error('Cannot cancel active CLI agent watches for template revocation: opengit.sqlite is unavailable.')
+    }
 
     const revokedPairs = new Set<string>()
     const affectedBots = new Set<string>()

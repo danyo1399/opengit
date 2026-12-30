@@ -371,6 +371,7 @@ async function createRuntimeHarness(options?: {
   const runtime = createCliAgentRuntime({
     cliAgents,
     templates,
+    profileDataDir: () => dataDir,
     terminal,
     repos,
     git,

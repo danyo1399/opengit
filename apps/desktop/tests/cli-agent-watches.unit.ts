@@ -335,6 +335,7 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
   const runtime = createCliAgentRuntime({
     cliAgents,
     templates,
+    profileDataDir: () => dataDir,
     terminal,
     repos,
     git,

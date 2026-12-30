@@ -71,7 +71,7 @@ function draftFromTemplate(tpl: CliAgentTemplateSummary): TemplateEditorDraft {
   }
 }
 
-function TemplateEditorDialog({
+export function TemplateEditorDialog({
   editing,
   agents,
   managedSkills,
@@ -121,12 +121,29 @@ function TemplateEditorDialog({
   const fieldErrors = validation.ok ? {} : validation.fieldErrors
   const promptBytes = useMemo(() => utf8ByteLength(draft.systemPromptAddition), [draft.systemPromptAddition])
 
+  const staleSkillIds = useMemo(() => {
+    const existingIds = new Set(managedSkills.map((s) => s.id))
+    return draft.skillIds.filter((id) => !existingIds.has(id))
+  }, [draft.skillIds, managedSkills])
+
+  const staleMcpServerNames = useMemo(() => {
+    const existingNames = new Set(mcpServers.map((s) => s.name))
+    return draft.mcpServerNames.filter((name) => !existingNames.has(name))
+  }, [draft.mcpServerNames, mcpServers])
+
+  const staleSkillError = useMemo(() => {
+    if (!caps?.skills.supported || staleSkillIds.length === 0) return undefined
+    return `This template references ${staleSkillIds.length} deleted Skill Library skill${
+      staleSkillIds.length === 1 ? '' : 's'
+    } (${staleSkillIds.map((id) => `#${id}`).join(', ')}). Remove missing skill references before saving.`
+  }, [caps, staleSkillIds])
+
   const mcpCompatError = useMemo(() => {
     if (!caps?.mcp.supported || draft.mcpServerNames.length === 0) return undefined
     const byName = new Map(mcpServers.map((s) => [s.name, s]))
     for (const name of draft.mcpServerNames) {
       const server = byName.get(name)
-      if (!server) return `MCP server "${name}" was not found in Preferences › MCP.`
+      if (!server) return `MCP server "${name}" was not found in Preferences › MCP. Remove missing MCP references before saving.`
       const compat = checkMcpServerTemplateCompatibility(server.name, server.config, draft.harnessId)
       if (!compat.ok) return compat.reason
     }
@@ -158,6 +175,10 @@ function TemplateEditorDialog({
       setSubmitError(validation.error)
       return
     }
+    if (staleSkillError) {
+      setSubmitError(staleSkillError)
+      return
+    }
     if (mcpCompatError) {
       setSubmitError(mcpCompatError)
       return
@@ -184,7 +205,7 @@ function TemplateEditorDialog({
     caps && (!caps.mcp.supported || !caps.mcp.strictIsolation) && draft.mcpServerNames.length > 0,
   )
 
-  const canSave = validation.ok && !mcpCompatError && !busy
+  const canSave = validation.ok && !staleSkillError && !mcpCompatError && !busy
 
   return (
     <div
@@ -383,7 +404,7 @@ function TemplateEditorDialog({
           <div className="og-tpl-field-block" data-testid="template-skills-section">
             <div className="og-field__label">Managed Skill Library skills (optional)</div>
             {caps?.skills.supported ? (
-              managedSkills.length === 0 ? (
+              managedSkills.length === 0 && staleSkillIds.length === 0 ? (
                 <div className="og-hint">No managed skills in the profile Skill Library yet.</div>
               ) : (
                 <div className="og-tpl-checklist">
@@ -397,14 +418,40 @@ function TemplateEditorDialog({
                       onChange={(checked) => toggleSkill(skill.id, checked)}
                     />
                   ))}
+                  {staleSkillIds.map((skillId) => (
+                    <Checkbox
+                      key={`stale-${skillId}`}
+                      label={`Missing Skill Library skill #${skillId} (deleted)`}
+                      hint="This skill no longer exists in the profile Skill Library. Uncheck to remove it."
+                      checked
+                      data-testid={`template-stale-skill-${skillId}`}
+                      onChange={(checked) => toggleSkill(skillId, checked)}
+                    />
+                  ))}
                 </div>
               )
             ) : (
               <div className="og-hint">{caps?.skills.reason ?? 'Managed skills are not supported for this harness.'}</div>
             )}
-            {fieldErrors.skillIds && (
+            {(fieldErrors.skillIds || staleSkillError) && (
               <div className="og-field__error" role="alert">
-                {fieldErrors.skillIds}
+                {fieldErrors.skillIds ?? staleSkillError}
+              </div>
+            )}
+            {caps?.skills.supported && staleSkillIds.length > 0 && (
+              <div className="og-tpl-inline-action">
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      skillIds: prev.skillIds.filter((id) => !staleSkillIds.includes(id)),
+                    }))
+                  }
+                  data-testid="template-clear-stale-skills"
+                >
+                  Remove missing skills ({staleSkillIds.length})
+                </Button>
               </div>
             )}
             {skillsUnsupportedWithValue && (
@@ -423,7 +470,7 @@ function TemplateEditorDialog({
           <div className="og-tpl-field-block" data-testid="template-mcp-section">
             <div className="og-field__label">Profile MCP servers (optional, strict isolation)</div>
             {caps?.mcp.supported && caps.mcp.strictIsolation ? (
-              mcpServers.length === 0 ? (
+              mcpServers.length === 0 && staleMcpServerNames.length === 0 ? (
                 <div className="og-hint">No profile MCP servers configured in Preferences › MCP.</div>
               ) : (
                 <div className="og-tpl-checklist">
@@ -443,6 +490,16 @@ function TemplateEditorDialog({
                       />
                     )
                   })}
+                  {staleMcpServerNames.map((serverName) => (
+                    <Checkbox
+                      key={`stale-${serverName}`}
+                      label={`${serverName} (missing)`}
+                      hint="This MCP server no longer exists in Preferences › MCP. Uncheck to remove it."
+                      checked
+                      data-testid={`template-stale-mcp-${serverName}`}
+                      onChange={(next) => toggleMcp(serverName, next)}
+                    />
+                  ))}
                 </div>
               )
             ) : (
@@ -453,6 +510,22 @@ function TemplateEditorDialog({
             {(fieldErrors.mcpServerNames || mcpCompatError) && (
               <div className="og-field__error" role="alert">
                 {fieldErrors.mcpServerNames ?? mcpCompatError}
+              </div>
+            )}
+            {caps?.mcp.supported && caps.mcp.strictIsolation && staleMcpServerNames.length > 0 && (
+              <div className="og-tpl-inline-action">
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      mcpServerNames: prev.mcpServerNames.filter((name) => !staleMcpServerNames.includes(name)),
+                    }))
+                  }
+                  data-testid="template-clear-stale-mcp"
+                >
+                  Remove missing MCP servers ({staleMcpServerNames.length})
+                </Button>
               </div>
             )}
             {mcpUnsupportedWithValue && (

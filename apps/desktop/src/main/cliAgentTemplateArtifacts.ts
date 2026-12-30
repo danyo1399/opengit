@@ -460,6 +460,20 @@ export async function preflightTemplateRevision(
 }
 
 /**
+ * Return true when a preflighted template requires a session-scoped runtime
+ * artifact directory (for prompt files, materialized skills, or strict isolated
+ * MCP config — including the empty-selection strict-isolation case).
+ */
+export function templateNeedsSessionArtifacts(plan: PreflightedTemplatePlan): boolean {
+  const agent = findAgentById(plan.harnessId)
+  const caps = agent?.templateCapabilities
+  const strictMcpEnabled = Boolean(
+    caps?.mcp.supported && caps.mcp.strictIsolation && caps.mcp.mechanism === 'claude-strict-mcp-config',
+  )
+  return Boolean(plan.systemPromptAddition || plan.skills.length > 0 || plan.mcpServers.length > 0 || strictMcpEnabled)
+}
+
+/**
  * Materialize session-scoped runtime artifacts under
  * `<profileDataDir>/cli-agent-runtime/sessions/<cliAgentId>/` with `0700`/`0600` permissions.
  * Cleans up the directory completely if any write fails.
@@ -480,7 +494,12 @@ export function materializeTemplateSessionArtifacts(
   rmSync(sessionDir, { recursive: true, force: true })
 
   try {
-    const needsDir = Boolean(plan.systemPromptAddition || plan.skills.length > 0 || plan.mcpServers.length > 0)
+    const strictMcpEnabled = Boolean(
+      caps.mcp.supported && caps.mcp.strictIsolation && caps.mcp.mechanism === 'claude-strict-mcp-config',
+    )
+    const needsDir = Boolean(
+      plan.systemPromptAddition || plan.skills.length > 0 || plan.mcpServers.length > 0 || strictMcpEnabled,
+    )
     if (!needsDir) {
       return { sessionDir }
     }
@@ -543,32 +562,32 @@ export function materializeTemplateSessionArtifacts(
     }
 
     // 3. Strict isolated per-session MCP configuration file (0600).
-    if (plan.mcpServers.length > 0) {
-      const mech = caps.mcp.mechanism
-      if (mech === 'claude-strict-mcp-config') {
-        const mcpServersDoc: Record<string, Record<string, unknown>> = {}
-        for (const srv of plan.mcpServers) {
-          if (srv.transport === 'stdio') {
-            mcpServersDoc[srv.name] = {
-              type: 'stdio',
-              command: srv.command!,
-              ...(srv.args?.length ? { args: srv.args } : {}),
-              ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
-              ...(srv.cwd ? { cwd: srv.cwd } : {}),
-            }
-          } else {
-            mcpServersDoc[srv.name] = {
-              type: 'http',
-              url: srv.url!,
-              ...(srv.headers && Object.keys(srv.headers).length > 0 ? { headers: srv.headers } : {}),
-            }
+    // Always write an empty `{ "mcpServers": {} }` config with `--strict-mcp-config`
+    // for harnesses supporting strict MCP isolation — even when the template selects
+    // zero MCP servers — so global user MCP servers are excluded on launch and resume.
+    if (strictMcpEnabled) {
+      const mcpServersDoc: Record<string, Record<string, unknown>> = {}
+      for (const srv of plan.mcpServers) {
+        if (srv.transport === 'stdio') {
+          mcpServersDoc[srv.name] = {
+            type: 'stdio',
+            command: srv.command!,
+            ...(srv.args?.length ? { args: srv.args } : {}),
+            ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
+            ...(srv.cwd ? { cwd: srv.cwd } : {}),
+          }
+        } else {
+          mcpServersDoc[srv.name] = {
+            type: 'http',
+            url: srv.url!,
+            ...(srv.headers && Object.keys(srv.headers).length > 0 ? { headers: srv.headers } : {}),
           }
         }
-        const mcpPath = path.join(sessionDir, 'mcp-config.json')
-        writePrivateFile(mcpPath, JSON.stringify({ mcpServers: mcpServersDoc }, null, 2))
-        result.mcpConfigFile = mcpPath
-        result.strictMcpConfig = true
       }
+      const mcpPath = path.join(sessionDir, 'mcp-config.json')
+      writePrivateFile(mcpPath, JSON.stringify({ mcpServers: mcpServersDoc }, null, 2))
+      result.mcpConfigFile = mcpPath
+      result.strictMcpConfig = true
     }
 
     return result

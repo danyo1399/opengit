@@ -374,6 +374,61 @@ export function createCliAgentTemplatesService(
     }
   }
 
+  /**
+   * Collect the authoritative set of bot IDs that could be affected by an assignment
+   * change on `templateId`. Combines `options.listBots()` with persisted records in
+   * `opengit.sqlite` (`bot_cli_agent_templates`, active `cli_agent_watches`, and live
+   * `cli_agents`) so revocation still detects and cancels every globally-inherited
+   * bot's active watches even when `bots.sqlite` is degraded or unavailable.
+   */
+  function collectAuthoritativeBotIdsForTemplate(
+    db: SqliteDatabase,
+    templateId: string,
+    bots: readonly TemplateBotRef[],
+  ): Set<string> {
+    const ids = new Set<string>()
+    for (const bot of bots) {
+      const id = bot.id.trim()
+      if (id) ids.add(id)
+    }
+    const overrideRows = db
+      .prepare('SELECT DISTINCT bot_id FROM bot_cli_agent_templates WHERE template_id = ?')
+      .all(templateId)
+    for (const row of overrideRows) {
+      const id = typeof row.bot_id === 'string' ? row.bot_id.trim() : ''
+      if (id) ids.add(id)
+    }
+    const activeWatchRows = db
+      .prepare("SELECT DISTINCT bot_id FROM cli_agent_watches WHERE status = 'active'")
+      .all()
+    for (const row of activeWatchRows) {
+      const id = typeof row.bot_id === 'string' ? row.bot_id.trim() : ''
+      if (id) ids.add(id)
+    }
+    const liveAgentRows = db
+      .prepare('SELECT config_json FROM cli_agents WHERE ended_at IS NULL AND config_json IS NOT NULL')
+      .all()
+    for (const row of liveAgentRows) {
+      if (typeof row.config_json !== 'string' || !row.config_json.trim()) continue
+      try {
+        const parsed = JSON.parse(row.config_json) as {
+          launchedByBotId?: unknown
+          template?: { templateId?: unknown }
+        }
+        if (
+          parsed?.template?.templateId === templateId &&
+          typeof parsed.launchedByBotId === 'string' &&
+          parsed.launchedByBotId.trim()
+        ) {
+          ids.add(parsed.launchedByBotId.trim())
+        }
+      } catch {
+        // Ignore malformed JSON.
+      }
+    }
+    return ids
+  }
+
   function computeEffectiveBotIdSetForTemplate(
     db: SqliteDatabase,
     templateId: string,
@@ -381,15 +436,13 @@ export function createCliAgentTemplatesService(
     bots: readonly TemplateBotRef[],
   ): Set<string> {
     const overrides = getOverridesForTemplate(db, templateId)
+    const candidateBotIds = collectAuthoritativeBotIdsForTemplate(db, templateId, bots)
     const effective = new Set<string>()
-    for (const bot of bots) {
-      const mode = overrides.get(bot.id)
+    for (const botId of candidateBotIds) {
+      const mode = overrides.get(botId)
       if (evaluateEffectiveTemplateAssignment(assignToAllBots, mode ?? 'inherit').effectiveAssigned) {
-        effective.add(bot.id)
+        effective.add(botId)
       }
-    }
-    for (const [botId, mode] of overrides.entries()) {
-      if (mode === 'include') effective.add(botId)
     }
     return effective
   }
@@ -623,7 +676,12 @@ export function createCliAgentTemplatesService(
         try {
           options.onAssignmentsRevoked?.(revocations)
         } catch (error) {
-          log.warn('failed to process template assignment revocations on update', { templateId: trimmedId, error })
+          log.error('failed to process template assignment revocations on update', { templateId: trimmedId, error })
+          throw new Error(
+            `Template "${updated.name}" was updated, but active watch revocation failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          )
         }
       }
 
@@ -700,10 +758,16 @@ export function createCliAgentTemplatesService(
             }
           }
 
-          const revocations: TemplateAssignmentRevocation[] = assignedBots.map((b) => ({
-            botId: b.id,
-            templateId: trimmedId,
-          }))
+          const revocations: TemplateAssignmentRevocation[] = []
+          const effectiveBeforeDelete = computeEffectiveBotIdSetForTemplate(
+            db,
+            trimmedId,
+            existing.assignToAllBots,
+            bots,
+          )
+          for (const botId of effectiveBeforeDelete) {
+            revocations.push({ botId, templateId: trimmedId })
+          }
 
           // Remove all bot override rows and soft-delete the live template while retaining revision rows for historical sessions.
           db.prepare('DELETE FROM bot_cli_agent_templates WHERE template_id = ?').run(trimmedId)
@@ -717,7 +781,7 @@ export function createCliAgentTemplatesService(
               assignedBots,
             },
             revocations,
-            affectedBotIds: assignedBots.map((b) => b.id),
+            affectedBotIds: [...effectiveBeforeDelete],
           }
         },
         'IMMEDIATE',
@@ -729,7 +793,12 @@ export function createCliAgentTemplatesService(
           try {
             cancelledWatchCount = Number(options.onAssignmentsRevoked?.(outcome.revocations) ?? 0)
           } catch (error) {
-            log.warn('failed to cancel watches after template deletion', { templateId: trimmedId, error })
+            log.error('failed to cancel watches after template deletion', { templateId: trimmedId, error })
+            throw new Error(
+              `Template "${trimmedId}" was deleted, but active watch revocation failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            )
           }
         }
         emitChanged('deleted', trimmedId, outcome.affectedBotIds)
@@ -852,7 +921,12 @@ export function createCliAgentTemplatesService(
         try {
           options.onAssignmentsRevoked?.(revocations)
         } catch (error) {
-          log.warn('failed to process template assignment revocations on setBotOverrides', { botId: trimmedBotId, error })
+          log.error('failed to process template assignment revocations on setBotOverrides', { botId: trimmedBotId, error })
+          throw new Error(
+            `Bot template overrides were updated, but active watch revocation failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          )
         }
       }
 
@@ -914,11 +988,10 @@ export function createCliAgentTemplatesService(
   }
 
   function listEffectiveTemplateIdsForBot(botId: string): Set<string> {
+    const db = requireHealthyDb()
     const trimmed = typeof botId === 'string' ? botId.trim() : ''
     const out = new Set<string>()
     if (!trimmed) return out
-    const db = getHealthyDbOrNull()
-    if (!db) return out
     const templates = listAllLiveTemplatesFromDb(db)
     const overrides = getOverridesForBot(db, trimmed)
     for (const rec of templates) {
@@ -972,8 +1045,20 @@ export function createCliAgentTemplatesService(
     botId: string,
     opts?: { availableAgents?: readonly AgentInfo[] },
   ): Promise<BotAssignedCliAgentTemplateSummary[]> {
+    const db = requireHealthyDb()
+    const trimmed = typeof botId === 'string' ? botId.trim() : ''
+    if (!trimmed) return []
     const avail = await availableAgentIdSet(opts?.availableAgents)
-    return listEffectiveTemplatesForBotSync(botId, avail)
+    const templates = listAllLiveTemplatesFromDb(db)
+    const overrides = getOverridesForBot(db, trimmed)
+    const out: BotAssignedCliAgentTemplateSummary[] = []
+    for (const rec of templates) {
+      const mode = overrides.get(rec.id)
+      if (evaluateEffectiveTemplateAssignment(rec.assignToAllBots, mode ?? 'inherit').effectiveAssigned) {
+        out.push(toBotAssignedSummary(rec, avail))
+      }
+    }
+    return out
   }
 
   function onBotDeleted(botId: string): number {

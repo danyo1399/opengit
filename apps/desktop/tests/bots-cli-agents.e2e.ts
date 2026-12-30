@@ -196,7 +196,17 @@ const fireHook = (event, fields = {}) => {
 // Determine initial prompt (last positional argument not owned by a flag).
 let initialPrompt = ''
 if (!isResume) {
-  const skipNext = new Set(['--settings', '--model', '--name', '--add-dir', '--resume'])
+  const skipNext = new Set([
+    '--settings',
+    '--model',
+    '--effort',
+    '--name',
+    '--add-dir',
+    '--resume',
+    '--append-system-prompt-file',
+    '--plugin-dir',
+    '--mcp-config',
+  ])
   const positionals = []
   for (let i = 0; i < args.length; i++) {
     if (skipNext.has(args[i])) { i++; continue }

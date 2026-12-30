@@ -2,17 +2,20 @@
  * Comprehensive unit & integration tests for profile-scoped CLI Agent Templates
  * and per-bot launch allowlist enforcement (issue #218 + Addendum).
  */
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { execFileSync } from 'node:child_process'
 import { existsSync, promises as fs, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AGENTS,
   buildResumeSessionCommand,
   buildSessionCommand,
   getAgentTemplateCapabilities,
 } from '../src/shared/agents'
+import { renderBotAgentsMd } from '../src/shared/bots'
 import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
 import {
   MAX_CLI_AGENT_TEMPLATE_SYSTEM_PROMPT_BYTES,
@@ -351,9 +354,10 @@ async function createFullTemplateHarness(options?: {
   let watchesRef: ReturnType<typeof createCliAgentWatchService> | null = null
   const deliveredWakes: Array<{ botId: string; count: number }> = []
 
+  let templateListBotsUnavailable = false
   const templates = createCliAgentTemplatesService({
     sharedDb,
-    listBots: () => botsList,
+    listBots: () => (templateListBotsUnavailable ? [] : botsList),
     listAvailableAgents: () => app.listAgents(),
     getManagedLibrarySkill: (id) => {
       const s = skillsMap.get(id)
@@ -443,6 +447,10 @@ async function createFullTemplateHarness(options?: {
     cliAgents,
     templates,
     runtime,
+    savedSessions,
+    setTemplateListBotsUnavailable: (flag: boolean) => {
+      templateListBotsUnavailable = flag
+    },
     watches,
     registry,
     secrets,
@@ -1426,5 +1434,488 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     // Repo worktree remains untouched (zero .agents/plugins/ or generated files inside repo!).
     expect(existsSync(path.join(h.repoDir, '.agents'))).toBe(false)
     expect(gitSync(h.repoDir, ['status', '--porcelain'])).toBe('')
+  })
+
+  it('Finding 1: enforces strict MCP isolation (--mcp-config + --strict-mcp-config with empty mcpServers) even when zero MCP servers are selected, on both launch and resume', async () => {
+    const h = await createFullTemplateHarness()
+
+    const tpl = await h.templates.api.create({
+      name: 'Zero MCP Claude',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      mcpServerNames: [],
+      assignToAllBots: true,
+    })
+
+    // Initial launch materializes an empty 0600 mcp-config.json and passes --mcp-config + --strict-mcp-config!
+    const launched = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: tpl.id, task: 'Zero MCP launch' },
+      'bot-root',
+    )
+    expect(launched.isError).toBeFalsy()
+    const { cliAgentId, terminalId } = launched.details as { cliAgentId: string; terminalId: string }
+
+    const launchCmd = h.spawnedCommands.find((c) => c.terminalId === terminalId)?.command ?? ''
+    expect(launchCmd).toContain('--mcp-config')
+    expect(launchCmd).toContain('--strict-mcp-config')
+
+    const sessionDir = cliAgentSessionRuntimeDir(h.dataDir, cliAgentId)
+    const mcpFile = path.join(sessionDir, 'mcp-config.json')
+    expect(existsSync(mcpFile)).toBe(true)
+    expect(JSON.parse(await fs.readFile(mcpFile, 'utf8'))).toEqual({ mcpServers: {} })
+    if (process.platform !== 'win32') {
+      expect(statSync(mcpFile).mode & 0o777).toBe(0o600)
+    }
+
+    // Stop removes the session runtime dir cleanly.
+    h.cliAgents.handleHookNote(terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-zero-mcp-1',
+    })
+    await h.execTool('stop_cli_agent', { cliAgentId }, 'bot-root')
+    expect(existsSync(sessionDir)).toBe(false)
+
+    // Resume recreates empty 0600 mcp-config.json and passes --mcp-config + --strict-mcp-config!
+    const resumed = await h.execTool('resume_cli_agent', { cliAgentId }, 'bot-root')
+    expect(resumed.isError).toBeFalsy()
+    const resumedTermId = (resumed.details as { terminalId: string }).terminalId
+    const resumeCmd = h.spawnedCommands.find((c) => c.terminalId === resumedTermId)?.command ?? ''
+    expect(resumeCmd).toContain('--mcp-config')
+    expect(resumeCmd).toContain('--strict-mcp-config')
+    expect(existsSync(mcpFile)).toBe(true)
+    expect(JSON.parse(await fs.readFile(mcpFile, 'utf8'))).toEqual({ mcpServers: {} })
+
+    // Direct command builder also emits --strict-mcp-config when strictMcpConfig: true is passed without mcpConfigFile.
+    const strictOnlyStart = buildSessionCommand(
+      { task: 'Check', agent: 'claude', command: '', setup: '' },
+      undefined,
+      { model: 'sonnet', strictMcpConfig: true },
+    )
+    expect(strictOnlyStart).toContain('--strict-mcp-config')
+    const strictOnlyResume = buildResumeSessionCommand('claude', 'sess-1', undefined, {
+      model: 'sonnet',
+      strictMcpConfig: true,
+    })
+    expect(strictOnlyResume).toContain('--strict-mcp-config')
+  })
+
+  it('Finding 2: assertBotAuthorizedForWorktreeSessions fails closed on snapshot/savedSessions errors, degraded DB, and non-canonical repoPath spellings before mutating Git or stopping processes', async () => {
+    const h = await createFullTemplateHarness()
+
+    const tpl = await h.templates.api.create({
+      name: 'Cleanup FailClosed Tpl',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      assignToAllBots: true,
+    })
+
+    const started = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, template: tpl.id, newBranch: 'feat/fail-closed-wt', task: 'Work' },
+      'bot-root',
+    )
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId, terminalId, worktreePath } = started.details as {
+      cliAgentId: string
+      terminalId: string
+      worktreePath: string
+    }
+
+    // 1. Snapshot query throws -> removeWorktree & stopSession({ removeWorktree: true, force: true }) fail closed!
+    const snapSpy = vi
+      .spyOn(h.cliAgents.cliAgentsApi, 'snapshot')
+      .mockRejectedValueOnce(new Error('SQLITE_CORRUPT: database disk image is malformed'))
+    try {
+      const res = await h.execTool(
+        'stop_cli_agent',
+        { cliAgentId, removeWorktree: true, force: true },
+        'bot-root',
+      )
+      expect(res.isError).toBe(true)
+      expect((res.details as { code?: string }).code).toBe('degraded')
+      expect(h.liveTerms.has(terminalId)).toBe(true)
+      expect(existsSync(worktreePath)).toBe(true)
+    } finally {
+      snapSpy.mockRestore()
+    }
+
+    // 2. Snapshot reports degraded DB -> fails closed before stopping or deleting worktree!
+    const degradedSnapSpy = vi
+      .spyOn(h.cliAgents.cliAgentsApi, 'snapshot')
+      .mockResolvedValueOnce({
+        watermark: 0,
+        agents: [],
+        degraded: { reason: 'corrupt', message: 'opengit.sqlite degraded' },
+      })
+    try {
+      const res = await h.execTool(
+        'remove_cli_worktree',
+        { repoPath: h.repoDir, worktreePath, force: true },
+        'bot-root',
+      )
+      expect(res.isError).toBe(true)
+      expect((res.details as { code?: string }).code).toBe('degraded')
+      expect(h.liveTerms.has(terminalId)).toBe(true)
+      expect(existsSync(worktreePath)).toBe(true)
+    } finally {
+      degradedSnapSpy.mockRestore()
+    }
+
+    // 3. savedSessions.list() throws -> fails closed before stopping or deleting worktree!
+    const savedSpy = vi
+      .spyOn(h.savedSessions, 'list')
+      .mockRejectedValueOnce(new Error('EACCES: cannot read saved-agent-sessions.json'))
+    try {
+      const res = await h.execTool(
+        'remove_cli_worktree',
+        { repoPath: h.repoDir, worktreePath, force: true },
+        'bot-root',
+      )
+      expect(res.isError).toBe(true)
+      expect(h.liveTerms.has(terminalId)).toBe(true)
+      expect(existsSync(worktreePath)).toBe(true)
+    } finally {
+      savedSpy.mockRestore()
+    }
+
+    // 4. Foreign resumable session recorded under a NON-CANONICAL symlink repoPath spelling in the same worktree ->
+    // MUST still be detected via full canonical profile scan and refused even with force: true!
+    const symlinkBase = await makeTempDir('opengit-symlink-repo-')
+    const symlinkRepo = path.join(symlinkBase, 'repo-alias-link')
+    await fs.symlink(h.repoDir, symlinkRepo)
+    const foreignRec = h.cliAgents.terminalHooks.createFromTerminal('term-foreign-symlink', {
+      cwd: worktreePath,
+      repoPath: symlinkRepo, // non-canonical symlink path!
+      worktreePath,
+      branch: 'feat/fail-closed-wt',
+      harnessId: 'claude',
+      task: 'Foreign owner session',
+      harnessSessionId: 'owner-symlink-sess-1',
+      origin: 'user',
+      config: {
+        harnessId: 'claude',
+        agentName: 'Claude Code',
+        customCommand: null,
+        customArgs: [],
+        launchCommand: null,
+        model: null,
+        usesDefaultModel: true,
+        allowAllTools: false,
+        setupCommands: [],
+        trustPaths: [],
+        attachments: [],
+        task: 'Foreign owner session',
+        sessionName: null,
+        harnessSessionId: 'owner-symlink-sess-1',
+        resumed: false,
+        hooksKind: null,
+        hookSettingsCreated: false,
+        origin: 'user',
+      },
+    })!
+    h.cliAgents.terminalHooks.handleTerminalClosed('term-foreign-symlink', 0, 'paused')
+    expect(foreignRec.id).toBeTruthy()
+
+    const refusedNonCanonical = await h.execTool(
+      'remove_cli_worktree',
+      { repoPath: h.repoDir, worktreePath, force: true },
+      'bot-root',
+    )
+    expect(refusedNonCanonical.isError).toBe(true)
+    expect((refusedNonCanonical.details as { code?: string }).code).toBe('access_denied')
+    expect(h.liveTerms.has(terminalId)).toBe(true)
+    expect(existsSync(worktreePath)).toBe(true)
+  })
+
+  it('Finding 3: surfaces stale deleted skill and MCP server references in TemplateEditorDialog so owners can explicitly remove them and save', async () => {
+    const h = await createFullTemplateHarness()
+
+    const skillDir = await makeTempDir('opengit-stale-skill-')
+    const f = path.join(skillDir, 'note.txt')
+    await fs.writeFile(f, 'content', 'utf8')
+    h.skillsMap.set(999, {
+      id: 999,
+      name: 'ephemeral-skill',
+      description: 'Will be deleted',
+      content: 'Instructions',
+      attachments: [{ id: 'a1', originalName: 'note.txt', storedPath: f, sizeBytes: 7 }],
+    })
+    await h.mcp.api.saveServer({
+      name: 'deleted-mcp',
+      config: { command: 'node', args: ['-e', 'process.exit(0)'] },
+    })
+
+    const tpl = await h.templates.api.create({
+      name: 'Stale Ref Tpl',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      skillIds: [999],
+      mcpServerNames: ['deleted-mcp'],
+    })
+
+    // Delete both external references after template creation.
+    h.skillsMap.delete(999)
+    await h.mcp.api.deleteServer('deleted-mcp')
+
+    // Backend validation still rejects saving while stale references remain (preserving owner intent).
+    await expect(
+      h.templates.api.update(tpl.id, {
+        name: 'Stale Ref Tpl',
+        harnessId: 'claude',
+        model: 'claude-sonnet-4-5',
+        skillIds: [999],
+        mcpServerNames: ['deleted-mcp'],
+      }),
+    ).rejects.toThrow(/skill #999/i)
+
+    // Render TemplateEditorDialog with empty managedSkills & mcpServers ->
+    // MUST explicitly display both stale refs and explicit removal controls!
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = {
+      opengit: {
+        invoke: vi.fn(async () => ({ ok: true, value: null })),
+        on: vi.fn(() => () => undefined),
+      },
+    }
+    let html = ''
+    try {
+      const { TemplateEditorDialog } = await import(
+        '../src/renderer/src/panels/CliAgentTemplatesPreferences'
+      )
+      html = renderToStaticMarkup(
+        createElement(TemplateEditorDialog, {
+          editing: tpl,
+          agents: [{ id: 'claude', name: 'Claude Code', available: true }],
+          managedSkills: [],
+          mcpServers: [],
+          onClose: () => undefined,
+          onSaved: () => undefined,
+        }),
+      )
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+      else (globalThis as Record<string, unknown>).window = prevWindow
+    }
+    expect(html).toContain('template-stale-skill-999')
+    expect(html).toContain('template-clear-stale-skills')
+    expect(html).toContain('Missing Skill Library skill #999')
+    expect(html).toContain('template-stale-mcp-deleted-mcp')
+    expect(html).toContain('template-clear-stale-mcp')
+    expect(html).toContain('deleted-mcp (missing)')
+
+    // Once owner removes stale references, update succeeds cleanly!
+    const repaired = await h.templates.api.update(tpl.id, {
+      name: 'Stale Ref Tpl Repaired',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      skillIds: [],
+      mcpServerNames: [],
+    })
+    expect(repaired.name).toBe('Stale Ref Tpl Repaired')
+    expect(repaired.skillIds).toEqual([])
+    expect(repaired.mcpServerNames).toEqual([])
+  })
+
+  it('Finding 4: revokes active watches for globally-inherited bots from authoritative opengit.sqlite records even when bots.sqlite listBots() returns [] and fails closed on revocation errors', async () => {
+    const h = await createFullTemplateHarness()
+
+    const tpl = await h.templates.api.create({
+      name: 'Global Watch Tpl',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      assignToAllBots: true,
+    })
+
+    // bot-sub has an explicit include override; bot-root inherits globally.
+    await h.templates.api.setBotOverrides('bot-sub', [{ templateId: tpl.id, mode: 'include' }])
+
+    const rootStart = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: tpl.id, task: 'Root job' },
+      'bot-root',
+    )
+    const subStart = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: tpl.id, task: 'Sub job' },
+      'bot-sub',
+    )
+    const rootAgentId = (rootStart.details as { cliAgentId: string }).cliAgentId
+    const subAgentId = (subStart.details as { cliAgentId: string }).cliAgentId
+
+    const rootWatch = await h.execTool('watch_cli_agent', { cliAgentId: rootAgentId, until: 'ended' }, 'bot-root')
+    const subWatch = await h.execTool('watch_cli_agent', { cliAgentId: subAgentId, until: 'ended' }, 'bot-sub')
+    const rootWatchId = (rootWatch.details as { watchId: string }).watchId
+    const subWatchId = (subWatch.details as { watchId: string }).watchId
+    expect(h.watches.getWatch(rootWatchId)?.status).toBe('active')
+    expect(h.watches.getWatch(subWatchId)?.status).toBe('active')
+
+    // Simulate bots.sqlite unavailable -> templates' listBots() returns []!
+    h.setTemplateListBotsUnavailable(true)
+
+    // Turning assignToAllBots off MUST STILL cancel bot-root's active watch (inherited globally) with fireReason 'template_unassigned',
+    // while keeping bot-sub's active watch (explicit include override)!
+    await h.templates.api.update(tpl.id, {
+      name: tpl.name,
+      harnessId: tpl.harnessId,
+      model: tpl.model,
+      assignToAllBots: false,
+    })
+    expect(h.watches.getWatch(rootWatchId)?.status).toBe('cancelled')
+    expect(h.watches.getWatch(rootWatchId)?.fireReason).toBe('template_unassigned')
+    expect(h.watches.getWatch(subWatchId)?.status).toBe('active')
+
+    // Deleting with unassignFirst: true while listBots() is STILL [] MUST cancel bot-sub's active watch with fireReason 'template_unassigned'!
+    await h.templates.api.delete(tpl.id, { unassignFirst: true })
+    expect(h.watches.getWatch(subWatchId)?.status).toBe('cancelled')
+    expect(h.watches.getWatch(subWatchId)?.fireReason).toBe('template_unassigned')
+
+    // Fail closed if revocation callback throws (e.g. watch DB unavailable): update must reject loudly!
+    const tpl2 = await h.templates.api.create({
+      name: 'Revocation FailClosed Tpl',
+      harnessId: 'claude',
+      model: 'claude-sonnet-4-5',
+      assignToAllBots: true,
+    })
+    const failingTemplates = createCliAgentTemplatesService({
+      sharedDb: h.sharedDb,
+      listBots: () => [{ id: 'bot-root', name: 'Root' }],
+      listAvailableAgents: async () => [{ id: 'claude', name: 'Claude Code', command: 'claude', available: true }],
+      onAssignmentsRevoked: () => {
+        throw new Error('simulated watch revocation outage')
+      },
+    })
+    await expect(
+      failingTemplates.api.update(tpl2.id, {
+        name: tpl2.name,
+        harnessId: tpl2.harnessId,
+        model: tpl2.model,
+        assignToAllBots: false,
+      }),
+    ).rejects.toThrow(/watch revocation failed.*simulated watch revocation outage/i)
+  })
+
+  it('Finding 5: preserves actionable outage errors in listAllowedTemplatesForCaller / list_cli_agent_templates / start_cli_agent instead of misreporting no_templates_assigned', async () => {
+    const h = await createFullTemplateHarness()
+
+    // 1. Healthy empty assignment set -> legitimately reports no_templates_assigned.
+    const emptyStart = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: 'Anything' },
+      'bot-root',
+    )
+    expect(emptyStart.isError).toBe(true)
+    expect((emptyStart.details as { code?: string }).code).toBe('no_templates_assigned')
+
+    // 2. Backend outage during listEffectiveTemplatesForBot -> MUST report degraded outage, NOT no_templates_assigned!
+    const listSpy = vi
+      .spyOn(h.templates, 'listEffectiveTemplatesForBot')
+      .mockRejectedValueOnce(new Error('SQLITE_BUSY: database is locked'))
+    try {
+      const outageStart = await h.execTool(
+        'start_cli_agent',
+        { repoPath: h.repoDir, worktreePath: h.repoDir, template: 'Anything' },
+        'bot-root',
+      )
+      expect(outageStart.isError).toBe(true)
+      expect((outageStart.details as { code?: string }).code).toBe('degraded')
+      expect(outageStart.text).toContain('SQLITE_BUSY')
+    } finally {
+      listSpy.mockRestore()
+    }
+
+    const listSpy2 = vi
+      .spyOn(h.templates, 'listEffectiveTemplatesForBot')
+      .mockRejectedValueOnce(new Error('SQLITE_IOERR: disk I/O error'))
+    try {
+      const outageList = await h.execTool('list_cli_agent_templates', {}, 'bot-root')
+      expect(outageList.isError).toBe(true)
+      expect((outageList.details as { code?: string }).code).toBe('degraded')
+      expect(outageList.text).toContain('SQLITE_IOERR')
+    } finally {
+      listSpy2.mockRestore()
+    }
+
+    // 3. Closed opengit.sqlite -> templates.listEffectiveTemplatesForBot & listEffectiveTemplateIdsForBot throw (never silently return []).
+    h.sharedDb.close()
+    await expect(h.templates.listEffectiveTemplatesForBot('bot-root')).rejects.toThrow(/not open|degraded/i)
+    expect(() => h.templates.listEffectiveTemplateIdsForBot('bot-root')).toThrow(/not open|degraded/i)
+    const closedStart = await h.execTool(
+      'start_cli_agent',
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: 'Anything' },
+      'bot-root',
+    )
+    expect(closedStart.isError).toBe(true)
+    expect((closedStart.details as { code?: string }).code).toBe('degraded')
+  })
+
+  it('Finding 6: generated AGENTS.md includes shared CLI Agent Template discovery/launch guidance for both Pi-backed and CLI-backed bots with botMcpBridge parity and zero secret/config exposure', async () => {
+    const h = await createFullTemplateHarness()
+
+    const piAgentsMd = renderBotAgentsMd({
+      id: 'bot-pi-1',
+      name: 'Pi Bot',
+      createdAt: 1_766_400_000_000,
+      model: null,
+      about: 'Pi-backed coding assistant',
+    })
+    const cliAgentsMd = renderBotAgentsMd({
+      id: 'bot-cli-1',
+      name: 'CLI Bot',
+      createdAt: 1_766_400_000_000,
+      model: null,
+      backend: 'cli-agent',
+      cliHarnessId: 'antigravity',
+      cliModel: 'gemini-3-pro',
+      about: 'CLI-backed coding assistant',
+    })
+
+    for (const md of [piAgentsMd, cliAgentsMd]) {
+      expect(md).toContain('list_cli_agent_templates')
+      expect(md).toContain('start_cli_agent')
+      expect(md).toContain('`template`')
+      expect(md).toContain('watch_cli_agent')
+      expect(md).not.toContain('sk-ant-')
+      expect(md).not.toContain('mcpServers')
+    }
+
+    // Verify exact contract parity between Pi BotToolRegistry and CLI-backed botMcpBridge.
+    const bridge = createBotMcpBridgeServer()
+    closeables.push(() => bridge.close())
+    const sess = await bridge.registerSession({
+      botId: 'bot-cli-1',
+      getBotName: () => 'CLI Bot',
+      homeDir: h.dataDir,
+      registry: h.registry,
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      emit: () => undefined,
+    })
+
+    const resp = await fetch(sess.endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sess.token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const payload = (await resp.json()) as {
+      result: { tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> }
+    }
+    const mcpListTpl = payload.result.tools.find((t) => t.name === 'list_cli_agent_templates')
+    const mcpStartCli = payload.result.tools.find((t) => t.name === 'start_cli_agent')
+    const piListTpl = h.registry.get('list_cli_agent_templates')
+    const piStartCli = h.registry.get('start_cli_agent')
+
+    expect(mcpListTpl).toBeDefined()
+    expect(mcpStartCli).toBeDefined()
+    expect(piListTpl?.kind).toBe('custom')
+    expect(piStartCli?.kind).toBe('custom')
+    if (piListTpl?.kind === 'custom' && piStartCli?.kind === 'custom') {
+      expect(mcpListTpl?.description).toBe(piListTpl.tool.description)
+      expect(mcpStartCli?.description).toBe(piStartCli.tool.description)
+      expect(mcpStartCli?.inputSchema).toEqual(piStartCli.tool.parameters)
+    }
   })
 })
