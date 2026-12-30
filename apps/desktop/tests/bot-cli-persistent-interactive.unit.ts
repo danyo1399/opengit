@@ -1432,6 +1432,7 @@ async function createControlledSessionFixture(opts?: {
   correlation?: { turnId?: string | null; requestId?: string | null }
   /** When true, emit an explicit interactive ready banner shortly after PTY creation. */
   emitReadyOnSpawn?: boolean
+  now?: () => number
   beforeSettle?: AgentBeforeSettleHook
   writePromptImpl?: (
     text: string,
@@ -1463,6 +1464,7 @@ async function createControlledSessionFixture(opts?: {
     initialReasoningEffort: 'medium',
     initialConversationId: opts?.initialConversationId ?? null,
     getActiveTurnCorrelation: opts?.correlation ? () => opts.correlation! : undefined,
+    now: opts?.now,
     beforeSettle: opts?.beforeSettle,
     onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
     onTerminalData: (chunk) => terminalChunks.push(chunk),
@@ -3553,6 +3555,154 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
 
       await new Promise((r) => setTimeout(r, 320))
       expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(false)
+    }
+  })
+
+  it('10. does not corrupt or swallow genuine CLI ready output after un-echoed pre-ready writeTerminal input (divergent prefix, substring, clear-screen, non-echo output, and TTL expiry)', async () => {
+    // (a) Un-echoed 'Apple' does not strip 'A' from genuine 'Auto mode' or 'Antigravity CLI ready'
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed Apple')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      // Raw/no-echo PTY: writeTerminal('Apple') produces NO echo.
+      f.handle.writeTerminal('Apple')
+      // Genuine 1.6.6 ready screen arrives with 'Auto mode' (shares prefix 'A' with 'Apple')!
+      ptyCtrl.emitData('│ > │\r\n')
+      ptyCtrl.emitData('Auto mode\r\n')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Auto mode preserved.',
+      })
+      await p
+    }
+
+    // (b) Un-echoed single-char 'A' does not strip 'A' from genuine 'Antigravity CLI ready'
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed A')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      f.handle.writeTerminal('A')
+      ptyCtrl.emitData('Antigravity CLI ready\r\n')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Banner preserved.',
+      })
+      await p
+    }
+
+    // (c) Un-echoed 'hello > test' does not swallow a subsequent genuine '> ' prompt
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed hello > test')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      f.handle.writeTerminal('hello > test')
+      ptyCtrl.emitData('> ')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Genuine prompt preserved.',
+      })
+      await p
+    }
+
+    // (d) Un-echoed '>' cleared by full-screen clear (`\x1b[2J`), so genuine '> ' resolves immediately
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed > then clear screen')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      f.handle.writeTerminal('>')
+      ptyCtrl.emitData('\x1b[2J\x1b[H> ')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Cleared screen prompt preserved.',
+      })
+      await p
+    }
+
+    // (e) Un-echoed '>' cleared by genuine non-echo visible output, so later genuine '> ' resolves immediately
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed > then non-echo output')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      f.handle.writeTerminal('>')
+      ptyCtrl.emitData('Starting language server...\r\n')
+      ptyCtrl.emitData('> ')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Post-output prompt preserved.',
+      })
+      await p
+    }
+
+    // (f) Un-echoed '>' expires after echo-recency TTL, so later genuine '> ' resolves immediately
+    {
+      let clockMs = 1_000_000
+      const f = await createControlledSessionFixture({
+        now: () => clockMs,
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after un-echoed > TTL expiry')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      f.handle.writeTerminal('>')
+      // Advance clock past PRE_READY_ECHO_TTL_MS without any screen clear or intermediate output.
+      clockMs += 400
+      ptyCtrl.emitData('> ')
+
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')?.readinessDetail).toBe('ready_signal')
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Post-TTL prompt preserved.',
+      })
+      await p
     }
   })
 })

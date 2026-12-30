@@ -112,6 +112,7 @@ const DEFAULT_ACTIVE_SYNC_POLL_MS = 250
 const DEFAULT_SUBMIT_DELAY_MS = 40
 const MAX_PTY_SIGNAL_WINDOW_CHARS = 4_096
 const MAX_ANSI_CARRY_CHARS = 256
+const PRE_READY_ECHO_TTL_MS = 250
 const MAX_RECONCILED_KEYS = 2_000
 const MAX_PRIOR_TOOL_CALL_IDS = 2_000
 const MAX_LIFECYCLE_LOG_BYTES = 2 * 1024 * 1024
@@ -1791,6 +1792,7 @@ export async function createCliBotSessionHandle(
   let ptySignalWindow = ''
   let ptyAnsiCarry = ''
   let preReadyPendingEcho = ''
+  let preReadyPendingEchoAt = 0
   const reconciledKeys = new Set<string>()
 
   // Active turn & tool correlation/deduplication state
@@ -1902,6 +1904,11 @@ export async function createCliBotSessionHandle(
     setManualControl(false, opts)
   }
 
+  function clearPreReadyPendingEcho(): void {
+    preReadyPendingEcho = ''
+    preReadyPendingEchoAt = 0
+  }
+
   function stripPreReadyTerminalEcho(
     incoming: string,
     pending: string,
@@ -1927,22 +1934,21 @@ export async function createCliBotSessionHandle(
       }
       break
     }
-    if (p > 0) {
+    const matchedFullIncoming = i === incoming.length
+    const matchedFullPending = p === pending.length
+    const wordBoundaryCollision =
+      !matchedFullIncoming &&
+      matchedFullPending &&
+      /\w/.test(pending[pending.length - 1] ?? '') &&
+      /\w/.test(incoming[i] ?? '')
+    // Only treat a prefix match as echo when all of `incoming` (chunked echo) or all of
+    // `pending` (whole echo, without splitting a genuine word) matched — never a partial
+    // divergent prefix and never an arbitrary substring search.
+    if (p > 0 && (matchedFullIncoming || (matchedFullPending && !wordBoundaryCollision))) {
       return {
         remainder: incoming.slice(i),
         remainingPending: pending.slice(p),
         consumedAny: true,
-      }
-    }
-    const trimmed = incoming.replace(/^\n+|\n+$/g, '')
-    if (trimmed.length > 0 && trimmed.length <= pending.length) {
-      const idx = pending.indexOf(trimmed)
-      if (idx >= 0) {
-        return {
-          remainder: '',
-          remainingPending: pending.slice(idx + trimmed.length),
-          consumedAny: true,
-        }
       }
     }
     return { remainder: incoming, remainingPending: pending, consumedAny: false }
@@ -2077,7 +2083,7 @@ export async function createCliBotSessionHandle(
     if (expectedAttempt !== undefined && expectedAttempt !== currentLaunchAttempt) return
     ptyReady = true
     ptySignalWindow = ''
-    preReadyPendingEcho = ''
+    clearPreReadyPendingEcho()
     currentLaunchReadinessSource = source
     currentLaunchReadinessDetail = detail
     clearReadyTimers()
@@ -3426,11 +3432,20 @@ export async function createCliBotSessionHandle(
 
     let effectiveNormalized = norm.normalized
     let consumedPreReadyEcho = false
-    if (!ptyReady && preReadyPendingEcho.length > 0 && effectiveNormalized.length > 0) {
-      const stripped = stripPreReadyTerminalEcho(effectiveNormalized, preReadyPendingEcho)
-      effectiveNormalized = stripped.remainder
-      preReadyPendingEcho = stripped.remainingPending
-      consumedPreReadyEcho = stripped.consumedAny
+    if (!ptyReady && preReadyPendingEcho.length > 0) {
+      if (norm.clearedScreen || now() - preReadyPendingEchoAt > PRE_READY_ECHO_TTL_MS) {
+        clearPreReadyPendingEcho()
+      } else if (effectiveNormalized.length > 0) {
+        const stripped = stripPreReadyTerminalEcho(effectiveNormalized, preReadyPendingEcho)
+        if (stripped.consumedAny) {
+          effectiveNormalized = stripped.remainder
+          preReadyPendingEcho = stripped.remainingPending
+          if (!preReadyPendingEcho) {
+            preReadyPendingEchoAt = 0
+          }
+          consumedPreReadyEcho = true
+        }
+      }
     }
 
     if (norm.clearedScreen) {
@@ -3441,6 +3456,10 @@ export async function createCliBotSessionHandle(
 
     const trimmedNormalized = effectiveNormalized.trim()
     const hasVisibleOutput = trimmedNormalized.length > 0
+    if (!ptyReady && hasVisibleOutput) {
+      // Genuine non-echo visible CLI output has arrived; discard any stale un-echoed input.
+      clearPreReadyPendingEcho()
+    }
     const signals = options.adapter.detectPtySignals(ptySignalWindow)
 
     if (!ptyReady) {
@@ -3527,7 +3546,7 @@ export async function createCliBotSessionHandle(
     ptyReady = false
     ptySignalWindow = ''
     ptyAnsiCarry = ''
-    preReadyPendingEcho = ''
+    clearPreReadyPendingEcho()
     clearReadyTimers()
     clearAcceptanceTimer()
     stopActiveSyncPolling()
@@ -3683,7 +3702,7 @@ export async function createCliBotSessionHandle(
     ptyReady = false
     ptySignalWindow = ''
     ptyAnsiCarry = ''
-    preReadyPendingEcho = ''
+    clearPreReadyPendingEcho()
     clearReadyTimers()
     if (readyReject) {
       failPtyReady(
@@ -3857,7 +3876,7 @@ export async function createCliBotSessionHandle(
       ignoringStaleTranscriptTurn = false
       ptySignalWindow = ''
       ptyAnsiCarry = ''
-      preReadyPendingEcho = ''
+      clearPreReadyPendingEcho()
 
       const launchCorr = resolveTurnCorrelation()
       emitLifecycleDiagnostic({
@@ -5113,7 +5132,12 @@ export async function createCliBotSessionHandle(
         // and track expected local echo so echoed input cannot satisfy readiness or output evidence.
         const echoNorm = normalizePtyChunkForSignals(data).normalized
         if (echoNorm) {
+          const currentAt = now()
+          if (preReadyPendingEcho && currentAt - preReadyPendingEchoAt > PRE_READY_ECHO_TTL_MS) {
+            preReadyPendingEcho = ''
+          }
           preReadyPendingEcho = `${preReadyPendingEcho}${echoNorm}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+          preReadyPendingEchoAt = currentAt
         }
         activePty.write(data)
         return
