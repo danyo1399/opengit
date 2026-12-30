@@ -579,6 +579,14 @@ dynamic-height transcript virtualization on mobile `390×844` and desktop
 loads, prepend anchor preservation, coalesced SSE streaming without
 full-transcript resends settling to exact Markdown, queued dock/composer
 integrity, virtualized search/pin jumps, and zero CSP violations),
+`apps/desktop/tests/remote-web-ios-safari-bottom-anchor.e2e.ts` (real WebKit
+mobile Safari bottom-anchor auto-scroll verification covering long streaming
+reply collapse via `CollapsibleMessageBody` plus follow-up messages, iOS
+rubber-band bottom overshoot/bounce resilience and `overscroll-behavior-y:
+contain`, `clientHeight` shrink/grow re-anchoring on both small `<=32` and
+virtualized `>32` transcripts, virtualized streaming at 100% and 130% Display
+Zoom without spacer oscillation, non-yanking user scroll-up during streaming,
+mid-stream **Scroll to latest** re-pinning, and zero CSP violations),
 `apps/desktop/tests/remote-web-lazy-subview-memory.e2e.ts` (1,050-message bot
 verifying bounded slim `GET /api/bots/:id` payload with zero eager sub-view
 fetches and zero base64 blobs, immediate deleted-attachment chip and pinned-bar

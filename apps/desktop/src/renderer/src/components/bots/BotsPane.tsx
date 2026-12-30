@@ -1253,6 +1253,7 @@ function BotChatView({
     restore: restoreScroll,
     adjustForPrepend,
     adjustScrollByDelta,
+    notifyLayoutChange,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -1549,6 +1550,7 @@ function BotChatView({
     scrollerRef,
     isPinned,
     scheduleScroll,
+    notifyLayoutChange,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
@@ -1561,8 +1563,8 @@ function BotChatView({
     if (prevBotIdForPinRef.current === bot.id) return
     prevBotIdForPinRef.current = bot.id
     setPinned(true)
-    syncVirtualToBottom()
     scrollToBottom()
+    syncVirtualToBottom()
   }, [bot.id, setPinned, syncVirtualToBottom, scrollToBottom])
 
   const resolveMessageAuthor = useCallback(
@@ -1645,16 +1647,21 @@ function BotChatView({
     handleVirtualScroll()
   }, [transcriptPagination?.prependSeq, bot.id, adjustForPrepend, adjustScrollByDelta, getPrependedHeight, handleVirtualScroll])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (pendingPrependAnchorRef.current) return
     if (transcriptPagination?.hasNewer) return
+    if (!isPinned()) return
+    notifyLayoutChange()
     scheduleScroll()
-  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
+  }, [transcript, transcriptPagination?.hasNewer, isPinned, notifyLayoutChange, scheduleScroll])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (transcriptPagination?.hasNewer) return
+    if (isPinned()) {
+      notifyLayoutChange()
+    }
     scheduleScroll({ checkIfUnpinned: true })
-  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, scheduleScroll])
+  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, isPinned, notifyLayoutChange, scheduleScroll])
 
   const syncInputHeight = () => {
     const el = inputRef.current
@@ -1683,14 +1690,15 @@ function BotChatView({
     if (pendingJumpMessageId) return
     if (saved && saved.botId === bot.id) {
       if (saved.pinned) {
+        restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
         syncVirtualToBottom()
       } else {
         syncVirtualToScrollTop(saved.scrollTop)
+        restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
       }
-      restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
     } else {
-      syncVirtualToBottom()
       scrollToBottom()
+      syncVirtualToBottom()
     }
   }, [activeSubView, bot.id, pendingJumpMessageId, restoreScroll, scrollToBottom, syncVirtualToBottom, syncVirtualToScrollTop])
 
@@ -1811,14 +1819,14 @@ function BotChatView({
       void loadLatestMessages(bot.id).then((ok) => {
         if (ok && botIdRef.current === bot.id) {
           requestAnimationFrame(() => {
-            syncVirtualToBottom()
             scrollToBottom()
+            syncVirtualToBottom()
           })
         }
       })
     } else {
-      syncVirtualToBottom()
       scrollToBottom()
+      syncVirtualToBottom()
     }
   }, [bot.id, loadLatestMessages, scrollToBottom, syncVirtualToBottom])
 
@@ -2137,8 +2145,8 @@ function BotChatView({
     const sendScopeVersion = fileAttachments.getScopeVersion()
     const sendingFiles = fileAttachments.takeForSend()
     setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
-    syncVirtualToBottom()
     scrollToBottom()
+    syncVirtualToBottom()
     const sentText = draft
     void sendPrompt(
       bot.id,

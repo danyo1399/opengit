@@ -45,6 +45,8 @@ export interface UseTranscriptVirtualizerOptions {
   isPinned: () => boolean
   /** Schedules a frame-coalesced scroll to bottom when pinned (e.g. after tall items measure). */
   scheduleScroll?: (options?: { checkIfUnpinned?: boolean }) => void
+  /** Notifies the auto-scroll controller of spacer/layout/viewport changes while pinned. */
+  notifyLayoutChange?: (options?: { mayHaveClamped?: boolean }) => void
   /** Adjusts scrollTop by a pixel delta while updating auto-scroll tracking. */
   adjustScrollByDelta: (delta: number) => void
   /** Flex gap between items in pixels (default 10). */
@@ -153,6 +155,7 @@ export function useTranscriptVirtualizer(
     scrollerRef,
     isPinned,
     scheduleScroll,
+    notifyLayoutChange,
     adjustScrollByDelta,
     gap = 10,
     estimatedItemHeight = DEFAULT_VIRTUAL_ITEM_HEIGHT,
@@ -178,6 +181,8 @@ export function useTranscriptVirtualizer(
   isPinnedRef.current = isPinned
   const scheduleScrollRef = useRef(scheduleScroll)
   scheduleScrollRef.current = scheduleScroll
+  const notifyLayoutChangeRef = useRef(notifyLayoutChange)
+  notifyLayoutChangeRef.current = notifyLayoutChange
   const adjustScrollByDeltaRef = useRef(adjustScrollByDelta)
   adjustScrollByDeltaRef.current = adjustScrollByDelta
   const detachedWindowRef = useRef(detachedWindow)
@@ -411,9 +416,10 @@ export function useTranscriptVirtualizer(
 
     if (
       pendingScrollToBottomRef.current ||
-      (pinned && !detachedWindowRef.current && anyHeightChanged)
+      (pinned && !detachedWindowRef.current && (anyHeightChanged || rangeChanged))
     ) {
       pendingScrollToBottomRef.current = false
+      notifyLayoutChangeRef.current?.({ mayHaveClamped: rangeChanged || anyHeightChanged })
       scheduleScrollRef.current?.()
     }
   })
@@ -515,7 +521,15 @@ export function useTranscriptVirtualizer(
       const nextHeight = el.clientHeight
       if (nextHeight > 0 && Math.abs(nextHeight - viewportHeightRef.current) > 1) {
         viewportHeightRef.current = nextHeight
+        const pinnedNow =
+          isPinnedRef.current() && !detachedWindowRef.current && stateRef.current.forceIncludeIndex === null
+        if (pinnedNow) {
+          notifyLayoutChangeRef.current?.()
+        }
         recomputeFromDom(true)
+        if (pinnedNow) {
+          scheduleScrollRef.current?.()
+        }
       }
     })
     ro.observe(scroller)
@@ -555,7 +569,8 @@ export function useTranscriptVirtualizer(
 
       // When pinned to bottom and mounted bottom items measure taller/shorter than estimated,
       // re-scroll to the true bottom so the viewport never strands above newly grown items.
-      if (pinned) {
+      if (pinned && !detachedWindowRef.current) {
+        notifyLayoutChangeRef.current?.()
         scheduleScrollRef.current?.()
       }
 
@@ -583,14 +598,21 @@ export function useTranscriptVirtualizer(
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver((roEntries) => {
       const updates: Array<{ key: string; height: number }> = []
+      const scroller = scrollerRef.current
+      const scale = scroller ? getScrollerZoomScale(scroller) : 1
       for (const entry of roEntries) {
         const key = elementToKeyRef.current.get(entry.target)
         if (!key) continue
-        const borderSize = entry.borderBoxSize?.[0]?.blockSize
-        const height =
-          typeof borderSize === 'number' && borderSize > 0
-            ? borderSize
-            : (entry.target as HTMLElement).offsetHeight || entry.contentRect.height
+        const targetEl = entry.target as HTMLElement
+        if (!targetEl.isConnected) continue
+        let height = measureRowHeight(targetEl, scale)
+        if (height <= 0) {
+          const borderSize = entry.borderBoxSize?.[0]?.blockSize
+          height =
+            typeof borderSize === 'number' && borderSize > 0
+              ? borderSize / scale
+              : entry.contentRect.height / scale
+        }
         if (height > 0) updates.push({ key, height })
       }
       if (updates.length > 0) {
@@ -700,17 +722,25 @@ export function useTranscriptVirtualizer(
       anchorBottom: true,
     })
     const prev = stateRef.current.range
+    const committed = committedRangeRef.current
+    const rangeChanged =
+      computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex
+    const differsFromCommitted =
+      computed.startIndex !== committed.startIndex || computed.endIndex !== committed.endIndex
     stateRef.current.range = computed
-    if (stateRef.current.cache) {
-      stateRef.current.cache.range = computed
-    }
     stateRef.current.scrollTop = Math.max(0, engine.totalHeight - viewportHeight)
-    applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
-    if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
+    notifyLayoutChangeRef.current?.()
+    if (differsFromCommitted) {
       pendingScrollToBottomRef.current = true
       stateRef.current.cache = null
-      setVersion((v) => v + 1)
+      if (rangeChanged) {
+        setVersion((v) => v + 1)
+      }
     } else {
+      if (stateRef.current.cache) {
+        stateRef.current.cache.range = computed
+      }
+      applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
       scheduleScrollRef.current?.()
     }
   }, [applySpacers, engine, minOverscanItems, overscanPx, scrollerRef])

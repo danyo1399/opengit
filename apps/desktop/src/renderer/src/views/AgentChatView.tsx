@@ -226,7 +226,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const queuedListRef = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
-  const { pinned, isPinned, setPinned: updatePinned, scheduleScroll, scrollToBottom, adjustScrollByDelta, handleScroll, handleWheel } = useTranscriptAutoScroll(scroller)
+  const { pinned, isPinned, setPinned: updatePinned, scheduleScroll, scrollToBottom, adjustScrollByDelta, notifyLayoutChange, handleScroll, handleWheel } = useTranscriptAutoScroll(scroller)
   const chatEventBatcherRef = useRef<StreamEventBatcher<string> | null>(null)
   if (chatEventBatcherRef.current === null) {
     chatEventBatcherRef.current = createStreamEventBatcher<string>((sessionId, events) => {
@@ -540,13 +540,18 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel])
 
   // Keep the newest part in view as it is written, throttled per animation frame.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!isPinned()) return
+    notifyLayoutChange()
     scheduleScroll()
-  }, [transcript, scheduleScroll])
+  }, [transcript, isPinned, notifyLayoutChange, scheduleScroll])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (isPinned()) {
+      notifyLayoutChange()
+    }
     scheduleScroll({ checkIfUnpinned: true })
-  }, [unsentGitContext.length, chatMinimalView, activeChatSessionId, scheduleScroll])
+  }, [unsentGitContext.length, chatMinimalView, activeChatSessionId, isPinned, notifyLayoutChange, scheduleScroll])
 
   const syncInputHeight = () => {
     const el = input.current
@@ -622,6 +627,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     scrollerRef: scroller,
     isPinned,
     scheduleScroll,
+    notifyLayoutChange,
     adjustScrollByDelta,
     gap: 8,
     mountKey: !activeChatSessionId && !chatDraftFolder && !chatSessionsSidebar && sessions.length > 0 ? 'home' : 'chat',
@@ -668,8 +674,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       onBeforeSend: () => {
         setDraft('')
         setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
-        syncVirtualToBottom()
         scrollToBottom()
+        syncVirtualToBottom()
       },
       onSessionCreated: (created) => {
         setDraftModel(null)
@@ -1401,8 +1407,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     title="Scroll to latest"
                     data-testid="chat-scroll-bottom"
                     onClick={() => {
-                      syncVirtualToBottom()
                       scrollToBottom()
+                      syncVirtualToBottom()
                     }}
                   >
                     <ArrowDown className="og-btn__icon" aria-hidden />

@@ -1764,6 +1764,7 @@ body,
   overflow-x: hidden;
   overflow-y: auto;
   overflow-anchor: none;
+  overscroll-behavior-y: contain;
   padding: 12px 12px 16px;
   display: flex;
   flex-direction: column;

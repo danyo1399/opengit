@@ -1799,6 +1799,7 @@ function BotChatPanel({
     restore: restoreScroll,
     adjustForPrepend,
     adjustScrollByDelta,
+    notifyLayoutChange,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -2046,6 +2047,7 @@ function BotChatPanel({
     scrollerRef,
     isPinned,
     scheduleScroll,
+    notifyLayoutChange,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
@@ -2058,8 +2060,8 @@ function BotChatPanel({
     if (prevBotIdForPinRef.current === bot.id) return
     prevBotIdForPinRef.current = bot.id
     setPinned(true)
-    syncVirtualToBottom()
     scrollToBottom()
+    syncVirtualToBottom()
   }, [bot.id, setPinned, syncVirtualToBottom, scrollToBottom])
 
   const scrollAndHighlightMessage = useCallback(
@@ -2139,14 +2141,14 @@ function BotChatPanel({
       void loadLatestMessages(bot.id).then((ok) => {
         if (ok && botIdRef.current === bot.id) {
           requestAnimationFrame(() => {
-            syncVirtualToBottom()
             scrollToBottom()
+            syncVirtualToBottom()
           })
         }
       })
     } else {
-      syncVirtualToBottom()
       scrollToBottom()
+      syncVirtualToBottom()
     }
   }, [bot.id, loadLatestMessages, scrollToBottom, syncVirtualToBottom])
 
@@ -2225,14 +2227,15 @@ function BotChatPanel({
     if (pendingJumpId) return
     if (saved && saved.botId === bot.id) {
       if (saved.pinned) {
+        restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
         syncVirtualToBottom()
       } else {
         syncVirtualToScrollTop(saved.scrollTop)
+        restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
       }
-      restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
     } else {
-      syncVirtualToBottom()
       scrollToBottom()
+      syncVirtualToBottom()
     }
   }, [activeSubView, bot.id, pendingJumpId, restoreScroll, scrollToBottom, syncVirtualToBottom, syncVirtualToScrollTop])
 
@@ -2264,16 +2267,28 @@ function BotChatPanel({
     scrollAndHighlightMessage,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (pendingPrependAnchorRef.current) return
     if (transcriptPagination?.hasNewer) return
+    if (!isPinned()) return
+    notifyLayoutChange({ mayHaveClamped: true })
     scheduleScroll()
-  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
+  }, [
+    transcript,
+    bot.compacting,
+    transcriptPagination?.hasNewer,
+    isPinned,
+    notifyLayoutChange,
+    scheduleScroll,
+  ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (transcriptPagination?.hasNewer) return
+    if (isPinned()) {
+      notifyLayoutChange()
+    }
     scheduleScroll({ checkIfUnpinned: true })
-  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, scheduleScroll])
+  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, isPinned, notifyLayoutChange, scheduleScroll])
 
   const handleTogglePin = useCallback(
     (messageId: number, nextPinned: boolean) => {
@@ -2447,8 +2462,8 @@ function BotChatPanel({
     const currentUploads = pendingUploads
     const uploadIds = currentUploads.map((item) => item.upload.uploadId)
     setPendingUploads([])
-    syncVirtualToBottom()
     scrollToBottom()
+    syncVirtualToBottom()
     const textToSend = draft
     void sendPrompt(bot.id, textToSend, uploadIds.length > 0 ? uploadIds : undefined).then((ok) => {
       if (ok) {
@@ -3029,6 +3044,7 @@ function BotChatPanel({
               className="rw-transcript"
               data-testid="bot-transcript"
               data-loaded-count={String(visibleItems.length)}
+              data-pinned={pinned ? 'true' : 'false'}
               onScroll={() => {
                 handleScroll()
                 handleVirtualScroll()

@@ -192,6 +192,7 @@ export function ParticipantTranscriptDrawer({
     scrollToBottom,
     adjustForPrepend,
     adjustScrollByDelta,
+    notifyLayoutChange,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -295,6 +296,7 @@ export function ParticipantTranscriptDrawer({
     scrollerRef,
     isPinned,
     scheduleScroll,
+    notifyLayoutChange,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
@@ -307,8 +309,8 @@ export function ParticipantTranscriptDrawer({
     if (prevBotIdRef.current === botId) return
     prevBotIdRef.current = botId
     setPinned(true)
-    syncVirtualToBottom()
     scrollToBottom()
+    syncVirtualToBottom()
   }, [botId, setPinned, syncVirtualToBottom, scrollToBottom])
 
   useLayoutEffect(() => {
@@ -347,11 +349,13 @@ export function ParticipantTranscriptDrawer({
     handleVirtualScroll,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (pendingPrependAnchorRef.current) return
     if (transcriptPagination?.hasNewer) return
+    if (!isPinned()) return
+    notifyLayoutChange()
     scheduleScroll()
-  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
+  }, [transcript, transcriptPagination?.hasNewer, isPinned, notifyLayoutChange, scheduleScroll])
 
   const handleLoadOlder = useCallback(() => {
     const el = scrollerRef.current
@@ -401,14 +405,14 @@ export function ParticipantTranscriptDrawer({
       void loadLatestMessages(botId, { silent: true }).then((ok) => {
         if (ok) {
           requestAnimationFrame(() => {
-            syncVirtualToBottom()
             scrollToBottom()
+            syncVirtualToBottom()
           })
         }
       })
     } else {
-      syncVirtualToBottom()
       scrollToBottom()
+      syncVirtualToBottom()
     }
   }, [botId, loadLatestMessages, scrollToBottom, syncVirtualToBottom])
 

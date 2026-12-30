@@ -737,6 +737,191 @@ describe('createAutoScrollController', () => {
     controller.restore({ scrollTop: 200, pinned: false })
     expect(controller.isPinned()).toBe(false)
   })
+
+  it('does not falsely unpin when streaming collapse shrinks scrollHeight and follow-up content regrows before queued WebKit scroll dispatches (issue #220)', () => {
+    let clock = 1000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1900, scrollHeight: 2500, clientHeight: 600 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+
+    // 1. Streaming ends: CollapsibleMessageBody collapses long message and activity row unmounts,
+    //    shrinking scrollHeight from 2500 -> 1400 (maxScroll 1900 -> 800). WebKit clamps scrollTop to 800.
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1400, scrollTop: 800 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+
+    // 2. Before queued WebKit scroll event fires, "Show more" toggle + follow-up message grow
+    //    scrollHeight from 1400 -> 2800 (even taller than before!) while scrollTop is still 800.
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2800, scrollTop: 800 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+
+    // 3. Delayed WebKit scroll event from the clamp (scrollTop = 800) dispatches before rAF.
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    expect(pinnedEvents).toEqual([])
+
+    // 4. Scheduled rAF runs and lands at the true new bottom (2800 - 600 = 2200).
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(2200)
+    expect(controller.isPinned()).toBe(true)
+    expect(controller.getDiagnostics().unpinCount).toBe(0)
+  })
+
+  it('clamps iOS bottom rubber-band overscroll and suppresses bounce-back even when content grows mid-bounce (issue #220)', () => {
+    let clock = 2000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1400, scrollHeight: 2000, clientHeight: 600 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+
+    // User drags finger UP (downward scroll) past bottom -> rubber-band overscroll (scrollTop > maxScroll).
+    controller.handleTouchStart(500)
+    clock += 16
+    controller.handleTouchMove(420)
+    scroller.setDimensions({ scrollTop: 1455, scrollHeight: 2000 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+
+    // User releases finger; new message appends while UIScrollView bounces back below old maxScroll.
+    clock += 16
+    controller.handleTouchEnd()
+    scroller.setDimensions({ scrollHeight: 2200, scrollTop: 1385 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    expect(pinnedEvents).toEqual([])
+    expect(controller.getDiagnostics().bounceSuppressedCount).toBe(1)
+
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1600)
+    expect(controller.isPinned()).toBe(true)
+
+    // Normal subpixel DPR resting scrollTop (~0.8px above integer scrollHeight - clientHeight)
+    // must NOT trigger false rubber-band suppression when the user then scrolls upward.
+    clock += 1000
+    scroller.setDimensions({ scrollHeight: 6210, clientHeight: 499, scrollTop: 5711.82 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 6210, clientHeight: 499, scrollTop: 5511.82 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+  })
+
+  it('unpins immediately on genuine user upward touch, pointer, wheel, or keyboard scroll even during active layout sync (issue #220)', () => {
+    let clock = 3000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1400, scrollHeight: 2000, clientHeight: 600 })
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: () => undefined,
+      scheduler,
+    })
+
+    controller.scrollToBottom()
+
+    // Active streaming layout update in flight, but user swipes finger DOWN (scrolling UP).
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2100 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    controller.handleTouchStart(300)
+    controller.handleTouchMove(380)
+    scroller.setDimensions({ scrollTop: 1200, scrollHeight: 2100 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    controller.handleTouchEnd()
+
+    // Re-pin, then test keyboard PageUp during layout sync.
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+    clock += 16
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handleKeyDown('PageUp')
+    scroller.setDimensions({ scrollTop: 1000, scrollHeight: 2100 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+
+    // Re-pin, then test pointer/scrollbar drag during layout sync.
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+    clock += 16
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handlePointerDown()
+    scroller.setDimensions({ scrollTop: 900, scrollHeight: 2100 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    controller.handlePointerUp()
+
+    expect(controller.getDiagnostics().unpinCount).toBe(3)
+    expect(controller.getDiagnostics().repinCount).toBe(2)
+  })
+
+  it('re-anchors on viewport clientHeight resize while pinned, skips reads while unpinned, and runs bounded follow-up settle without yanking user scroll (issue #220)', () => {
+    let clock = 4000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1000, scrollHeight: 1600, clientHeight: 600 })
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: () => undefined,
+      scheduler,
+      followUpSettleFrames: 1,
+    })
+
+    controller.scrollToBottom()
+    expect(scroller.rawScrollTop).toBe(1000)
+
+    // Keyboard opens -> clientHeight shrinks 600 -> 340 (maxScroll grows 1000 -> 1260).
+    clock += 16
+    scroller.setDimensions({ clientHeight: 340, scrollTop: 1000 })
+    controller.notifyViewportResize()
+    expect(controller.getDiagnostics().viewportResizeScrollCount).toBe(1)
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1260)
+
+    // Follow-up settle frame catches an extra async height growth on the next frame.
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1740 })
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1400)
+    expect(controller.isPinned()).toBe(true)
+
+    // If user scrolls up before a pending follow-up frame fires, settle frame must NOT yank back.
+    clock += 16
+    controller.scheduleScroll()
+    scroller.setDimensions({ scrollTop: 900 })
+    baseScheduler.runNextFrame()
+    expect(controller.isPinned()).toBe(false)
+    expect(scroller.rawScrollTop).toBe(900)
+
+    // Viewport resize while unpinned performs zero layout reads and schedules no frame.
+    scroller.ops.length = 0
+    scroller.setDimensions({ clientHeight: 600 })
+    controller.notifyViewportResize()
+    expect(scroller.ops).toEqual([])
+    expect(baseScheduler.pendingCount()).toBe(0)
+  })
 })
 
 describe('memoized transcript components and MarkdownView hoisting', () => {
