@@ -1712,7 +1712,6 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
         toolCatalog: sharedCatalog,
         antigravityCliBin: fakeCli.binPath,
         cliBotTimings: {
-          readyFallbackMs: 800,
           readyAfterOutputMs: 120,
           cancelGraceMs: 450,
           compactionTimeoutMs: 4_000,

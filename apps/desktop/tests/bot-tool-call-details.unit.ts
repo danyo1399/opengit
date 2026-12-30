@@ -1304,7 +1304,6 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
         return fakePty
       },
       timings: {
-        readyFallbackMs: 80,
         readyAfterOutputMs: 25,
         activeSyncPollMs: 25,
         submitDelayMs: 10,

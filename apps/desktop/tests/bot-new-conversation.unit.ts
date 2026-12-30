@@ -942,7 +942,6 @@ describe('Bot New conversation (Issue #178)', () => {
       toolCatalog: new BotToolRegistry(),
       antigravityCliBin: fakeCli.binPath,
       cliBotTimings: {
-        readyFallbackMs: 800,
         readyAfterOutputMs: 120,
         cancelGraceMs: 450,
         compactionTimeoutMs: 4_000,

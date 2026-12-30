@@ -38,21 +38,49 @@ export interface FakeAgyTurnRecord {
   cwd: string
 }
 
-export interface FakeInteractiveAgyScript {
+export interface FakeInteractiveAgyStartupChunk {
+  delayMs?: number
+  data: string
+}
+
+export interface FakeInteractiveAgyLaunchScript {
+  omitSessionStart?: boolean
+  omitReadyPrompt?: boolean
+  /** Emit zero stdout and zero startup hooks (simulates silent/stuck CLI startup). */
+  silentStartup?: boolean
+  /** Delay (ms) before emitting startup banner / hooks. */
+  startupDelayMs?: number
+  /** Scripted startup stdout chunks emitted sequentially with optional per-chunk delays. */
+  startupChunks?: FakeInteractiveAgyStartupChunk[]
+  /** Continuously emit a startup chunk on an interval (simulates ongoing spinner/init output). */
+  startupRepeatChunk?: { intervalMs: number; count?: number; data: string }
+  emitServerRestartBanner?: boolean
+  startupExitCode?: number
+}
+
+/**
+ * Realistic Antigravity 1.6.6 interactive ready-screen chunks using CSI cursor
+ * positioning, box borders, `>` prompt, `Auto mode`, and `? for shortcuts`, split
+ * across chunk boundaries (including a split CSI escape sequence).
+ */
+export function buildFakeAntigravity166ReadyChunks(): FakeInteractiveAgyStartupChunk[] {
+  return [
+    { delayMs: 10, data: '\x1b[?2004h\x1b[?1049h\x1b[?25l\x1b[2J\x1b[1;1H' },
+    { delayMs: 15, data: '╭──────────────────────────────────────────╮\x1b[2' },
+    { delayMs: 15, data: ';1H│ > Ask anything...                        │\x1b[3;1H╰──────────────────────────────────────────╯' },
+    { delayMs: 15, data: '\x1b[4;1H\x1b[2CAuto mode · gemini-2.5-pro\x1b[5;1H\x1b[2C? for shortcuts\x1b[?25h' },
+  ]
+}
+
+export interface FakeInteractiveAgyScript extends FakeInteractiveAgyLaunchScript {
   conversationId?: string
   omitConversationId?: boolean
   /** Omit transcriptPath on hooks and skip writing transcript lines (exercises hook-only fallback). */
   omitTranscript?: boolean
   /** Execute the generated `.agents/plugins/opengit-bot/hook-relay.sh` (or `.cmd`) for every hook and assert valid JSON output. */
   useHookRelay?: boolean
-  /** Skip emitting the startup `SessionStart` hook (simulates Antigravity 1.6.5 cold `--conversation` resume). */
-  omitSessionStart?: boolean
-  /** Skip printing the startup `Antigravity CLI ready\r\n❯ ` banner (forces fallback timer or hook readiness). */
-  omitReadyPrompt?: boolean
-  /** Delay (ms) before printing startup banner / hooks. */
-  startupDelayMs?: number
-  emitServerRestartBanner?: boolean
-  startupExitCode?: number
+  /** Optional per-launch overrides indexed by process spawn order (0, 1, ...). */
+  launches?: FakeInteractiveAgyLaunchScript[]
   defaultTurn?: FakeInteractiveAgyTurnScript
   turns?: FakeInteractiveAgyTurnScript[]
   compactions?: FakeInteractiveAgyCompactScript[]
@@ -268,6 +296,9 @@ function emitHook(obj, useRelay = false) {
 }
 
 const initialScript = readScript()
+const launchIdx = nextCounter('proc')
+const launchOverrides = Array.isArray(initialScript.launches) ? (initialScript.launches[launchIdx] ?? {}) : {}
+const launchCfg = { ...initialScript, ...launchOverrides }
 const omitConvGlobal =
   initialScript.omitConversationId === true ||
   (Array.isArray(initialScript.turns) && initialScript.turns[0]?.omitConversationId === true)
@@ -322,21 +353,47 @@ fs.appendFileSync(
 
 writeLogFile('[fake-agy] started pid=' + process.pid + ' conv=' + String(activeConvId) + ' model=' + String(modelArg) + ' effort=' + String(effortArg))
 
-if (typeof initialScript.startupExitCode === 'number') {
+if (typeof launchCfg.startupExitCode === 'number') {
   process.stdout.write('Fatal startup error\\r\\n')
-  process.exit(initialScript.startupExitCode)
+  process.exit(launchCfg.startupExitCode)
 }
 
-if (initialScript.emitServerRestartBanner && conversationArg) {
+if (launchCfg.emitServerRestartBanner && conversationArg) {
   process.stdout.write('Previous turn stopped due to server restart.\\r\\n')
 }
 
 // Announce interactive TUI readiness and SessionStart hook.
 async function emitStartupReadiness() {
-  if (typeof initialScript.startupDelayMs === 'number' && initialScript.startupDelayMs > 0) {
-    await new Promise((r) => setTimeout(r, initialScript.startupDelayMs))
+  if (launchCfg.silentStartup) {
+    return
   }
-  if (!initialScript.omitSessionStart) {
+  if (typeof launchCfg.startupDelayMs === 'number' && launchCfg.startupDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, launchCfg.startupDelayMs))
+  }
+  if (Array.isArray(launchCfg.startupChunks) && launchCfg.startupChunks.length > 0) {
+    for (const chunkSpec of launchCfg.startupChunks) {
+      if (typeof chunkSpec.delayMs === 'number' && chunkSpec.delayMs > 0) {
+        await new Promise((r) => setTimeout(r, chunkSpec.delayMs))
+      }
+      if (typeof chunkSpec.data === 'string' && chunkSpec.data.length > 0) {
+        process.stdout.write(chunkSpec.data)
+      }
+    }
+  }
+  if (launchCfg.startupRepeatChunk && typeof launchCfg.startupRepeatChunk.intervalMs === 'number') {
+    let emitted = 0
+    const maxCount = typeof launchCfg.startupRepeatChunk.count === 'number' ? launchCfg.startupRepeatChunk.count : Infinity
+    const repeatTimer = setInterval(() => {
+      if (emitted >= maxCount) {
+        clearInterval(repeatTimer)
+        return
+      }
+      emitted += 1
+      process.stdout.write(launchCfg.startupRepeatChunk.data)
+    }, Math.max(10, launchCfg.startupRepeatChunk.intervalMs))
+    repeatTimer.unref?.()
+  }
+  if (!launchCfg.omitSessionStart) {
     emitHook(
       {
         hookEventName: 'SessionStart',
@@ -347,7 +404,7 @@ async function emitStartupReadiness() {
       useHookRelayGlobal,
     )
   }
-  if (!initialScript.omitReadyPrompt) {
+  if (!launchCfg.omitReadyPrompt) {
     process.stdout.write('Antigravity CLI ready (pid ' + process.pid + ')\\r\\n❯ ')
   }
 }

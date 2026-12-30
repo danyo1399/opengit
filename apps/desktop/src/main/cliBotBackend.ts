@@ -102,7 +102,7 @@ const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
 ])
 
 const EXECUTABLE_CACHE_TTL_MS = 10_000
-const DEFAULT_READY_FALLBACK_MS = 2_500
+export const DEFAULT_READINESS_TIMEOUT_MS = 30_000
 const DEFAULT_READY_AFTER_OUTPUT_MS = 450
 export const DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS = 30_000
 const DEFAULT_CANCEL_GRACE_MS = 2_500
@@ -110,12 +110,22 @@ const DEFAULT_COMPACTION_TIMEOUT_MS = 120_000
 const DEFAULT_SLASH_COMMAND_SETTLE_MS = 800
 const DEFAULT_ACTIVE_SYNC_POLL_MS = 250
 const DEFAULT_SUBMIT_DELAY_MS = 40
+const MAX_PTY_SIGNAL_WINDOW_CHARS = 4_096
+const MAX_ANSI_CARRY_CHARS = 256
 const MAX_RECONCILED_KEYS = 2_000
 const MAX_PRIOR_TOOL_CALL_IDS = 2_000
 const MAX_LIFECYCLE_LOG_BYTES = 2 * 1024 * 1024
 
 // eslint-disable-next-line no-control-regex
-const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()*+\-./%#][0-~]|[@-Z\\-_])/g
+// eslint-disable-next-line no-control-regex
+const CSI_VERTICAL_MOVE_RE = /\x1b\[(?:\d*(?:;\d*)?[Hf]|\d*[EB])/g
+// eslint-disable-next-line no-control-regex
+const CSI_CURSOR_FORWARD_RE = /\x1b\[\d*C/g
+// eslint-disable-next-line no-control-regex
+const CSI_CLEAR_SCREEN_RE = /\x1b\[2J/g
+// eslint-disable-next-line no-control-regex
+const NON_PRINTABLE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
 
 const executableProbeCache = new Map<string, { value: string | null; expiresAt: number }>()
 
@@ -136,6 +146,124 @@ export function stripAnsiSequences(raw: string): string {
   return raw.replace(ANSI_ESCAPE_RE, '')
 }
 
+/**
+ * Split any trailing incomplete ANSI escape sequence (bare ESC, split CSI, split OSC, or
+ * split 3-byte charset escape) so chunk boundaries never leak partial escape bytes into
+ * PTY signal detection. Bounded to `MAX_ANSI_CARRY_CHARS` so malformed streams cannot stall.
+ */
+function splitTrailingIncompleteAnsi(raw: string): { complete: string; carry: string } {
+  let i = 0
+  while (i < raw.length) {
+    const pos = raw.indexOf('\x1b', i)
+    if (pos < 0) break
+    const next = raw[pos + 1]
+    if (next === undefined) {
+      return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
+    }
+    if (next === '[') {
+      let j = pos + 2
+      while (j < raw.length) {
+        const code = raw.charCodeAt(j)
+        if (code >= 0x20 && code <= 0x3f) {
+          j++
+          continue
+        }
+        break
+      }
+      if (j >= raw.length) {
+        if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
+          return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
+        }
+        return { complete: raw, carry: '' }
+      }
+      const finalCode = raw.charCodeAt(j)
+      if (finalCode >= 0x40 && finalCode <= 0x7e) {
+        i = j + 1
+      } else {
+        i = pos + 2
+      }
+      continue
+    }
+    if (next === ']') {
+      let j = pos + 2
+      let closed = false
+      while (j < raw.length) {
+        const ch = raw[j]
+        if (ch === '\x07') {
+          i = j + 1
+          closed = true
+          break
+        }
+        if (ch === '\x1b') {
+          if (j + 1 >= raw.length) {
+            if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
+              return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
+            }
+            return { complete: raw, carry: '' }
+          }
+          if (raw[j + 1] === '\\') {
+            i = j + 2
+            closed = true
+            break
+          }
+        }
+        j++
+      }
+      if (!closed) {
+        if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
+          return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
+        }
+        return { complete: raw, carry: '' }
+      }
+      continue
+    }
+    if ('()*+-./%#'.includes(next)) {
+      if (pos + 2 >= raw.length) {
+        return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
+      }
+      i = pos + 3
+      continue
+    }
+    i = pos + 2
+  }
+  return { complete: raw, carry: '' }
+}
+
+/**
+ * Normalize a PTY output chunk for TUI signal detection while preserving multi-row
+ * layout across CSI cursor moves, resetting on full-screen clear (`\x1b[2J`), and
+ * carrying incomplete escape sequences across chunk boundaries.
+ */
+export function normalizePtyChunkForSignals(
+  chunk: string,
+  prevCarry = '',
+): { normalized: string; carry: string; clearedScreen: boolean } {
+  const combined = prevCarry ? `${prevCarry}${chunk}` : chunk
+  const { complete, carry } = splitTrailingIncompleteAnsi(combined)
+  if (!complete) {
+    return { normalized: '', carry, clearedScreen: false }
+  }
+  let text = complete
+  let clearedScreen = false
+  let lastClearEnd = -1
+  CSI_CLEAR_SCREEN_RE.lastIndex = 0
+  let clearMatch: RegExpExecArray | null
+  while ((clearMatch = CSI_CLEAR_SCREEN_RE.exec(text)) !== null) {
+    lastClearEnd = clearMatch.index + clearMatch[0].length
+  }
+  if (lastClearEnd >= 0) {
+    clearedScreen = true
+    text = text.slice(lastClearEnd)
+  }
+  const normalized = text
+    .replace(CSI_VERTICAL_MOVE_RE, '\n')
+    .replace(CSI_CURSOR_FORWARD_RE, ' ')
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(NON_PRINTABLE_CTRL_RE, '')
+  return { normalized, carry, clearedScreen }
+}
+
 /** Canonical per-bot diagnostic log file path under `<botHome>/logs/`. */
 export function cliBotLogFilePath(homeDir: string, harnessId: BotCliHarnessId = 'antigravity'): string {
   return path.join(homeDir, 'logs', `${harnessId}.log`)
@@ -150,7 +278,7 @@ export function cliBotLifecycleLogFilePath(homeDir: string): string {
   return path.join(homeDir, 'logs', 'cli-lifecycle.jsonl')
 }
 
-export type CliBotReadinessSource = 'cli_hook' | 'pty_output' | 'fallback_timer'
+export type CliBotReadinessSource = 'cli_hook' | 'pty_output'
 
 export type CliBotAcceptanceSignal =
   | 'PreInvocation'
@@ -163,6 +291,7 @@ export type CliBotLifecycleEventType =
   | 'launch_start'
   | 'pty_live'
   | 'readiness_resolved'
+  | 'readiness_timeout'
   | 'prompt_write'
   | 'prompt_accepted'
   | 'acceptance_timeout'
@@ -170,6 +299,7 @@ export type CliBotLifecycleEventType =
 
 export type CliBotLifecycleFailureKind =
   | 'launch_failed'
+  | 'readiness_timeout'
   | 'write_failed'
   | 'acceptance_timeout'
   | 'process_exit'
@@ -192,6 +322,9 @@ export interface CliBotLifecycleDiagnosticEvent {
   readinessSource?: CliBotReadinessSource
   readinessDetail?: string
   sessionStartObserved?: boolean
+  observedOutput?: boolean
+  observedOutputBytes?: number
+  observedChunkCount?: number
   written?: boolean
   promptBytes?: number
   acceptanceSignal?: CliBotAcceptanceSignal
@@ -202,6 +335,52 @@ export interface CliBotLifecycleDiagnosticEvent {
   reason?: string
   exitCode?: number | null
   signal?: number
+}
+
+class CliBotLaunchError extends Error {
+  readonly failureKind: CliBotLifecycleFailureKind
+  readonly diagnosticAlreadyEmitted: boolean
+
+  constructor(
+    message: string,
+    failureKind: CliBotLifecycleFailureKind,
+    opts?: { diagnosticAlreadyEmitted?: boolean },
+  ) {
+    super(message)
+    this.name = 'CliBotLaunchError'
+    this.failureKind = failureKind
+    this.diagnosticAlreadyEmitted = Boolean(opts?.diagnosticAlreadyEmitted)
+  }
+}
+
+export class CliBotReadinessTimeoutError extends CliBotLaunchError {
+  readonly timeoutMs: number
+  readonly elapsedMs: number
+  readonly observedOutput: boolean
+  readonly observedOutputBytes: number
+  readonly observedChunkCount: number
+  readonly sessionStartObserved: boolean
+
+  constructor(
+    message: string,
+    evidence: {
+      timeoutMs: number
+      elapsedMs: number
+      observedOutput: boolean
+      observedOutputBytes: number
+      observedChunkCount: number
+      sessionStartObserved: boolean
+    },
+  ) {
+    super(message, 'readiness_timeout', { diagnosticAlreadyEmitted: false })
+    this.name = 'CliBotReadinessTimeoutError'
+    this.timeoutMs = evidence.timeoutMs
+    this.elapsedMs = evidence.elapsedMs
+    this.observedOutput = evidence.observedOutput
+    this.observedOutputBytes = evidence.observedOutputBytes
+    this.observedChunkCount = evidence.observedChunkCount
+    this.sessionStartObserved = evidence.sessionStartObserved
+  }
 }
 
 function normalizePromptForMatch(text: string): string {
@@ -876,11 +1055,44 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
   }
 }
 
-/** Detect interactive TUI readiness, compaction progress/outcomes, and restart notices in ANSI-stripped PTY output. */
+const PTY_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›](?:\s|[│┃|]|$)/
+const PTY_BARE_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›]\s*[│┃|]?\s*$/
+const PTY_BUSY_CUE_RE = /\b(?:esc\s+to\s+(?:cancel|interrupt|stop)|ctrl\+c\s+to\s+(?:cancel|interrupt|stop))\b/i
+const PTY_READY_SHORTCUTS_CUE_RE = /\?\s+for\s+shortcuts\b/i
+const PTY_READY_MODE_CUE_RE = /\bauto\s+mode\b/i
+const PTY_STARTUP_LOADING_LINE_RE =
+  /(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]\s*\S|\b(?:starting|connecting\s+to|waiting\s+for|initializing|bootstrapping|warming\s+up)\s+(?:the\s+)?(?:language\s+server|antigravity|workspace|session|plugins?|hooks?|models?|experiments?|mcp|tools?)\b|\b(?:authenticating|signing\s+in|logging\s+in|waiting\s+for\s+(?:auth(?:entication)?|login|oauth|sign[- ]?in)|refreshing\s+(?:oauth|auth|credentials?|tokens?)|verifying\s+(?:auth|credentials?)|unlocking\s+keyring|oauth\s+(?:login|auth|flow))\b|^\s*(?:[│┃|]?\s*[❯>›]?\s*)?(?:loading|initializing|starting\s+up|connecting|authenticating|signing\s+in|logging\s+in|preparing|restoring\s+(?:session|conversation)|fetching\s+(?:models?|config))\b)/i
+
+function isAntigravityLoadingLine(line: string): boolean {
+  return PTY_STARTUP_LOADING_LINE_RE.test(line)
+}
+
+/**
+ * Returns true when the trailing non-empty lines of a normalized PTY window
+ * indicate an intermediate startup, loading, authentication, or busy screen
+ * (and no interactive ready screen is present), suppressing premature short
+ * `output_settle` readiness during slow cold-start or OAuth pauses.
+ */
+export function isAntigravityStartupLoadingScreen(normalizedWindow: string): boolean {
+  if (!normalizedWindow) return false
+  if (detectAntigravityPtySignals(normalizedWindow).some((s) => s.type === 'ready')) {
+    return false
+  }
+  const nonEmptyLines = normalizedWindow
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (nonEmptyLines.length === 0) return false
+  const tailLines = nonEmptyLines.slice(-4)
+  return tailLines.some((line) => isAntigravityLoadingLine(line) || PTY_BUSY_CUE_RE.test(line))
+}
+
+/** Detect interactive TUI readiness, compaction progress/outcomes, and restart notices in normalized/ANSI-stripped PTY output. */
 export function detectAntigravityPtySignals(ansiStrippedChunk: string): CliBotPtySignal[] {
   const signals: CliBotPtySignal[] = []
   if (!ansiStrippedChunk) return signals
-  const text = ansiStrippedChunk.replace(/\r/g, '\n')
+  const text = ansiStrippedChunk.replace(/\r\n?/g, '\n')
 
   if (/(?:^|\n)\s*compacting\s+(?:the\s+)?(?:conversation|context)\b/i.test(text)) {
     signals.push({ type: 'compaction_start' })
@@ -907,8 +1119,70 @@ export function detectAntigravityPtySignals(ansiStrippedChunk: string): CliBotPt
   if (/stopped\s+due\s+to\s+(?:a\s+)?server\s+restart/i.test(text)) {
     signals.push({ type: 'server_restart_notice', detail: 'Stopped due to server restart' })
   }
-  if (/(?:^|\n)\s*[❯>›]\s*$/.test(text) || /\bAntigravity\b.*\bready\b/i.test(text)) {
-    signals.push({ type: 'ready' })
+
+  const nonEmptyLines = text
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+  if (nonEmptyLines.length > 0) {
+    const recentLines = nonEmptyLines.slice(-20)
+    const tailLines = recentLines.slice(-8)
+    const tailText = tailLines.join('\n')
+    const hasBusyCue = PTY_BUSY_CUE_RE.test(tailText)
+
+    if (!hasBusyCue) {
+      const lastLine = recentLines[recentLines.length - 1]
+      let readyMatched = false
+
+      // 1) Bare prompt glyph at the end of output (`❯ `, `> `, `› `, or boxed `│ > │`).
+      if (PTY_BARE_PROMPT_LINE_RE.test(lastLine)) {
+        readyMatched = true
+      }
+
+      // 2) Interactive ready screen (e.g. Antigravity 1.6.6): prompt line corroborated
+      //    by ready-screen footer/mode cues (`? for shortcuts` or `Auto mode`) without
+      //    intermediate loading/auth lines after the prompt line.
+      if (!readyMatched) {
+        let lastPromptIdx = -1
+        for (let i = recentLines.length - 1; i >= 0; i--) {
+          const line = recentLines[i]
+          if (PTY_PROMPT_LINE_RE.test(line) && !isAntigravityLoadingLine(line)) {
+            lastPromptIdx = i
+            break
+          }
+        }
+        if (lastPromptIdx >= 0) {
+          const linesAfterPrompt = recentLines.slice(lastPromptIdx + 1)
+          const hasLoadingAfterPrompt = linesAfterPrompt.some((line) => isAntigravityLoadingLine(line))
+          if (!hasLoadingAfterPrompt) {
+            const frameStart = Math.max(0, lastPromptIdx - 4)
+            const frameLines = recentLines.slice(frameStart)
+            const nonPromptFrameText = frameLines
+              .filter((_, idx) => frameStart + idx !== lastPromptIdx)
+              .join('\n')
+            const fullFrameText = frameLines.join('\n')
+            if (
+              PTY_READY_SHORTCUTS_CUE_RE.test(fullFrameText) ||
+              PTY_READY_MODE_CUE_RE.test(nonPromptFrameText)
+            ) {
+              readyMatched = true
+            }
+          }
+        }
+      }
+
+      // 3) Explicit `Antigravity ... ready` banner without trailing loading/auth lines.
+      if (!readyMatched) {
+        const recentText = recentLines.join('\n')
+        if (/\bAntigravity\b[^\n]*\bready\b/i.test(recentText) && !tailLines.slice(-2).some((line) => isAntigravityLoadingLine(line))) {
+          readyMatched = true
+        }
+      }
+
+      if (readyMatched) {
+        signals.push({ type: 'ready' })
+      }
+    }
   }
   return signals
 }
@@ -1285,7 +1559,7 @@ export function createCliBotBackendRegistry(options: CliBotAdapterResolverOption
 }
 
 export interface CliBotTimingOptions {
-  readyFallbackMs?: number
+  readinessTimeoutMs?: number
   readyAfterOutputMs?: number
   promptAcceptanceTimeoutMs?: number
   cancelGraceMs?: number
@@ -1386,7 +1660,7 @@ export async function createCliBotSessionHandle(
 ): Promise<CliBotSessionHandle> {
   const now = options.now ?? Date.now
   const createPty = options.createPty ?? createHiddenPtySession
-  const readyFallbackMs = Math.max(50, options.timings?.readyFallbackMs ?? DEFAULT_READY_FALLBACK_MS)
+  const readinessTimeoutMs = Math.max(50, options.timings?.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS)
   const readyAfterOutputMs = Math.max(20, options.timings?.readyAfterOutputMs ?? DEFAULT_READY_AFTER_OUTPUT_MS)
   const promptAcceptanceTimeoutMs = Math.max(
     20,
@@ -1416,6 +1690,7 @@ export async function createCliBotSessionHandle(
 
   let streaming = false
   let compacting = false
+  let compactLaunching = false
   let disposed = false
   let sessionStatus: CliBotSessionStatus = availability.available ? 'idle' : 'error'
 
@@ -1435,6 +1710,9 @@ export async function createCliBotSessionHandle(
   let currentLaunchStartedAt = 0
   let currentLaunchResumed = false
   let currentLaunchSessionStartObserved = false
+  let currentLaunchObservedVisibleOutput = false
+  let currentLaunchObservedOutputBytes = 0
+  let currentLaunchObservedChunkCount = 0
   let currentLaunchReadinessSource: CliBotReadinessSource | null = null
   let currentLaunchReadinessDetail: string | null = null
   let dispatchAttemptSeq = 0
@@ -1464,6 +1742,7 @@ export async function createCliBotSessionHandle(
     baselineLineCount: number
   }
   let activeTurnAttempt: ActiveTurnAttempt | null = null
+  let pendingTurnCorrelation: { turnId: string; requestId: string } | null = null
 
   const activeAttachmentIds = new Set<string>()
   const cancelledAttachmentIds = new Set<string>()
@@ -1510,6 +1789,7 @@ export async function createCliBotSessionHandle(
   let activeSyncPollTimer: NodeJS.Timeout | null = null
   let loadedSyncStateConversationId: string | null = null
   let ptySignalWindow = ''
+  let ptyAnsiCarry = ''
   const reconciledKeys = new Set<string>()
 
   // Active turn & tool correlation/deduplication state
@@ -1552,7 +1832,7 @@ export async function createCliBotSessionHandle(
   let readyResolve: (() => void) | null = null
   let readyReject: ((err: Error) => void) | null = null
   let readyOutputTimer: NodeJS.Timeout | null = null
-  let readyFallbackTimer: NodeJS.Timeout | null = null
+  let readinessTimeoutTimer: NodeJS.Timeout | null = null
 
   interface ActiveTurnWaiter {
     resolve: (result: {
@@ -1639,8 +1919,8 @@ export async function createCliBotSessionHandle(
       external = null
     }
     return {
-      turnId: external?.turnId ?? fallback?.turnId ?? null,
-      requestId: external?.requestId ?? fallback?.requestId ?? null,
+      turnId: external?.turnId ?? fallback?.turnId ?? pendingTurnCorrelation?.turnId ?? null,
+      requestId: external?.requestId ?? fallback?.requestId ?? pendingTurnCorrelation?.requestId ?? null,
     }
   }
 
@@ -1661,6 +1941,7 @@ export async function createCliBotSessionHandle(
     }
     if (
       event.type === 'acceptance_timeout' ||
+      event.type === 'readiness_timeout' ||
       (event.type === 'terminal_failure' &&
         event.failureKind !== 'aborted' &&
         event.failureKind !== 'disposed')
@@ -1724,15 +2005,17 @@ export async function createCliBotSessionHandle(
       clearTimeout(readyOutputTimer)
       readyOutputTimer = null
     }
-    if (readyFallbackTimer) {
-      clearTimeout(readyFallbackTimer)
-      readyFallbackTimer = null
+    if (readinessTimeoutTimer) {
+      clearTimeout(readinessTimeoutTimer)
+      readinessTimeoutTimer = null
     }
   }
 
-  function markPtyReady(source: CliBotReadinessSource, detail: string): void {
-    if (ptyReady) return
+  function markPtyReady(source: CliBotReadinessSource, detail: string, expectedAttempt?: number): void {
+    if (ptyReady || disposed || !activePty?.isLive()) return
+    if (expectedAttempt !== undefined && expectedAttempt !== currentLaunchAttempt) return
     ptyReady = true
+    ptySignalWindow = ''
     currentLaunchReadinessSource = source
     currentLaunchReadinessDetail = detail
     clearReadyTimers()
@@ -1752,6 +2035,9 @@ export async function createCliBotSessionHandle(
       readinessSource: source,
       readinessDetail: detail,
       sessionStartObserved: currentLaunchSessionStartObserved,
+      observedOutput: currentLaunchObservedVisibleOutput,
+      observedOutputBytes: currentLaunchObservedOutputBytes,
+      observedChunkCount: currentLaunchObservedChunkCount,
       elapsedMs: currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : 0,
     })
     const resolve = readyResolve
@@ -2696,10 +2982,23 @@ export async function createCliBotSessionHandle(
     mcpBridgeManagedStepIds.clear()
   }
 
-  async function handleHookEvent(ev: CliBotHookEvent): Promise<void> {
+  async function handleHookEvent(ev: CliBotHookEvent, expectedAttempt?: number): Promise<void> {
     if (disposed) return
+    if (expectedAttempt !== undefined && expectedAttempt !== currentLaunchAttempt) return
 
     if (ev.conversationId && staleConversationIds.has(ev.conversationId)) {
+      return
+    }
+
+    // TR-4: During pre-ready startup of a resumed launch, ignore hooks carrying a
+    // mismatched conversationId (e.g. from a dying prior session or unrelated process).
+    if (
+      currentLaunchResumed &&
+      !ptyReady &&
+      conversationId &&
+      ev.conversationId &&
+      ev.conversationId !== conversationId
+    ) {
       return
     }
 
@@ -2745,13 +3044,13 @@ export async function createCliBotSessionHandle(
 
     if (ev.eventName === 'SessionStart') {
       currentLaunchSessionStartObserved = true
-      markPtyReady('cli_hook', 'SessionStart')
+      markPtyReady('cli_hook', 'SessionStart', expectedAttempt)
       return
     }
 
     if (ev.eventName === 'PreInvocation') {
       const wasReady = ptyReady
-      markPtyReady('cli_hook', 'PreInvocation')
+      markPtyReady('cli_hook', 'PreInvocation', expectedAttempt)
       clearManualTimers()
       if (activeTurnAttempt) {
         if (ev.lastUserInput && !doesPromptTextMatch(ev.lastUserInput, activeTurnAttempt.promptNormalized)) {
@@ -2802,7 +3101,7 @@ export async function createCliBotSessionHandle(
     }
 
     if (ev.eventName === 'PreToolUse' && ev.toolName) {
-      markPtyReady('cli_hook', 'PreToolUse')
+      markPtyReady('cli_hook', 'PreToolUse', expectedAttempt)
       if (ev.toolCallId && priorAttemptToolCallIds.has(ev.toolCallId)) {
         return
       }
@@ -2904,7 +3203,7 @@ export async function createCliBotSessionHandle(
 
     if (ev.eventName === 'Stop') {
       if (ev.fullyIdle === false) return
-      markPtyReady('cli_hook', 'Stop')
+      markPtyReady('cli_hook', 'Stop', expectedAttempt)
       const isCancelled =
         ev.terminationReason === 'USER_CANCELED' ||
         ev.terminationReason === 'ABORTED' ||
@@ -2987,20 +3286,23 @@ export async function createCliBotSessionHandle(
     try {
       do {
         spoolDrainQueued = false
-        if (disposed || !spoolPath) break
+        const targetSpool: string | null = spoolPath
+        const targetAttempt = currentLaunchAttempt
+        if (disposed || !targetSpool) break
         let size = 0
         try {
-          size = (await fs.stat(spoolPath)).size
+          size = (await fs.stat(targetSpool)).size
         } catch {
           break
         }
+        if (spoolPath !== targetSpool || currentLaunchAttempt !== targetAttempt) break
         if (size < spoolOffset) {
           spoolOffset = 0
           spoolRemainder = ''
         }
         if (size > spoolOffset) {
           const length = size - spoolOffset
-          const handle = await fs.open(spoolPath, 'r')
+          const handle = await fs.open(targetSpool, 'r')
           let chunk = ''
           try {
             const buf = Buffer.allocUnsafe(length)
@@ -3010,19 +3312,22 @@ export async function createCliBotSessionHandle(
               if (bytesRead <= 0) break
               total += bytesRead
             }
+            if (spoolPath !== targetSpool || currentLaunchAttempt !== targetAttempt) break
             spoolOffset += total
             chunk = buf.subarray(0, total).toString('utf8')
           } finally {
             await handle.close()
           }
+          if (spoolPath !== targetSpool || currentLaunchAttempt !== targetAttempt) break
           const combined = spoolRemainder + chunk
           const lines = combined.split('\n')
           spoolRemainder = lines.pop() ?? ''
           for (const line of lines) {
+            if (disposed || spoolPath !== targetSpool || currentLaunchAttempt !== targetAttempt) break
             if (!line.trim()) continue
             const parsed = options.adapter.parseHookLine(line)
             if (parsed) {
-              await handleHookEvent(parsed)
+              await handleHookEvent(parsed, targetAttempt)
             }
           }
         }
@@ -3048,23 +3353,50 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  function handlePtyChunk(chunk: string): void {
-    if (disposed) return
+  function handlePtyChunk(pty: HiddenPtySession, chunk: string): void {
+    if (disposed || activePty !== pty) return
     const seq = ++terminalDataSeq
     if (isTerminalAttached()) {
       options.onTerminalData?.(chunk, seq)
     }
-    const stripped = stripAnsiSequences(chunk)
-    ptySignalWindow = `${ptySignalWindow}${stripped}`.slice(-512)
+    const norm = normalizePtyChunkForSignals(chunk, ptyAnsiCarry)
+    ptyAnsiCarry = norm.carry
+    if (norm.clearedScreen) {
+      ptySignalWindow = norm.normalized.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+    } else if (norm.normalized) {
+      ptySignalWindow = `${ptySignalWindow}${norm.normalized}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+    }
     const signals = options.adapter.detectPtySignals(ptySignalWindow)
+    const trimmedNormalized = norm.normalized.trim()
+    const hasVisibleOutput = trimmedNormalized.length > 0
 
-    if (!ptyReady && chunk.trim().length > 0) {
+    if (!ptyReady) {
+      const attemptNo = currentLaunchAttempt
+      if (hasVisibleOutput) {
+        currentLaunchObservedVisibleOutput = true
+        currentLaunchObservedOutputBytes += Buffer.byteLength(trimmedNormalized, 'utf8')
+        currentLaunchObservedChunkCount += 1
+      }
       if (signals.some((s) => s.type === 'ready')) {
-        markPtyReady('pty_output', 'ready_signal')
-      } else if (!readyOutputTimer) {
+        markPtyReady('pty_output', 'ready_signal', attemptNo)
+      } else if (isAntigravityStartupLoadingScreen(ptySignalWindow) || manualControlActive) {
+        // Suppress short output_settle while trailing lines indicate an intermediate loading/auth
+        // screen or while manual input echo could occur during startup.
+        if (readyOutputTimer) {
+          clearTimeout(readyOutputTimer)
+          readyOutputTimer = null
+        }
+      } else if (hasVisibleOutput || (readyOutputTimer !== null && chunk.length > 0)) {
+        // Only arm after at least one visible normalized chunk; reset on every subsequent chunk
+        // while !ptyReady so ongoing startup output or spinner redraws extend the quiet window.
+        if (readyOutputTimer) {
+          clearTimeout(readyOutputTimer)
+          readyOutputTimer = null
+        }
         readyOutputTimer = setTimeout(() => {
           readyOutputTimer = null
-          markPtyReady('pty_output', 'output_settle')
+          if (disposed || ptyReady || activePty !== pty || attemptNo !== currentLaunchAttempt) return
+          markPtyReady('pty_output', 'output_settle', attemptNo)
         }, readyAfterOutputMs)
         readyOutputTimer.unref?.()
       }
@@ -3115,6 +3447,8 @@ export async function createCliBotSessionHandle(
     if (activePty !== pty) return
     activePty = null
     ptyReady = false
+    ptySignalWindow = ''
+    ptyAnsiCarry = ''
     clearReadyTimers()
     clearAcceptanceTimer()
     stopActiveSyncPolling()
@@ -3147,7 +3481,7 @@ export async function createCliBotSessionHandle(
         ...(info.signal !== undefined ? { signal: info.signal } : {}),
         reason: readyErrMsg,
       })
-      failPtyReady(new Error(readyErrMsg))
+      failPtyReady(new CliBotLaunchError(readyErrMsg, 'process_exit', { diagnosticAlreadyEmitted: true }))
     }
 
     // Drain any final hook events before settling waiters.
@@ -3206,10 +3540,9 @@ export async function createCliBotSessionHandle(
     })
   }
 
-  async function ensureMcpAndHooksWired(): Promise<{ binding: BotMcpSessionBinding; spoolPath: string }> {
-    if (mcpBinding && spoolPath && options.mcpBridge.hasActiveSession(mcpBinding.sessionId) && existsSync(spoolPath)) {
-      return { binding: mcpBinding, spoolPath }
-    }
+  async function ensureMcpAndHooksWired(
+    launchSpoolPath: string,
+  ): Promise<{ binding: BotMcpSessionBinding; spoolPath: string }> {
     if (!mcpBinding || !options.mcpBridge.hasActiveSession(mcpBinding.sessionId)) {
       mcpBinding = await options.mcpBridge.registerSession({
         botId: options.botId,
@@ -3246,14 +3579,20 @@ export async function createCliBotSessionHandle(
         getTurnSignal: () => activeTurnAbortController?.signal,
       })
     }
+    const prevSpoolPath = spoolPath
+    stopSpoolWatcher()
     spoolOffset = 0
     spoolRemainder = ''
     const prepared = await options.adapter.prepareWorkspaceMcp({
       homeDir: options.homeDir,
       binding: mcpBinding,
+      spoolPath: launchSpoolPath,
     })
     spoolPath = prepared.spoolPath
     startSpoolWatcher(spoolPath)
+    if (prevSpoolPath && prevSpoolPath !== spoolPath) {
+      await fs.rm(prevSpoolPath, { force: true }).catch(() => undefined)
+    }
     return { binding: mcpBinding, spoolPath }
   }
 
@@ -3263,6 +3602,8 @@ export async function createCliBotSessionHandle(
     // Detach immediately so concurrent callers never write to a terminating PTY.
     activePty = null
     ptyReady = false
+    ptySignalWindow = ''
+    ptyAnsiCarry = ''
     clearReadyTimers()
     if (readyReject) {
       failPtyReady(
@@ -3282,6 +3623,71 @@ export async function createCliBotSessionHandle(
     } finally {
       intentionalKillInProgress = false
     }
+  }
+
+  async function handleReadinessTimeout(attemptNo: number, pty: HiddenPtySession): Promise<void> {
+    if (disposed || ptyReady || attemptNo !== currentLaunchAttempt || activePty !== pty || !readyReject) {
+      return
+    }
+    // Perform one final spool drain to avoid false timeouts if a valid hook was just spooled.
+    await drainSpool()
+    if (disposed || ptyReady || attemptNo !== currentLaunchAttempt || activePty !== pty || !readyReject) {
+      return
+    }
+    const elapsedMs = currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : readinessTimeoutMs
+    const timeoutLabel = formatAcceptanceTimeoutLabel(readinessTimeoutMs)
+    const msg = `${cliBotHarnessDisplayName(options.harnessId)} did not become ready within ${timeoutLabel}. The prompt was not sent.`
+    const corr = resolveTurnCorrelation(
+      activeTurnAttempt
+        ? { turnId: activeTurnAttempt.turnId, requestId: activeTurnAttempt.requestId }
+        : undefined,
+    )
+    const observedOutput = currentLaunchObservedVisibleOutput
+    const observedOutputBytes = currentLaunchObservedOutputBytes
+    const observedChunkCount = currentLaunchObservedChunkCount
+    const sessionStartObserved = currentLaunchSessionStartObserved
+    emitLifecycleDiagnostic({
+      type: 'readiness_timeout',
+      launchAttempt: attemptNo,
+      turnId: corr.turnId,
+      requestId: corr.requestId,
+      pid: pty.isLive() ? pty.pid : null,
+      resumed: currentLaunchResumed,
+      conversationId,
+      ...(currentLaunchReadinessSource ? { readinessSource: currentLaunchReadinessSource } : {}),
+      ...(currentLaunchReadinessDetail ? { readinessDetail: currentLaunchReadinessDetail } : {}),
+      sessionStartObserved,
+      observedOutput,
+      observedOutputBytes,
+      observedChunkCount,
+      timeoutMs: readinessTimeoutMs,
+      elapsedMs,
+      reason: msg,
+    })
+
+    const timeoutErr = new CliBotReadinessTimeoutError(msg, {
+      timeoutMs: readinessTimeoutMs,
+      elapsedMs,
+      observedOutput,
+      observedOutputBytes,
+      observedChunkCount,
+      sessionStartObserved,
+    })
+
+    // Capture and clear pending readiness resolver before terminating the hung PTY so
+    // stopLivePty() detaches and kills cleanly without emitting a generic stop error or
+    // duplicate process_exit failure, and callers wake up with no live orphaned PTY.
+    const reject = readyReject
+    readyResolve = null
+    readyReject = null
+    activeReadyPromise = null
+    clearReadyTimers()
+    await stopLivePty({ force: false, userInitiated: false })
+    if (!disposed && !manualControlActive && !activePty?.isLive()) {
+      setStatus('error')
+    }
+    emitTerminalState()
+    reject?.(timeoutErr)
   }
 
   async function ensureProcessRunning(
@@ -3328,6 +3734,11 @@ export async function createCliBotSessionHandle(
           await activeReadyPromise
           continue
         }
+        if (!ptyReady && !activeReadyPromise) {
+          // Defensive guard: never spin in the while loop on a live-but-unready PTY with no readiness waiter.
+          await stopLivePty({ force: false, userInitiated: false })
+          continue
+        }
         if (
           !opts?.skipRestartWait &&
           pendingConfigRestart &&
@@ -3356,11 +3767,15 @@ export async function createCliBotSessionHandle(
       currentLaunchStartedAt = now()
       currentLaunchResumed = Boolean(conversationId?.trim())
       currentLaunchSessionStartObserved = false
+      currentLaunchObservedVisibleOutput = false
+      currentLaunchObservedOutputBytes = 0
+      currentLaunchObservedChunkCount = 0
       currentLaunchReadinessSource = null
       currentLaunchReadinessDetail = null
       ignoringStaleTurnDepth = 0
       ignoringStaleTranscriptTurn = false
       ptySignalWindow = ''
+      ptyAnsiCarry = ''
 
       const launchCorr = resolveTurnCorrelation()
       emitLifecycleDiagnostic({
@@ -3388,7 +3803,7 @@ export async function createCliBotSessionHandle(
           failureKind: 'launch_failed',
           reason,
         })
-        throw new Error(reason)
+        throw new CliBotLaunchError(reason, 'launch_failed', { diagnosticAlreadyEmitted: true })
       }
       if (path.isAbsolute(avail.commandPath) && !existsSync(avail.commandPath)) {
         const reason = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: executable not found at ${avail.commandPath}`
@@ -3403,34 +3818,27 @@ export async function createCliBotSessionHandle(
           failureKind: 'launch_failed',
           reason,
         })
-        throw new Error(reason)
+        throw new CliBotLaunchError(reason, 'launch_failed', { diagnosticAlreadyEmitted: true })
       }
       currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
       await fs.mkdir(path.dirname(logFilePath), { recursive: true })
-      const wired = await ensureMcpAndHooksWired()
+      const launchSpoolPath = path.join(
+        options.homeDir,
+        '.agents',
+        'plugins',
+        OPENGIT_CLI_BOT_PLUGIN_NAME,
+        `hooks.spool.${process.pid}.${attemptNo}.jsonl`,
+      )
+      const wired = await ensureMcpAndHooksWired(launchSpoolPath)
       if (disposed) throw new Error('CLI bot session has been disposed.')
-      if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+      if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
         throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
-      }
-
-      // Discard any unread stale hook bytes left in a reused spool file from a prior process.
-      if (spoolPath) {
-        try {
-          const st = await fs.stat(spoolPath)
-          if (st.size !== spoolOffset || spoolRemainder) {
-            spoolOffset = st.size
-            spoolRemainder = ''
-          }
-        } catch {
-          spoolOffset = 0
-          spoolRemainder = ''
-        }
       }
 
       if (conversationId) {
         await loadPersistedSyncState(conversationId)
         if (disposed) throw new Error('CLI bot session has been disposed.')
-        if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+        if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
           throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
         }
         if (transcriptPath && !transcriptWatcher) {
@@ -3439,7 +3847,7 @@ export async function createCliBotSessionHandle(
       }
 
       if (disposed) throw new Error('CLI bot session has been disposed.')
-      if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+      if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
         throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
       }
 
@@ -3469,18 +3877,6 @@ export async function createCliBotSessionHandle(
         return chunk.replaceAll(activeToken, '[REDACTED]')
       }
 
-      ptyReady = false
-      const readyPromise = new Promise<void>((resolve, reject) => {
-        readyResolve = resolve
-        readyReject = reject
-      })
-      activeReadyPromise = readyPromise
-      readyFallbackTimer = setTimeout(() => {
-        readyFallbackTimer = null
-        markPtyReady('fallback_timer', 'fallback_timer')
-      }, readyFallbackMs)
-      readyFallbackTimer.unref?.()
-
       let pty: HiddenPtySession
       try {
         pty = createPty({
@@ -3504,13 +3900,21 @@ export async function createCliBotSessionHandle(
           failureKind: 'launch_failed',
           reason: msg,
         })
-        failPtyReady(err instanceof Error ? err : new Error(String(err)))
         setStatus('error')
-        throw new Error(msg)
+        throw new CliBotLaunchError(msg, 'launch_failed', { diagnosticAlreadyEmitted: true })
       }
 
+      // TR-1: Assign activePty and arm readyPromise + bounded readinessTimeoutTimer
+      // ONLY after createPty() succeeds.
       activePty = pty
-      pty.onData((data) => handlePtyChunk(data))
+      ptyReady = false
+      const readyPromise = new Promise<void>((resolve, reject) => {
+        readyResolve = resolve
+        readyReject = reject
+      })
+      activeReadyPromise = readyPromise
+
+      pty.onData((data) => handlePtyChunk(pty, data))
       pty.onExit((info) => handlePtyExit(pty, info))
       emitTerminalState()
       emitLifecycleDiagnostic({
@@ -3524,6 +3928,14 @@ export async function createCliBotSessionHandle(
         elapsedMs: Math.max(0, now() - currentLaunchStartedAt),
       })
 
+      if (!ptyReady && !disposed && activePty === pty && currentLaunchAttempt === attemptNo) {
+        readinessTimeoutTimer = setTimeout(() => {
+          readinessTimeoutTimer = null
+          void handleReadinessTimeout(attemptNo, pty)
+        }, readinessTimeoutMs)
+        readinessTimeoutTimer.unref?.()
+      }
+
       // Poll spool briefly during startup so SessionStart/PreInvocation hooks are picked up promptly even if fs.watch lags.
       const startupPoll = setInterval(() => {
         void drainSpool()
@@ -3532,6 +3944,11 @@ export async function createCliBotSessionHandle(
       try {
         await readyPromise
         await drainSpool()
+      } catch (err) {
+        if (!disposed && sessionStatus === 'starting' && !activePty?.isLive()) {
+          setStatus(abortRequested ? (currentModel ? 'idle' : 'error') : 'error')
+        }
+        throw err
       } finally {
         clearInterval(startupPoll)
       }
@@ -3603,6 +4020,7 @@ export async function createCliBotSessionHandle(
     error: string | null
     receivedConversationId: string | null
     emittedAnyAssistantOutput: boolean
+    promptNotSent?: boolean
   }> {
     const dispatchAttempt = ++dispatchAttemptSeq
     const baseCorr = resolveTurnCorrelation()
@@ -3610,6 +4028,7 @@ export async function createCliBotSessionHandle(
     const requestId = baseCorr.requestId ?? `cli-req-${dispatchAttempt}`
 
     let pty: HiddenPtySession
+    pendingTurnCorrelation = { turnId, requestId }
     try {
       pty = await ensureProcessRunning()
     } catch (err) {
@@ -3629,26 +4048,50 @@ export async function createCliBotSessionHandle(
           error: null,
           receivedConversationId: conversationId,
           emittedAnyAssistantOutput: false,
+          promptNotSent: true,
         }
       }
       const msg = err instanceof Error ? err.message : String(err)
-      emitLifecycleDiagnostic({
-        type: 'terminal_failure',
-        launchAttempt: currentLaunchAttempt,
-        turnId,
-        requestId,
-        dispatchAttempt,
-        conversationId,
-        failureKind: 'launch_failed',
-        reason: msg,
-      })
+      if (err instanceof CliBotReadinessTimeoutError) {
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          resumed: currentLaunchResumed,
+          conversationId,
+          failureKind: 'readiness_timeout',
+          sessionStartObserved: err.sessionStartObserved,
+          observedOutput: err.observedOutput,
+          observedOutputBytes: err.observedOutputBytes,
+          observedChunkCount: err.observedChunkCount,
+          timeoutMs: err.timeoutMs,
+          elapsedMs: err.elapsedMs,
+          reason: msg,
+        })
+      } else if (!(err instanceof CliBotLaunchError && err.diagnosticAlreadyEmitted)) {
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          conversationId,
+          failureKind: err instanceof CliBotLaunchError ? err.failureKind : 'launch_failed',
+          reason: msg,
+        })
+      }
       emitEvent({ type: 'message_end', error: msg, at: now() })
       return {
         aborted: false,
         error: msg,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
+        promptNotSent: true,
       }
+    } finally {
+      pendingTurnCorrelation = null
     }
 
     if (disposed || abortRequested) {
@@ -3668,6 +4111,7 @@ export async function createCliBotSessionHandle(
         error: null,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
+        promptNotSent: true,
       }
     }
 
@@ -3695,6 +4139,7 @@ export async function createCliBotSessionHandle(
         error: null,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
+        promptNotSent: true,
       }
     }
 
@@ -3717,6 +4162,7 @@ export async function createCliBotSessionHandle(
         error: msg,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
+        promptNotSent: true,
       }
     }
 
@@ -3807,6 +4253,7 @@ export async function createCliBotSessionHandle(
         error: abortRequested || disposed ? null : msg,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
+        promptNotSent: true,
       }
     }
 
@@ -3910,13 +4357,32 @@ export async function createCliBotSessionHandle(
 
   async function runNativeCompaction(): Promise<BotCompactionResult> {
     if (disposed) throw new Error('CLI bot session has been disposed.')
-    if (streaming || compacting || manualControlActive) {
+    if (streaming || compacting || compactLaunching || manualControlActive) {
       throw new Error('Wait for the current turn or manual session activity to finish before compacting.')
     }
 
     const preCompactTokens = options.getLocalContextStats?.().estimatedTokens ?? 0
-    const pty = await ensureProcessRunning()
+    abortRequested = false
+    compactionAbortRequested = false
+    compactLaunching = true
+    let pty: HiddenPtySession
+    try {
+      pty = await ensureProcessRunning()
+    } catch (err) {
+      if (!disposed && sessionStatus === 'starting' && !activePty?.isLive()) {
+        setStatus(abortRequested || compactionAbortRequested ? (currentModel ? 'idle' : 'error') : 'error')
+      }
+      if (abortRequested || compactionAbortRequested) {
+        throw new Error('Compaction cancelled.')
+      }
+      throw err
+    } finally {
+      compactLaunching = false
+    }
     if (disposed) throw new Error('CLI bot session has been disposed.')
+    if (abortRequested || compactionAbortRequested) {
+      throw new Error('Compaction cancelled.')
+    }
     if (streaming || compacting || manualControlActive) {
       throw new Error('Wait for the current turn or manual session activity to finish before compacting.')
     }
@@ -4223,10 +4689,12 @@ export async function createCliBotSessionHandle(
             await options.beforeSettle?.({ outcome: 'aborted' })
             break
           }
-          if (!turnRes.receivedConversationId && !conversationId) {
-            hasCompletedUnresumableTurn = true
-          } else {
-            hasCompletedUnresumableTurn = false
+          if (!turnRes.promptNotSent) {
+            if (!turnRes.receivedConversationId && !conversationId) {
+              hasCompletedUnresumableTurn = true
+            } else {
+              hasCompletedUnresumableTurn = false
+            }
           }
           if (turnRes.error) {
             finalError = turnRes.error
@@ -4314,10 +4782,13 @@ export async function createCliBotSessionHandle(
       activeTurnAbortController?.abort()
       clearAcceptanceTimer()
 
-      if ((streaming || compacting) && !ptyReady && (readyReject || launchPromise)) {
+      if (!ptyReady && (readyReject || launchPromise)) {
         failPtyReady(new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`))
         if (activePty?.isLive()) {
           await stopLivePty({ force: false, userInitiated: true })
+        }
+        if (!disposed && sessionStatus === 'starting' && !activePty?.isLive()) {
+          setStatus(currentModel ? 'idle' : 'error')
         }
         if (activeCompactionWaiter || manualCompactionActive) {
           resolveCompactionOutcome({ outcome: 'cancelled' })
@@ -4506,6 +4977,9 @@ export async function createCliBotSessionHandle(
       } catch (err) {
         activeAttachmentIds.delete(attachmentId)
         cancelledAttachmentIds.delete(attachmentId)
+        if (!disposed && sessionStatus === 'starting' && !activePty?.isLive()) {
+          setStatus('error')
+        }
         emitTerminalState()
         throw err
       }

@@ -1720,7 +1720,6 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
             toolCatalog: new BotToolRegistry(),
             antigravityCliBin: fakeCli.binPath,
             cliBotTimings: {
-              readyFallbackMs: 800,
               readyAfterOutputMs: 120,
               activeSyncPollMs: 40,
               submitDelayMs: 25,
@@ -1962,7 +1961,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         dataDir: () => dir1,
         toolCatalog: new BotToolRegistry(),
         antigravityCliBin: fakeCli1.binPath,
-        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
+        cliBotTimings: { readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
         initialBotsSettings: {
           resumeCompactIdleMs: 60 * 60 * 1_000,
           resumeCompactMinTokens: 100_000,
@@ -2056,7 +2055,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         dataDir: () => dir2,
         toolCatalog: new BotToolRegistry(),
         antigravityCliBin: fakeCli2.binPath,
-        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
+        cliBotTimings: { readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
         initialBotsSettings: {
           resumeCompactIdleMs: 60 * 60 * 1_000,
           resumeCompactMinTokens: 100_000,
@@ -2200,7 +2199,6 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         toolCatalog: new BotToolRegistry(),
         antigravityCliBin: fakeCli.binPath,
         cliBotTimings: {
-          readyFallbackMs: 800,
           readyAfterOutputMs: 120,
           activeSyncPollMs: 30,
           submitDelayMs: 25,
@@ -2502,7 +2500,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         dataDir: () => dir,
         toolCatalog: new BotToolRegistry(),
         antigravityCliBin: fakeCli.binPath,
-        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+        cliBotTimings: { readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
         initialBotsSettings: {
           resumeCompactIdleMs: 60 * 60 * 1_000,
           resumeCompactMinTokens: 100_000,
@@ -2923,7 +2921,6 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           toolCatalog: new BotToolRegistry(),
           antigravityCliBin: fakeCli.binPath,
           cliBotTimings: {
-            readyFallbackMs: 800,
             readyAfterOutputMs: 120,
             activeSyncPollMs: 40,
             submitDelayMs: 25,
@@ -3107,7 +3104,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           dataDir: () => dir,
           toolCatalog: new BotToolRegistry(),
           antigravityCliBin: fakeCli.binPath,
-          cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+          cliBotTimings: { readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
           emitEvent: () => undefined,
         })
         closeables.push(() => svc.shutdown())
@@ -3219,7 +3216,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           dataDir: () => dir,
           toolCatalog: new BotToolRegistry(),
           antigravityCliBin: fakeCli.binPath,
-          cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+          cliBotTimings: { readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
           emitEvent: () => undefined,
         })
         closeables.push(() => svc.shutdown())

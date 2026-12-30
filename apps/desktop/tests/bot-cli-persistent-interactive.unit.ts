@@ -14,7 +14,7 @@ import { buildAntigravityBotInteractiveArgs, redactCliBotLaunchCommand } from '.
 import type { CliBotTerminalStateEvent } from '../src/shared/bots'
 import { sanitizeBotSummaryForWeb } from '../src/shared/remoteWeb'
 import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
-import type { AiBackend, AgentChatSessionHandle } from '../src/main/aiBackend'
+import type { AgentBeforeSettleHook, AiBackend, AgentChatSessionHandle } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
@@ -24,6 +24,10 @@ import {
   createAntigravityCliBotAdapter,
   createCliBotSessionHandle,
   DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS,
+  DEFAULT_READINESS_TIMEOUT_MS,
+  detectAntigravityPtySignals,
+  isAntigravityStartupLoadingScreen,
+  normalizePtyChunkForSignals,
   type CliBotLifecycleDiagnosticEvent,
   type CliBotTimingOptions,
 } from '../src/main/cliBotBackend'
@@ -35,7 +39,7 @@ import {
   type HiddenPtySession,
   type SessionExitInfo,
 } from '../src/main/terminal'
-import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
+import { buildFakeAntigravity166ReadyChunks, createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -97,7 +101,7 @@ function createMinimalPiBackend(): AiBackend {
 }
 
 const FAST_TIMINGS = {
-  readyFallbackMs: 800,
+  readinessTimeoutMs: 4_000,
   readyAfterOutputMs: 120,
   cancelGraceMs: 450,
   compactionTimeoutMs: 4_000,
@@ -1426,6 +1430,9 @@ async function createControlledSessionFixture(opts?: {
   initialConversationId?: string | null
   timings?: CliBotTimingOptions
   correlation?: { turnId?: string | null; requestId?: string | null }
+  /** When true, emit an explicit interactive ready banner shortly after PTY creation. */
+  emitReadyOnSpawn?: boolean
+  beforeSettle?: AgentBeforeSettleHook
   writePromptImpl?: (
     text: string,
     promptOpts: { submitDelayMs?: number } | undefined,
@@ -1456,10 +1463,11 @@ async function createControlledSessionFixture(opts?: {
     initialReasoningEffort: 'medium',
     initialConversationId: opts?.initialConversationId ?? null,
     getActiveTurnCorrelation: opts?.correlation ? () => opts.correlation! : undefined,
+    beforeSettle: opts?.beforeSettle,
     onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
     onTerminalData: (chunk) => terminalChunks.push(chunk),
     timings: {
-      readyFallbackMs: 600,
+      readinessTimeoutMs: 2_000,
       readyAfterOutputMs: 120,
       promptAcceptanceTimeoutMs: 220,
       cancelGraceMs: 200,
@@ -1550,6 +1558,11 @@ async function createControlledSessionFixture(opts?: {
       }
       ctrl.pty = pty
       spawned.push(ctrl)
+      if (opts?.emitReadyOnSpawn) {
+        setTimeout(() => {
+          ctrl.emitData('Antigravity ready\r\n❯ ')
+        }, 10)
+      }
       return pty
     },
   })
@@ -1571,7 +1584,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     const fixture = await createControlledSessionFixture({
       correlation: { turnId: 'turn-concurrent-1', requestId: 'req-1001' },
       timings: {
-        readyFallbackMs: 2_000,
+        readinessTimeoutMs: 2_000,
         readyAfterOutputMs: 600,
         promptAcceptanceTimeoutMs: 1_000,
       },
@@ -1627,7 +1640,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
 
     // Also verify concurrent `compact()` behind an in-flight launch cannot write `/compact` early.
     const compactFixture = await createControlledSessionFixture({
-      timings: { readyFallbackMs: 2_000, readyAfterOutputMs: 600, compactionTimeoutMs: 2_000 },
+      timings: { readinessTimeoutMs: 2_000, readyAfterOutputMs: 600, compactionTimeoutMs: 2_000 },
     })
     const attach2 = compactFixture.handle.attachTerminal({ attachmentId: 'att-2' })
     await vi.waitFor(() => expect(compactFixture.spawned).toHaveLength(1))
@@ -1647,8 +1660,9 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     compactFixture.handle.detachTerminal('att-2')
   })
 
-  it('2. supports cold --conversation resume without SessionStart across PTY-signal, fallback-timer, and PreInvocation readiness (FR-2, FR-4)', async () => {
-    // (a) Full createBotsApi + real node-pty fake CLI cold resume with omitSessionStart: true & omitReadyPrompt: true (fallback timer)
+  it('2. supports cold --conversation resume without SessionStart across PTY-signal, output-settle, and PreInvocation readiness (FR-2, FR-4)', async () => {
+    // (a) Full createBotsApi + real node-pty fake CLI cold resume with omitSessionStart: true & omitReadyPrompt: true
+    //     emitting non-loading visible startup output that settles after readyAfterOutputMs.
     const dir = await makeTempDir('opengit-cli-cold-resume-')
     const binDir = await makeTempDir('opengit-fake-agy-cold-resume-')
     const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
@@ -1658,6 +1672,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       conversationId: 'agy-cold-resume-165',
       omitSessionStart: true,
       omitReadyPrompt: true,
+      startupChunks: [{ delayMs: 20, data: 'Session restored.\r\n' }],
       turns: [{ response: 'Resumed cleanly without SessionStart.' }],
     })
 
@@ -1668,7 +1683,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       antigravityCliBin: fakeCli.binPath,
       cliBotTimings: {
         ...FAST_TIMINGS,
-        readyFallbackMs: 180,
+        readinessTimeoutMs: 2_500,
+        readyAfterOutputMs: 100,
         promptAcceptanceTimeoutMs: 2_000,
       },
       onCliLifecycleDiagnostic: (ev) => lifecycleEvents.push(ev),
@@ -1705,7 +1721,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
 
     const readinessEvent = lifecycleEvents.find((e) => e.type === 'readiness_resolved')
     expect(readinessEvent).toBeDefined()
-    expect(readinessEvent?.readinessSource).toBe('fallback_timer')
+    expect(readinessEvent?.readinessSource).toBe('pty_output')
+    expect(readinessEvent?.readinessDetail).toBe('output_settle')
     expect(readinessEvent?.sessionStartObserved).toBe(false)
     expect(readinessEvent?.resumed).toBe(true)
 
@@ -1718,7 +1735,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // (b) Cold resume where readiness resolves via startup PreInvocation without SessionStart (Antigravity 1.6.5 pattern)
     const hookFixture = await createControlledSessionFixture({
       initialConversationId: 'agy-cold-preinv-165',
-      timings: { readyFallbackMs: 2_000, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      timings: { readinessTimeoutMs: 2_000, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
     })
     const promptP = hookFixture.handle.prompt('Resumed prompt after PreInvocation startup')
     await vi.waitFor(() => expect(hookFixture.spawned).toHaveLength(1))
@@ -1763,7 +1780,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       const fixture = await createControlledSessionFixture({
         initialConversationId: 'conv-signals-1',
         timings: {
-          readyFallbackMs: 500,
+          readinessTimeoutMs: 2_000,
           readyAfterOutputMs: 60,
           promptAcceptanceTimeoutMs: ACCEPT_TIMEOUT_MS,
           activeSyncPollMs: 25,
@@ -2146,7 +2163,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // Also verify direct-response obligation is NOT retried when a direct bot-origin turn times out.
     let beforeSettleOutcome: string | null = null
     const directFixture = await createControlledSessionFixture({
-      timings: { readyFallbackMs: 200, promptAcceptanceTimeoutMs: 120 },
+      timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 120 },
     })
     const directMcpBridge = createBotMcpBridgeServer()
     closeables.push(() => directMcpBridge.close())
@@ -2162,7 +2179,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       initialModel: null,
       initialReasoningEffort: null,
       initialConversationId: null,
-      timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 120, activeSyncPollMs: 25, submitDelayMs: 5 },
+      timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 120, activeSyncPollMs: 25, submitDelayMs: 5 },
       beforeSettle: ({ outcome }) => {
         beforeSettleOutcome = outcome
         return { continueMessage: 'Should never be sent on timeout error!' }
@@ -2207,10 +2224,10 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
   })
 
   it('5. cleans up all timers and waiters on abort, cancellation, process exit, and disposal during startup, write, and acceptance (FR-3)', async () => {
-    // 5a. Abort during startup readiness wait settles promptly (does not wait for 10s readyFallbackMs)
+    // 5a. Abort during startup readiness wait settles promptly (does not wait for 10s readinessTimeoutMs)
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+        timings: { readinessTimeoutMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Abort during startup')
@@ -2226,7 +2243,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5b. Dispose during startup readiness wait settles promptly without hanging
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+        timings: { readinessTimeoutMs: 10_000, readyAfterOutputMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Dispose during startup')
@@ -2240,7 +2257,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5c. Process exit during startup readiness wait fails promptly with clear error
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 10_000, readyAfterOutputMs: 10_000 },
+        timings: { readinessTimeoutMs: 10_000, readyAfterOutputMs: 10_000 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Exit during startup')
@@ -2253,13 +2270,16 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
         true,
       )
       expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'process_exit')).toBe(true)
+      // Must NOT overwrite process_exit with a duplicate launch_failed terminal_failure!
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'launch_failed')).toBe(false)
     }
 
     // 5d. Abort and dispose during in-flight writePrompt settle promptly without arming acceptance timer
     {
       let releaseWrite!: (val: boolean) => void
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 100, promptAcceptanceTimeoutMs: 120, cancelGraceMs: 100 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 120, cancelGraceMs: 100 },
         writePromptImpl: () =>
           new Promise<boolean>((resolve) => {
             releaseWrite = resolve
@@ -2278,7 +2298,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     {
       let releaseWrite!: (val: boolean) => void
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 100, promptAcceptanceTimeoutMs: 120 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 120 },
         writePromptImpl: () =>
           new Promise<boolean>((resolve) => {
             releaseWrite = resolve
@@ -2297,7 +2318,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5e. Abort during acceptance window clears acceptance timer and settles promptly
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 5_000, cancelGraceMs: 120 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 5_000, cancelGraceMs: 120 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Abort during acceptance')
@@ -2312,7 +2334,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5f. Manual terminal Esc cancellation during acceptance window clears acceptance timer and settles cleanly
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 200 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 200 },
       })
       const p = f.handle.prompt('Manual Esc during acceptance')
       await vi.waitFor(() => expect(f.spawned[0]?.promptWrites.length).toBe(1))
@@ -2332,7 +2355,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5g. Process exit during acceptance window clears acceptance timer and reports exit error promptly
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 5_000 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 5_000 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Exit during acceptance')
@@ -2349,7 +2373,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // 5h. Disposal during acceptance window clears acceptance timer and resolves waiter immediately
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 180 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 180 },
       })
       const started = Date.now()
       const p = f.handle.prompt('Dispose during acceptance')
@@ -2367,7 +2392,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // (a) writePrompt returns false
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 10_000 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 10_000 },
         writePromptImpl: async () => false,
       })
       const started = Date.now()
@@ -2383,7 +2409,8 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     // (b) writePrompt throws synchronously/asynchronously
     {
       const f = await createControlledSessionFixture({
-        timings: { readyFallbackMs: 80, promptAcceptanceTimeoutMs: 10_000 },
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 10_000 },
         writePromptImpl: async () => {
           throw new Error('EIO broken pipe')
         },
@@ -2402,7 +2429,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     const f = await createControlledSessionFixture({
       initialConversationId: 'conv-stale-depth-1',
       timings: {
-        readyFallbackMs: 200,
+        readinessTimeoutMs: 2_000,
         readyAfterOutputMs: 40,
         promptAcceptanceTimeoutMs: 180,
         activeSyncPollMs: 25,
@@ -2508,7 +2535,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     const f = await createControlledSessionFixture({
       initialConversationId: 'conv-stale-batch-1',
       timings: {
-        readyFallbackMs: 200,
+        readinessTimeoutMs: 2_000,
         readyAfterOutputMs: 40,
         promptAcceptanceTimeoutMs: 180,
         activeSyncPollMs: 25,
@@ -2676,7 +2703,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
           initialModel: null,
           initialReasoningEffort: null,
           initialConversationId: 'conv-prespawn-1',
-          timings: { readyFallbackMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+          timings: { readinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
           createPty: () => {
             createPtyCalls++
             throw new Error('createPty must not be called after abort/dispose')
@@ -2704,7 +2731,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
 
     // (b) Deleting bot home before dispose must NOT recreate homeDir/logs/cli-lifecycle.jsonl!
     const f = await createControlledSessionFixture({
-      timings: { readyFallbackMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+      timings: { readinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
     })
     const p = f.handle.prompt('Turn whose bot home is deleted before dispose')
     await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -2714,5 +2741,694 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
     await p
     expect(existsSync(f.homeDir)).toBe(false)
     expect(existsSync(cliBotLifecycleLogFilePath(f.homeDir))).toBe(false)
+  })
+})
+
+
+describe('CLI bot readiness state machine & bounded readiness timeout (Issue #222)', () => {
+  it('exposes a 30-second default readiness timeout constant independent of acceptance timeout', () => {
+    expect(DEFAULT_READINESS_TIMEOUT_MS).toBe(30_000)
+    expect(DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS).toBe(30_000)
+  })
+
+  it('1. waits past the old 2.5s cold-start delay without early prompt write, then succeeds once 1.6.6 ready screen arrives (FR-1, FR-2)', async () => {
+    const dir = await makeTempDir('opengit-cli-cold-start-222-')
+    const binDir = await makeTempDir('opengit-fake-agy-cold-start-222-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const lifecycleEvents: CliBotLifecycleDiagnosticEvent[] = []
+
+    await fakeCli.setScript({
+      conversationId: 'agy-slow-cold-start-166',
+      omitSessionStart: true,
+      omitReadyPrompt: true,
+      // Exceeds the removed 2,500ms fallback timer before emitting the first visible output.
+      startupDelayMs: 2_650,
+      startupChunks: buildFakeAntigravity166ReadyChunks(),
+      turns: [{ response: 'Handled after slow 1.6.6 cold start.' }],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: {
+        ...FAST_TIMINGS,
+        readinessTimeoutMs: 6_000,
+        readyAfterOutputMs: 120,
+        promptAcceptanceTimeoutMs: 2_000,
+      },
+      onCliLifecycleDiagnostic: (ev) => lifecycleEvents.push(ev),
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Slow Cold Start Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.prompt(bot.id, 'Slow cold-start prompt')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Handled after slow 1.6.6 cold start.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+
+    const readyIdx = lifecycleEvents.findIndex((e) => e.type === 'readiness_resolved')
+    const writeIdx = lifecycleEvents.findIndex((e) => e.type === 'prompt_write')
+    expect(readyIdx).toBeGreaterThanOrEqual(0)
+    expect(writeIdx).toBeGreaterThan(readyIdx)
+    const readyEv = lifecycleEvents[readyIdx]
+    expect(readyEv.readinessSource).toBe('pty_output')
+    expect(readyEv.readinessDetail).toBe('ready_signal')
+    expect(readyEv.sessionStartObserved).toBe(false)
+    expect(readyEv.observedOutput).toBe(true)
+    expect(readyEv.elapsedMs).toBeGreaterThanOrEqual(2_550)
+    expect(lifecycleEvents.some((e) => e.type === 'acceptance_timeout')).toBe(false)
+    expect(lifecycleEvents.some((e) => e.type === 'readiness_timeout')).toBe(false)
+  }, 15_000)
+
+  it('2. fails silent/stuck startup at readinessTimeoutMs with zero prompt writes, full cleanup, non-sensitive diagnostics, and healthy subsequent launch (FR-1, FR-3)', async () => {
+    const dir = await makeTempDir('opengit-cli-silent-222-')
+    const binDir = await makeTempDir('opengit-fake-agy-silent-222-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const lifecycleEvents: CliBotLifecycleDiagnosticEvent[] = []
+
+    const SECRET_PROMPT = 'TOP_SECRET_NEVER_SEND_PROMPT_777'
+    const SECRET_ATTACHMENT = 'TOP_SECRET_ATTACHMENT_NEVER_LOG_888'
+
+    await fakeCli.setScript({
+      conversationId: 'agy-silent-recovery-1',
+      launches: [
+        { silentStartup: true }, // Launch 1: completely silent -> must hit readiness_timeout
+        { omitSessionStart: true, omitReadyPrompt: true, startupChunks: buildFakeAntigravity166ReadyChunks() }, // Launch 2: recovers cleanly
+      ],
+      turns: [{ response: 'Recovered cleanly on launch 2.' }],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: {
+        ...FAST_TIMINGS,
+        readinessTimeoutMs: 700,
+        readyAfterOutputMs: 80,
+        promptAcceptanceTimeoutMs: 2_000,
+      },
+      onCliLifecycleDiagnostic: (ev) => lifecycleEvents.push(ev),
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Silent Startup Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.prompt(bot.id, SECRET_PROMPT, {
+      attachments: [
+        {
+          name: 'secret-note.txt',
+          mimeType: 'text/plain',
+          data: Buffer.from(SECRET_ATTACHMENT).toString('base64'),
+        },
+      ],
+    })
+
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.cliSessionStatus).toBe('error')
+        expect(
+          d.transcript.items.some(
+            (i) =>
+              i.kind === 'assistant' &&
+              typeof i.error === 'string' &&
+              /did not become ready within/i.test(i.error) &&
+              /prompt was not sent/i.test(i.error),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    // Zero prompt bytes written to launch 1, no unexpected-exit notice, no duplicate process_exit failure!
+    const turnsAfterSilent = await fakeCli.readTurns()
+    expect(turnsAfterSilent).toHaveLength(0)
+    const openAfterSilent = await svc.api.open(bot.id)
+    expect(
+      openAfterSilent.transcript.items.some(
+        (i) => i.kind === 'notice' && /process stopped/i.test(i.text),
+      ),
+    ).toBe(false)
+    expect(lifecycleEvents.some((e) => e.type === 'prompt_write')).toBe(false)
+    expect(lifecycleEvents.some((e) => e.type === 'readiness_resolved')).toBe(false)
+    expect(lifecycleEvents.some((e) => e.type === 'terminal_failure' && e.failureKind === 'process_exit')).toBe(false)
+
+    // Inspect persisted cli-lifecycle.jsonl diagnostics on disk.
+    const lifecyclePath = cliBotLifecycleLogFilePath(bot.homeDir)
+    expect(existsSync(lifecyclePath)).toBe(true)
+    const rawLifecycle = await fs.readFile(lifecyclePath, 'utf8')
+    const persisted = rawLifecycle
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as CliBotLifecycleDiagnosticEvent)
+
+    const timeoutEv = persisted.find((e) => e.type === 'readiness_timeout')
+    expect(timeoutEv).toBeDefined()
+    expect(timeoutEv?.botId).toBe(bot.id)
+    expect(timeoutEv?.harnessId).toBe('antigravity')
+    expect(timeoutEv?.launchAttempt).toBe(1)
+    expect(timeoutEv?.turnId).toBeTruthy()
+    expect(timeoutEv?.requestId).toBeTruthy()
+    expect(timeoutEv?.pid).toBeGreaterThan(0)
+    expect(timeoutEv?.resumed).toBe(false)
+    expect(timeoutEv?.timeoutMs).toBe(700)
+    expect(timeoutEv?.elapsedMs).toBeGreaterThanOrEqual(600)
+    expect(timeoutEv?.observedOutput).toBe(false)
+    expect(timeoutEv?.observedOutputBytes).toBe(0)
+    expect(timeoutEv?.observedChunkCount).toBe(0)
+    expect(timeoutEv?.sessionStartObserved).toBe(false)
+
+    const termFailEv = persisted.find(
+      (e) => e.type === 'terminal_failure' && e.failureKind === 'readiness_timeout',
+    )
+    expect(termFailEv).toBeDefined()
+    expect(termFailEv?.launchAttempt).toBe(1)
+    expect(termFailEv?.turnId).toBe(timeoutEv?.turnId)
+    expect(termFailEv?.requestId).toBe(timeoutEv?.requestId)
+
+    // Must not leak prompt text, attachment contents, or MCP bearer tokens!
+    expect(rawLifecycle).not.toContain(SECRET_PROMPT)
+    expect(rawLifecycle).not.toContain(SECRET_ATTACHMENT)
+    expect(rawLifecycle).not.toMatch(/Bearer\s+[A-Za-z0-9_-]{12,}/)
+
+    // Subsequent turn on the same bot must launch cleanly (attempt 2) and succeed!
+    await svc.api.prompt(bot.id, 'Second turn after readiness timeout')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.cliSessionStatus).toBe('idle')
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Recovered cleanly on launch 2.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    const procs = await fakeCli.readProcesses()
+    expect(procs).toHaveLength(2)
+    expect(procs[1].pid).not.toBe(procs[0].pid)
+    const turnsAfterRecovery = await fakeCli.readTurns()
+    expect(turnsAfterRecovery).toHaveLength(1)
+    expect(turnsAfterRecovery[0].pid).toBe(procs[1].pid)
+
+    // Verify direct-response beforeSettle receives outcome: 'error' (no retry) and canResumeOnIdle stays true
+    // when a turn fails before any prompt was sent.
+    let settleOutcome: string | null = null
+    const f = await createControlledSessionFixture({
+      timings: { readinessTimeoutMs: 140, readyAfterOutputMs: 60 },
+      beforeSettle: ({ outcome }) => {
+        settleOutcome = outcome
+        return { continueMessage: 'Must never retry after readiness_timeout!' }
+      },
+    })
+    await f.handle.prompt('Silent direct request')
+    expect(settleOutcome).toBe('error')
+    expect(f.handle.cliSessionStatus).toBe('error')
+    expect(f.handle.isLiveProcess).toBe(false)
+    expect(f.handle.canResumeOnIdle).toBe(true)
+    expect(f.spawned).toHaveLength(1)
+    expect(f.spawned[0].promptWrites).toHaveLength(0)
+  }, 15_000)
+
+  it('3. ignores pure ANSI-only startup chunks so they never count as visible output or arm output_settle (FR-1)', async () => {
+    const f = await createControlledSessionFixture({
+      timings: { readinessTimeoutMs: 240, readyAfterOutputMs: 50 },
+    })
+
+    const p = f.handle.prompt('Prompt with ANSI-only startup')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    const ptyCtrl = f.spawned[0]
+
+    // Emit pure terminal-init ANSI / OSC sequences (no visible text).
+    ptyCtrl.emitData('\x1b[?2004h\x1b[?1049h\x1b[?25l')
+    await new Promise((r) => setTimeout(r, 70))
+    ptyCtrl.emitData('\x1b[2J\x1b[H\x1b]0;Antigravity CLI\x07\x1b[1;1H\x1b[K')
+
+    await p
+    expect(ptyCtrl.promptWrites).toHaveLength(0)
+    expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+    const timeoutEv = f.diagnostics.find((d) => d.type === 'readiness_timeout')
+    expect(timeoutEv).toBeDefined()
+    expect(timeoutEv?.observedOutput).toBe(false)
+    expect(timeoutEv?.observedOutputBytes).toBe(0)
+    expect(timeoutEv?.observedChunkCount).toBe(0)
+    expect(f.handle.cliSessionStatus).toBe('error')
+    expect(f.handle.isLiveProcess).toBe(false)
+  })
+
+  it('4. resets output_settle timer on every startup chunk; continuous output past readinessTimeoutMs fails cleanly with observedOutput: true (FR-1, FR-3)', async () => {
+    // (a) Continuous non-ready output chunks every 45ms with readyAfterOutputMs=120ms and readinessTimeoutMs=280ms
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 280, readyAfterOutputMs: 120 },
+      })
+      const p = f.handle.prompt('Prompt during continuous startup output')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      let count = 0
+      const interval = setInterval(() => {
+        if (!ptyCtrl.pty.isLive()) {
+          clearInterval(interval)
+          return
+        }
+        count += 1
+        ptyCtrl.emitData(`Step ${count} banner\r\n`)
+      }, 45)
+      try {
+        await p
+      } finally {
+        clearInterval(interval)
+      }
+
+      expect(count).toBeGreaterThanOrEqual(3)
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+      const timeoutEv = f.diagnostics.find((d) => d.type === 'readiness_timeout')
+      expect(timeoutEv).toBeDefined()
+      expect(timeoutEv?.observedOutput).toBe(true)
+      expect(timeoutEv?.observedOutputBytes).toBeGreaterThan(0)
+      expect(timeoutEv?.observedChunkCount).toBeGreaterThanOrEqual(3)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'readiness_timeout')).toBe(
+        true,
+      )
+      expect(f.handle.cliSessionStatus).toBe('error')
+    }
+
+    // (b) Burst of non-loading startup chunks that extends settle window, then goes quiet -> resolves output_settle!
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 110, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after burst settles')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      const firstChunkAt = Date.now()
+      ptyCtrl.emitData('Workspace summary line 1\r\n')
+      await new Promise((r) => setTimeout(r, 65))
+      // Still not ready at 65ms; emit second chunk to reset the 110ms settle timer!
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+      ptyCtrl.emitData('Workspace summary line 2\r\n')
+      await new Promise((r) => setTimeout(r, 65))
+      // Total 130ms > 110ms from first chunk, but only 65ms since second chunk -> MUST still not be ready!
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+      // Now stay quiet -> should settle ~110ms after second chunk!
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      expect(Date.now() - firstChunkAt).toBeGreaterThanOrEqual(160)
+      const readyEv = f.diagnostics.find((d) => d.type === 'readiness_resolved')
+      expect(readyEv?.readinessSource).toBe('pty_output')
+      expect(readyEv?.readinessDetail).toBe('output_settle')
+
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Settled cleanly after burst.',
+      })
+      await p
+    }
+  })
+
+  it('5. recognizes Antigravity 1.6.6 ready screen across chunk boundaries & CSI cursor positioning while rejecting loading/auth screens, busy cues, and stray > (FR-2)', async () => {
+    // (a) Direct normalizer + signal detector unit checks
+    {
+      // Split CSI sequence across chunks (`\x1b[2` + `;1H`) + full-screen clear (`\x1b[2J`) + cursor-forward (`\x1b[2C`)
+      const n1 = normalizePtyChunkForSignals('Starting language server...\x1b[2J\x1b[1;1H╭────────╮\x1b[2')
+      expect(n1.clearedScreen).toBe(true)
+      expect(n1.carry).toBe('\x1b[2')
+      const n2 = normalizePtyChunkForSignals(';1H│ > Ask anything │\x1b[3;1H╰────────╯\x1b[4;1H\x1b[2CAuto mode\x1b[5;1H\x1b[2C? for shortcuts', n1.carry)
+      expect(n2.carry).toBe('')
+      const combined = `${n1.normalized}${n2.normalized}`
+      expect(detectAntigravityPtySignals(combined).some((s) => s.type === 'ready')).toBe(true)
+      expect(isAntigravityStartupLoadingScreen(combined)).toBe(false)
+
+      // Intermediate loading/auth screens must NOT be ready and MUST suppress output_settle
+      for (const loadingSample of [
+        'Starting language server...',
+        'Signing in with OAuth...\nUnlocking keyring...',
+        '⠋ Loading plugins and models...',
+        '2026-12-30 INFO > Starting language server',
+        '> Starting language server...',
+      ]) {
+        expect(detectAntigravityPtySignals(loadingSample).some((s) => s.type === 'ready')).toBe(false)
+        expect(isAntigravityStartupLoadingScreen(loadingSample)).toBe(true)
+      }
+
+      // Busy cues and stray `>` in logs/prose must NOT be ready
+      for (const nonReadySample of [
+        '│ > │\nThinking... (esc to cancel)\n? for shortcuts',
+        '2026-12-30 [info] value a > b -> ok',
+        '> quoted log line without footer cues',
+        '<html><body>notice</body></html>',
+      ]) {
+        expect(detectAntigravityPtySignals(nonReadySample).some((s) => s.type === 'ready')).toBe(false)
+      }
+    }
+
+    // (b) Session-level test: loading/auth screen followed by >readyAfterOutputMs quiet pause MUST NOT
+    //     dispatch early, and then transitioning to 1.6.6 ready screen across chunks resolves ready_signal!
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 2_000, readyAfterOutputMs: 60, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt waiting past loading/auth screen')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      ptyCtrl.emitData('Starting language server...\r\nSigning in with OAuth...\r\n')
+      // Wait well past readyAfterOutputMs (60ms) -> loading screen MUST suppress output_settle!
+      await new Promise((r) => setTimeout(r, 150))
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+      // Now emit 1.6.6 ready screen split across chunks (without clear screen!) -> resolves immediately!
+      for (const chunk of buildFakeAntigravity166ReadyChunks()) {
+        ptyCtrl.emitData(chunk.data)
+      }
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      const readyEv = f.diagnostics.find((d) => d.type === 'readiness_resolved')
+      expect(readyEv?.readinessSource).toBe('pty_output')
+      expect(readyEv?.readinessDetail).toBe('ready_signal')
+
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Accepted after 1.6.6 ready screen.',
+      })
+      await p
+    }
+  })
+
+  it('6. isolates resumed-launch mismatched conversationId hooks, staleConversationIds, per-launch hook spools, and dying prior-PTY stdout (FR-2, TR-4)', async () => {
+    // (a) Resumed launch ignores mismatched conversationId hook before readiness, accepts matching conversationId
+    {
+      const f = await createControlledSessionFixture({
+        initialConversationId: 'conv-expected-resumed',
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Resumed turn with mismatched stale hook')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      await ptyCtrl.appendHook({
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-foreign-other',
+      })
+      await new Promise((r) => setTimeout(r, 120))
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+      expect(f.handle.conversationId).toBe('conv-expected-resumed')
+      expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+      // Matching conversationId resolves immediately!
+      await ptyCtrl.appendHook({
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-expected-resumed',
+      })
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-expected-resumed',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Matched resumed conversation.',
+      })
+      await p
+    }
+
+    // (b) Dying prior-PTY stdout & prior-launch hook spool cannot pollute or mark launch #2 ready;
+    //     and staleConversationIds from resetConversation() are ignored!
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+      })
+
+      // Launch #1 becomes ready with conv-old-1, then resetConversation() stops PTY #1 and records conv-old-1 stale.
+      const att1 = f.handle.attachTerminal({ attachmentId: 'iso-att-1' })
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const pty1 = f.spawned[0]
+      await pty1.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-old-1' })
+      await att1
+      f.handle.detachTerminal('iso-att-1')
+
+      // Capture raw data callbacks before reset by keeping a hook into pty1's listeners:
+      // Note: pty1.kill() sets live=false in fake, so test per-launch spool isolation + stale conv ID directly!
+      await f.handle.resetConversation()
+
+      const p2 = f.handle.prompt('Launch 2 after reset')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(2))
+      const pty2 = f.spawned[1]
+
+      // Launch #1 and Launch #2 MUST have distinct per-launch spool paths!
+      expect(pty2.spoolPath).not.toBe(pty1.spoolPath)
+
+      // 1) Appending SessionStart to prior launch #1's spool must NOT resolve launch #2!
+      await pty1.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-fresh-2' })
+      // 2) Appending staleConversationId (conv-old-1) even to launch #2's spool must NOT resolve launch #2!
+      await pty2.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-old-1' })
+      await new Promise((r) => setTimeout(r, 120))
+      expect(pty2.promptWrites).toHaveLength(0)
+
+      // 3) Valid fresh SessionStart on launch #2's spool resolves cleanly!
+      await pty2.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-fresh-2' })
+      await vi.waitFor(() => expect(pty2.promptWrites).toHaveLength(1))
+      await pty2.appendHook({
+        hookEventName: 'Stop',
+        conversationId: 'conv-fresh-2',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Launch 2 clean.',
+      })
+      await p2
+    }
+
+    // (c) Dying prior-PTY emitting data after activePty moved to launch #2 is ignored by handlePtyChunk
+    {
+      const homeDir = await makeTempDir('opengit-cli-dying-pty-')
+      const mcpBridge = createBotMcpBridgeServer()
+      closeables.push(() => mcpBridge.close())
+      const adapter = createAntigravityCliBotAdapter({ antigravityBin: process.execPath })
+      const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+      const rawDataEmitters: Array<(chunk: string) => void> = []
+      const promptWriteCounts: number[] = []
+      let spawnIdx = 0
+
+      const handle = await createCliBotSessionHandle({
+        botId: 'bot-dying-pty',
+        getBotName: () => 'Dying PTY Bot',
+        homeDir,
+        harnessId: 'antigravity',
+        adapter,
+        mcpBridge,
+        registry: new BotToolRegistry(),
+        getProfileIdentity: () => defaultBotProfileIdentity(),
+        initialModel: null,
+        initialReasoningEffort: null,
+        initialConversationId: null,
+        onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        createPty: () => {
+          const idx = spawnIdx++
+          let live = true
+          const dataCbs = new Set<(d: string, s: number) => void>()
+          const exitCbs = new Set<(i: SessionExitInfo) => void>()
+          promptWriteCounts[idx] = 0
+          // Deliberately allow emitting data EVEN AFTER kill() to simulate dying PTY buffered stdout!
+          rawDataEmitters[idx] = (chunk: string) => {
+            for (const cb of dataCbs) cb(chunk, 1)
+          }
+          return {
+            pid: 70_000 + idx,
+            cols: 120,
+            rows: 36,
+            isLive: () => live,
+            write: () => {},
+            writePrompt: async () => {
+              promptWriteCounts[idx]++
+              return true
+            },
+            resize: () => {},
+            getScrollback: () => '',
+            getScrollbackSnapshot: () => ({ data: '', seq: 0 }),
+            onData: (cb) => {
+              dataCbs.add(cb)
+              return () => dataCbs.delete(cb)
+            },
+            onExit: (cb) => {
+              exitCbs.add(cb)
+              return () => exitCbs.delete(cb)
+            },
+            kill: async () => {
+              live = false
+              for (const cb of exitCbs) cb({ exitCode: 0 })
+            },
+          }
+        },
+      })
+      closeables.push(() => handle.dispose())
+
+      // Launch #1 gets ready, then resetConversation stops it.
+      const att = handle.attachTerminal({ attachmentId: 'dying-att' })
+      await vi.waitFor(() => expect(rawDataEmitters).toHaveLength(1))
+      rawDataEmitters[0]('Antigravity ready\r\n❯ ')
+      await att
+      handle.detachTerminal('dying-att')
+      await handle.resetConversation()
+
+      // Launch #2 starts, stays unready; dying PTY #1 emits ready screen!
+      const p2 = handle.prompt('Prompt on launch 2')
+      await vi.waitFor(() => expect(rawDataEmitters).toHaveLength(2))
+      rawDataEmitters[0]('Antigravity ready\r\n❯ ')
+      await new Promise((r) => setTimeout(r, 100))
+      expect(promptWriteCounts[1]).toBe(0)
+      expect(diagnostics.filter((d) => d.type === 'readiness_resolved' && d.launchAttempt === 2)).toHaveLength(0)
+
+      // Abort cleanly to finish.
+      await handle.abort()
+      await p2
+    }
+  })
+
+  it('7. resets sessionStatus out of starting and cleans up timers/waiters on timeout, abort, exit, and disposal for compact(), attachTerminal(), and restartProcessCleanly() (FR-3, TR-1)', async () => {
+    // (a) compact() aborted during startup readiness wait -> zero /compact writes, no leaked readiness_timeout, status not starting
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 220, readyAfterOutputMs: 600 },
+      })
+      const compactP = f.handle.compact!()
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      expect(f.handle.cliSessionStatus).toBe('starting')
+      await f.handle.abort()
+      await expect(compactP).rejects.toThrow(/cancelled/i)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.cliSessionStatus).not.toBe('starting')
+      await new Promise((r) => setTimeout(r, 280))
+      expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(false)
+    }
+
+    // (b) compact() hitting readiness_timeout -> rejects cleanly, zero /compact writes, status reset to error, PTY killed
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 160, readyAfterOutputMs: 600 },
+      })
+      await expect(f.handle.compact!()).rejects.toThrow(/did not become ready within/i)
+      expect(f.spawned).toHaveLength(1)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.cliSessionStatus).toBe('error')
+      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(true)
+    }
+
+    // (c) attachTerminal() hitting readiness_timeout -> rejects, detached, status reset to error (not starting)
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 160, readyAfterOutputMs: 600 },
+      })
+      await expect(f.handle.attachTerminal({ attachmentId: 'timeout-att' })).rejects.toThrow(
+        /did not become ready within/i,
+      )
+      expect(f.handle.terminalAttached).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('error')
+      expect(f.handle.isLiveProcess).toBe(false)
+    }
+
+    // (d) restartProcessCleanly() (via updateCliConfig) hitting readiness_timeout -> status reset out of starting, no wedged activePty
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 180, readyAfterOutputMs: 600 },
+      })
+      const att = f.handle.attachTerminal({ attachmentId: 'restart-att' })
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      f.spawned[0].emitData('Antigravity ready\r\n❯ ')
+      await att
+      f.handle.detachTerminal('restart-att')
+
+      // Trigger background idle restart; launch #2 stays silent and hits readiness_timeout.
+      f.handle.updateCliConfig({ model: 'gemini-2.5-flash' })
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(2))
+      await vi.waitFor(
+        () => {
+          expect(f.diagnostics.some((d) => d.type === 'readiness_timeout' && d.launchAttempt === 2)).toBe(true)
+          expect(f.handle.cliSessionStatus).toBe('error')
+          expect(f.handle.isLiveProcess).toBe(false)
+        },
+        { timeout: 2_000 },
+      )
+    }
+  })
+
+  it('8. prevents terminal attachment and manual writeTerminal input/echo during startup from bypassing readiness (FR-2, FR-4)', async () => {
+    const f = await createControlledSessionFixture({
+      timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 60, promptAcceptanceTimeoutMs: 600 },
+    })
+
+    // Attach terminal while startup is pending -> streams live startup output.
+    const attachP = f.handle.attachTerminal({ attachmentId: 'manual-startup-att' })
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    const ptyCtrl = f.spawned[0]
+    ptyCtrl.emitData('Starting language server...\r\n')
+    expect(f.terminalChunks.join('')).toContain('Starting language server...')
+
+    // Start a concurrent automated prompt while launch is still pending.
+    const promptP = f.handle.prompt('Automated prompt blocked behind readiness')
+
+    // User types into the terminal during startup and the PTY echoes those keystrokes back!
+    f.handle.writeTerminal('hello manual')
+    ptyCtrl.emitData('hello manual')
+
+    // Wait well past readyAfterOutputMs (60ms) -> neither writeTerminal nor its local echo may mark readiness
+    // or allow the automated prompt to write!
+    await new Promise((r) => setTimeout(r, 150))
+    expect(ptyCtrl.promptWrites).toHaveLength(0)
+    expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+    // Once the CLI emits a real ready screen, readiness resolves and the serialized prompt dispatches!
+    for (const chunk of buildFakeAntigravity166ReadyChunks()) {
+      ptyCtrl.emitData(chunk.data)
+    }
+    await attachP
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Dispatched only after real readiness.',
+    })
+    await promptP
+    f.handle.detachTerminal('manual-startup-att')
   })
 })
