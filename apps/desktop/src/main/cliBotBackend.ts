@@ -1790,6 +1790,7 @@ export async function createCliBotSessionHandle(
   let loadedSyncStateConversationId: string | null = null
   let ptySignalWindow = ''
   let ptyAnsiCarry = ''
+  let preReadyPendingEcho = ''
   const reconciledKeys = new Set<string>()
 
   // Active turn & tool correlation/deduplication state
@@ -1874,10 +1875,11 @@ export async function createCliBotSessionHandle(
     emitTerminalState()
   }
 
-  function setManualControl(next: boolean): void {
+  function setManualControl(next: boolean, opts?: { suppressStatusUpdate?: boolean }): void {
     if (manualControlActive === next) return
     manualControlActive = next
     options.onManualControlChange?.(next)
+    if (opts?.suppressStatusUpdate) return
     if (next && !streaming && !compacting) {
       setStatus('manual')
     } else if (!next && !streaming && !compacting && !disposed) {
@@ -1885,6 +1887,65 @@ export async function createCliBotSessionHandle(
     } else {
       emitTerminalState()
     }
+  }
+
+  function resetManualControlState(opts?: { suppressStatusUpdate?: boolean }): void {
+    manualTurnActive = false
+    manualCompactionActive = false
+    manualInterventionActive = false
+    compactionManualIntervention = false
+    manualInputBuffer = ''
+    manualBracketedPasteActive = false
+    pendingQueuedManualInputs = 0
+    clearManualTimers()
+    stopActiveSyncPolling()
+    setManualControl(false, opts)
+  }
+
+  function stripPreReadyTerminalEcho(
+    incoming: string,
+    pending: string,
+  ): { remainder: string; remainingPending: string; consumedAny: boolean } {
+    if (!incoming || !pending) {
+      return { remainder: incoming, remainingPending: pending, consumedAny: false }
+    }
+    let i = 0
+    let p = 0
+    while (i < incoming.length && p < pending.length) {
+      if (incoming[i] === pending[p]) {
+        i++
+        p++
+        continue
+      }
+      if (incoming[i] === '\n' && p === 0) {
+        let lookahead = i
+        while (lookahead < incoming.length && incoming[lookahead] === '\n') lookahead++
+        if (lookahead < incoming.length && incoming[lookahead] === pending[0]) {
+          i = lookahead
+          continue
+        }
+      }
+      break
+    }
+    if (p > 0) {
+      return {
+        remainder: incoming.slice(i),
+        remainingPending: pending.slice(p),
+        consumedAny: true,
+      }
+    }
+    const trimmed = incoming.replace(/^\n+|\n+$/g, '')
+    if (trimmed.length > 0 && trimmed.length <= pending.length) {
+      const idx = pending.indexOf(trimmed)
+      if (idx >= 0) {
+        return {
+          remainder: '',
+          remainingPending: pending.slice(idx + trimmed.length),
+          consumedAny: true,
+        }
+      }
+    }
+    return { remainder: incoming, remainingPending: pending, consumedAny: false }
   }
 
   function emitEvent(event: AgentChatSessionEvent): void {
@@ -2016,6 +2077,7 @@ export async function createCliBotSessionHandle(
     if (expectedAttempt !== undefined && expectedAttempt !== currentLaunchAttempt) return
     ptyReady = true
     ptySignalWindow = ''
+    preReadyPendingEcho = ''
     currentLaunchReadinessSource = source
     currentLaunchReadinessDetail = detail
     clearReadyTimers()
@@ -3361,16 +3423,32 @@ export async function createCliBotSessionHandle(
     }
     const norm = normalizePtyChunkForSignals(chunk, ptyAnsiCarry)
     ptyAnsiCarry = norm.carry
-    if (norm.clearedScreen) {
-      ptySignalWindow = norm.normalized.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
-    } else if (norm.normalized) {
-      ptySignalWindow = `${ptySignalWindow}${norm.normalized}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+
+    let effectiveNormalized = norm.normalized
+    let consumedPreReadyEcho = false
+    if (!ptyReady && preReadyPendingEcho.length > 0 && effectiveNormalized.length > 0) {
+      const stripped = stripPreReadyTerminalEcho(effectiveNormalized, preReadyPendingEcho)
+      effectiveNormalized = stripped.remainder
+      preReadyPendingEcho = stripped.remainingPending
+      consumedPreReadyEcho = stripped.consumedAny
     }
-    const signals = options.adapter.detectPtySignals(ptySignalWindow)
-    const trimmedNormalized = norm.normalized.trim()
+
+    if (norm.clearedScreen) {
+      ptySignalWindow = effectiveNormalized.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+    } else if (effectiveNormalized) {
+      ptySignalWindow = `${ptySignalWindow}${effectiveNormalized}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+    }
+
+    const trimmedNormalized = effectiveNormalized.trim()
     const hasVisibleOutput = trimmedNormalized.length > 0
+    const signals = options.adapter.detectPtySignals(ptySignalWindow)
 
     if (!ptyReady) {
+      // Pure local echo of pre-ready writeTerminal() input must never count as visible CLI
+      // output, arm output_settle, or resolve readiness.
+      if (consumedPreReadyEcho && !hasVisibleOutput) {
+        return
+      }
       const attemptNo = currentLaunchAttempt
       if (hasVisibleOutput) {
         currentLaunchObservedVisibleOutput = true
@@ -3449,6 +3527,7 @@ export async function createCliBotSessionHandle(
     ptyReady = false
     ptySignalWindow = ''
     ptyAnsiCarry = ''
+    preReadyPendingEcho = ''
     clearReadyTimers()
     clearAcceptanceTimer()
     stopActiveSyncPolling()
@@ -3604,6 +3683,7 @@ export async function createCliBotSessionHandle(
     ptyReady = false
     ptySignalWindow = ''
     ptyAnsiCarry = ''
+    preReadyPendingEcho = ''
     clearReadyTimers()
     if (readyReject) {
       failPtyReady(
@@ -3683,7 +3763,8 @@ export async function createCliBotSessionHandle(
     activeReadyPromise = null
     clearReadyTimers()
     await stopLivePty({ force: false, userInitiated: false })
-    if (!disposed && !manualControlActive && !activePty?.isLive()) {
+    resetManualControlState({ suppressStatusUpdate: true })
+    if (!disposed && !activePty?.isLive()) {
       setStatus('error')
     }
     emitTerminalState()
@@ -3776,6 +3857,7 @@ export async function createCliBotSessionHandle(
       ignoringStaleTranscriptTurn = false
       ptySignalWindow = ''
       ptyAnsiCarry = ''
+      preReadyPendingEcho = ''
 
       const launchCorr = resolveTurnCorrelation()
       emitLifecycleDiagnostic({
@@ -4787,9 +4869,11 @@ export async function createCliBotSessionHandle(
         if (activePty?.isLive()) {
           await stopLivePty({ force: false, userInitiated: true })
         }
-        if (!disposed && sessionStatus === 'starting' && !activePty?.isLive()) {
+        resetManualControlState({ suppressStatusUpdate: true })
+        if (!disposed && !activePty?.isLive()) {
           setStatus(currentModel ? 'idle' : 'error')
         }
+        emitTerminalState()
         if (activeCompactionWaiter || manualCompactionActive) {
           resolveCompactionOutcome({ outcome: 'cancelled' })
         }
@@ -5022,6 +5106,17 @@ export async function createCliBotSessionHandle(
       if (disposed || !data) return
       if (!activePty?.isLive()) {
         throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} terminal process is not running.`)
+      }
+      if (!ptyReady) {
+        // While startup readiness is still pending, forward raw terminal input without entering
+        // manual turn/intervention state (so startup timeouts/aborts can never wedge in 'manual'),
+        // and track expected local echo so echoed input cannot satisfy readiness or output evidence.
+        const echoNorm = normalizePtyChunkForSignals(data).normalized
+        if (echoNorm) {
+          preReadyPendingEcho = `${preReadyPendingEcho}${echoNorm}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
+        }
+        activePty.write(data)
+        return
       }
       if (streaming) {
         // FR-6: While actively working, forward input following Antigravity's interactive semantics,

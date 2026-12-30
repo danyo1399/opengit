@@ -3134,7 +3134,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(ptyCtrl.promptWrites).toHaveLength(0)
       expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
 
-      // Now emit 1.6.6 ready screen split across chunks (without clear screen!) -> resolves immediately!
+      // Now emit 1.6.6 ready screen split across chunks (including CSI clear screen) -> resolves immediately!
       for (const chunk of buildFakeAntigravity166ReadyChunks()) {
         ptyCtrl.emitData(chunk.data)
       }
@@ -3148,6 +3148,35 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
         terminationReason: 'NO_TOOL_CALL',
         fullyIdle: true,
         lastAssistantMessage: 'Accepted after 1.6.6 ready screen.',
+      })
+      await p
+    }
+
+    // (c) Transition from loading screen to 1.6.6 ready screen WITHOUT a clear-screen escape (`\x1b[2J`)
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 2_000, readyAfterOutputMs: 60, promptAcceptanceTimeoutMs: 600 },
+      })
+      const p = f.handle.prompt('Prompt after non-clearing transition')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const ptyCtrl = f.spawned[0]
+
+      ptyCtrl.emitData('Starting language server...\r\n')
+      await new Promise((r) => setTimeout(r, 120))
+      expect(ptyCtrl.promptWrites).toHaveLength(0)
+
+      ptyCtrl.emitData('╭──────────────────────────╮\r\n│ > Ask anything...        │\r\n╰──────────────────────────╯\r\n')
+      ptyCtrl.emitData('Auto mode\r\n? for shortcuts\r\n')
+      await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+      const readyEv = f.diagnostics.find((d) => d.type === 'readiness_resolved')
+      expect(readyEv?.readinessSource).toBe('pty_output')
+      expect(readyEv?.readinessDetail).toBe('ready_signal')
+
+      await ptyCtrl.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Accepted without clear screen.',
       })
       await p
     }
@@ -3390,9 +3419,13 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     }
   })
 
-  it('8. prevents terminal attachment and manual writeTerminal input/echo during startup from bypassing readiness (FR-2, FR-4)', async () => {
+  it('8. prevents terminal attachment and manual writeTerminal input/echo (including >, ❯, ›, and Enter) during startup from bypassing readiness (FR-2, FR-4)', async () => {
+    let settleOutcome: string | null = null
     const f = await createControlledSessionFixture({
       timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 60, promptAcceptanceTimeoutMs: 600 },
+      beforeSettle: ({ outcome }) => {
+        settleOutcome = outcome
+      },
     })
 
     // Attach terminal while startup is pending -> streams live startup output.
@@ -3405,17 +3438,22 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // Start a concurrent automated prompt while launch is still pending.
     const promptP = f.handle.prompt('Automated prompt blocked behind readiness')
 
-    // User types into the terminal during startup and the PTY echoes those keystrokes back!
-    f.handle.writeTerminal('hello manual')
-    ptyCtrl.emitData('hello manual')
+    // User types prompt-like glyphs and Enter into the terminal during startup and the PTY echoes them back!
+    f.handle.writeTerminal('>')
+    ptyCtrl.emitData('>')
+    f.handle.writeTerminal('❯')
+    ptyCtrl.emitData('\x1b[36m❯ \x1b[0m')
+    f.handle.writeTerminal('hello manual\r')
+    ptyCtrl.emitData('hello manual\r\n')
 
-    // Wait well past readyAfterOutputMs (60ms) -> neither writeTerminal nor its local echo may mark readiness
+    // Must NOT enter manual control/turn state during startup, and local echo MUST NOT mark readiness
     // or allow the automated prompt to write!
+    expect(f.handle.manualControlActive).toBe(false)
     await new Promise((r) => setTimeout(r, 150))
     expect(ptyCtrl.promptWrites).toHaveLength(0)
     expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
 
-    // Once the CLI emits a real ready screen, readiness resolves and the serialized prompt dispatches!
+    // Once the CLI emits a real ready screen, readiness resolves and the serialized prompt dispatches cleanly!
     for (const chunk of buildFakeAntigravity166ReadyChunks()) {
       ptyCtrl.emitData(chunk.data)
     }
@@ -3429,6 +3467,92 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       lastAssistantMessage: 'Dispatched only after real readiness.',
     })
     await promptP
+    expect(settleOutcome).toBe('completed')
     f.handle.detachTerminal('manual-startup-att')
+  })
+
+  it('9. excludes echoed pre-ready writeTerminal input from output evidence and resets manual/status state cleanly on readiness timeout and startup abort (FR-2, FR-3, FR-4)', async () => {
+    // (a) Silent CLI + attachTerminal + writeTerminal('>', '❯', 'hello\r') echoed back ->
+    //     must hit readiness_timeout with observedOutput: false, status: 'error', manualControlActive: false,
+    //     and subsequent prompt() must launch and succeed cleanly (never wedged in 'manual').
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 220, readyAfterOutputMs: 50, promptAcceptanceTimeoutMs: 600 },
+      })
+
+      const attachP = f.handle.attachTerminal({ attachmentId: 'pre-ready-write-timeout-att' })
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const pty1 = f.spawned[0]
+
+      f.handle.writeTerminal('>')
+      pty1.emitData('>')
+      f.handle.writeTerminal('❯')
+      pty1.emitData('❯')
+      f.handle.writeTerminal('hello\r')
+      pty1.emitData('hello\r\n')
+
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.isStreaming).toBe(false)
+
+      await expect(attachP).rejects.toThrow(/did not become ready within/i)
+      expect(f.handle.terminalAttached).toBe(false)
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('error')
+
+      const timeoutEv = f.diagnostics.find((d) => d.type === 'readiness_timeout')
+      expect(timeoutEv).toBeDefined()
+      expect(timeoutEv?.observedOutput).toBe(false)
+      expect(timeoutEv?.observedOutputBytes).toBe(0)
+      expect(timeoutEv?.observedChunkCount).toBe(0)
+      expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+      // Subsequent prompt MUST NOT be rejected as 'manual' or 'already running a turn' — launches attempt 2 cleanly!
+      const turn2 = f.handle.prompt('Subsequent prompt after pre-ready writeTerminal timeout')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(2))
+      const pty2 = f.spawned[1]
+      for (const chunk of buildFakeAntigravity166ReadyChunks()) {
+        pty2.emitData(chunk.data)
+      }
+      await vi.waitFor(() => expect(pty2.promptWrites).toHaveLength(1))
+      await pty2.appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Subsequent turn succeeded cleanly.',
+      })
+      await turn2
+      expect(f.handle.cliSessionStatus).toBe('idle')
+      expect(f.events.some((e) => e.type === 'text' && e.delta.includes('Subsequent turn succeeded cleanly.'))).toBe(
+        true,
+      )
+    }
+
+    // (b) Silent CLI + attachTerminal + writeTerminal('hello\r') echoed back + startup abort() ->
+    //     resets status out of starting/manual with zero leaked readiness_timeout and allows subsequent turns.
+    {
+      const f = await createControlledSessionFixture({
+        timings: { readinessTimeoutMs: 260, readyAfterOutputMs: 50, promptAcceptanceTimeoutMs: 600 },
+      })
+
+      const attachP = f.handle.attachTerminal({ attachmentId: 'pre-ready-write-abort-att' })
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+      const pty1 = f.spawned[0]
+
+      f.handle.writeTerminal('>\r')
+      pty1.emitData('>\r\n')
+      await f.handle.abort()
+      await expect(attachP).rejects.toThrow(/aborted/i)
+
+      expect(f.handle.terminalAttached).toBe(false)
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('idle')
+
+      await new Promise((r) => setTimeout(r, 320))
+      expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(false)
+    }
   })
 })
