@@ -1543,6 +1543,7 @@ export async function createCliBotSessionHandle(
   let suppressNextUserInputCount = 0
   let currentTurnEmittedAssistant = false
   let currentTurnEmittedThinking = false
+  let currentTurnOpenAssistantMessage = false
   let currentTurnEmittedUserManual = false
   let currentTurnToolCount = 0
   let currentTurnLastEventKind: 'none' | 'text' | 'thinking' | 'tool' = 'none'
@@ -1615,6 +1616,16 @@ export async function createCliBotSessionHandle(
         log.warn('CLI bot session listener threw', { botId: options.botId, error })
       }
     }
+  }
+
+  function closeOpenAssistantMessage(at: number, error?: string): void {
+    if (!currentTurnOpenAssistantMessage && !error) return
+    currentTurnOpenAssistantMessage = false
+    emitEvent({
+      type: 'message_end',
+      ...(error ? { error } : {}),
+      at,
+    })
   }
 
   function resolveTurnCorrelation(fallback?: { turnId?: string | null; requestId?: string | null }): {
@@ -2080,6 +2091,7 @@ export async function createCliBotSessionHandle(
     }
     currentTurnToolCount++
     currentTurnLastEventKind = 'tool'
+    closeOpenAssistantMessage(params.at)
     const summary =
       options.registry.summarizeTool(tracked.name, tracked.input) ||
       toolSummary(tracked.name, tracked.input)
@@ -2225,9 +2237,14 @@ export async function createCliBotSessionHandle(
         markTurnAccepted('assistant_output', 'thinking')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
+      if (currentTurnOpenAssistantMessage) {
+        closeOpenAssistantMessage(item.at)
+      }
       currentTurnEmittedThinking = true
+      currentTurnOpenAssistantMessage = true
       currentTurnLastEventKind = 'thinking'
       emitEvent({ type: 'thinking', delta: item.text, at: item.at })
+      emitEvent({ type: 'thinking_end', at: item.at })
       return
     }
 
@@ -2238,8 +2255,10 @@ export async function createCliBotSessionHandle(
         markTurnAccepted('assistant_output', 'assistant_message')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
-      const needsSeparator = currentTurnLastEventKind === 'text' && currentTurnEmittedAssistant
+      const needsSeparator =
+        currentTurnOpenAssistantMessage && currentTurnLastEventKind === 'text' && currentTurnEmittedAssistant
       currentTurnEmittedAssistant = true
+      currentTurnOpenAssistantMessage = true
       currentTurnLastEventKind = 'text'
       emitEvent({ type: 'text', delta: needsSeparator ? `\n\n${item.text}` : item.text, at: item.at })
       return
@@ -2271,6 +2290,7 @@ export async function createCliBotSessionHandle(
           exclude: preBoundReserved,
         })
       if (matched) {
+        closeOpenAssistantMessage(item.at)
         if (!matched.transcriptCallId) {
           matched.transcriptCallId = transcriptCallId
           matched.transcriptCallIdSynthetic = transcriptCallIdSynthetic
@@ -2615,17 +2635,12 @@ export async function createCliBotSessionHandle(
     await syncTranscript(true)
     if (!res.aborted && !currentTurnEmittedAssistant && res.fallbackText?.trim()) {
       currentTurnEmittedAssistant = true
+      currentTurnOpenAssistantMessage = true
       emitEvent({ type: 'text', delta: res.fallbackText.trim(), at: now() })
     }
     finalizePostToolUsePendingTools()
     closeDanglingTools(res.aborted ? 'Stopped.' : res.error ?? 'Interrupted.')
-    if (currentTurnEmittedAssistant || currentTurnEmittedThinking || res.error) {
-      emitEvent({
-        type: 'message_end',
-        ...(res.error ? { error: res.error } : {}),
-        at: now(),
-      })
-    }
+    closeOpenAssistantMessage(now(), res.error ?? undefined)
     resetPerTurnTracking()
     suppressNextUserInputCount = 0
     lastAbortWasManualTerminalCancel = res.aborted && !abortRequested
@@ -2669,6 +2684,7 @@ export async function createCliBotSessionHandle(
     ignoringStaleTranscriptTurn = false
     currentTurnEmittedAssistant = false
     currentTurnEmittedThinking = false
+    currentTurnOpenAssistantMessage = false
     currentTurnEmittedUserManual = false
     currentTurnToolCount = 0
     currentTurnLastEventKind = 'none'
@@ -3855,6 +3871,7 @@ export async function createCliBotSessionHandle(
 
     if (!result.aborted && !currentTurnEmittedAssistant && result.fallbackText?.trim()) {
       currentTurnEmittedAssistant = true
+      currentTurnOpenAssistantMessage = true
       emitEvent({ type: 'text', delta: result.fallbackText.trim(), at: now() })
     }
 
@@ -3879,12 +3896,8 @@ export async function createCliBotSessionHandle(
       })
     }
 
-    if (!result.aborted && (currentTurnEmittedAssistant || currentTurnEmittedThinking || result.error)) {
-      emitEvent({
-        type: 'message_end',
-        ...(result.error ? { error: result.error } : {}),
-        at: now(),
-      })
+    if (!result.aborted) {
+      closeOpenAssistantMessage(now(), result.error ?? undefined)
     }
 
     return {

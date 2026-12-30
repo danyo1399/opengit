@@ -230,6 +230,49 @@ describe('agent chat transcript', () => {
     expect((transcript.items[1] as Extract<AgentTranscript['items'][number], { kind: 'assistant' }>).thinkingActive).toBeUndefined()
   })
 
+  it('closes an open streaming thinking block when tool_start or notice arrives without message_end', () => {
+    let transcript = fold([
+      { type: 'user', text: 'inspect', at: 1_000 },
+      { type: 'thinking', delta: 'step 1 thought', at: 2_000 },
+      { type: 'tool_start', id: 'tc-1', name: 'read', summary: '/a.ts', at: 2_500 },
+      { type: 'tool_end', id: 'tc-1', isError: false, output: 'ok', at: 3_000 },
+      { type: 'thinking', delta: 'step 2 thought', at: 4_000 },
+      { type: 'tool_start', id: 'tc-2', name: 'bash', summary: 'rg foo', at: 4_500 },
+      { type: 'tool_end', id: 'tc-2', isError: false, output: 'ok', at: 5_000 },
+      { type: 'thinking', delta: 'step 3 thought', at: 6_000 },
+    ])
+    const activeThinking = transcript.items.filter(
+      (item): item is Extract<AgentTranscript['items'][number], { kind: 'assistant' }> =>
+        item.kind === 'assistant' && Boolean(item.thinkingActive),
+    )
+    expect(activeThinking).toHaveLength(1)
+    expect(activeThinking[0]!.thinking).toBe('step 3 thought')
+    expect(transcript.items[1]).toMatchObject({
+      kind: 'assistant',
+      thinking: 'step 1 thought',
+      streaming: false,
+      thinkingDurationMs: 1_500,
+    })
+    expect((transcript.items[1] as Extract<AgentTranscript['items'][number], { kind: 'assistant' }>).thinkingActive).toBeUndefined()
+    expect(transcript.items[3]).toMatchObject({
+      kind: 'assistant',
+      thinking: 'step 2 thought',
+      streaming: false,
+      thinkingDurationMs: 1_500,
+    })
+    expect((transcript.items[3] as Extract<AgentTranscript['items'][number], { kind: 'assistant' }>).thinkingActive).toBeUndefined()
+
+    // Appending a notice while thinking is active also closes the preceding thinking block.
+    transcript = fold([{ type: 'notice', tone: 'info', text: 'Retrying...', at: 6_800 }], transcript)
+    expect(transcript.items.filter((i) => i.kind === 'assistant' && i.thinkingActive)).toHaveLength(0)
+    expect(transcript.items[5]).toMatchObject({
+      kind: 'assistant',
+      thinking: 'step 3 thought',
+      streaming: false,
+      thinkingDurationMs: 1_800,
+    })
+  })
+
   it('formats elapsed durations cleanly across seconds, minutes and hours', () => {
     expect(formatElapsed(-50)).toBe('0.0s')
     expect(formatElapsed(0)).toBe('0.0s')

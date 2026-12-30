@@ -2537,6 +2537,13 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
     withChange([...items.slice(0, -1), item], Math.max(0, items.length - 1))
   const appendItem = (item: AgentTranscriptItem): AgentTranscriptItem[] =>
     withChange([...items, item], items.length)
+  const appendClosingStreaming = (item: AgentTranscriptItem, at?: number): AgentTranscriptItem[] =>
+    streaming
+      ? withChange(
+          [...items.slice(0, -1), { ...clearPreparingTool(closeThinking(streaming, at)), streaming: false }, item],
+          Math.max(0, items.length - 1),
+        )
+      : appendItem(item)
   const update = (match: (item: AgentTranscriptItem) => boolean, change: (item: AgentTranscriptItem) => AgentTranscriptItem) => {
     let firstChanged = -1
     const nextItems = items.map((item, i) => {
@@ -2567,12 +2574,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         ...(event.origin ? { origin: event.origin } : {}),
         ...(event.chain ? { chain: event.chain } : {}),
       }
-      const nextItems = streaming
-        ? withChange(
-            [...items.slice(0, -1), { ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false }, userItem],
-            Math.max(0, items.length - 1),
-          )
-        : appendItem(userItem)
+      const nextItems = appendClosingStreaming(userItem, event.at)
       const activityStartedAt = event.at ?? (transcript.busy ? transcript.activityStartedAt : undefined)
       return withActivity({ ...transcript, items: nextItems, busy: true }, activityStartedAt)
     }
@@ -2695,29 +2697,29 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
       return transcript
     }
-    case 'tool_start':
-      return {
-        ...transcript,
-        items: appendItem({
-          kind: 'tool',
-          id: event.id,
-          ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
-          name: event.name,
-          ...(event.rawToolName !== undefined ? { rawToolName: event.rawToolName } : {}),
-          summary: event.summary,
-          ...(event.input !== undefined ? { input: event.input } : {}),
-          ...(event.inputTruncated !== undefined ? { inputTruncated: event.inputTruncated } : {}),
-          ...(event.inputTotalChars !== undefined ? { inputTotalChars: event.inputTotalChars } : {}),
-          ...(event.rawArgs !== undefined ? { rawArgs: event.rawArgs } : {}),
-          ...(event.hasRawArgs !== undefined ? { hasRawArgs: event.hasRawArgs } : {}),
-          ...(event.rawArgsTruncated !== undefined ? { rawArgsTruncated: event.rawArgsTruncated } : {}),
-          ...(event.rawArgsTotalChars !== undefined ? { rawArgsTotalChars: event.rawArgsTotalChars } : {}),
-          status: 'running',
-          output: '',
-          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-          ...(event.at !== undefined ? { startedAt: event.at } : {}),
-        }),
+    case 'tool_start': {
+      const toolItem: ToolItem = {
+        kind: 'tool',
+        id: event.id,
+        ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+        name: event.name,
+        ...(event.rawToolName !== undefined ? { rawToolName: event.rawToolName } : {}),
+        summary: event.summary,
+        ...(event.input !== undefined ? { input: event.input } : {}),
+        ...(event.inputTruncated !== undefined ? { inputTruncated: event.inputTruncated } : {}),
+        ...(event.inputTotalChars !== undefined ? { inputTotalChars: event.inputTotalChars } : {}),
+        ...(event.rawArgs !== undefined ? { rawArgs: event.rawArgs } : {}),
+        ...(event.hasRawArgs !== undefined ? { hasRawArgs: event.hasRawArgs } : {}),
+        ...(event.rawArgsTruncated !== undefined ? { rawArgsTruncated: event.rawArgsTruncated } : {}),
+        ...(event.rawArgsTotalChars !== undefined ? { rawArgsTotalChars: event.rawArgsTotalChars } : {}),
+        status: 'running',
+        output: '',
+        ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+        ...(event.at !== undefined ? { startedAt: event.at } : {}),
       }
+      const updated = { ...transcript, items: appendClosingStreaming(toolItem, event.at) }
+      return streaming?.thinkingActive ? withActivity(updated, event.at ?? transcript.activityStartedAt) : updated
+    }
     case 'tool_end':
       return withActivity(
         {
@@ -2766,14 +2768,17 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
       return {
         ...transcript,
-        items: appendItem({
-          kind: 'approval',
-          tool: event.tool,
-          summary: event.summary,
-          ...(event.input !== undefined ? { input: event.input } : {}),
-          ...approval,
-          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-        }),
+        items: appendClosingStreaming(
+          {
+            kind: 'approval',
+            tool: event.tool,
+            summary: event.summary,
+            ...(event.input !== undefined ? { input: event.input } : {}),
+            ...approval,
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          },
+          event.at,
+        ),
       }
     }
     case 'approval_done': {
@@ -2800,33 +2805,39 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
     case 'notice':
       return {
         ...transcript,
-        items: appendItem({
-          kind: 'notice',
-          text: event.text,
-          tone: event.tone,
-          ...(event.transient ? { transient: true } : {}),
-          ...(event.messageId ? { id: event.messageId } : {}),
-          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-        }),
+        items: appendClosingStreaming(
+          {
+            kind: 'notice',
+            text: event.text,
+            tone: event.tone,
+            ...(event.transient ? { transient: true } : {}),
+            ...(event.messageId ? { id: event.messageId } : {}),
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          },
+          event.at,
+        ),
       }
     case 'notification':
       return {
         ...transcript,
-        items: appendItem({
-          kind: 'notification',
-          notificationId: event.notificationId,
-          botId: event.botId,
-          ...(event.botName ? { botName: event.botName } : {}),
-          ...(event.title ? { title: event.title } : {}),
-          message: event.message,
-          ...(event.messageId ? { id: event.messageId } : {}),
-          ...(event.timestamp !== undefined
-            ? { at: event.timestamp }
-            : event.at !== undefined
-              ? { at: event.at }
-              : {}),
-          ...(event.meta ? { meta: event.meta } : {}),
-        }),
+        items: appendClosingStreaming(
+          {
+            kind: 'notification',
+            notificationId: event.notificationId,
+            botId: event.botId,
+            ...(event.botName ? { botName: event.botName } : {}),
+            ...(event.title ? { title: event.title } : {}),
+            message: event.message,
+            ...(event.messageId ? { id: event.messageId } : {}),
+            ...(event.timestamp !== undefined
+              ? { at: event.timestamp }
+              : event.at !== undefined
+                ? { at: event.at }
+                : {}),
+            ...(event.meta ? { meta: event.meta } : {}),
+          },
+          event.at,
+        ),
       }
     case 'outgoing_bot_message': {
       const outgoingItem: AgentTranscriptItem = {
@@ -2864,6 +2875,12 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           const nextItems = items.slice()
           const targetTool = nextItems[toolIdx] as ToolItem
           nextItems[toolIdx] = { ...targetTool, linkedOutgoingMessageId: linkedId }
+          if (streaming) {
+            nextItems[items.length - 1] = {
+              ...clearPreparingTool(closeThinking(streaming, event.at)),
+              streaming: false,
+            }
+          }
           nextItems.push(outgoingItem)
           return {
             ...transcript,
@@ -2873,7 +2890,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
       return {
         ...transcript,
-        items: appendItem(outgoingItem),
+        items: appendClosingStreaming(outgoingItem, event.at),
       }
     }
     case 'settled': {

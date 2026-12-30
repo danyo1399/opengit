@@ -5,11 +5,13 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE,
+  applyAgentChatEvent,
   toolCallSectionLabel,
   toolInput,
   toolSummary,
   type AgentChatEvent,
   type AgentModelInfo,
+  type AgentTranscript,
   type AgentTranscriptItem,
 } from '../src/shared/agentChat'
 import {
@@ -2889,6 +2891,171 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(reopenedTools.find((t) => t.id === 'pi-grep-brace-1')?.summary).toBe('{foo in src')
       expect(reopenedTools.find((t) => t.id === 'pi-grep-brace-2')?.summary).toBe('{"type": in src')
       expect(reopenedTools.find((t) => t.id === 'legacy-grep-empty-1')?.summary).toBe('normalizeAntigravity in /repo/apps')
+    })
+
+    it('closes CLI bot thinking blocks across multi-step tool turns without lingering spinners and preserves chronological SQLite order', async () => {
+      const dir = await makeTempDir('opengit-cli-thinking-spinners-')
+      const binDir = await makeTempDir('opengit-cli-thinking-spinners-bin-')
+      const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+      const emittedEvents: AgentChatEvent[] = []
+      const makeService = () =>
+        createBotsApi({
+          backend: createFakePiBackend().backend,
+          dataDir: () => dir,
+          toolCatalog: new BotToolRegistry(),
+          antigravityCliBin: fakeCli.binPath,
+          cliBotTimings: {
+            readyFallbackMs: 800,
+            readyAfterOutputMs: 120,
+            activeSyncPollMs: 40,
+            submitDelayMs: 25,
+          },
+          emitEvent: (channel, payload) => {
+            if (channel === 'bots:event') {
+              emittedEvents.push((payload as AppEvents['bots:event']).event)
+            }
+          },
+        })
+
+      const svc = makeService()
+      closeables.push(() => svc.shutdown())
+
+      try {
+        const bot = await svc.api.create({
+          name: 'Thinking Spinner Check Bot',
+          about: 'Verifies multi-step CLI thinking blocks close cleanly.',
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        })
+
+        await fakeCli.setScript({
+          conversationId: 'agy-thinking-spinners-1',
+          useHookRelay: true,
+          turns: [
+            {
+              omitTranscriptToolIds: true,
+              toolSteps: [
+                {
+                  // Step 1: transcript-before-hook with thinking + tool call
+                  thinking: 'Step 1 thought: inspect first file.',
+                  hookBeforeTranscript: false,
+                  nativeCalls: [
+                    {
+                      name: 'read_file',
+                      args: { Path: '/repo/one.ts' },
+                      hookCallId: 'call_think_1',
+                      output: 'ONE_OK',
+                    },
+                  ],
+                },
+                {
+                  // Step 2: hook-before-transcript (PreToolUse precedes PLANNER_RESPONSE) with thinking + tool call
+                  thinking: 'Step 2 thought: run grep check.',
+                  hookBeforeTranscript: true,
+                  nativeCalls: [
+                    {
+                      name: 'run_command',
+                      args: { CommandLine: 'rg -n foo apps/' },
+                      hookCallId: 'call_think_2',
+                      output: 'GREP_OK',
+                    },
+                  ],
+                },
+                {
+                  // Step 3: transcript-before-hook with thinking + intermediate text + tool call
+                  thinking: 'Step 3 thought: read second file.',
+                  content: 'Checking second file now.',
+                  hookBeforeTranscript: false,
+                  nativeCalls: [
+                    {
+                      name: 'read_file',
+                      args: { Path: '/repo/two.ts' },
+                      hookCallId: 'call_think_3',
+                      output: 'TWO_OK',
+                    },
+                  ],
+                },
+              ],
+              response: 'All three steps finished cleanly.',
+            },
+          ],
+        })
+
+        await svc.api.prompt(bot.id, 'Investigate multi-step issue.')
+
+        await vi.waitFor(
+          async () => {
+            const d = await svc.api.open(bot.id)
+            expect(d.bot.busy).toBe(false)
+            expect(
+              d.transcript.items.some(
+                (i) => i.kind === 'assistant' && i.text.includes('All three steps finished cleanly.'),
+              ),
+            ).toBe(true)
+          },
+          { timeout: 10_000 },
+        )
+
+        // Every emitted thinking delta must be paired with thinking_end, and folding the live
+        // event stream step by step must NEVER leave multiple active thinking spinners (in fact,
+        // once each thinking+thinking_end pair completes, zero completed blocks remain active).
+        const thinkingEvents = emittedEvents.filter((e) => e.type === 'thinking')
+        const thinkingEndEvents = emittedEvents.filter((e) => e.type === 'thinking_end')
+        expect(thinkingEvents).toHaveLength(3)
+        expect(thinkingEndEvents).toHaveLength(3)
+
+        let folded: AgentTranscript = { items: [], busy: false }
+        let maxActiveThinkingSpinners = 0
+        for (const ev of emittedEvents) {
+          folded = applyAgentChatEvent(folded, ev)
+          const activeCount = folded.items.filter(
+            (i) => i.kind === 'assistant' && Boolean(i.thinkingActive),
+          ).length
+          if (activeCount > maxActiveThinkingSpinners) {
+            maxActiveThinkingSpinners = activeCount
+          }
+          // Whenever any tool starts or finishes, zero assistant thinking blocks may remain active.
+          if (ev.type === 'tool_start' || ev.type === 'tool_end' || ev.type === 'thinking_end' || ev.type === 'message_end') {
+            expect(activeCount).toBe(0)
+          }
+        }
+        // Only transiently active for the single instant between `thinking` and its immediate `thinking_end`.
+        expect(maxActiveThinkingSpinners).toBeLessThanOrEqual(1)
+
+        // Reload from SQLite and verify thinking blocks and intermediate text persisted in chronological
+        // order (not appended after the final reply during `settled`).
+        svc.shutdown()
+        const svc2 = makeService()
+        closeables.push(() => svc2.shutdown())
+        const reloaded = await svc2.api.open(bot.id)
+        const step1ThoughtIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'assistant' && i.thinking.includes('Step 1 thought'),
+        )
+        const step1ToolIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'tool' && i.summary.includes('/repo/one.ts'),
+        )
+        const step2ThoughtIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'assistant' && i.thinking.includes('Step 2 thought'),
+        )
+        const step3ThoughtIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'assistant' && i.thinking.includes('Step 3 thought') && i.text.includes('Checking second file now.'),
+        )
+        const step3ToolIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'tool' && i.summary.includes('/repo/two.ts'),
+        )
+        const finalReplyIdx = reloaded.transcript.items.findIndex(
+          (i) => i.kind === 'assistant' && i.text.includes('All three steps finished cleanly.'),
+        )
+
+        expect(step1ThoughtIdx).toBeGreaterThan(0)
+        expect(step1ThoughtIdx).toBeLessThan(step1ToolIdx)
+        expect(step2ThoughtIdx).toBeGreaterThan(step1ToolIdx)
+        expect(step3ThoughtIdx).toBeGreaterThan(step2ThoughtIdx)
+        expect(step3ThoughtIdx).toBeLessThan(step3ToolIdx)
+        expect(finalReplyIdx).toBeGreaterThan(step3ToolIdx)
+      } finally {
+        svc.shutdown()
+      }
     })
   })
 })
