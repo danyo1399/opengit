@@ -36,6 +36,7 @@ import {
 import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import { openSqliteConnection } from '../src/main/db/sqlite'
 import { migrateDatabase } from '../src/main/db/migrator'
+import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -668,7 +669,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
 
     expect(postResult!.isError).toBe(true)
     expect(db.getChannelLatestSeq(owner.id)).toBe(seqBefore)
-    // Recipient #1's newly created attachment row and file MUST have been rolled back!
+    // Recipient #1's newly created attachment row AND disk files MUST already be rolled back synchronously before dispatchChannelPost returns!
     expect(db.listAttachments(sub1Id)).toHaveLength(0)
     expect(db.listAttachments(sub2Id)).toHaveLength(0)
     const sub1AttDir = path.join(sub1.homeDir, 'attachments')
@@ -676,6 +677,66 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
       const entries = await fs.readdir(sub1AttDir)
       expect(entries.filter((e) => e !== 'thumbnails')).toHaveLength(0)
     }
+    expect(db.listWaitTasksForOwner(owner.id)).toHaveLength(0)
+  })
+
+  it('awaits full attachment rollback on disk before returning when aggregate communication guard refuses after attachment preparation', async () => {
+    const dir = await makeTempDir()
+    let ownerId = ''
+    let sub1Id = ''
+    let sub2Id = ''
+    let guardBlockedResult: FakeToolResult | null = null
+    let diskEntriesImmediatelyAfterFailure: string[] = []
+
+    const fake = createFakeChannelV2Backend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === ownerId && message === 'POST_OVER_TOKEN_BUDGET') {
+          const attPath = path.join(dir, 'large-notes.txt')
+          await fs.writeFile(attPath, 'Detailed release notes '.repeat(80), 'utf8')
+          guardBlockedResult = await callTool('post_channel_message', {
+            text: '@"Alpha Sub" @"Beta Sub" review large notes',
+            attachments: [{ path: attPath }],
+          })
+          // Inspect disk IMMEDIATELY on return (no tick/wait) to prove rollback was awaited!
+          const sub1AttDir = path.join(dir, 'bots', sub1Id, 'attachments')
+          if (existsSync(sub1AttDir)) {
+            diskEntriesImmediatelyAfterFailure = (await fs.readdir(sub1AttDir)).filter((e) => e !== 'thumbnails')
+          }
+        }
+        emit({ type: 'text', delta: 'done' })
+        emit({ type: 'message_end' })
+      },
+    })
+
+    // Small token budget: pre-check passes for short message text (~10 tokens/target = 20),
+    // but after attachment preparation includes manifest + extracted text, final aggregate tokens exceed 80!
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      communicationGuard: { maxHops: 5, maxCallsPerHour: 20, maxTokensPerHour: 80 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const owner = await mgr.api.create({ name: 'Owner', about: '' })
+    const sub1 = await mgr.api.create({ name: 'Alpha Sub', about: '', parentBotId: owner.id })
+    const sub2 = await mgr.api.create({ name: 'Beta Sub', about: '', parentBotId: owner.id })
+    ownerId = owner.id
+    sub1Id = sub1.id
+    sub2Id = sub2.id
+
+    const db = mgr.getDb()!
+    const seqBefore = db.getChannelLatestSeq(owner.id)
+
+    await mgr.api.prompt(owner.id, 'POST_OVER_TOKEN_BUDGET')
+    await waitFor(() => Boolean(guardBlockedResult), Boolean)
+
+    expect(guardBlockedResult!.isError).toBe(true)
+    expect(guardBlockedResult!.details).toMatchObject({ delivered: false, code: 'token_budget_exceeded' })
+    expect(diskEntriesImmediatelyAfterFailure).toEqual([])
+    expect(db.listAttachments(sub1Id)).toHaveLength(0)
+    expect(db.listAttachments(sub2Id)).toHaveLength(0)
+    expect(db.getChannelLatestSeq(owner.id)).toBe(seqBefore)
     expect(db.listWaitTasksForOwner(owner.id)).toHaveLength(0)
   })
 })
@@ -1603,4 +1664,247 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     expect(wrongChannelOnDirect!.isError).toBe(true)
     expect(wrongChannelOnDirect!.text).toContain('respond_to_message')
   })
+
+  it(
+    'exercises a live backend: "cli-agent" sub-bot through cliBotBackend beforeSettle channel reminders, MCP bridge beforeToolCall enforcement, persisted respond_to_channel_message evidence/wait completion, and attached CLI conversation reset',
+    async () => {
+      const dir = await makeTempDir('opengit-ch-v2-cli-')
+      const binDir = await makeTempDir('opengit-fake-agy-ch-v2-')
+      const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+      const sharedCatalog = new BotToolRegistry()
+      let ownerId = ''
+      let cliSubId = ''
+      let post1Seq = 0
+      let post2Seq = 0
+      let ownerReceivedCliReply = false
+      const ownerSystemWakes: string[] = []
+
+      const fake = createFakeChannelV2Backend({
+        enforceBeforeSettle: true,
+        onPrompt: async ({ sessionId, message, emit, callTool }) => {
+          if (sessionId === ownerId && message === 'PING_CLI_1') {
+            const res = await callTool('post_channel_message', {
+              text: '@"CLI Worker" run channel audit #1',
+            })
+            expect(res.isError).toBe(false)
+            post1Seq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+          } else if (sessionId === ownerId && message === 'PING_CLI_2') {
+            const res = await callTool('post_channel_message', {
+              text: '@"CLI Worker" FYI post-reset note',
+            })
+            expect(res.isError).toBe(false)
+            post2Seq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+          } else if (sessionId === ownerId && message.includes('CLI_CHANNEL_REPLY_VERIFIED')) {
+            ownerReceivedCliReply = true
+            const closeRes = await callTool('respond_to_channel_message', { noResponse: true })
+            expect(closeRes.isError).toBe(false)
+          } else if (sessionId === ownerId && message.includes('System message (Channel')) {
+            ownerSystemWakes.push(message)
+          }
+          emit({ type: 'text', delta: 'ok' })
+          emit({ type: 'message_end' })
+        },
+      })
+
+      const mgr = createBotsApi({
+        backend: fake.backend,
+        dataDir: () => dir,
+        toolCatalog: sharedCatalog,
+        antigravityCliBin: fakeCli.binPath,
+        cliBotTimings: {
+          readyFallbackMs: 800,
+          readyAfterOutputMs: 120,
+          cancelGraceMs: 450,
+          compactionTimeoutMs: 4_000,
+          slashCommandSettleMs: 180,
+          activeSyncPollMs: 60,
+          submitDelayMs: 25,
+        },
+        maxDirectResponseReminders: 2,
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => mgr.shutdown())
+
+      // Script the persistent interactive CLI sub-bot:
+      // - Turn 0 (initial channel message): attempts removed `mention` param on `post_channel_message` AND
+      //   calls wrong tool `respond_to_message` via real MCP bridge (both blocked by beforeToolCall policy!),
+      //   then finishes with plain text only -> triggers cliBotBackend beforeSettle Reminder (1/2)!
+      // - Turn 1 (continuation on same PID): calls `respond_to_channel_message` via MCP bridge -> succeeds!
+      // - Turn 2 (after attached CLI newConversation reset): closes second channel message with `{ noResponse: true }`!
+      await fakeCli.setScript({
+        conversationId: 'agy-channel-v2-parity-1',
+        turns: [
+          {
+            mcpCalls: [
+              { name: 'post_channel_message', args: { mention: '@Owner', text: 'legacy param attempt' } },
+              { name: 'respond_to_message', args: { text: 'wrong direct tool on channel turn' } },
+            ],
+            response: 'PRIVATE_CLI_SCRATCHPAD_NEVER_LEAK',
+          },
+          {
+            mcpCalls: [
+              {
+                name: 'respond_to_channel_message',
+                args: { text: 'CLI_CHANNEL_REPLY_VERIFIED: audit passed via MCP.' },
+              },
+            ],
+            response: 'PRIVATE_CLI_AFTER_REPLY_NEVER_LEAK',
+          },
+        ],
+      })
+
+      const owner = await mgr.api.create({ name: 'Owner', about: '' })
+      const cliSub = await mgr.api.create({
+        name: 'CLI Worker',
+        about: 'CLI-backed channel worker',
+        parentBotId: owner.id,
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+        cliModel: 'gemini-2.5-pro',
+        cliReasoningEffort: 'medium',
+      })
+      ownerId = owner.id
+      cliSubId = cliSub.id
+
+      // 1. Trigger channel message -> CLI sub-bot runs Turn 0 (MCP policy blocks + plain text -> beforeSettle reminder)
+      //    and Turn 1 (MCP respond_to_channel_message) on the SAME persistent interactive process!
+      await mgr.api.prompt(owner.id, 'PING_CLI_1')
+
+      const db = mgr.getDb()!
+      await waitFor(
+        async () => {
+          const wait1 = post1Seq > 0 ? db.getWaitTaskByChannelEvent(owner.id, post1Seq, cliSubId) : null
+          const subDetail = await mgr.api.open(cliSubId)
+          return Boolean(
+            ownerReceivedCliReply &&
+              wait1?.status === 'completed' &&
+              !subDetail.bot.busy,
+          )
+        },
+        Boolean,
+        15_000,
+      )
+
+      // Verify persistent single PTY process received Turn 0 + Reminder (1/2) continuation!
+      const procsAfterTurn1 = await fakeCli.readProcesses()
+      expect(procsAfterTurn1).toHaveLength(1)
+      const turnsAfterTurn1 = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+      expect(turnsAfterTurn1).toHaveLength(2)
+      expect(new Set(turnsAfterTurn1.map((t) => t.pid)).size).toBe(1)
+      expect(turnsAfterTurn1[1].prompt).toContain('Reminder (1/2)')
+      expect(turnsAfterTurn1[1].prompt).toContain('respond_to_channel_message')
+
+      // Verify MCP bridge beforeToolCall policy rejections were recorded as tool errors in CLI bot transcript!
+      const cliDetail1 = await mgr.api.open(cliSubId)
+      const blockedLegacyPost = cliDetail1.transcript.items.find(
+        (i) => i.kind === 'tool' && i.name === 'post_channel_message',
+      )
+      expect(blockedLegacyPost && blockedLegacyPost.kind === 'tool' && blockedLegacyPost.status === 'error').toBe(true)
+      expect(blockedLegacyPost && blockedLegacyPost.kind === 'tool' ? blockedLegacyPost.output : '').toContain(
+        'removed recipient parameter',
+      )
+      const blockedDirectResp = cliDetail1.transcript.items.find(
+        (i) => i.kind === 'tool' && i.name === 'respond_to_message',
+      )
+      expect(blockedDirectResp && blockedDirectResp.kind === 'tool' && blockedDirectResp.status === 'error').toBe(true)
+      expect(blockedDirectResp && blockedDirectResp.kind === 'tool' ? blockedDirectResp.output : '').toContain(
+        'respond_to_channel_message',
+      )
+
+      // Verify channel_wait completed with 'replied' + responseChannelSeq and persisted channelResponse tool evidence!
+      const wait1 = db.getWaitTaskByChannelEvent(owner.id, post1Seq, cliSubId)!
+      expect(wait1.status).toBe('completed')
+      expect(wait1.outcome).toBe('replied')
+      expect(typeof wait1.responseChannelSeq).toBe('number')
+      expect(wait1.targetTurnId).toBeTruthy()
+      const evidence1 = db.findChannelResponseEvidenceForTurn({
+        channelId: owner.id,
+        channelSeq: post1Seq,
+        targetBotId: cliSubId,
+        targetTurnId: wait1.targetTurnId!,
+      })
+      expect(evidence1).toMatchObject({ outcome: 'replied', responseChannelSeq: wait1.responseChannelSeq })
+      const cliRespTool1 = cliDetail1.transcript.items.find(
+        (i) => i.kind === 'tool' && i.name === 'respond_to_channel_message',
+      )
+      expect(cliRespTool1 && cliRespTool1.kind === 'tool' ? cliRespTool1.channelResponse : null).toMatchObject({
+        responded: true,
+        mode: 'replied',
+        channelId: owner.id,
+        channelSeq: post1Seq,
+        responseChannelSeq: wait1.responseChannelSeq,
+        turnId: wait1.targetTurnId,
+      })
+
+      // Verify reply event & lifecycle-only bot.turn.settled (zero private scratchpad leakage, zero duplicate owner settle wake!)
+      const replyEv = db.getChannelEvent(owner.id, wait1.responseChannelSeq!)!
+      expect(replyEv.type).toBe('message.posted')
+      if (replyEv.type === 'message.posted') {
+        expect(replyEv.payload.replyToSeq).toBe(post1Seq)
+        expect(replyEv.payload.text).toContain('CLI_CHANNEL_REPLY_VERIFIED')
+      }
+      const chAfter1 = await mgr.api.getChannel(owner.id)
+      const cliSettle1 = chAfter1.events.find(
+        (e): e is Extract<typeof e, { type: 'bot.turn.settled' }> =>
+          e.type === 'bot.turn.settled' && e.payload.botId === cliSubId,
+      )!
+      expect(cliSettle1.payload.responseOutcome).toBe('replied')
+      expect(cliSettle1.payload.responseChannelSeq).toBe(wait1.responseChannelSeq)
+      expect(cliSettle1.payload.summary).not.toContain('PRIVATE_CLI_')
+      // Because CLI Worker woke Owner via message.posted, Owner must NOT receive a duplicate channel-settle wake!
+      expect(ownerSystemWakes).toHaveLength(0)
+
+      // 2. Attach diagnostic CLI terminal and perform attached CLI `newConversation` reset (keepAttachedCliLive path),
+      //    then send a second channel post that closes with `{ noResponse: true }`:
+      //    confirms activeTurnWokeOwner & pendingChannelResponseMeta were cleared and do not leak across reset!
+      await fakeCli.setScript({
+        conversationId: 'agy-channel-v2-parity-2',
+        defaultTurn: {
+          mcpCalls: [
+            {
+              name: 'respond_to_channel_message',
+              args: { noResponse: true },
+            },
+          ],
+          response: 'Closed silently after reset.',
+        },
+      })
+      await mgr.api.attachCliTerminal(cliSubId, { cols: 100, rows: 30 })
+      await mgr.api.newConversation(cliSubId)
+
+      await mgr.api.prompt(owner.id, 'PING_CLI_2')
+      await waitFor(
+        async () => {
+          const wait2 = post2Seq > 0 ? db.getWaitTaskByChannelEvent(owner.id, post2Seq, cliSubId) : null
+          const cliDet = await mgr.api.open(cliSubId)
+          return {
+            done: Boolean(wait2?.status === 'completed' && ownerSystemWakes.length === 1),
+            post2Seq,
+            wait2Status: wait2?.status ?? null,
+            cliBusy: cliDet.bot.busy,
+            cliItems: cliDet.transcript.items.map((i) => ({ kind: i.kind, name: i.kind === 'tool' ? i.name : undefined, text: 'text' in i ? String(i.text).slice(0, 40) : undefined })),
+            ownerSystemWakesLen: ownerSystemWakes.length,
+            settledCount: db.listChannelEventsPage(owner.id, { limit: 20 }).events.filter((e) => e.type === 'bot.turn.settled').length,
+          }
+        },
+        (v) => v.done,
+        5_000,
+      )
+
+      const wait2 = db.getWaitTaskByChannelEvent(owner.id, post2Seq, cliSubId)!
+      expect(wait2.status).toBe('completed')
+      expect(wait2.outcome).toBe('no_response')
+      expect(wait2.responseChannelSeq).toBeNull()
+      // Verify persisted respond_to_channel_message({ noResponse: true }) evidence on the post-reset turn!
+      const evidence2 = db.findChannelResponseEvidenceForTurn({
+        channelId: owner.id,
+        channelSeq: post2Seq,
+        targetBotId: cliSubId,
+        targetTurnId: wait2.targetTurnId!,
+      })
+      expect(evidence2).toMatchObject({ outcome: 'no_response' })
+      expect(ownerSystemWakes[0]).toContain('CLI Worker')
+    },
+    30_000,
+  )
 })

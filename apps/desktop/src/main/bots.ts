@@ -3372,11 +3372,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     botId: string,
     attachmentIds: readonly string[] | undefined,
     excludeInboxId?: string,
-  ): void {
-    if (!attachmentIds?.length) return
+  ): Promise<void> {
+    if (!attachmentIds?.length) return Promise.resolve()
     const store = tryEnsureDb()
-    if (!store) return
+    if (!store) return Promise.resolve()
     const inboxRefs = findActiveInboxAttachmentRefs(botId, excludeInboxId)
+    const pendingDeletes: Array<Promise<void>> = []
     let deletedAny = false
     for (const attachmentId of attachmentIds) {
       const remainingRefs = inboxRefs.get(attachmentId)
@@ -3420,15 +3421,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         store.countAttachmentMessageRefs(botId, attachmentId) === 0
       ) {
         deletedAny = true
-        trackBackgroundTask(
-          hardDeleteBotAttachment(store, botId, attachmentId).then(() => {
+        const deleteTask = hardDeleteBotAttachment(store, botId, attachmentId)
+          .then(() => {
             broadcastAttachments(botId)
-          }),
-          botId,
-        )
+          })
+          .catch(() => undefined)
+        trackBackgroundTask(deleteTask, botId)
+        pendingDeletes.push(deleteTask)
       }
     }
     if (deletedAny) broadcastAttachments(botId)
+    return pendingDeletes.length > 0 ? Promise.all(pendingDeletes).then(() => undefined) : Promise.resolve()
   }
 
   function rollbackStagedAttachments(session: LiveBotSession): void {
@@ -6517,14 +6520,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     // 4. Prepare recipient attachments with full cross-recipient rollback on any error.
     const startedAt = now()
     const preparedByRecipientId = new Map<string, Awaited<ReturnType<typeof prepareAttachmentsForRecipient>>>()
-    const rollbackAllPrepared = () => {
+    const rollbackAllPrepared = async (): Promise<void> => {
+      const cleanups: Array<Promise<void>> = []
       for (const [recipientId, prep] of preparedByRecipientId.entries()) {
         if (prep.newlyCreatedRecords.length > 0) {
-          cleanupUnlinkedAttachments(
-            recipientId,
-            prep.newlyCreatedRecords.map((r) => r.id),
+          cleanups.push(
+            cleanupUnlinkedAttachments(
+              recipientId,
+              prep.newlyCreatedRecords.map((r) => r.id),
+            ),
           )
         }
+      }
+      if (cleanups.length > 0) {
+        await Promise.all(cleanups)
       }
     }
 
@@ -6554,7 +6563,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })
           preparedByRecipientId.set(target.id, prepared)
         } catch (error) {
-          rollbackAllPrepared()
+          await rollbackAllPrepared()
           return {
             ok: false,
             code: 'invalid_args',
@@ -6585,7 +6594,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       allowDirectContinuation: true,
     })
     if (!committed.allowed) {
-      rollbackAllPrepared()
+      await rollbackAllPrepared()
       const noRespHint =
         input.isResponseTool &&
         (committed.code === 'depth_cap' ||
@@ -6773,7 +6782,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         if (prepared?.newlyCreatedRecords.length) {
-          cleanupUnlinkedAttachments(
+          await cleanupUnlinkedAttachments(
             target.id,
             prepared.newlyCreatedRecords.map((r) => r.id),
           )
@@ -12460,6 +12469,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           liveNow.activeChain = undefined
           liveNow.activeLineage = undefined
           liveNow.pendingResponseObligation = null
+          liveNow.activeTurnWokeOwner = false
+          liveNow.pendingChannelResponseMeta = null
           liveNow.activeTurnPromptText = ''
           liveNow.activeTurnReplyText = ''
           liveNow.activeTurnError = null
