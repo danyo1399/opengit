@@ -2989,8 +2989,14 @@ export interface CreateBotInput {
   rules?: string[]
   /** Optional initial recurring cron routines to seed on creation. */
   routines?: BotTemplateRoutine[]
-  /** Optional read-only template provenance recorded when created from a template. */
-  templateProvenance?: BotTemplateProvenance | null
+  /** Optional template provenance reference (main process authoritatively resolves templateName, templateRevision, templateInstantiatedAt, and snapshotDigest). */
+  templateProvenance?: {
+    templateId: string
+    templateRevision?: number
+    templateName?: string
+    templateInstantiatedAt?: number
+    snapshotDigest?: string
+  } | null
   /** Optional explicit palette color ID; omitted values auto-assign the least-used color in the profile. */
   avatarColor?: BotAvatarColorId
   /** Optional explicit single-grapheme emoji; omitted values auto-assign the least-used curated emoji. */

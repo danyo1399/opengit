@@ -299,10 +299,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
               })),
               templateProvenance: {
                 templateId: prefillTpl.id,
-                templateName: prefillTpl.name,
                 templateRevision: prefillTpl.currentRevision,
-                templateInstantiatedAt: Date.now(),
-                snapshotDigest: '',
               },
             }
           : {}),

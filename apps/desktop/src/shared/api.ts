@@ -1481,6 +1481,8 @@ export interface BotTemplatesApi {
   create(input: SaveBotTemplateInput): Promise<BotTemplateSummary>
   /** Update an existing profile Bot Template (creates a new immutable revision for future creations). */
   update(id: string, input: SaveBotTemplateInput): Promise<BotTemplateSummary>
+  /** Toggle profile-wide `assignToAllBots` without revalidating unchanged resource references or bumping template content revision. */
+  setAssignToAllBots(id: string, assignToAllBots: boolean): Promise<BotTemplateSummary>
   /** Delete a template (blocked if effectively assigned unless `unassignFirst: true` is explicitly confirmed). */
   delete(id: string, options?: DeleteBotTemplateOptions): Promise<DeleteBotTemplateResult>
   /** List all active templates with tri-state override and effective assignment status for `botId` (or default inherit state when null/omitted). */

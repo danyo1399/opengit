@@ -258,6 +258,11 @@ export interface BotTemplatesDb {
     input: ValidatedBotTemplateInput,
     options?: { now?: number },
   ): { template: BotTemplateRecord; revision: BotTemplateRevisionRecord } | null
+  setAssignToAllBots(
+    id: string,
+    assignToAllBots: boolean,
+    options?: { now?: number },
+  ): BotTemplateRecord | null
   softDeleteTemplate(
     id: string,
     options?: { now?: number },
@@ -314,6 +319,10 @@ export function createBotTemplatesDb(db: SqliteDatabase): BotTemplatesDb {
       current_revision = ?,
       updated_at = ?
     WHERE id = ? AND deleted_at IS NULL
+  `)
+
+  const stmtUpdateAssignToAll = db.prepare(`
+    UPDATE bot_templates SET assign_to_all_bots = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
   `)
 
   const stmtSoftDeleteTemplate = db.prepare(`
@@ -532,6 +541,20 @@ export function createBotTemplatesDb(db: SqliteDatabase): BotTemplatesDb {
           const template = rowToTemplateRecord(stmtGetById.get(id)!)
           const revision = rowToRevisionRecord(stmtGetRevision.get(id, nextRevision)!)
           return { template, revision }
+        },
+        'IMMEDIATE',
+      )
+    },
+    setAssignToAllBots(id, assignToAllBots, options) {
+      const ts = Math.floor(options?.now ?? Date.now())
+      return withTransaction(
+        db,
+        () => {
+          const existingRow = stmtGetActiveById.get(id)
+          if (!existingRow) return null
+          stmtUpdateAssignToAll.run(assignToAllBots ? 1 : 0, ts, id)
+          const updatedRow = stmtGetActiveById.get(id)
+          return updatedRow ? rowToTemplateRecord(updatedRow) : null
         },
         'IMMEDIATE',
       )

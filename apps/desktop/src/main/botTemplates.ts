@@ -54,6 +54,7 @@ export interface BotTemplatesService {
   getTemplateRevision(templateId: string, revision: number): BotTemplateRevisionRecord | null
   findTemplatesUsingLibrarySkill(skillId: number): BotTemplateReferenceInfo[]
   findTemplatesUsingMcpServer(serverName: string): BotTemplateReferenceInfo[]
+  onBotCreated(botId: string): void
   onBotDeleted(botId: string): void
 }
 
@@ -378,6 +379,36 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
       return summary
     },
 
+    async setAssignToAllBots(id: string, assignToAllBots: boolean): Promise<BotTemplateSummary> {
+      const db = requireDb()
+      const startedAt = now()
+      const trimmed = typeof id === 'string' ? id.trim() : ''
+      if (!trimmed) throw new Error('Template ID is required.')
+      if (typeof assignToAllBots !== 'boolean') {
+        throw new Error('assignToAllBots must be a boolean.')
+      }
+      const existing = db.botTemplates.getTemplate(trimmed)
+      if (!existing) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+      const updated = db.botTemplates.setAssignToAllBots(trimmed, assignToAllBots, { now: startedAt })
+      if (!updated) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+      const summary = buildTemplateSummary(db, updated)
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: assignToAllBots ? 'Bot Templates: Assign to all bots' : 'Bot Templates: Unassign from all bots',
+        detail: `${assignToAllBots ? 'Enabled' : 'Disabled'} "Assign to all bots" for "${updated.name}" (${updated.id})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      publishChanged('assign-all-updated', updated.id)
+      options.onBotAssignmentsChanged?.()
+      return summary
+    },
+
     async delete(id: string, deleteOptions?: DeleteBotTemplateOptions): Promise<DeleteBotTemplateResult> {
       const db = requireDb()
       const startedAt = now()
@@ -546,9 +577,27 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
     getTemplateRevision: (templateId, revision) => tryDb()?.botTemplates.getTemplateRevision(templateId, revision) ?? null,
     findTemplatesUsingLibrarySkill,
     findTemplatesUsingMcpServer,
+    onBotCreated: (botId) => {
+      try {
+        const db = tryDb()
+        if (!db) return
+        const hasGlobal = db.botTemplates.listActiveTemplates().some((tpl) => tpl.assignToAllBots)
+        if (hasGlobal) {
+          publishChanged('bot-created', undefined, [botId])
+        }
+      } catch {
+        // Best-effort notification.
+      }
+    },
     onBotDeleted: (botId) => {
       try {
-        tryDb()?.botTemplates.deleteOverridesForBot(botId)
+        const db = tryDb()
+        if (!db) return
+        const removed = db.botTemplates.deleteOverridesForBot(botId)
+        const hasActiveTemplates = removed > 0 || db.botTemplates.listActiveTemplates().length > 0
+        if (hasActiveTemplates) {
+          publishChanged('bot-deleted', undefined, [botId])
+        }
       } catch {
         // Best-effort cleanup; FK cascade handles DB deletes.
       }

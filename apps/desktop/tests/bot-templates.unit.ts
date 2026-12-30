@@ -1066,4 +1066,174 @@ describe('Tool contract, MCP bridge parity, atomic instantiation, rollback, and 
     expect(cliFailRes.text).toMatch(/not installed|unavailable/i)
     expect(env.botsSvc.getDb()!.listBots()).toHaveLength(1)
   })
+
+  it('setAssignToAllBots toggles immediately even with stale deleted skill / disabled MCP without bumping template revisions', async () => {
+    const env = await createFullEnv({ mcpServers: [{ name: 'flaky-mcp', enabled: true }] })
+    const parent = await env.botsSvc.api.create({ name: 'Toggle Lead', about: 'Top-level bot' })
+    const savedSkill = await env.botsSvc.api.saveLibrarySkill({
+      name: 'ephemeral-skill',
+      description: 'Will be deleted while assigned',
+      content: '# Ephemeral',
+    })
+
+    const tpl = await env.botsSvc.botTemplates.api.create({
+      name: 'Stale Ref Preset',
+      about: 'References a skill and MCP that will become stale',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      mcpServers: ['flaky-mcp'],
+      librarySkillIds: [savedSkill.skill.id],
+      assignToAllBots: true,
+    })
+    expect(tpl.currentRevision).toBe(1)
+    expect(env.botsSvc.getDb()!.botTemplates.listRevisions(tpl.id)).toHaveLength(1)
+
+    // Delete the Skill Library skill and disable the MCP server so references are now stale.
+    await env.botsSvc.api.deleteLibrarySkill(savedSkill.skill.id)
+    env.mcp!.servers[0].enabled = false
+
+    // Full content update still validates references and rejects stale refs.
+    await expect(
+      env.botsSvc.botTemplates.api.update(tpl.id, {
+        name: tpl.name,
+        about: tpl.about,
+        backend: 'pi',
+        model: { provider: 'standin', id: 'stand-in' },
+        mcpServers: ['flaky-mcp'],
+        librarySkillIds: [savedSkill.skill.id],
+        assignToAllBots: false,
+      }),
+    ).rejects.toThrow(/does not exist|disabled/i)
+
+    // Dedicated assignment-only toggle succeeds immediately without revalidating stale refs or bumping revision!
+    const unassigned = await env.botsSvc.botTemplates.api.setAssignToAllBots(tpl.id, false)
+    expect(unassigned.assignToAllBots).toBe(false)
+    expect(unassigned.currentRevision).toBe(1)
+    expect(unassigned.effectiveBotCount).toBe(0)
+    expect(env.botsSvc.getDb()!.botTemplates.listRevisions(tpl.id)).toHaveLength(1)
+
+    // Effective assignment is revoked immediately for bots.
+    await env.botsSvc.api.prompt(parent.id, 'init')
+    const exec = env.fakePi.sessionTools.get(parent.id)!
+    const listRes = await exec('list_bot_templates', {})
+    expect(listRes.details).toMatchObject({ count: 0 })
+
+    // Re-enabling assignment-only toggle also does not bump revision.
+    const reenabled = await env.botsSvc.botTemplates.api.setAssignToAllBots(tpl.id, true)
+    expect(reenabled.assignToAllBots).toBe(true)
+    expect(reenabled.currentRevision).toBe(1)
+    expect(env.botsSvc.getDb()!.botTemplates.listRevisions(tpl.id)).toHaveLength(1)
+
+    // Disabling again unblocks normal deletion even with stale references still present!
+    await env.botsSvc.botTemplates.api.setAssignToAllBots(tpl.id, false)
+    const delRes = await env.botsSvc.botTemplates.api.delete(tpl.id)
+    expect(delRes.deleted).toBe(true)
+  })
+
+  it('owner New bot prefill resolves authoritative revision snapshotDigest in main process and keeps provenance immutable', async () => {
+    const env = await createFullEnv()
+    const tpl = await env.botsSvc.botTemplates.api.create({
+      name: 'Owner Prefill Base',
+      about: 'Base preset for owner prefill',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      instructions: 'Template default instructions.',
+      rules: ['Template rule 1'],
+    })
+    const rev1 = env.botsSvc.getDb()!.botTemplates.getTemplateRevision(tpl.id, 1)!
+    expect(rev1.snapshotDigest).toMatch(/^[0-9a-f]{64}$/)
+
+    // Simulate owner New bot prefill with customized instructions AND forged/empty client provenance fields.
+    const ownerBot = await env.botsSvc.api.create({
+      name: 'Owner Prefilled',
+      about: 'Customized by owner',
+      instructions: 'Owner edited instructions before create.',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      rules: ['Template rule 1'],
+      templateProvenance: {
+        templateId: tpl.id,
+        templateRevision: 1,
+        templateName: 'Forged Client Name',
+        templateInstantiatedAt: 1,
+        snapshotDigest: '',
+      },
+    })
+
+    // Main process ignores empty/forged client provenance and stamps authoritative DB revision values.
+    expect(ownerBot.instructions).toBe('Owner edited instructions before create.')
+    expect(ownerBot.templateProvenance).toMatchObject({
+      templateId: tpl.id,
+      templateName: 'Owner Prefill Base',
+      templateRevision: 1,
+      snapshotDigest: rev1.snapshotDigest,
+    })
+    expect(ownerBot.templateProvenance!.templateInstantiatedAt).toBeGreaterThan(1)
+    const agentsMd = await fs.readFile(path.join(ownerBot.homeDir, 'AGENTS.md'), 'utf8')
+    expect(agentsMd).toContain('## Instructions\n\nOwner edited instructions before create.')
+
+    // Updating (renaming + bumping to rev 2) and deleting the template leaves owner-prefilled provenance untouched.
+    const updatedTpl = await env.botsSvc.botTemplates.api.update(tpl.id, {
+      name: 'Renamed Preset',
+      about: 'Updated preset',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      instructions: 'Rev 2 instructions.',
+    })
+    expect(updatedTpl.currentRevision).toBe(2)
+    await env.botsSvc.botTemplates.api.delete(tpl.id)
+
+    const persisted = env.botsSvc.getDb()!.getBot(ownerBot.id)!
+    expect(persisted.templateProvenance).toEqual(ownerBot.templateProvenance)
+    expect(persisted.instructions).toBe('Owner edited instructions before create.')
+
+    // Unknown templateId in provenance is rejected rather than persisting bogus provenance.
+    await expect(
+      env.botsSvc.api.create({
+        name: 'Bad Provenance Bot',
+        about: 'Should fail',
+        templateProvenance: { templateId: 'bot-tpl-does-not-exist' },
+      }),
+    ).rejects.toThrow(/does not exist/i)
+  })
+
+  it('bot creation and deletion emit botTemplates.changed refresh events and clean up per-bot overrides', async () => {
+    const env = await createFullEnv()
+    const changedReasons: Array<{ reason: string; affectedBotIds?: string[] }> = []
+    env.eventBus.subscribe('botTemplates.changed', (payload) => {
+      changedReasons.push({ reason: payload.reason, affectedBotIds: payload.affectedBotIds })
+    })
+
+    const globalTpl = await env.botsSvc.botTemplates.api.create({
+      name: 'Global Refresh Tpl',
+      about: 'Assigned globally',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      assignToAllBots: true,
+    })
+    const explicitTpl = await env.botsSvc.botTemplates.api.create({
+      name: 'Explicit Refresh Tpl',
+      about: 'Assigned explicitly',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      assignToAllBots: false,
+    })
+    changedReasons.length = 0
+
+    const bot = await env.botsSvc.api.create({ name: 'Lifecycle Bot', about: 'Created then deleted' })
+    expect(changedReasons.some((e) => e.reason === 'bot-created' && e.affectedBotIds?.includes(bot.id))).toBe(true)
+    expect((await env.botsSvc.botTemplates.api.get(globalTpl.id))?.effectiveBotCount).toBe(1)
+
+    await env.botsSvc.botTemplates.api.setBotOverrides(bot.id, [{ templateId: explicitTpl.id, mode: 'include' }])
+    expect((await env.botsSvc.botTemplates.api.get(explicitTpl.id))?.effectiveBotCount).toBe(1)
+    expect(env.botsSvc.getDb()!.botTemplates.listOverridesForBot(bot.id)).toHaveLength(1)
+
+    changedReasons.length = 0
+    await env.botsSvc.api.delete(bot.id)
+
+    expect(changedReasons.some((e) => e.reason === 'bot-deleted' && e.affectedBotIds?.includes(bot.id))).toBe(true)
+    expect(env.botsSvc.getDb()!.botTemplates.listOverridesForBot(bot.id)).toHaveLength(0)
+    expect((await env.botsSvc.botTemplates.api.get(globalTpl.id))?.effectiveBotCount).toBe(0)
+    expect((await env.botsSvc.botTemplates.api.get(explicitTpl.id))?.effectiveBotCount).toBe(0)
+  })
 })

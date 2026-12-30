@@ -886,31 +886,14 @@ export function BotTemplatesPreferences() {
     void refresh()
   })
 
+  useAppEvent('bots:list', () => {
+    void refresh()
+  })
+
   const handleToggleAssignAll = async (tpl: BotTemplateSummary, next: boolean) => {
     setBusyId(tpl.id)
     try {
-      await api.botTemplates.update(tpl.id, {
-        name: tpl.name,
-        about: tpl.about,
-        backend: tpl.backend,
-        ...(tpl.backend === 'cli-agent'
-          ? {
-              cliHarnessId: tpl.cliHarnessId,
-              cliModel: tpl.cliModel,
-              cliReasoningEffort: tpl.cliReasoningEffort,
-            }
-          : {
-              model: tpl.model,
-              reasoningEffort: tpl.reasoningEffort,
-            }),
-        instructions: tpl.instructions,
-        mcpServers: tpl.mcpServers,
-        librarySkillIds: tpl.librarySkillIds,
-        localSkills: tpl.localSkills,
-        rules: tpl.rules,
-        routines: tpl.routines,
-        assignToAllBots: next,
-      })
+      await api.botTemplates.setAssignToAllBots(tpl.id, next)
       toast(
         'info',
         next ? `"${tpl.name}" assigned to all bots` : `"${tpl.name}" no longer assigned to all bots`,

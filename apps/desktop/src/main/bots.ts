@@ -8022,15 +8022,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const timestamp = now()
         const id = mintBotId(lockedStore)
         const homeDir = botHomeDir(id)
-        const templateProvenance: BotTemplateProvenance | null = input.templateProvenance
-          ? {
-              templateId: input.templateProvenance.templateId,
-              templateName: input.templateProvenance.templateName,
-              templateRevision: input.templateProvenance.templateRevision,
-              templateInstantiatedAt: input.templateProvenance.templateInstantiatedAt || timestamp,
-              snapshotDigest: input.templateProvenance.snapshotDigest,
-            }
-          : null
+        let templateProvenance: BotTemplateProvenance | null = null
+        if (input.templateProvenance) {
+          const reqTplId =
+            typeof input.templateProvenance.templateId === 'string' ? input.templateProvenance.templateId.trim() : ''
+          if (!reqTplId) {
+            throw new Error('Template provenance requires a non-empty templateId.')
+          }
+          const tplRecord = lockedStore.botTemplates.getTemplate(reqTplId, { includeDeleted: true })
+          if (!tplRecord) {
+            throw new Error(`Referenced bot template "${reqTplId}" does not exist.`)
+          }
+          const requestedRev =
+            typeof input.templateProvenance.templateRevision === 'number' &&
+            Number.isInteger(input.templateProvenance.templateRevision) &&
+            input.templateProvenance.templateRevision >= 1
+              ? input.templateProvenance.templateRevision
+              : tplRecord.currentRevision
+          const revisionRecord =
+            lockedStore.botTemplates.getTemplateRevision(tplRecord.id, requestedRev) ??
+            lockedStore.botTemplates.getLatestRevision(tplRecord.id)
+          if (!revisionRecord || !revisionRecord.snapshotDigest) {
+            throw new Error(
+              `Referenced bot template "${tplRecord.name}" (${tplRecord.id}) revision ${requestedRev} could not be resolved.`,
+            )
+          }
+          templateProvenance = {
+            templateId: tplRecord.id,
+            templateName: revisionRecord.name,
+            templateRevision: revisionRecord.revision,
+            templateInstantiatedAt: timestamp,
+            snapshotDigest: revisionRecord.snapshotDigest,
+          }
+        }
 
         const nextRecord: BotRecord = {
           id,
@@ -8155,6 +8179,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { models, defaultModel, cliHarnesses } = await currentModels()
     const summary = summaryOfRecord(record, models, defaultModel, undefined, undefined, cliHarnesses)
     broadcastList()
+    botTemplatesService.onBotCreated(record.id)
     broadcastSkillLibrary({ reason: 'bot-created', at: now(), affectedBotIds: [record.id] })
     if (bootstrapRules.length > 0 || bootstrapLocalSkills.length > 0 || bootstrapLibrarySkillIds.length > 0) {
       broadcastKnowledge(record.id)
@@ -12200,6 +12225,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
 
         broadcastList()
+        for (const targetId of cleanupOrder) {
+          botTemplatesService.onBotDeleted(targetId)
+        }
         for (const ownerId of affectedSurvivingWaitOwners) {
           notifyWaitTasksChanged(ownerId, 'target_deleted')
         }

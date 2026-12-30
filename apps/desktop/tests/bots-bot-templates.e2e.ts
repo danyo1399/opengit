@@ -257,6 +257,20 @@ describe('Bots: Profile-scoped Bot Templates E2E', () => {
     expect(impacts.skillImpact.botTemplateNames).toEqual(['Ops Specialist'])
     expect(impacts.mcpImpact.map((t) => t.name)).toEqual(['Ops Specialist'])
 
+    // Delete the referenced Skill Library skill so Ops Specialist holds a stale reference;
+    // toggling Assign to all bots off and back on must still succeed without blocking or bumping revision.
+    await page.evaluate(
+      (skillId: number) => window.opengit.invoke('bots.deleteLibrarySkill', [skillId]),
+      seeded.skillId,
+    )
+    const tplRow = page.getByTestId(`bot-template-row-${impacts.templateId}`)
+    await page.getByTestId(`bot-template-row-assign-all-${impacts.templateId}`).click()
+    await tplRow.getByText('Explicit only').waitFor()
+    expect(await tplRow.textContent()).toContain('rev 1')
+    await page.getByTestId(`bot-template-row-assign-all-${impacts.templateId}`).click()
+    await tplRow.getByText('All bots · 0 effective bots').waitFor()
+    expect(await tplRow.textContent()).toContain('rev 1')
+
     // Deleting an assigned (assignToAllBots=true) template prompts explicit Unassign and delete confirmation
     await page.getByTestId(`bot-template-row-delete-${impacts.templateId}`).click()
     const confirmDialog = page.getByRole('dialog', { name: /Unassign and delete/i })
@@ -367,6 +381,26 @@ describe('Bots: Profile-scoped Bot Templates E2E', () => {
     await newDialog.getByLabel('Instructions (optional)').fill('Owner customized instructions.')
     await newDialog.getByRole('button', { name: 'Create bot' }).click()
     await botsPage.getByTestId('bot-chat-title').getByText('Owner Prefilled Bot').waitFor()
+
+    // Verify owner-prefilled bot persisted authoritative non-empty SHA-256 provenance digest from main process
+    const ownerPrefillProvenance = (await page.evaluate(async () => {
+      const list = (await window.opengit.invoke('bots.list', [])) as {
+        ok: boolean
+        value: {
+          bots: Array<{
+            name: string
+            templateProvenance?: { templateId: string; templateName: string; templateRevision: number; snapshotDigest: string } | null
+          }>
+        }
+      }
+      return list.value.bots.find((b) => b.name === 'Owner Prefilled Bot')?.templateProvenance ?? null
+    })) as { templateId: string; templateName: string; templateRevision: number; snapshotDigest: string } | null
+    expect(ownerPrefillProvenance).toMatchObject({
+      templateId,
+      templateName: 'Release Helper Preset',
+      templateRevision: 1,
+    })
+    expect(ownerPrefillProvenance?.snapshotDigest).toMatch(/^[0-9a-f]{64}$/)
 
     // 2. Top-level bot with zero assigned templates is denied create_bot with actionable guidance
     await botsPage.getByTestId('bot-input').fill('TRY_UNASSIGNED')
