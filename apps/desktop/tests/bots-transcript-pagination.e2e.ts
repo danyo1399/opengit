@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE, defaultBotSettings } from '../src/shared/bots'
 import { openBotsDb } from '../src/main/botsDb'
-import { configureAi, launchApp, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -131,12 +131,12 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
     await page.getByTestId('welcome-view').waitFor()
     await configureAi(page, ai.url, 'stand-in')
 
-    // Open Bots pane and select Archive Bot.
-    await page.getByTestId('welcome-bots').click()
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-large"]').click()
+    // Open Bots window and select Archive Bot.
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-large"]').click()
 
     // Verify IPC BotDetail payload itself contains only the latest page (100 items) and accurate pagination metadata.
-    const ipcDetail = (await page.evaluate(() => window.opengit.invoke('bots.open', ['bot-large']))) as {
+    const ipcDetail = (await botsPage.evaluate(() => window.opengit.invoke('bots.open', ['bot-large']))) as {
       ok: boolean
       value?: {
         transcript: { items: unknown[] }
@@ -155,7 +155,7 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
 
     // Wait for transcript to hydrate and verify ONLY the latest page (100 items) is loaded,
     // while virtualization keeps rendered DOM nodes strictly bounded.
-    const transcript = page.getByTestId('bot-transcript')
+    const transcript = botsPage.getByTestId('bot-transcript')
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
     expect(await transcript.getAttribute('data-loaded-count')).toBe(String(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE))
     const initialRenderedCount = await transcript.locator('[data-message-id]').count()
@@ -165,7 +165,7 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
     expect(await transcript.locator(`[data-message-id="${pinnedTargetId}"]`).count()).toBe(0)
 
     // Load older button is visible at the top of the transcript.
-    const loadOlderBtn = page.getByTestId('bot-load-older-btn')
+    const loadOlderBtn = botsPage.getByTestId('bot-load-older-btn')
     await loadOlderBtn.waitFor({ state: 'visible' })
 
     // Scroll to the top of the transcript so #421 enters the virtualized window,
@@ -202,9 +202,9 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
     expect(afterPrepend.scrollTop).toBeGreaterThan(200)
 
     // Search for an unloaded far-older message (#12) and jump to it.
-    await page.getByTestId('bot-search-toggle').click()
-    await page.getByTestId('bot-search-input').fill('EARLY_SEARCH_TOKEN_ALPHA')
-    const searchHit = page.getByTestId('bot-search-result').first()
+    await botsPage.getByTestId('bot-search-toggle').click()
+    await botsPage.getByTestId('bot-search-input').fill('EARLY_SEARCH_TOKEN_ALPHA')
+    const searchHit = botsPage.getByTestId('bot-search-result').first()
     await searchHit.waitFor({ state: 'visible' })
     await searchHit.click()
 
@@ -214,30 +214,30 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
     await expect
       .poll(async () => jumpedSearchRow.evaluate((el) => el.classList.contains('og-bots__row--highlight')))
       .toBe(true)
-    await page.getByTestId('bot-jump-to-latest-banner').waitFor({ state: 'visible' })
+    await botsPage.getByTestId('bot-jump-to-latest-banner').waitFor({ state: 'visible' })
 
     // Jump back to latest page.
-    await page.getByTestId('bot-jump-to-latest-btn').click()
-    await expect.poll(() => page.getByTestId('bot-jump-to-latest-banner').count()).toBe(0)
+    await botsPage.getByTestId('bot-jump-to-latest-btn').click()
+    await expect.poll(() => botsPage.getByTestId('bot-jump-to-latest-banner').count()).toBe(0)
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
     expect(await transcript.locator(`[data-message-id="${pinnedTargetId}"]`).count()).toBe(0)
 
     // Open pinned bar and jump to unloaded older pinned message (#20).
-    await page.getByTestId('bot-pinned-bar').click()
-    await page.getByTestId('bot-pinned-item-jump').first().click()
+    await botsPage.getByTestId('bot-pinned-bar').click()
+    await botsPage.getByTestId('bot-pinned-item-jump').first().click()
     const jumpedPinRow = transcript.locator(`[data-message-id="${pinnedTargetId}"]`)
     await jumpedPinRow.waitFor({ state: 'visible' })
     await expect
       .poll(async () => jumpedPinRow.evaluate((el) => el.classList.contains('og-bots__row--highlight')))
       .toBe(true)
-    await page.getByTestId('bot-jump-to-latest-banner').waitFor({ state: 'visible' })
+    await botsPage.getByTestId('bot-jump-to-latest-banner').waitFor({ state: 'visible' })
 
     // Jump back to latest and verify live streaming appends cleanly.
-    await page.getByTestId('bot-jump-to-latest-btn').click()
-    await expect.poll(() => page.getByTestId('bot-jump-to-latest-banner').count()).toBe(0)
+    await botsPage.getByTestId('bot-jump-to-latest-btn').click()
+    await expect.poll(() => botsPage.getByTestId('bot-jump-to-latest-banner').count()).toBe(0)
 
-    await page.getByTestId('bot-input').fill('Live follow-up message')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Live follow-up message')
+    await botsPage.getByTestId('bot-send').click()
     await expect.poll(async () => (await transcript.textContent()) ?? '').toContain('Live follow-up message')
     await expect
       .poll(async () => (await transcript.textContent()) ?? '')

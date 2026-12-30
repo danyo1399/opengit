@@ -626,9 +626,11 @@ function SourcesManagementView({
 
 export function SkillLibraryView({
   onBack,
+  backLabel = 'Back to Bots',
   onPreviewImage,
 }: {
   onBack: () => void
+  backLabel?: string
   onPreviewImage?: (item: ImagePreviewItem) => void
 }) {
   const data = useBots((state) => state.skillLibrary)
@@ -1251,7 +1253,7 @@ export function SkillLibraryView({
           onClick={onBack}
         >
           <ArrowLeft className="og-btn__icon" aria-hidden />
-          <span>Back to Bots</span>
+          <span>{backLabel}</span>
         </button>
         <div className="og-bots__knowledge-title-group">
           <BookMarked className="og-btn__icon" aria-hidden />

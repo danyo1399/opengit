@@ -7,11 +7,11 @@ import { useReposLifecycle } from '@renderer/state/repoLifecycle'
 import {
   navigateToNotificationById,
   notifyAgentChatEvent,
-  notifyBotEvent,
-  notifyBotRoutineFailure,
   notifyDatabaseAlert,
   startNotificationEngagementTracking,
+  useNotifications,
 } from '@renderer/state/notificationsStore'
+import { applyPrimaryWindowNavigation, openBotsWindow } from '@renderer/util/windowNavigation'
 import { checkoutCoordinator } from '@renderer/state/checkoutStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
@@ -114,6 +114,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'jobs':
       app.showJobs()
+      break
+    case 'bots':
+      void openBotsWindow()
       break
     case 'bots-dashboard':
       app.showBotsDashboard()
@@ -396,11 +399,13 @@ function App() {
     bootstrapApp()
       .then(() => {
         void useWorkflows.getState().hydrate()
+        void api.app.markWindowReady('primary').catch(() => undefined)
       })
       .catch((error: unknown) => {
         const reason = String(error)
         setBootError(reason)
         void api.app.reportStartupFailure(reason).catch(() => undefined)
+        void api.app.markWindowReady('primary').catch(() => undefined)
       })
   }, [])
   useEffect(() => startNotificationEngagementTracking(), [])
@@ -461,20 +466,10 @@ function App() {
   useAppEvent('chat:sessions', ({ cwd, checkoutPath, sessions }) =>
     useRunningChats.getState().syncSessions(checkoutPath ?? cwd, sessions),
   )
-  useAppEvent('bots:event', ({ botId, event }) => {
-    useBots.getState().observeEvent(botId, event)
-    notifyBotEvent(botId, event)
-  })
-  useAppEvent('bots:conversation-cleared', (payload) => useBots.getState().observeConversationCleared(payload))
+  // Primary window retains only lightweight bot summaries for its TabBar badge, Activity, Workflows, and Bots Dashboard views.
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
-  useAppEvent('bots:channel', (payload) => useBots.getState().observeChannelEvent(payload))
-  useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
-  useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
-  useAppEvent('bots:skill-library', (payload) => useBots.getState().observeSkillLibraryChanged(payload))
-  useAppEvent('bots:pins', (payload) => useBots.getState().syncBotPins(payload))
-  useAppEvent('bots:routines', (payload) => useBots.getState().syncBotRoutines(payload))
-  useAppEvent('bots:routine-failed', (payload) => notifyBotRoutineFailure(payload))
-  useAppEvent('bots:tasks', (payload) => useBots.getState().syncBotTasks(payload))
+  useAppEvent('notification:bot', (notification) => useNotifications.getState().receiveExternal(notification))
+  useAppEvent('primary:navigate', (target) => applyPrimaryWindowNavigation(target))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('mcp:changed', (state) => useMcp.getState().receive(state))

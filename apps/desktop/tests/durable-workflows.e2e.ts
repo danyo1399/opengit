@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture, type Fixture } from './fixture'
-import { AI_KEY, configureAi, ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, ensureSectionOpen, launchApp, openBotsWindow, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -363,22 +363,21 @@ return { startedAt, answer };
     await configureAi(page, aiServer.url, 'stand-in', 'openai', AI_KEY)
 
     // Create a bot and send a message triggering list_workflows -> create_workflow -> update_workflow -> run_workflow
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Workflow Author Bot')
     await dialog.getByLabel('About').fill('Author durable workflows.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Workflow Author Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Workflow Author Bot').waitFor()
 
-    const composer = page.getByTestId('bot-input')
+    const composer = botsPage.getByTestId('bot-input')
     await composer.waitFor()
     await composer.fill('Create and run a draft echo workflow')
     await composer.press('Enter')
 
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Created, updated, and ran Bot Echo Draft.' }).waitFor({ timeout: 25_000 })
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Created, updated, and ran Bot Echo Draft.' }).waitFor({ timeout: 25_000 })
     expect(seenToolNames.has('list_workflows')).toBe(true)
     expect(seenToolNames.has('create_workflow')).toBe(true)
     expect(seenToolNames.has('update_workflow')).toBe(true)

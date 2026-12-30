@@ -31,7 +31,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { formatCliAgentWatchWakeMessage } from '../src/shared/cliAgentWatches'
 import { cleanupFixtures, createFixture } from './fixture'
-import { buildDir, launchApp, type LaunchedApp } from './harness'
+import { buildDir, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -354,8 +354,9 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       )
       db.close()
 
-      // Stub navigator.clipboard.writeText in the renderer so Copy assertions are 100% deterministic.
-      await page.evaluate(() => {
+      // Open Bots window and stub navigator.clipboard.writeText in the Bots renderer so Copy assertions are 100% deterministic.
+      const botsPage = await openBotsWindow(app)
+      await botsPage.evaluate(() => {
         const copied: string[] = []
         ;(window as unknown as { __copied: string[] }).__copied = copied
         Object.defineProperty(navigator, 'clipboard', {
@@ -368,15 +369,14 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
         })
       })
 
-      // Open Bots pane and open Coordinator chat.
-      await page.getByTestId('toolbar-bots').click()
-      const rootRow = page.locator(`[data-testid="bot-row"][data-bot-id="${rootId}"]`)
+      // Open Coordinator chat.
+      const rootRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${rootId}"]`)
       await rootRow.waitFor()
       await rootRow.click()
-      await page.getByTestId('bot-chat-title').getByText('Coordinator').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Coordinator').waitFor()
 
       // 1. CLI agent watch wake system message renders formatted Markdown DOM (no literal ### / **).
-      const watchRow = page.locator(`[data-testid="bot-message-system"][data-message-id="${watchSysId}"]`)
+      const watchRow = botsPage.locator(`[data-testid="bot-message-system"][data-message-id="${watchSysId}"]`)
       await watchRow.waitFor()
       expect(await watchRow.getByTestId('bot-message-origin').textContent()).toContain(
         'System · CLI agent: issue-106-refinement',
@@ -386,7 +386,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(await watchRow.innerText()).not.toContain('### What Changed')
       expect(await watchRow.innerText()).not.toContain('**Updated scope')
       // Raw HTML/script did not execute
-      expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined()
+      expect(await botsPage.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined()
       expect(await watchRow.locator('script').count()).toBe(0)
       // Unsafe javascript: link has no href attribute
       const blockedLink = watchRow.locator('a', { hasText: 'blocked' })
@@ -412,26 +412,26 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
 
       // Right-click link context menu works cleanly above message actions.
       await watchRow.locator('a', { hasText: '#106' }).click({ button: 'right' })
-      const menu = page.getByRole('menu')
+      const menu = botsPage.getByRole('menu')
       await menu.waitFor()
       expect(await menu.getByRole('menuitem', { name: 'Open link in browser' }).count()).toBe(1)
       expect(await menu.getByRole('menuitem', { name: 'Copy link URL' }).count()).toBe(1)
       expect(await menu.getByRole('menuitem', { name: 'Copy message' }).count()).toBe(1)
-      await page.keyboard.press('Escape')
+      await botsPage.keyboard.press('Escape')
 
       // Code-block copy copies code; message-level Copy copies raw Markdown source!
       await watchRow.getByTestId('markdown-code-copy').click()
       await expect
-        .poll(() => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
+        .poll(() => botsPage.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
         .toContain('export const watchStatus')
 
       await watchRow.getByTestId('bot-copy-btn').click({ force: true })
       await expect
-        .poll(() => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
+        .poll(() => botsPage.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
         .toBe(watchWakeText)
 
       // 2. Bot-origin incoming message renders Markdown while preserving avatar, origin, hop, and quote.
-      const botOriginRow = page.locator(`[data-testid="bot-message-user"][data-message-id="${botOriginId}"]`)
+      const botOriginRow = botsPage.locator(`[data-testid="bot-message-user"][data-message-id="${botOriginId}"]`)
       await botOriginRow.scrollIntoViewIfNeeded()
       await botOriginRow.waitFor()
       expect(await botOriginRow.getAttribute('data-origin')).toBe('bot')
@@ -444,11 +444,11 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(await botOriginRow.locator('code', { hasText: 'pnpm test' }).count()).toBe(1)
       await botOriginRow.getByTestId('bot-copy-btn').click({ force: true })
       await expect
-        .poll(() => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
+        .poll(() => botsPage.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
         .toBe(botOriginMdText)
 
       // 3. Background-job wake system message renders Markdown (list, inline code, fenced code block).
-      const bgRow = page.locator(`[data-testid="bot-message-system"][data-message-id="${bgSysId}"]`)
+      const bgRow = botsPage.locator(`[data-testid="bot-message-system"][data-message-id="${bgSysId}"]`)
       await bgRow.scrollIntoViewIfNeeded()
       await bgRow.waitFor()
       expect(await bgRow.locator('ul li').count()).toBeGreaterThanOrEqual(4)
@@ -456,7 +456,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(await bgRow.locator('pre').textContent()).toContain('BG_WAKE_TYPECHECK_OK')
 
       // 4. Plain multi-line system message preserves line breaks via white-space: pre-line.
-      const plainSysRow = page.locator(`[data-testid="bot-message-system"][data-message-id="${plainSysId}"]`)
+      const plainSysRow = botsPage.locator(`[data-testid="bot-message-system"][data-message-id="${plainSysId}"]`)
       await plainSysRow.scrollIntoViewIfNeeded()
       await plainSysRow.waitFor()
       const plainMetrics = await plainSysRow.locator('.og-markdown p').evaluate((el) => {
@@ -467,7 +467,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(plainMetrics.height).toBeGreaterThan(36)
 
       // 5. Human user message, routine trigger, and notice remain plain text!
-      const userRow = page.locator(`[data-testid="bot-message-user"][data-message-id="${userMsgId}"]`)
+      const userRow = botsPage.locator(`[data-testid="bot-message-user"][data-message-id="${userMsgId}"]`)
       await userRow.scrollIntoViewIfNeeded()
       await userRow.waitFor()
       expect(await userRow.locator('[data-testid="markdown-view"]').count()).toBe(0)
@@ -476,25 +476,25 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(await userRow.innerText()).toContain('**not bold**')
 
       // Routine triggers are shown when Show thinking & tool calls is toggled on.
-      await page.getByTestId('bot-toggle-traces').click()
-      const routineRow = page.locator(`[data-testid="bot-routine-trigger"][data-message-id="${routineMsgId}"]`)
+      await botsPage.getByTestId('bot-toggle-traces').click()
+      const routineRow = botsPage.locator(`[data-testid="bot-routine-trigger"][data-message-id="${routineMsgId}"]`)
       await routineRow.scrollIntoViewIfNeeded()
       await routineRow.locator('summary').click()
       expect(await routineRow.locator('[data-testid="markdown-view"]').count()).toBe(0)
       expect(await routineRow.locator('h3, strong').count()).toBe(0)
       expect(await routineRow.innerText()).toContain('### Routine Raw')
 
-      const noticeRow = page.getByTestId('bot-notice').filter({ hasText: 'Compacted **not bold** notice' })
+      const noticeRow = botsPage.getByTestId('bot-notice').filter({ hasText: 'Compacted **not bold** notice' })
       await noticeRow.scrollIntoViewIfNeeded()
       expect(await noticeRow.locator('[data-testid="markdown-view"]').count()).toBe(0)
       expect(await noticeRow.locator('strong').count()).toBe(0)
 
       // 6. Virtualization + scroll-to-bottom check & no horizontal overflow on bubbles!
-      const scrollBox = page.locator('.og-bots__transcript')
+      const scrollBox = botsPage.locator('.og-bots__transcript')
       await scrollBox.evaluate((el) => {
         el.scrollTop = 0
       })
-      const jumpBtn = page.getByTestId('bot-scroll-bottom')
+      const jumpBtn = botsPage.getByTestId('bot-scroll-bottom')
       await jumpBtn.waitFor()
       await jumpBtn.click()
       await expect.poll(() => watchRow.isVisible()).toBe(true)
@@ -513,13 +513,13 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(overflowCheck).toEqual({ bubbleFitsRow: true, preScrollable: true })
 
       // 7. Open Channel view -> click Analyst participant to open read-only transcript drawer (#179)
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      const analystParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
+      const analystParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
       await analystParticipant.waitFor()
       await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
 
-      const drawer = page.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
       await drawer.waitFor()
       const drawerSysRow = drawer.locator(`[data-testid="bot-message-system"][data-message-id="${subSysId}"]`)
       await drawerSysRow.waitFor()
@@ -542,7 +542,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       expect(await drawerBotRow.getByTestId('bot-quote-btn').count()).toBe(0)
       await drawerBotRow.getByTestId('bot-copy-btn').click({ force: true })
       await expect
-        .poll(() => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
+        .poll(() => botsPage.evaluate(() => (window as unknown as { __copied: string[] }).__copied.at(-1)))
         .toBe(botOriginMdText)
     },
     60_000,

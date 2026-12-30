@@ -63,7 +63,6 @@ function makeVisibility(overrides: Partial<RepoVisibilityInput> = {}): RepoVisib
     panelOpen: false,
     explorerOpen: false,
     chatOpen: false,
-    botsOpen: false,
     hasWorktreeTerminals: false,
     terminalOpen: false,
     terminalMaximized: false,
@@ -172,8 +171,8 @@ describe('deriveRepoVisibility matrix', () => {
     })
   })
 
-  it('suppresses graph and hides center for each right panel kind (Commit details, Files, Chat, Bots)', () => {
-    for (const key of ['panelOpen', 'explorerOpen', 'chatOpen', 'botsOpen'] as const) {
+  it('suppresses graph and hides center for each right panel kind (Commit details, Files, Chat)', () => {
+    for (const key of ['panelOpen', 'explorerOpen', 'chatOpen'] as const) {
       const result = deriveRepoVisibility(makeVisibility({ graphHidden: true, [key]: true }))
       expect(result, key).toEqual({
         isGraphCenter: true,
@@ -188,12 +187,12 @@ describe('deriveRepoVisibility matrix', () => {
   })
 
   it('reveals the graph when the last right panel closes while graphHidden stays true', () => {
-    const hidden = deriveRepoVisibility(makeVisibility({ graphHidden: true, botsOpen: true }))
+    const hidden = deriveRepoVisibility(makeVisibility({ graphHidden: true, chatOpen: true }))
     expect(hidden.graphSuppressed).toBe(true)
     expect(hidden.centerHidden).toBe(true)
     expect(hidden.graphExposed).toBe(false)
 
-    const afterClosingLast = deriveRepoVisibility(makeVisibility({ graphHidden: true, botsOpen: false }))
+    const afterClosingLast = deriveRepoVisibility(makeVisibility({ graphHidden: true, chatOpen: false }))
     expect(afterClosingLast.hasAnyRightPanel).toBe(false)
     expect(afterClosingLast.graphSuppressed).toBe(false)
     expect(afterClosingLast.centerHidden).toBe(false)
@@ -202,7 +201,7 @@ describe('deriveRepoVisibility matrix', () => {
 
   it('shows non-graph center views over a hidden graph without exposing the graph', () => {
     for (const kind of ['diff', 'file', 'issue', 'pullRequest', 'blame', 'compare', 'search'] as const) {
-      const result = deriveRepoVisibility(makeVisibility({ graphHidden: true, botsOpen: true, centerViewKind: kind }))
+      const result = deriveRepoVisibility(makeVisibility({ graphHidden: true, chatOpen: true, centerViewKind: kind }))
       expect(result, kind).toEqual({
         isGraphCenter: false,
         hasAnyRightPanel: true,
@@ -215,7 +214,7 @@ describe('deriveRepoVisibility matrix', () => {
     }
 
     // Explicit 'graph' centerViewKind behaves identically to null.
-    const explicitGraph = deriveRepoVisibility(makeVisibility({ graphHidden: true, botsOpen: true, centerViewKind: 'graph' }))
+    const explicitGraph = deriveRepoVisibility(makeVisibility({ graphHidden: true, chatOpen: true, centerViewKind: 'graph' }))
     expect(explicitGraph.graphSuppressed).toBe(true)
     expect(explicitGraph.centerHidden).toBe(true)
     expect(explicitGraph.graphExposed).toBe(false)
@@ -284,7 +283,7 @@ describe('deriveRepoVisibility matrix', () => {
     const noWorktreeTerminals = deriveRepoVisibility(
       makeVisibility({
         graphHidden: true,
-        botsOpen: true,
+        chatOpen: true,
         hasWorktreeTerminals: false,
         terminalOpen: true,
         terminalMaximized: true,
@@ -297,48 +296,42 @@ describe('deriveRepoVisibility matrix', () => {
 })
 
 describe('fill-pane priority, adjacent border seam, resizer omission/direction, and width clamps', () => {
-  it('picks fill pane by priority: Bots -> Chat -> Files -> Commit details', () => {
+  it('picks fill pane by priority: Chat -> Files -> Commit details', () => {
     expect(
-      pickFillPane({ centerHidden: false, panelOpen: true, explorerOpen: true, chatOpen: true, botsOpen: true }),
+      pickFillPane({ centerHidden: false, panelOpen: true, explorerOpen: true, chatOpen: true }),
     ).toBeNull()
 
     expect(
-      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: true, botsOpen: true }),
-    ).toBe('bots')
-    expect(
-      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: true, botsOpen: false }),
+      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: true }),
     ).toBe('chat')
     expect(
-      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: false, botsOpen: false }),
+      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: false }),
     ).toBe('explorer')
     expect(
-      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: false, chatOpen: false, botsOpen: false }),
+      pickFillPane({ centerHidden: true, panelOpen: true, explorerOpen: false, chatOpen: false }),
     ).toBe('right')
     expect(
-      pickFillPane({ centerHidden: true, panelOpen: false, explorerOpen: false, chatOpen: false, botsOpen: false }),
+      pickFillPane({ centerHidden: true, panelOpen: false, explorerOpen: false, chatOpen: false }),
     ).toBeNull()
   })
 
   it('picks first right pane in DOM order to suppress duplicate left border seam when center is hidden', () => {
     expect(
-      pickFirstRightPane({ centerHidden: false, panelOpen: true, explorerOpen: true, chatOpen: true, botsOpen: true }),
+      pickFirstRightPane({ centerHidden: false, panelOpen: true, explorerOpen: true, chatOpen: true }),
     ).toBeNull()
     expect(
-      pickFirstRightPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: true, botsOpen: true }),
+      pickFirstRightPane({ centerHidden: true, panelOpen: true, explorerOpen: true, chatOpen: true }),
     ).toBe('right')
     expect(
-      pickFirstRightPane({ centerHidden: true, panelOpen: false, explorerOpen: true, chatOpen: true, botsOpen: true }),
+      pickFirstRightPane({ centerHidden: true, panelOpen: false, explorerOpen: true, chatOpen: true }),
     ).toBe('explorer')
     expect(
-      pickFirstRightPane({ centerHidden: true, panelOpen: false, explorerOpen: false, chatOpen: true, botsOpen: true }),
+      pickFirstRightPane({ centerHidden: true, panelOpen: false, explorerOpen: false, chatOpen: true }),
     ).toBe('chat')
-    expect(
-      pickFirstRightPane({ centerHidden: true, panelOpen: false, explorerOpen: false, chatOpen: false, botsOpen: true }),
-    ).toBe('bots')
   })
 
   it('omits fill pane resizer and flips non-fill right pane resizers to after/left when center is hidden', () => {
-    for (const pane of ['right', 'explorer', 'chat', 'bots'] as const) {
+    for (const pane of ['right', 'explorer', 'chat'] as const) {
       expect(getRightPaneResizer(pane, { centerHidden: false, fillPane: null })).toEqual({
         placement: 'before',
         side: 'right',
@@ -346,78 +339,70 @@ describe('fill-pane priority, adjacent border seam, resizer omission/direction, 
       })
     }
 
-    expect(getRightPaneResizer('bots', { centerHidden: true, fillPane: 'bots' })).toBeNull()
-    expect(getRightPaneResizer('chat', { centerHidden: true, fillPane: 'bots' })).toEqual({
-      placement: 'after',
-      side: 'left',
-      target: 'chat',
-    })
-    expect(getRightPaneResizer('explorer', { centerHidden: true, fillPane: 'bots' })).toEqual({
+    expect(getRightPaneResizer('chat', { centerHidden: true, fillPane: 'chat' })).toBeNull()
+    expect(getRightPaneResizer('explorer', { centerHidden: true, fillPane: 'chat' })).toEqual({
       placement: 'after',
       side: 'left',
       target: 'explorer',
     })
-    expect(getRightPaneResizer('right', { centerHidden: true, fillPane: 'bots' })).toEqual({
+    expect(getRightPaneResizer('right', { centerHidden: true, fillPane: 'chat' })).toEqual({
       placement: 'after',
       side: 'left',
       target: 'right',
     })
-    expect(getRightPaneResizer('chat', { centerHidden: true, fillPane: 'chat' })).toBeNull()
+    expect(getRightPaneResizer('explorer', { centerHidden: true, fillPane: 'explorer' })).toBeNull()
   })
 
   it('clamps resized panel widths reserving fill-pane min width when hidden and never mutates fill-pane width', () => {
-    const saved = { ...DEFAULT_PANEL_WIDTHS, bots: 720, chat: 380, left: 260 }
+    const saved = { ...DEFAULT_PANEL_WIDTHS, chat: 720, explorer: 280, left: 260 }
 
     // Never mutates the fill pane's saved width even if invoked directly.
     const untouched = computeResizedPanelWidths({
-      side: 'bots',
+      side: 'chat',
       delta: 100,
       current: saved,
       containerWidth: 1400,
       leftCollapsed: false,
       panelOpen: false,
-      explorerOpen: false,
+      explorerOpen: true,
       chatOpen: true,
-      botsOpen: true,
       centerHidden: true,
-      fillPane: 'bots',
+      fillPane: 'chat',
     })
     expect(untouched).toBe(saved)
-    expect(untouched.bots).toBe(720)
+    expect(untouched.chat).toBe(720)
 
-    // Resizing chat when bots is filling reserves PANEL_WIDTH_BOUNDS.bots.min (260), NOT saved.bots (720) and NOT MIN_CENTER_WIDTH.
-    const maxChat = computeResizedPanelWidths({
-      side: 'chat',
+    // Resizing explorer when chat is filling reserves PANEL_WIDTH_BOUNDS.chat.min (260), NOT saved.chat (720) and NOT MIN_CENTER_WIDTH.
+    const maxExplorer = computeResizedPanelWidths({
+      side: 'explorer',
       delta: 1000,
       current: saved,
       containerWidth: 1200,
       leftCollapsed: false,
       panelOpen: false,
-      explorerOpen: false,
+      explorerOpen: true,
       chatOpen: true,
-      botsOpen: true,
       centerHidden: true,
-      fillPane: 'bots',
+      fillPane: 'chat',
     })
-    expect(maxChat.chat).toBe(1200 - saved.left - PANEL_WIDTH_BOUNDS.bots.min)
-    expect(maxChat.bots).toBe(720)
+    expect(maxExplorer.explorer).toBe(Math.min(PANEL_WIDTH_BOUNDS.explorer.max, 1200 - saved.left - PANEL_WIDTH_BOUNDS.chat.min))
+    expect(maxExplorer.chat).toBe(720)
 
     // With left rail collapsed, reserves LEFT_RAIL_WIDTH (40) instead of saved.left.
     const withCollapsedLeft = computeResizedPanelWidths({
-      side: 'chat',
+      side: 'explorer',
       delta: 1000,
       current: saved,
-      containerWidth: 1000,
+      containerWidth: 800,
       leftCollapsed: true,
       panelOpen: false,
-      explorerOpen: false,
+      explorerOpen: true,
       chatOpen: true,
-      botsOpen: true,
       centerHidden: true,
-      fillPane: 'bots',
+      fillPane: 'chat',
     })
-    expect(withCollapsedLeft.chat).toBe(1000 - LEFT_RAIL_WIDTH - PANEL_WIDTH_BOUNDS.bots.min)
-    expect(withCollapsedLeft.bots).toBe(720)
+    expect(withCollapsedLeft.explorer).toBe(800 - LEFT_RAIL_WIDTH - PANEL_WIDTH_BOUNDS.chat.min)
+    expect(withCollapsedLeft.chat).toBe(720)
 
     // Resizing left panel when center is hidden reserves non-fill panes + fill pane min width.
     const maxLeft = computeResizedPanelWidths({
@@ -427,13 +412,12 @@ describe('fill-pane priority, adjacent border seam, resizer omission/direction, 
       containerWidth: 1100,
       leftCollapsed: false,
       panelOpen: false,
-      explorerOpen: false,
+      explorerOpen: true,
       chatOpen: true,
-      botsOpen: true,
       centerHidden: true,
-      fillPane: 'bots',
+      fillPane: 'chat',
     })
-    expect(maxLeft.left).toBe(1100 - saved.chat - PANEL_WIDTH_BOUNDS.bots.min)
+    expect(maxLeft.left).toBe(1100 - saved.explorer - PANEL_WIDTH_BOUNDS.chat.min)
 
     // Narrow container clamps to the side's minimum width without producing negative widths.
     const narrow = computeResizedPanelWidths({
@@ -444,28 +428,26 @@ describe('fill-pane priority, adjacent border seam, resizer omission/direction, 
       leftCollapsed: false,
       panelOpen: false,
       explorerOpen: true,
-      chatOpen: false,
-      botsOpen: true,
+      chatOpen: true,
       centerHidden: true,
-      fillPane: 'bots',
+      fillPane: 'chat',
     })
     expect(narrow.explorer).toBe(PANEL_WIDTH_BOUNDS.explorer.min)
 
     // When center is visible, reserves MIN_CENTER_WIDTH and saved widths of all open panels.
     const centerVisible = computeResizedPanelWidths({
-      side: 'chat',
+      side: 'explorer',
       delta: 1000,
       current: saved,
       containerWidth: 1400,
       leftCollapsed: false,
       panelOpen: false,
-      explorerOpen: false,
+      explorerOpen: true,
       chatOpen: true,
-      botsOpen: true,
       centerHidden: false,
       fillPane: null,
     })
-    expect(centerVisible.chat).toBe(Math.max(PANEL_WIDTH_BOUNDS.chat.min, 1400 - saved.left - saved.bots - MIN_CENTER_WIDTH))
+    expect(centerVisible.explorer).toBe(Math.max(PANEL_WIDTH_BOUNDS.explorer.min, 1400 - saved.left - saved.chat - MIN_CENTER_WIDTH))
   })
 })
 

@@ -58,14 +58,14 @@ describe('show/hide commit graph pane', () => {
 
     // 1. No right panel open (LeftPanel alone does not count): requesting hide shows hint and keeps graph visible & pref false.
     await graphButton.click()
-    await page.locator('.og-toast', { hasText: 'Open Bots, Chat, or Files to hide the commit graph.' }).waitFor({ state: 'visible' })
+    await page.locator('.og-toast', { hasText: 'Open Chat or Files to hide the commit graph.' }).waitFor({ state: 'visible' })
     expect(await page.locator('.og-graph').count()).toBe(1)
     expect(await graphButton.getAttribute('aria-pressed')).toBe('true')
     expect(await page.evaluate(() => localStorage.getItem('opengit.graph-hidden'))).toBeNull()
 
-    // 2. Open Bots and toggle via Toolbar button.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
+    // 2. Open Chat and toggle via Toolbar button.
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'visible' })
 
     await graphButton.click()
     await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
@@ -75,8 +75,8 @@ describe('show/hide commit graph pane', () => {
     expect(await page.evaluate(() => localStorage.getItem('opengit.graph-hidden'))).toBe('true')
 
     // 3. Closing last right panel reveals graph automatically while preserving opengit.graph-hidden = 'true'.
-    await page.getByTestId('toolbar-bots').click()
-    await expect.poll(() => page.getByTestId('bots-panel').count()).toBe(0)
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-panel').count()).toBe(0)
     await expect.poll(() => page.locator('.og-graph').count()).toBe(1)
     expect(await graphButton.getAttribute('aria-pressed')).toBe('true')
     expect(await page.evaluate(() => localStorage.getItem('opengit.graph-hidden'))).toBe('true')
@@ -119,18 +119,6 @@ describe('show/hide commit graph pane', () => {
     await expect.poll(() => page.locator('.og-graph').count()).toBe(1)
     expect(await chatComposer.inputValue()).toBe('draft prompt')
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
-    const botsSearchInput = page.getByTestId('bots-panel').locator('input, textarea').first()
-    if ((await botsSearchInput.count()) > 0 && (await botsSearchInput.isVisible()) && (await botsSearchInput.isEnabled())) {
-      await botsSearchInput.click()
-      await page.keyboard.press('ControlOrMeta+Alt+g')
-      await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
-      await page.keyboard.press('ControlOrMeta+Alt+g')
-      await expect.poll(() => page.locator('.og-graph').count()).toBe(1)
-    }
-    await page.getByTestId('toolbar-bots').click()
-
     // 7. Graph background context menu offers "Hide commit graph", distinct from column-header lane "Graph" checkbox.
     const graphHeader = page.getByTestId('commit-graph-header')
     await graphHeader.click({ button: 'right', position: { x: 80, y: 10 } })
@@ -164,58 +152,58 @@ describe('show/hide commit graph pane', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     // Seed custom saved widths and reload so RepoView loads them cleanly.
-    const savedBefore = { left: 260, right: 320, explorer: 250, chat: 340, bots: 410 }
+    const savedBefore = { left: 260, right: 320, explorer: 250, chat: 410 }
     await page.evaluate((widths) => localStorage.setItem('opengit.panel-widths', JSON.stringify(widths)), savedBefore)
     await page.reload()
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
-    // Open Bots, collapse LeftPanel to LeftRail (Mod+J), and hide commit graph.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
+    // Open Chat, collapse LeftPanel to LeftRail (Mod+J), and hide commit graph.
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'visible' })
     await page.keyboard.press('ControlOrMeta+j')
     await page.getByTestId('left-rail').waitFor({ state: 'visible' })
 
-    const botsWidthBefore = (await page.getByTestId('bots-panel').boundingBox())!.width
-    expect(Math.round(botsWidthBefore)).toBe(410)
+    const chatWidthBefore = (await page.getByTestId('chat-panel').boundingBox())!.width
+    expect(Math.round(chatWidthBefore)).toBe(410)
 
     await page.getByTestId('toolbar-graph').click()
     await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
 
-    // Bots fills beyond the old 80% cap, omits its resizer, and suppresses its left border seam against LeftRail.
+    // Chat fills beyond the old 80% cap, omits its resizer, and suppresses its left border seam against LeftRail.
     const columnsBox = (await page.locator('.og-repo__columns').boundingBox())!
-    const botsFillBox = (await page.getByTestId('bots-panel').boundingBox())!
-    expect(botsFillBox.width).toBeGreaterThan(columnsBox.width * 0.85)
-    expect(await page.getByTestId('bots-resizer').count()).toBe(0)
+    const chatFillBox = (await page.getByTestId('chat-panel').boundingBox())!
+    expect(chatFillBox.width).toBeGreaterThan(columnsBox.width * 0.85)
+    expect(await page.getByTestId('chat-resizer').count()).toBe(0)
     expect(
-      await page.getByTestId('bots-panel').locator('> .og-side--right').evaluate((el) => getComputedStyle(el).borderLeftWidth),
+      await page.getByTestId('chat-panel').locator('> .og-side--right').evaluate((el) => getComputedStyle(el).borderLeftWidth),
     ).toBe('0px')
 
     // Saved widths must not have been mutated while filling.
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem('opengit.panel-widths') ?? '{}'))).toEqual(savedBefore)
 
-    // Open Chat alongside Bots: Bots stays fill pane, Chat keeps its saved width (340) and suppresses seam, and Chat gets a right-edge resizer.
-    await page.getByTestId('toolbar-chat').click()
-    await page.getByTestId('chat-panel').waitFor({ state: 'visible' })
-    await expect.poll(() => page.getByTestId('chat-resizer').count()).toBe(1)
-    expect(await page.getByTestId('bots-resizer').count()).toBe(0)
+    // Open Files alongside Chat: Chat stays fill pane, Files keeps its saved width (250) and suppresses seam, and Files gets a right-edge resizer.
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
+    await expect.poll(() => page.getByTestId('explorer-resizer').count()).toBe(1)
+    expect(await page.getByTestId('chat-resizer').count()).toBe(0)
 
-    const chatBox = (await page.getByTestId('chat-panel').boundingBox())!
-    const botsBoxWithChat = (await page.getByTestId('bots-panel').boundingBox())!
-    expect(Math.round(chatBox.width)).toBe(340)
-    expect(botsBoxWithChat.width).toBeGreaterThan(410)
+    const explorerBox = (await page.getByTestId('explorer-panel').boundingBox())!
+    const chatBoxWithExplorer = (await page.getByTestId('chat-panel').boundingBox())!
+    expect(Math.round(explorerBox.width)).toBe(250)
+    expect(chatBoxWithExplorer.width).toBeGreaterThan(410)
     expect(
-      await page.getByTestId('chat-panel').locator('> .og-side--right').evaluate((el) => getComputedStyle(el).borderLeftWidth),
+      await page.getByTestId('explorer-panel').locator('> .og-side--right').evaluate((el) => getComputedStyle(el).borderLeftWidth),
     ).toBe('0px')
     expect(
       await page
-        .getByTestId('bots-panel')
+        .getByTestId('chat-panel')
         .locator('> .og-side--right')
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).borderLeftWidth)),
     ).toBeGreaterThan(0)
 
-    // Drag Chat's resizer rightward (+60px): Chat widens to ~400 while Bots's saved width stays 410.
-    const resizerBox = (await page.getByTestId('chat-resizer').boundingBox())!
+    // Drag Files's resizer rightward (+60px): Files widens to ~310 while Chat's saved width stays 410.
+    const resizerBox = (await page.getByTestId('explorer-resizer').boundingBox())!
     const startX = resizerBox.x + resizerBox.width / 2
     const startY = resizerBox.y + resizerBox.height / 2
     await page.mouse.move(startX, startY)
@@ -223,19 +211,12 @@ describe('show/hide commit graph pane', () => {
     await page.mouse.move(startX + 60, startY)
     await page.mouse.up()
 
-    await expect.poll(async () => Math.round((await page.getByTestId('chat-panel').boundingBox())!.width)).toBe(400)
+    await expect.poll(async () => Math.round((await page.getByTestId('explorer-panel').boundingBox())!.width)).toBe(310)
     const afterDragSaved = await page.evaluate(() => JSON.parse(localStorage.getItem('opengit.panel-widths') ?? '{}'))
-    expect(afterDragSaved.chat).toBe(400)
-    expect(afterDragSaved.bots).toBe(410)
+    expect(afterDragSaved.explorer).toBe(310)
+    expect(afterDragSaved.chat).toBe(410)
 
-    // Close Bots -> Chat becomes the fill pane; open Files & Commit details and close higher-priority panes to verify Files -> Commit details fill priority.
-    await page.getByTestId('toolbar-bots').click()
-    await expect.poll(() => page.getByTestId('bots-panel').count()).toBe(0)
-    expect(await page.getByTestId('chat-resizer').count()).toBe(0)
-    await expect.poll(async () => (await page.getByTestId('chat-panel').boundingBox())!.width).toBeGreaterThan(columnsBox.width * 0.85)
-
-    await page.getByTestId('toolbar-explorer').click()
-    await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
+    // Open Commit details alongside Chat & Files, then close higher-priority panes to verify Chat -> Files -> Commit details fill priority.
     await page.keyboard.press('ControlOrMeta+k')
     await page.getByTestId('details-panel').waitFor({ state: 'visible' })
     // Chat still wins over Files and Commit details.
@@ -255,17 +236,17 @@ describe('show/hide commit graph pane', () => {
     expect(await page.getByTestId('details-resizer').count()).toBe(0)
     await expect.poll(async () => (await page.getByTestId('details-panel').boundingBox())!.width).toBeGreaterThan(columnsBox.width * 0.85)
 
-    // Close Commit details (reopen Chat first to keep graph hidden), then show graph: saved widths of Chat (400) and Bots (410) are restored accurately.
+    // Reopen Chat, close Commit details, then show graph: saved widths of Chat (410) and Files (310) are restored accurately.
     await page.getByTestId('toolbar-chat').click()
     await page.getByTestId('chat-panel').waitFor({ state: 'visible' })
     await page.keyboard.press('ControlOrMeta+k')
     await expect.poll(() => page.getByTestId('details-panel').count()).toBe(0)
     await page.getByTestId('toolbar-graph').click()
     await expect.poll(() => page.locator('.og-graph').count()).toBe(1)
-    await expect.poll(async () => Math.round((await page.getByTestId('chat-panel').boundingBox())!.width)).toBe(400)
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
-    await expect.poll(async () => Math.round((await page.getByTestId('bots-panel').boundingBox())!.width)).toBe(410)
+    await expect.poll(async () => Math.round((await page.getByTestId('chat-panel').boundingBox())!.width)).toBe(410)
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
+    await expect.poll(async () => Math.round((await page.getByTestId('explorer-panel').boundingBox())!.width)).toBe(310)
   })
 
   test('handles non-graph views, active and maximized terminals, and commit graph search focus', async () => {
@@ -399,16 +380,18 @@ describe('show/hide commit graph pane', () => {
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
-    // Open Bots (global across repo tabs) and hide the commit graph.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
+    // Open Files and hide the commit graph.
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
     await page.getByTestId('toolbar-graph').click()
     await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
 
-    // Switch to the other repository tab -> preference applies there too.
+    // Switch to the other repository tab and open Files -> persisted hidden preference applies there too.
     const repoTabs = page.locator('[data-tab-id^="repo:"]')
     expect(await repoTabs.count()).toBe(2)
     await repoTabs.first().click()
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
     await expect.poll(() => page.locator('.og-graph').count()).toBe(0)
     expect(await page.getByTestId('toolbar-graph').getAttribute('aria-pressed')).toBe('false')
 
@@ -416,7 +399,6 @@ describe('show/hide commit graph pane', () => {
     await page.keyboard.press('ControlOrMeta+t')
     await page.getByTestId('welcome-view').waitFor({ state: 'visible' })
     expect(await page.getByTestId('welcome-view').isVisible()).toBe(true)
-    expect(await page.getByTestId('bots-panel').isVisible()).toBe(true)
 
     // Close and relaunch app with the same profile directory -> preference persists across restart.
     await app.close()
@@ -427,7 +409,7 @@ describe('show/hide commit graph pane', () => {
     await page.getByTestId('repo-view').waitFor()
     await expect.poll(() => page.evaluate(() => localStorage.getItem('opengit.graph-hidden'))).toBe('true')
 
-    // Open Bots (or Files) -> hidden preference immediately hides the graph without needing to toggle again.
+    // Open Files -> hidden preference immediately hides the graph without needing to toggle again.
     await page.getByTestId('toolbar-explorer').click()
     await page.getByTestId('explorer-panel').waitFor({ state: 'visible' })
     await expect.poll(() => page.locator('.og-graph').count()).toBe(0)

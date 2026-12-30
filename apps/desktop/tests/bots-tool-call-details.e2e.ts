@@ -39,7 +39,7 @@ import {
 } from '../src/shared/agentChat'
 import { defaultBotSettings } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -217,8 +217,9 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Stub clipboard capture inside the renderer page.
-    await page.evaluate(() => {
+    // Open Bots window, stub clipboard capture inside it, and execute a live >4,000-char `write` tool call.
+    const botsPage = await openBotsWindow(app)
+    await botsPage.evaluate(() => {
       const copied: string[] = []
       ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts = copied
       Object.defineProperty(navigator, 'clipboard', {
@@ -231,19 +232,17 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
       })
     })
 
-    // Create bot and execute a live >4,000-char `write` tool call.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const newDialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const newDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await newDialog.waitFor()
     await newDialog.getByLabel('Name').fill('Inspect Bot')
     await newDialog.getByLabel('About').fill('Writes files for inspection.')
     await newDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Inspect Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Inspect Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('WRITE_LONG_FILE')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:WRITE_LONG_FILE' }).waitFor({ timeout: 20_000 })
+    await botsPage.getByTestId('bot-input').fill('WRITE_LONG_FILE')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:WRITE_LONG_FILE' }).waitFor({ timeout: 20_000 })
 
     const botsList = (await page.evaluate(() => window.opengit.invoke('bots.list', []))) as {
       ok: boolean
@@ -364,7 +363,8 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     const page2 = app.page
     await page2.getByTestId('repo-view').waitFor()
-    await page2.evaluate(() => {
+    const botsPage2 = await openBotsWindow(app)
+    await botsPage2.evaluate(() => {
       const copied: string[] = []
       ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts = copied
       Object.defineProperty(navigator, 'clipboard', {
@@ -376,13 +376,11 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
         },
       })
     })
-    await page2.getByTestId('toolbar-bots').click()
-    await page2.getByTestId('bots-pane').waitFor()
-    await page2.locator(`[data-testid="bot-row"][data-bot-id="${rootBotId}"] button.og-bots__row-btn`).click()
-    await page2.getByTestId('bot-transcript-list').waitFor()
+    await botsPage2.locator(`[data-testid="bot-row"][data-bot-id="${rootBotId}"] button.og-bots__row-btn`).click()
+    await botsPage2.getByTestId('bot-transcript-list').waitFor()
 
     // Confirm raw IPC bots.open payload does NOT contain full rawArgs or tail markers.
-    const openDetailRes = (await page2.evaluate((id) => window.opengit.invoke('bots.open', [id]), rootBotId)) as {
+    const openDetailRes = (await botsPage2.evaluate((id) => window.opengit.invoke('bots.open', [id]), rootBotId)) as {
       ok: boolean
       value?: Record<string, unknown>
     }
@@ -392,11 +390,11 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     expect(openJson).not.toContain(cappedRawArgs.slice(0, 1000))
 
     // Reveal thinking & tool calls.
-    await page2.getByTestId('bot-toggle-traces').click()
-    await expect.poll(() => page2.getByTestId('bot-tool').count()).toBe(3)
+    await botsPage2.getByTestId('bot-toggle-traces').click()
+    await expect.poll(() => botsPage2.getByTestId('bot-tool').count()).toBe(3)
 
     // 1. Live `write` tool card (>4k content): Header Copy on collapsed card fetches full details without expanding!
-    const writeCard = page2.getByTestId('bot-tool').filter({ hasText: 'generated-report.ts' }).first()
+    const writeCard = botsPage2.getByTestId('bot-tool').filter({ hasText: 'generated-report.ts' }).first()
     await writeCard.waitFor()
     const writeHead = writeCard.locator('button.og-chat__tool-head')
     expect(await writeHead.getAttribute('aria-expanded')).toBe('false')
@@ -404,7 +402,7 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
 
     await writeCard.getByTestId('bot-tool-copy').click()
     await vi.waitFor(async () => {
-      const lastCopied = await page2.evaluate(
+      const lastCopied = await botsPage2.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(lastCopied).toContain('Tool: write')
@@ -430,7 +428,7 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     // Section Copy buttons copy Input and Output independently.
     await writeCard.getByTestId('bot-tool-copy-input').click()
     await vi.waitFor(async () => {
-      const copied = await page2.evaluate(
+      const copied = await botsPage2.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(copied).toContain('WRITE_TAIL_SENTINEL_196')
@@ -441,7 +439,7 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     const fullViewBtn = writeCard.getByTestId('bot-tool-fullview')
     await fullViewBtn.focus()
     await fullViewBtn.click()
-    const modal = page2.getByTestId('bot-tool-modal')
+    const modal = botsPage2.getByTestId('bot-tool-modal')
     await modal.waitFor()
     expect(await modal.getByTestId('bot-tool-modal-input').textContent()).toContain('WRITE_TAIL_SENTINEL_196')
     const modalPreMaxHeight = await modal
@@ -451,8 +449,8 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
 
     // Tab stays inside modal (focus trap).
     for (let i = 0; i < 6; i++) {
-      await page2.keyboard.press('Tab')
-      const focusInsideModal = await page2.evaluate(() => {
+      await botsPage2.keyboard.press('Tab')
+      const focusInsideModal = await botsPage2.evaluate(() => {
         const dialog = document.querySelector('[data-testid="bot-tool-modal"]')
         return Boolean(dialog && document.activeElement && dialog.contains(document.activeElement))
       })
@@ -460,15 +458,15 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     }
 
     // Escape closes modal and restores focus to Full view button.
-    await page2.keyboard.press('Escape')
-    await expect.poll(() => page2.getByTestId('bot-tool-modal').count()).toBe(0)
-    const focusRestored = await page2.evaluate(
+    await botsPage2.keyboard.press('Escape')
+    await expect.poll(() => botsPage2.getByTestId('bot-tool-modal').count()).toBe(0)
+    const focusRestored = await botsPage2.evaluate(
       () => document.activeElement?.getAttribute('data-testid') === 'bot-tool-fullview',
     )
     expect(focusRestored).toBe(true)
 
     // 2. Safety-cap (>262,144-char) tool card shows explicit truncation markers in card, modal, and copied text.
-    const cappedCard = page2.getByTestId('bot-tool').filter({ hasText: 'dump-huge-artifact.sh' }).first()
+    const cappedCard = botsPage2.getByTestId('bot-tool').filter({ hasText: 'dump-huge-artifact.sh' }).first()
     await cappedCard.scrollIntoViewIfNeeded()
     await cappedCard.locator('button.og-chat__tool-head').click()
     await cappedCard.getByTestId('bot-tool-input-truncated').waitFor()
@@ -478,7 +476,7 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     expect(await cappedCard.getByTestId('bot-tool-output-truncated').textContent()).toContain(expectedOutputMarker)
     await cappedCard.getByTestId('bot-tool-copy').click()
     await vi.waitFor(async () => {
-      const copied = await page2.evaluate(
+      const copied = await botsPage2.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(copied).toContain(expectedInputMarker)
@@ -486,26 +484,26 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
     })
 
     // 3. Legacy tool card (no rawArgs) shows explicit unavailable-raw-arguments note in card, modal, and copied text.
-    const legacyCard = page2.getByTestId('bot-tool').filter({ hasText: 'git status --porcelain' }).first()
+    const legacyCard = botsPage2.getByTestId('bot-tool').filter({ hasText: 'git status --porcelain' }).first()
     await legacyCard.scrollIntoViewIfNeeded()
     await legacyCard.locator('button.og-chat__tool-head').click()
     await legacyCard.getByTestId('bot-tool-legacy-note').waitFor()
     expect(await legacyCard.getByTestId('bot-tool-legacy-note').textContent()).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
     await legacyCard.getByTestId('bot-tool-copy').click()
     await vi.waitFor(async () => {
-      const copied = await page2.evaluate(
+      const copied = await botsPage2.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(copied).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
     })
 
     // 4. Read-only Channel participant transcript drawer: Full view & Copy work read-only, Escape keeps drawer open!
-    await page2.getByTestId('bot-channel-toggle').click()
-    await page2.getByTestId('bot-channel-view').waitFor()
-    await page2
+    await botsPage2.getByTestId('bot-channel-toggle').click()
+    await botsPage2.getByTestId('bot-channel-view').waitFor()
+    await botsPage2
       .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subBotId}"] button.og-bots__channel-participant-btn`)
       .click()
-    const drawer = page2.getByTestId('bot-channel-transcript-drawer')
+    const drawer = botsPage2.getByTestId('bot-channel-transcript-drawer')
     await drawer.waitFor()
     const subTool = drawer.getByTestId('bot-tool').filter({ hasText: 'sub-output.txt' }).first()
     await subTool.waitFor()
@@ -514,21 +512,21 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
 
     // Open Full view from read-only drawer header icon -> fetches full raw args, no approval buttons, Escape closes only modal.
     await subTool.getByTestId('bot-tool-head-fullview').click()
-    const subModal = page2.getByTestId('bot-tool-modal')
+    const subModal = botsPage2.getByTestId('bot-tool-modal')
     await subModal.waitFor()
     await vi.waitFor(async () => {
       expect(await subModal.getByTestId('bot-tool-modal-input').textContent()).toContain('SUB_RAW_TAIL_196')
     })
     expect(await subModal.getByTestId('bot-allow').count()).toBe(0)
-    await page2.keyboard.press('Escape')
-    await expect.poll(() => page2.getByTestId('bot-tool-modal').count()).toBe(0)
+    await botsPage2.keyboard.press('Escape')
+    await expect.poll(() => botsPage2.getByTestId('bot-tool-modal').count()).toBe(0)
     // Underlying read-only Channel drawer MUST still be open!
     expect(await drawer.isVisible()).toBe(true)
 
     // Header copy inside read-only drawer copies full raw args.
     await subTool.getByTestId('bot-tool-copy').click()
     await vi.waitFor(async () => {
-      const copied = await page2.evaluate(
+      const copied = await botsPage2.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(copied).toContain('SUB_RAW_TAIL_196')

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { fitZoom, formatZoomPercent, MAX_ZOOM, MIN_ZOOM, stepZoom } from '@renderer/components/code/imageUtils'
 import { cx } from '@renderer/util/cx'
+import { BOTS_CLOSE_OVERLAY_EVENT } from '@renderer/util/windowNavigation'
 import { Button, IconButton } from './Button'
 
 export interface ImagePreviewItem {
@@ -69,6 +70,17 @@ export function ImagePreviewModal({ items, activeIndex, onSelect, onClose, onRem
       if (previous?.isConnected) previous.focus()
     }
   }, [])
+
+  // Close the lightbox before any underlying search bar or window on Cmd/Ctrl+W.
+  useEffect(() => {
+    const onCloseOverlay = (event: Event) => {
+      if (event.defaultPrevented) return
+      event.preventDefault()
+      onClose()
+    }
+    window.addEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay, true)
+    return () => window.removeEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay, true)
+  }, [onClose])
 
   // Track stage dimensions so fit-mode percentage and zoom transitions stay accurate.
   useLayoutEffect(() => {

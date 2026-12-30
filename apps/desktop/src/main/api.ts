@@ -71,6 +71,10 @@ import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir }
 import { detectGit } from './tooling'
 import { installMenu } from './menu'
 import { createDefaultUpdater, type UpdaterHandle } from './updater'
+import type { BotsWindowPresenceState, BotsWindowPresenceUpdate } from '../shared/botsWindow'
+import { createBotNotificationService } from './botNotifications'
+import { showSystemNotification } from './notifications'
+import type { WindowManager } from './windowManager'
 import { logger } from './log'
 
 const log = logger('app')
@@ -90,11 +94,16 @@ export interface ApiHandle {
   workflows: WorkflowsService
   /** Handle an `opengit-media://` protocol request for bot attachments, thumbnails, and scoped path-only media. */
   handleBotMediaRequest: (request: Request) => Promise<Response>
+  /** Notify main services that the primary window renderer is ready (e.g. flush queued bot bell notifications). */
+  onPrimaryReady: () => void
+  /** Notify main services that Bots window presence/focus/selection changed. */
+  onBotsPresenceChanged: (presence: BotsWindowPresenceState, update?: BotsWindowPresenceUpdate) => void
   /** Stop watching every repository and shut down background services cleanly. */
   shutdown: () => void
 }
 
 export interface StartApiOptions {
+  windowManager?: WindowManager
   onStartupConfirmed?: () => void
   onStartupFailure?: (reason: string) => void
 }
@@ -484,13 +493,30 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onChanged: (sessions) => events.publish('savedAgentSessions.changed', { sessions }),
   })
   let updaterRef: UpdaterHandle | null = null
+  const windowManager = options.windowManager
   const app = createAppApi({
     repos,
     repoPins,
     savedAgentSessions: savedAgentSessionsStore,
     getGitStatus: () => gitStatus,
     recheckGit: async () => configureGit((await loadSettings()).gitPath, { refreshPath: true, broadcast: true }),
-    parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
+    parentWindow: () =>
+      windowManager?.resolveParentWindow() ?? BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
+    openBotsWindow: async (openOptions) => {
+      if (windowManager) await windowManager.openBotsWindow(openOptions)
+    },
+    navigatePrimaryWindow: async (target) => {
+      if (windowManager) await windowManager.navigatePrimaryWindow(target)
+    },
+    reportBotsWindowState: (state) => {
+      windowManager?.reportBotsWindowState(state)
+    },
+    markWindowReady: (role) => {
+      windowManager?.markWindowReady(role)
+    },
+    closeCurrentWindow: () => {
+      windowManager?.closeCurrentWindow()
+    },
     onSettingsChanged: (settings: AppSettings) => {
       currentTheme = settings.theme
       applyWindowTheme(settings.theme)
@@ -629,6 +655,27 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     hasPendingWork: (botId) => Boolean(botBackgroundJobsRef?.hasActiveJobsForBot(botId)),
   })
   botsRef = bots
+
+  const botNotifications = createBotNotificationService({
+    getBotsPresence: () =>
+      windowManager?.getBotsPresence() ?? {
+        open: false,
+        focused: false,
+        activeBotId: null,
+        subView: null,
+        skillLibraryOpen: false,
+      },
+    resolveBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
+    isSystemNotificationsEnabled: async () => (await loadSettings()).systemNotifications,
+    showSystemNotification,
+    deliverToPrimaryBell: (notification) => windowManager?.sendToPrimary('notification:bot', notification) ?? false,
+  })
+  const unsubBotEventsForNotifications = events.subscribe('bot.event', ({ botId, event }) => {
+    botNotifications.handleBotEvent(botId, event)
+  })
+  const unsubBotRoutineFailuresForNotifications = events.subscribe('bot.routineFailure', (payload) => {
+    botNotifications.handleRoutineFailure(payload)
+  })
 
   const parsedTestRetryBackoffMs = process.env.OPENGIT_TEST_ROUTINE_RETRY_BACKOFF_MS
     ?.split(',')
@@ -871,8 +918,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     jobs,
     workflows,
     handleBotMediaRequest: (request) => bots.handleMediaRequest(request),
+    onPrimaryReady: () => botNotifications.flushPendingToPrimary(),
+    onBotsPresenceChanged: (presence, update) => botNotifications.handlePresenceChanged(presence, update),
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
+      unsubBotEventsForNotifications()
+      unsubBotRoutineFailuresForNotifications()
       updaterRef?.stop()
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()

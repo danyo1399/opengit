@@ -1,19 +1,18 @@
 import { app, BrowserWindow, protocol } from 'electron'
 import { mkdirSync } from 'node:fs'
-import path from 'node:path'
 import { BOT_MEDIA_PROTOCOL } from '../shared/bots'
+import type { NotificationSource } from '../shared/notifications'
 import { startApi, type ApiHandle } from './api'
-import { installMenu } from './menu'
-import { applyZoom, loadSettings } from './settings'
-import { themeBackgroundColor, zoomToFactor } from '../shared/settings'
-import { activeProfile, baseDataDir, currentWindowTitle, locateProfiles, markRunning } from './profiles'
-import { watchLinks } from './links'
+import { installMenu, setMenuActionHandler } from './menu'
+import { activeProfile, baseDataDir, locateProfiles, markRunning, setRetitleWindowsHandler } from './profiles'
+import { hasLinkInArgv, resetLinkListener, setLinkDispatcher, watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
 import { appId, appName } from './appIdentity'
-import { attachEditableContextMenu } from './contextMenu'
-import { openExternalUrl } from './externalLinks'
+import { handleSystemNotificationClick, setNotificationClickHandler } from './notifications'
+import { sendToWindow } from './rpc'
+import { WindowManager } from './windowManager'
 
 const log = logger('app')
 
@@ -105,64 +104,22 @@ function attachWindowStartupGuard(window: BrowserWindow): () => void {
  */
 const hidden = process.env.OPENGIT_HIDDEN_WINDOW === '1'
 
-function createWindow(backgroundColor: string, initialZoom: number): BrowserWindow {
-  const window = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 960,
-    minHeight: 600,
-    show: false,
-    backgroundColor,
-    title: currentWindowTitle(),
-    webPreferences: {
-      preload: path.join(import.meta.dirname, '../preload/index.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      zoomFactor: zoomToFactor(initialZoom),
-      // A window that is never shown would otherwise have its timers and animation frames held back,
-      // and the commit graph is drawn in an animation frame.
-      backgroundThrottling: !hidden,
-    },
-  })
-  if (!hidden) window.on('ready-to-show', () => window.show())
-  // At the zoom the settings keep, each time the page loads: a load would otherwise start it at 100%.
-  window.webContents.on('dom-ready', () => {
-    void loadSettings().then((settings) => applyZoom(settings.zoom, [window]))
-  })
-  // The title names the profile, which the page's own title would replace.
-  window.on('page-title-updated', (event) => event.preventDefault())
-  // Links open in the browser; the app never opens a second window by itself.
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    void openExternalUrl(url).catch(() => {
-      // Rejection details are logged (sanitized) by openExternalUrl.
-    })
-    return { action: 'deny' }
-  })
-  // Keep top-level navigation strictly on opengit itself so embedded previews cannot navigate the app window away.
-  window.webContents.on('will-navigate', (details) => {
-    if (!details.isMainFrame) return
-    const devOrigin = process.env.ELECTRON_RENDERER_URL ? new URL(process.env.ELECTRON_RENDERER_URL).origin : null
-    try {
-      const target = new URL(details.url)
-      if (devOrigin && target.origin === devOrigin) return
-      if (!devOrigin && target.protocol === 'file:') return
-    } catch {
-      // Invalid URLs are blocked below.
+const windowManager = new WindowManager({
+  attachPrimaryStartupGuard: (window) => {
+    if (pendingStartupRollback && !startupConfirmed) {
+      guardCleanupFns.push(attachWindowStartupGuard(window))
     }
-    details.preventDefault()
-  })
-  attachEditableContextMenu(window)
-  if (pendingStartupRollback && !startupConfirmed) {
-    guardCleanupFns.push(attachWindowStartupGuard(window))
-  }
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
-  } else {
-    void window.loadFile(path.join(import.meta.dirname, '../renderer/index.html'))
-  }
-  return window
-}
+  },
+  onPrimaryClosed: () => {
+    resetLinkListener()
+  },
+  onPrimaryReady: () => {
+    handle?.onPrimaryReady()
+  },
+  onBotsPresenceChanged: (presence, update) => {
+    handle?.onBotsPresenceChanged(presence, update)
+  },
+})
 
 async function main(): Promise<void> {
   // Tests point the app at a scratch profile so they never touch real settings.
@@ -185,6 +142,25 @@ async function main(): Promise<void> {
     return
   }
   markRunning()
+  setRetitleWindowsHandler(() => windowManager.retitleAllWindows())
+  setLinkDispatcher((link, primaryListening) => windowManager.deliverLinkToPrimary(link, primaryListening))
+  setMenuActionHandler((action, browserWindow) => windowManager.dispatchMenuAction(action, browserWindow))
+  setNotificationClickHandler(async (id, source) => {
+    if (source?.kind === 'bot') {
+      await windowManager.openBotsWindow({ botId: source.botId })
+      return
+    }
+    if (source?.kind === 'database' && source.database === 'bots') {
+      await windowManager.openBotsWindow()
+      return
+    }
+    const primary = await windowManager.ensurePrimaryWindow({ focus: true })
+    sendToWindow(primary, 'notification:clicked', { id })
+  })
+  if (process.env.OPENGIT_NOTIFICATIONS_LOG) {
+    ;(globalThis as Record<string, unknown>).__opengitClickNotification = (id: string, source?: NotificationSource) =>
+      handleSystemNotificationClick(id, source)
+  }
   watchLinks()
   if (hasPendingUpdateRollback(baseDataDir(), app.getVersion())) {
     pendingStartupRollback = true
@@ -194,18 +170,17 @@ async function main(): Promise<void> {
     process.once('uncaughtException', onUncaught)
     guardCleanupFns.push(() => process.removeListener('uncaughtException', onUncaught))
   }
-  // Started again in this profile (a profile opened in a new window, say), the copy already running comes to the front.
-  app.on('second-instance', () => {
-    const window = BrowserWindow.getAllWindows()[0]
-    if (!window || hidden) return
-    if (window.isMinimized()) window.restore()
-    window.show()
-    window.focus()
+  // Started again in this profile: focus existing window (or Bots if primary is closed),
+  // unless an opengit:// link is on argv (handled by watchLinks -> deliverLinkToPrimary).
+  app.on('second-instance', (_event, argv) => {
+    if (hasLinkInArgv(argv)) return
+    windowManager.handleActivation()
   })
   await app.whenReady()
   if (hidden) app.dock?.hide()
   if (process.platform === 'win32') app.setAppUserModelId(appId())
   handle = await startApi({
+    windowManager,
     onStartupConfirmed: () => {
       startupConfirmed = true
       pendingStartupRollback = false
@@ -223,13 +198,10 @@ async function main(): Promise<void> {
     handle ? handle.handleBotMediaRequest(request) : new Response('Service Unavailable', { status: 503 }),
   )
   installMenu()
-  const initialSettings = await loadSettings()
-  createWindow(themeBackgroundColor(initialSettings.theme), initialSettings.zoom)
+  await windowManager.createPrimaryWindow({ initialStartup: true })
   log.info('started', { startupMs: Math.round(performance.now()) })
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void loadSettings().then((settings) => createWindow(themeBackgroundColor(settings.theme), settings.zoom))
-    }
+    windowManager.handleActivation()
   })
 }
 

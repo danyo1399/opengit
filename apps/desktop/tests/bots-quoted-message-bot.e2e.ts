@@ -15,7 +15,7 @@ import { createQueuesService } from '../src/main/queues'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -415,11 +415,11 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
     )
     expect(architectReplyPrompt.lastUser).toContain('> Please review Friday deploy.')
 
-    // Step 3: Open Desktop Bots pane -> inspect Reviewer transcript!
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${botBId}"]`).click()
+    // Step 3: Open Desktop Bots window -> inspect Reviewer transcript!
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${botBId}"]`).click()
 
-    const reviewerInboundQuote = page.getByTestId('bot-message-quote').first()
+    const reviewerInboundQuote = botsPage.getByTestId('bot-message-quote').first()
     await reviewerInboundQuote.waitFor()
     expect(await reviewerInboundQuote.textContent()).toContain('You')
     expect(await reviewerInboundQuote.textContent()).toContain('Original spec: deploy on Friday.')
@@ -427,17 +427,17 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
     expect(await reviewerInboundQuote.evaluate((el) => el.tagName)).toBe('DIV')
 
     // Verify existing same-transcript user quote still renders as a clickable BUTTON and jumps cleanly!
-    const reviewerAssistant = page
+    const reviewerAssistant = botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Sent quoted approval back to Architect.' })
     await reviewerAssistant.waitFor()
     await reviewerAssistant.hover()
     await reviewerAssistant.getByTestId('bot-quote-btn').click()
-    await page.getByTestId('bot-composer-quote').waitFor()
-    await page.getByTestId('bot-input').fill('Same-chat user quote follow-up')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-composer-quote').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Same-chat user quote follow-up')
+    await botsPage.getByTestId('bot-send').click()
 
-    const sameChatQuote = page.locator(
+    const sameChatQuote = botsPage.locator(
       '[data-testid="bot-message-user"][data-origin="user"] [data-testid="bot-message-quote"][data-quote-jumpable="true"]',
     )
     await sameChatQuote.waitFor()
@@ -446,15 +446,15 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
     await sameChatQuote.click()
     await expect
       .poll(async () =>
-        (await page.locator('.og-bots__row--highlight').count()) > 0,
+        (await botsPage.locator('.og-bots__row--highlight').count()) > 0,
       )
       .toBe(true)
 
     // Step 4: Switch to Architect transcript -> verify Reviewer's bot-origin quote shows "Architect" & non-jumpable DIV!
-    await page.getByTestId('bot-back').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${botAId}"]`).click()
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${botAId}"]`).click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Architect').waitFor()
 
-    const architectInboundQuote = page.locator(
+    const architectInboundQuote = botsPage.locator(
       `[data-testid="bot-message-user"][data-origin="bot"] [data-testid="bot-message-quote"]`,
     )
     await architectInboundQuote.waitFor()

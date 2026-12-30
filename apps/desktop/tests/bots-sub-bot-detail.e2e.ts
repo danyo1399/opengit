@@ -38,7 +38,7 @@ import { ToolCatalog } from '../src/main/toolCatalog'
 import { createWorkflowsService } from '../src/main/workflows'
 import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const TINY_PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -208,78 +208,78 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         }
       })) as { ownerId: string; subId: string; subHomeDir: string; libSkillId: number }
 
-      // Open Bots pane: sub-bot MUST stay hidden from top-level list
-      await page.getByTestId('toolbar-bots').click()
-      await page.getByTestId('bots-list').waitFor()
-      expect(await page.getByTestId('bot-row').count()).toBe(1)
-      expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${setup.subId}"]`).count()).toBe(0)
+      // Open Bots window: sub-bot MUST stay hidden from top-level list
+      const botsPage = await openBotsWindow(app)
+      await botsPage.getByTestId('bots-list').waitFor()
+      expect(await botsPage.getByTestId('bot-row').count()).toBe(1)
+      expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${setup.subId}"]`).count()).toBe(0)
 
       // Open parent bot -> Channel sub-view
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${setup.ownerId}"]`).click()
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${setup.ownerId}"]`).click()
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
 
       // First test opening via participant transcript preview drawer -> "Open sub-bot" button
-      const subParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
+      const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
       await subParticipant.locator('button.og-bots__channel-participant-btn').click()
-      await page.getByTestId('bot-channel-transcript-drawer').waitFor()
-      await page.getByTestId('bot-channel-drawer-open-subbot').click()
+      await botsPage.getByTestId('bot-channel-transcript-drawer').waitFor()
+      await botsPage.getByTestId('bot-channel-drawer-open-subbot').click()
 
       // Verify sub-bot detail view opened with identity, parent badge, inherited section, and NO channel toggle
-      await page.getByTestId('bot-chat-title').getByText('Worker Sub').waitFor()
-      expect(await page.getByTestId('bot-subbot-parent-badge').textContent()).toContain('Channel Lead')
-      expect(await page.getByTestId('bot-subbot-section-badge').textContent()).toContain('Platform')
-      expect(await page.getByTestId('bot-channel-toggle').count()).toBe(0)
+      await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub').waitFor()
+      expect(await botsPage.getByTestId('bot-subbot-parent-badge').textContent()).toContain('Channel Lead')
+      expect(await botsPage.getByTestId('bot-subbot-section-badge').textContent()).toContain('Platform')
+      expect(await botsPage.getByTestId('bot-channel-toggle').count()).toBe(0)
 
       // Direct user chat with sub-bot
-      await page.getByTestId('bot-input').fill('DIRECT_SUB_PING please answer')
-      await page.getByTestId('bot-input').press('Enter')
-      const replyBubble = page.getByTestId('bot-message-assistant').filter({ hasText: 'DIRECT_SUB_REPLY_OK' })
+      await botsPage.getByTestId('bot-input').fill('DIRECT_SUB_PING please answer')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      const replyBubble = botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DIRECT_SUB_REPLY_OK' })
       await replyBubble.waitFor({ timeout: 15_000 })
       expect(await replyBubble.locator('strong').textContent()).toBe('bold markdown')
 
       // Pin the assistant reply and search for it in-chat
       await replyBubble.hover()
       await replyBubble.getByTestId('bot-pin-btn').click({ force: true })
-      await page.getByTestId('bot-pinned-bar').waitFor()
-      await page.getByTestId('bot-search-toggle').click()
-      await page.getByTestId('bot-search-input').fill('DIRECT_SUB_REPLY_OK')
-      await page.getByTestId('bot-search-result').first().waitFor()
-      await page.getByTestId('bot-search-toggle').click()
+      await botsPage.getByTestId('bot-pinned-bar').waitFor()
+      await botsPage.getByTestId('bot-search-toggle').click()
+      await botsPage.getByTestId('bot-search-input').fill('DIRECT_SUB_REPLY_OK')
+      await botsPage.getByTestId('bot-search-result').first().waitFor()
+      await botsPage.getByTestId('bot-search-toggle').click()
 
       // Knowledge sub-view: shows local skill AND #182 shared library skill
-      await page.getByTestId('bot-knowledge-toggle').click()
-      await page.getByTestId('bot-knowledge-view').waitFor()
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      await botsPage.getByTestId('bot-knowledge-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-knowledge-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-knowledge-view').textContent()) ?? '')
         .toContain('sub-local-skill')
-      expect(await page.getByTestId('bot-knowledge-view').textContent()).toContain('shared-check')
-      await page.getByTestId('bot-knowledge-back').click()
+      expect(await botsPage.getByTestId('bot-knowledge-view').textContent()).toContain('shared-check')
+      await botsPage.getByTestId('bot-knowledge-back').click()
 
       // Attachments sub-view opens cleanly for sub-bot
-      await page.getByTestId('bot-attachments-toggle').click()
-      await page.getByTestId('bot-attachments-view').waitFor()
-      await page.getByTestId('bot-attachments-back').click()
+      await botsPage.getByTestId('bot-attachments-toggle').click()
+      await botsPage.getByTestId('bot-attachments-view').waitFor()
+      await botsPage.getByTestId('bot-attachments-back').click()
 
       // Routines sub-view shows sub-bot-owned routine
-      await page.getByTestId('bot-routines-toggle').click()
-      await page.getByTestId('bot-routines-view').waitFor()
+      await botsPage.getByTestId('bot-routines-toggle').click()
+      await botsPage.getByTestId('bot-routines-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-routines-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-routines-view').textContent()) ?? '')
         .toContain('Sub Nightly Routine')
-      await page.getByTestId('bot-routines-back').click()
+      await botsPage.getByTestId('bot-routines-back').click()
 
       // Workflows sub-view shows sub-bot-owned workflow
-      await page.getByTestId('bot-workflows-toggle').click()
-      await page.getByTestId('bot-workflows-view').waitFor()
+      await botsPage.getByTestId('bot-workflows-toggle').click()
+      await botsPage.getByTestId('bot-workflows-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-workflows-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-workflows-view').textContent()) ?? '')
         .toContain('Sub Owned Workflow')
-      await page.getByTestId('bot-workflows-back').click()
+      await botsPage.getByTestId('bot-workflows-back').click()
 
       // Edit sub-bot dialog: shows read-only canonical Bot ID + Copy, parent, inherited section, fixed backend; saves rename
-      await page.getByTestId('bot-edit').click()
-      const editDialog = page.getByRole('dialog', { name: 'Edit sub-bot' })
+      await botsPage.getByTestId('bot-edit').click()
+      const editDialog = botsPage.getByRole('dialog', { name: 'Edit sub-bot' })
       await editDialog.waitFor()
       const subIdRow = editDialog.getByTestId('bot-edit-id-row')
       await subIdRow.waitFor()
@@ -288,9 +288,9 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       const subCopyBtn = editDialog.getByTestId('bot-edit-id-copy')
       await subCopyBtn.click()
       await expect.poll(() => subCopyBtn.innerText()).toBe('Copied')
-      await page.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
+      await botsPage.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
       expect(await editDialog.isVisible()).toBe(true)
-      const subCopiedResult = await page.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
+      const subCopiedResult = await botsPage.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
       expect(subCopiedResult).toEqual({ ok: true, value: setup.subId })
 
       expect(await editDialog.getByTestId('bot-edit-parent-readonly').textContent()).toContain('Channel Lead')
@@ -299,29 +299,29 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await editDialog.getByLabel('Name').fill('Worker Sub Renamed')
       expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(setup.subId)
       await editDialog.getByRole('button', { name: 'Save changes' }).click()
-      await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
       // New conversation clears sub-bot transcript cleanly (and ⋮ menu has no Copy bot ID item)
-      await page.getByTestId('bot-menu').click()
-      expect(await page.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
-      await page.getByRole('menuitem', { name: 'New conversation…' }).click()
-      const clearDialog = page.getByRole('dialog')
+      await botsPage.getByTestId('bot-menu').click()
+      expect(await botsPage.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
+      await botsPage.getByRole('menuitem', { name: 'New conversation…' }).click()
+      const clearDialog = botsPage.getByRole('dialog')
       await clearDialog.waitFor()
       await clearDialog.getByRole('button', { name: 'New conversation' }).click()
-      await expect.poll(() => page.getByTestId('bot-message-assistant').count()).toBe(0)
+      await expect.poll(() => botsPage.getByTestId('bot-message-assistant').count()).toBe(0)
 
       // Back button returns directly to parent's Channel view with updated sub-bot name and ZERO settle event from direct user chat
-      await page.getByTestId('bot-back').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      expect(await page.getByTestId('bot-channel-participants').textContent()).toContain('Worker Sub Renamed')
+      await botsPage.getByTestId('bot-back').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
+      expect(await botsPage.getByTestId('bot-channel-participants').textContent()).toContain('Worker Sub Renamed')
       expect(
-        await page.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').count(),
+        await botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').count(),
       ).toBe(0)
 
       // Re-open sub-bot via explicit `channel-subbot-open` button on participant row
-      const renamedParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
+      const renamedParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
       await renamedParticipant.getByTestId('channel-subbot-open').click()
-      await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
       // Verify Activity Log › Bots filter lists the sub-bot with parent attribution (FR-9)
       await page.getByRole('button', { name: 'Activity log', exact: true }).click()
@@ -338,21 +338,21 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await botFilterSelect.selectOption(setup.subId)
       await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(1)
 
-      // Return from Activity log tab to the repository view (Bots pane remains open on the sub-bot)
+      // Return from Activity log tab to the repository view (Bots window remains open on the sub-bot)
       await page.locator('[data-tab-id^="repo:"]').first().click()
-      await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
       // Delete the sub-bot from its detail view
-      await page.getByTestId('bot-delete').click()
-      const delDialog = page.getByRole('dialog')
+      await botsPage.getByTestId('bot-delete').click()
+      const delDialog = botsPage.getByRole('dialog')
       await delDialog.waitFor()
       expect(await delDialog.textContent()).toContain('Delete sub-bot "Worker Sub Renamed"?')
       await delDialog.getByRole('button', { name: 'Delete sub-bot' }).click()
 
       // Deleting an open sub-bot returns cleanly to parent's Channel view with `bot.left` retained
-      await page.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
       await expect.poll(() => existsSync(setup.subHomeDir)).toBe(false)
-      await page.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
+      await botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
     },
   )
 
@@ -402,51 +402,51 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       })) as { ownerId: string; subId: string }
 
       // Open parent -> Channel -> click Open sub-bot for CLI Sub
-      await page.getByTestId('toolbar-bots').click()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${ids.ownerId}"]`).click()
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      await page
+      const botsPage = await openBotsWindow(app)
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ids.ownerId}"]`).click()
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
+      await botsPage
         .locator(`[data-testid="bot-channel-participant"][data-bot-id="${ids.subId}"]`)
         .getByTestId('channel-subbot-open')
         .click()
 
-      await page.getByTestId('bot-chat-title').getByText('CLI Sub').waitFor()
-      await page.getByTestId('bot-cli-controls').waitFor()
-      expect(await page.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-pro')
+      await botsPage.getByTestId('bot-chat-title').getByText('CLI Sub').waitFor()
+      await botsPage.getByTestId('bot-cli-controls').waitFor()
+      expect(await botsPage.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-pro')
 
       // Direct user prompt on CLI-backed sub-bot
-      await page.getByTestId('bot-input').fill('Ping CLI sub-bot directly')
-      await page.getByTestId('bot-input').press('Enter')
-      await page
+      await botsPage.getByTestId('bot-input').fill('Ping CLI sub-bot directly')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
         .getByTestId('bot-message-assistant')
         .filter({ hasText: 'CLI_SUB_DIRECT_OK' })
         .waitFor({ timeout: 20_000 })
 
       // Open live CLI terminal (starts read-only, supports interactive control toggle, closes back to chat)
-      await page.getByTestId('bot-cli-open-terminal').click()
-      await page.getByTestId('bot-cli-terminal-view').waitFor()
-      const toggleBtn = page.getByTestId('bot-cli-terminal-control-toggle')
+      await botsPage.getByTestId('bot-cli-open-terminal').click()
+      await botsPage.getByTestId('bot-cli-terminal-view').waitFor()
+      const toggleBtn = botsPage.getByTestId('bot-cli-terminal-control-toggle')
       await toggleBtn.waitFor()
       await toggleBtn.click()
-      await page.getByTestId('bot-cli-terminal-back').click()
-      await page.getByTestId('bot-chat-title').getByText('CLI Sub').waitFor()
+      await botsPage.getByTestId('bot-cli-terminal-back').click()
+      await botsPage.getByTestId('bot-chat-title').getByText('CLI Sub').waitFor()
 
       // Edit CLI model via Configure…
-      await page.getByTestId('bot-cli-configure').click()
-      const cfgDialog = page.getByRole('dialog')
+      await botsPage.getByTestId('bot-cli-configure').click()
+      const cfgDialog = botsPage.getByRole('dialog')
       await cfgDialog.waitFor()
       expect(await cfgDialog.getByTestId('bot-edit-parent-readonly').textContent()).toContain('CLI Parent')
       expect(await cfgDialog.getByTestId('bot-backend-fixed').textContent()).toContain('Antigravity CLI')
       await cfgDialog.getByTestId('bot-cli-model').fill('gemini-2.5-flash')
       await cfgDialog.getByRole('button', { name: 'Save changes' }).click()
       await expect
-        .poll(async () => (await page.getByTestId('bot-cli-model-display').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-cli-model-display').textContent()) ?? '')
         .toContain('gemini-2.5-flash')
 
       // Back returns to parent Channel
-      await page.getByTestId('bot-back').click()
-      await page.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-back').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
     },
   )
 

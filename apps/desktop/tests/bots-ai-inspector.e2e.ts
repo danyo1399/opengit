@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, releaseDataFolder, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -176,15 +176,14 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     await configureAi(page, ai.url, 'stand-in', 'openai', '', { reasoning: true })
 
     // Create a bot with a unique profile marker
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Trace Bot')
     await dialog.getByLabel('About').fill('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
 
     const botListRes = (await page.evaluate(() => window.opengit.invoke('bots.list', []))) as {
       ok: boolean
@@ -205,7 +204,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     )
 
     // Wait for the multi-step turn's final response to appear in the transcript
-    await page.getByTestId('bot-transcript').getByText('E2E_FULL_RESPONSE_END').waitFor({ timeout: 20_000 })
+    await botsPage.getByTestId('bot-transcript').getByText('E2E_FULL_RESPONSE_END').waitFor({ timeout: 20_000 })
 
     // Open Activity log -> Bots scope
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()

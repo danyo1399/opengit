@@ -1,12 +1,11 @@
 import type { StoreApi } from 'zustand'
-import { useBots } from '@renderer/state/botStore'
 import { worktreeTerminals, type RepoState } from '@renderer/state/repoStore'
 import { requestGraphSearch, toast, useUi } from '@renderer/state/uiStore'
 import { deriveRepoVisibility, type RepoVisibility } from '@renderer/util/repoLayout'
 
-export const HIDE_GRAPH_REQUIRES_RIGHT_PANEL_HINT = 'Open Bots, Chat, or Files to hide the commit graph.'
+export const HIDE_GRAPH_REQUIRES_RIGHT_PANEL_HINT = 'Open Chat or Files to hide the commit graph.'
 
-/** Compute derived visibility for a repository store given global UI and Bots state. */
+/** Compute derived visibility for a repository store given global UI state. */
 export function getRepoVisibility(store: StoreApi<RepoState>): RepoVisibility {
   const state = store.getState()
   return deriveRepoVisibility({
@@ -15,7 +14,6 @@ export function getRepoVisibility(store: StoreApi<RepoState>): RepoVisibility {
     panelOpen: state.panelOpen,
     explorerOpen: state.explorerOpen,
     chatOpen: state.chatOpen,
-    botsOpen: useBots.getState().paneOpen,
     hasWorktreeTerminals: worktreeTerminals(state).length > 0,
     terminalOpen: state.terminalOpen,
     terminalMaximized: state.terminalMaximized,
@@ -34,7 +32,7 @@ export function showCommitGraph(store: StoreApi<RepoState>): void {
 }
 
 /**
- * Request hiding the commit graph pane. When no right-side panel (Bots, Chat, Files,
+ * Request hiding the commit graph pane. When no right-side panel (Chat, Files,
  * or Commit details) is open, keeps the graph visible, leaves the preference unchanged,
  * and shows a brief hint.
  */

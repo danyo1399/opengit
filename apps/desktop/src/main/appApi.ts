@@ -32,7 +32,7 @@ import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
 import { formatDocument } from './formatter'
 import { openExternalUrl } from './externalLinks'
-import { currentSender } from './rpc'
+import { currentSender, senderWindow } from './rpc'
 
 const MAX_RECENT_REPOS = 30
 const RECENT_FILE = 'recent-repos.json'
@@ -49,9 +49,14 @@ export interface AppApiContext {
   savedAgentSessions?: SavedAgentSessionsStore
   getGitStatus: () => GitStatus
   recheckGit: () => Promise<GitStatus>
-  /** The window a dialog should attach to. */
+  /** The window a dialog should attach to when no IPC sender window is available. */
   parentWindow: () => BrowserWindow | null
   onSettingsChanged: (settings: AppSettings) => void
+  openBotsWindow?: (options?: import('../shared/botsWindow').OpenBotsWindowOptions) => Promise<void>
+  navigatePrimaryWindow?: (target: import('../shared/botsWindow').PrimaryWindowNavigationTarget) => Promise<void>
+  reportBotsWindowState?: (state: import('../shared/botsWindow').BotsWindowPresenceUpdate) => void
+  markWindowReady?: (role: import('../shared/botsWindow').WindowRole) => void
+  closeCurrentWindow?: () => void
   updater?: Pick<
     UpdaterHandle,
     | 'getState'
@@ -81,11 +86,12 @@ export function createAppApi(context: AppApiContext): AppApi {
   // pickers, save dialogs included, answer instead, one folder or file per pick, separated as PATH entries are.
   const scriptedPicks = (process.env.OPENGIT_PICK_PATH ?? '').split(path.delimiter).filter(Boolean)
   let mockClipboardText: string | null = process.env.OPENGIT_MOCK_CLIPBOARD === '1' ? '' : null
+  const resolveDialogParent = (): BrowserWindow | null => senderWindow() ?? context.parentWindow()
+
   const pick = async (options: OpenDialogOptions): Promise<string | null> => {
     if (process.env.OPENGIT_PICK_PATH !== undefined) return scriptedPicks.shift() ?? null
-    const result = context.parentWindow()
-      ? await dialog.showOpenDialog(context.parentWindow()!, options)
-      : await dialog.showOpenDialog(options)
+    const parent = resolveDialogParent()
+    const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
     return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]
   }
 
@@ -286,9 +292,8 @@ export function createAppApi(context: AppApiContext): AppApi {
         )
       }
       if (process.env.OPENGIT_PICK_PATH !== undefined) return scriptedPicks.shift() ?? null
-      const result = context.parentWindow()
-        ? await dialog.showSaveDialog(context.parentWindow()!, options)
-        : await dialog.showSaveDialog(options)
+      const parent = resolveDialogParent()
+      const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
       return result.canceled || !result.filePath ? null : result.filePath
     },
 
@@ -479,6 +484,31 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     showNotification: (input) => showSystemNotification(input),
+
+    openBotsWindow: async (options) => {
+      await context.openBotsWindow?.(options)
+    },
+
+    navigatePrimaryWindow: async (target) => {
+      await context.navigatePrimaryWindow?.(target)
+    },
+
+    reportBotsWindowState: async (state) => {
+      context.reportBotsWindowState?.(state)
+    },
+
+    markWindowReady: async (role) => {
+      context.markWindowReady?.(role)
+    },
+
+    closeCurrentWindow: async () => {
+      if (context.closeCurrentWindow) {
+        context.closeCurrentWindow()
+        return
+      }
+      const win = senderWindow()
+      if (win && !win.isDestroyed()) win.close()
+    },
 
     getUpdateState: async (): Promise<UpdateState> =>
       context.updater ? context.updater.getState() : { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false },

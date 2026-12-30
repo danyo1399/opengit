@@ -22,7 +22,8 @@ import type {
   BotsDatabaseDegradedInfo,
   CliBotTerminalStateEvent,
 } from './bots'
-import type { DatabaseAlert } from './notifications'
+import type { AppNotification, DatabaseAlert } from './notifications'
+import type { OpenBotsWindowOptions, PrimaryWindowNavigationTarget } from './botsWindow'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
   PromptEntry,
@@ -1104,6 +1105,7 @@ export type MenuAction =
   | 'activity'
   | 'jobs'
   | 'cli-sessions'
+  | 'bots'
   | 'bots-dashboard'
   | 'workflows'
   | 'launchpad'
@@ -1300,6 +1302,12 @@ export interface AppEvents {
   }
   /** An operating system notification was clicked; navigate to its source. */
   'notification:clicked': { id: string }
+  /** Main process generated a bot notification for the primary window's Notification Bell. */
+  'notification:bot': AppNotification
+  /** Main process requested the Bots window to navigate to a specific bot or sub-view. */
+  'bots:navigate': OpenBotsWindowOptions
+  /** Main process requested the primary window to navigate to an application view. */
+  'primary:navigate': PrimaryWindowNavigationTarget
   /** Which GitHub hosts count was asked of `gh`, and answered. */
   'github:hosts': { hosts: GitHubHost[] }
   /** Saved GitHub issue filters for `repoKey` changed. */

@@ -27,7 +27,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { botAttachmentThumbnailUrl } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 // Valid 1x1 PNG image for attachment preview verification.
 const TINY_PNG_BYTES = Buffer.from(
@@ -393,22 +393,22 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       )
       botsDb.close()
 
-      // Open Bots pane and open Parent Coordinator.
-      await page.getByTestId('toolbar-bots').click()
-      const parentListRow = page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`)
+      // Open Bots window and open Parent Coordinator.
+      const botsPage = await openBotsWindow(app)
+      const parentListRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`)
       await parentListRow.waitFor()
       await parentListRow.click()
-      await page.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
 
       // Send prompt that triggers message_bot (success) + message_bot (error) + sub-bot reply + noResponse closure.
-      await page.getByTestId('bot-input').fill('DISPATCH_OUTGOING_TEST')
-      await page.getByTestId('bot-input').press('Enter')
+      await botsPage.getByTestId('bot-input').fill('DISPATCH_OUTGOING_TEST')
+      await botsPage.getByTestId('bot-input').press('Enter')
 
       // Wait for full round-trip: outgoing card + sub-bot reply + parent noResponse closure.
       await expect.poll(() => subReplied && parentClosedReply, { timeout: 25_000 }).toBe(true)
 
       // 1. Outgoing bubble is visible by default (Show thinking & tool calls is OFF)!
-      const outgoingCard = page.getByTestId('bot-message-outgoing')
+      const outgoingCard = botsPage.getByTestId('bot-message-outgoing')
       await expect.poll(() => outgoingCard.count(), { timeout: 10_000 }).toBe(1)
 
       await expect.poll(() => outgoingCard.getByTestId('bot-outgoing-recipient').textContent()).toContain('To Worker Sub')
@@ -430,34 +430,34 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       // 3. Quote the outgoing message and verify composer quote preview activates!
       await outgoingCard.hover()
       await outgoingCard.getByTestId('bot-quote-btn').click()
-      await expect.poll(() => page.getByTestId('bot-composer-quote').count()).toBe(1)
-      await page.getByTestId('bot-composer-quote-clear').click()
+      await expect.poll(() => botsPage.getByTestId('bot-composer-quote').count()).toBe(1)
+      await botsPage.getByTestId('bot-composer-quote-clear').click()
 
       // 4. In-chat search finds the outgoing message by recipient name and body text!
-      await page.getByTestId('bot-search-toggle').click()
-      await page.getByTestId('bot-search-input').fill('Worker Sub')
-      await expect.poll(() => page.getByTestId('bot-search-result').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(1)
-      await page.getByTestId('bot-search-close').click()
+      await botsPage.getByTestId('bot-search-toggle').click()
+      await botsPage.getByTestId('bot-search-input').fill('Worker Sub')
+      await expect.poll(() => botsPage.getByTestId('bot-search-result').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(1)
+      await botsPage.getByTestId('bot-search-close').click()
 
       // 5. Toggle Show thinking & tool calls ON:
       //    - NO duplicate tool chip for the successful `message_bot` to Worker Sub!
       //    - Failed `message_bot` to `bot-doesnotexist` IS visible as an error tool card!
       //    - `respond_to_message({ noResponse: true })` created NO second outgoing card!
-      await page.getByTestId('bot-toggle-traces').click()
-      await expect.poll(() => page.getByTestId('bot-tool').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(1)
-      const toolTexts = await page.getByTestId('bot-tool').allTextContents()
+      await botsPage.getByTestId('bot-toggle-traces').click()
+      await expect.poll(() => botsPage.getByTestId('bot-tool').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(1)
+      const toolTexts = await botsPage.getByTestId('bot-tool').allTextContents()
       expect(toolTexts.some((t) => t.includes('bot-doesnotexist'))).toBe(true)
       expect(toolTexts.some((t) => t.includes('Standing constraint: check'))).toBe(false)
-      expect(await page.getByTestId('bot-message-outgoing').count()).toBe(1)
+      expect(await botsPage.getByTestId('bot-message-outgoing').count()).toBe(1)
 
       // 6. Open Channel sub-view -> click Worker Sub -> read-only participant transcript drawer!
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      const subParticipantRow = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
+      const subParticipantRow = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
       await subParticipantRow.waitFor()
       await subParticipantRow.click()
 
-      const drawer = page.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
       await drawer.waitFor()
       const drawerOutgoing = drawer.getByTestId('bot-message-outgoing')
       await expect.poll(() => drawerOutgoing.count(), { timeout: 10_000 }).toBe(1)
@@ -472,16 +472,16 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       expect(drawerToolTexts.some((t) => t.includes('respond_to_message'))).toBe(false)
 
       // Close drawer and return to chat view.
-      await page.getByTestId('bot-channel-drawer-close').click()
-      await page.getByTestId('bot-channel-back').click()
-      await page.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
+      await botsPage.getByTestId('bot-channel-drawer-close').click()
+      await botsPage.getByTestId('bot-channel-back').click()
+      await botsPage.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
 
       // 7. New conversation clears outgoing direct message rows and pins cleanly (FR-8)!
-      await page.getByTestId('bot-menu').click()
-      await page.getByRole('menuitem', { name: /New conversation/i }).click()
-      await page.getByRole('dialog').getByRole('button', { name: 'New conversation' }).click()
-      await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
-      expect(await page.getByTestId('bot-message-outgoing').count()).toBe(0)
+      await botsPage.getByTestId('bot-menu').click()
+      await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
+      await botsPage.getByRole('dialog').getByRole('button', { name: 'New conversation' }).click()
+      await botsPage.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+      expect(await botsPage.getByTestId('bot-message-outgoing').count()).toBe(0)
     },
     90_000,
   )

@@ -808,7 +808,7 @@ describe('Desktop BotListView renderer output', () => {
       const { BotListView } = await import('@renderer/components/bots/BotsPane')
 
       // 1. Flat headerless list (no sections, no pins)
-      const flatHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      const flatHtml = renderToStaticMarkup(createElement(BotListView))
       expect(flatHtml).toContain('data-testid="bot-new-section"')
       expect(flatHtml).toContain('data-testid="bots-list"')
       expect(flatHtml).not.toContain('data-testid="bot-group"')
@@ -830,7 +830,7 @@ describe('Desktop BotListView renderer output', () => {
           makeBotSummary({ id: 'bot-sub', name: 'Work Sub', parentBotId: 'bot-work', unread: 3 }),
         ],
       })
-      const groupedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      const groupedHtml = renderToStaticMarkup(createElement(BotListView))
       expect(groupedHtml).toContain('data-builtin-group="pinned"')
       expect(groupedHtml).toContain('data-group-id="grp-work"')
       expect(groupedHtml).toContain('data-group-id="grp-empty"')
@@ -849,7 +849,7 @@ describe('Desktop BotListView renderer output', () => {
 
       // 3. Expanded Work shows only top-level Work Bot (sub-bot stays hidden), and built-in headers omit rename/delete/reorder
       storeState.groups = [makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })]
-      const expandedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      const expandedHtml = renderToStaticMarkup(createElement(BotListView))
       expect(expandedHtml).toContain('Work Bot')
       expect(expandedHtml).not.toContain('Work Sub')
       expect(expandedHtml).not.toContain('Sub-bot of Work Bot')
@@ -863,7 +863,7 @@ describe('Desktop BotListView renderer output', () => {
         bots: [],
         groups: [],
       })
-      const degradedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      const degradedHtml = renderToStaticMarkup(createElement(BotListView))
       expect(degradedHtml).toContain('data-testid="bots-degraded-banner"')
       expect(degradedHtml).toMatch(/disabled=""[^>]*data-testid="bot-new-section"|data-testid="bot-new-section"[^>]*disabled=""/)
     } finally {

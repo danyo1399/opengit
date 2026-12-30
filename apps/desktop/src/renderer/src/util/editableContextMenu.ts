@@ -8,6 +8,7 @@ import { usePrompts } from '@renderer/state/promptsStore'
 import { openMenuAt, type MenuItem } from '@renderer/state/uiStore'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { platform } from '@renderer/util/platform'
+import { navigateToPreferences } from '@renderer/util/windowNavigation'
 import {
   buildPromptsSubmenu,
   captureEditableSelection,
@@ -212,7 +213,7 @@ export function installEditableContextMenu(): () => void {
             insertTextIntoEditableTarget(target, entry.body, selection.snapshot)
           },
           onManage: () => {
-            useApp.getState().showPreferences('prompts', repoPath ?? undefined)
+            navigateToPreferences('prompts', repoPath ?? undefined)
           },
         })
       }

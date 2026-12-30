@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { openBotsDb } from '../src/main/botsDb'
 import type { BotRoutine } from '../src/shared/routines'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -160,7 +160,10 @@ function futureIsoSeconds(offsetSec: number): string {
   return new Date(Date.now() + offsetSec * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
-async function createAndOpenBot(launched: LaunchedApp, name: string): Promise<string> {
+async function createAndOpenBot(
+  launched: LaunchedApp,
+  name: string,
+): Promise<{ botId: string; botsPage: LaunchedApp['page'] }> {
   const { page } = launched
   const created = await page.evaluate(async (botName) => {
     const res = (await window.opengit.invoke('bots.create', [{ name: botName, about: 'Routines test bot' }])) as {
@@ -172,14 +175,10 @@ async function createAndOpenBot(launched: LaunchedApp, name: string): Promise<st
     return res.value.id
   }, name)
 
-  const botsPane = page.getByTestId('bots-pane')
-  if (!(await botsPane.isVisible().catch(() => false))) {
-    await page.getByTestId('welcome-bots').click()
-    await botsPane.waitFor()
-  }
-  await page.locator(`[data-testid="bot-row"][data-bot-id="${created}"]`).click()
-  await page.getByTestId('bot-chat-title').waitFor()
-  return created
+  const botsPage = await openBotsWindow(launched)
+  await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${created}"]`).click()
+  await botsPage.getByTestId('bot-chat-title').waitFor()
+  return { botId: created, botsPage }
 }
 
 describe('Bots scheduled routines E2E (issue #139)', () => {
@@ -292,26 +291,26 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
       await window.opengit.invoke('app.updateSettings', [{ userContext: { timezone: 'UTC' } }])
     })
 
-    const botId = await createAndOpenBot(launched, 'Scheduler Bot')
+    const { botId, botsPage } = await createAndOpenBot(launched, 'Scheduler Bot')
 
     // Send prompt asking model to create both routines
-    await page.getByTestId('bot-input').fill('Create both routines please.')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Create both routines please.')
+    await botsPage.getByTestId('bot-send').click()
 
     // Wait for Dynamic follow-up to fire (~2s) and deliver its assistant reply
     await expect
-      .poll(async () => (await page.getByTestId('bot-message-assistant').allInnerTexts()).join('\n'), {
+      .poll(async () => (await botsPage.getByTestId('bot-message-assistant').allInnerTexts()).join('\n'), {
         timeout: 15_000,
       })
       .toContain('Dynamic follow-up ran, rescheduled itself, and created Follow-up check.')
 
     // Simplified view (default): routine trigger is HIDDEN while bot response is visible
-    expect(await page.getByTestId('bot-routine-trigger').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-routine-trigger').count()).toBe(0)
 
     // Toggle "Show thinking & tool calls" -> collapsed expandable routine trigger block appears!
-    await page.getByTestId('bot-toggle-traces').click()
-    await expect.poll(() => page.getByTestId('bot-routine-trigger').count()).toBeGreaterThanOrEqual(1)
-    const triggerDetails = page.getByTestId('bot-routine-trigger').first().locator('details')
+    await botsPage.getByTestId('bot-toggle-traces').click()
+    await expect.poll(() => botsPage.getByTestId('bot-routine-trigger').count()).toBeGreaterThanOrEqual(1)
+    const triggerDetails = botsPage.getByTestId('bot-routine-trigger').first().locator('details')
     expect(await triggerDetails.getAttribute('open')).toBeNull()
     await triggerDetails.locator('summary').click()
     await expect.poll(() => triggerDetails.getAttribute('open')).toBe('')
@@ -320,15 +319,15 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     expect(expandedText).toContain('UTC')
 
     // Open Routines sub-view
-    await page.getByTestId('bot-routines-toggle').click()
-    await page.getByTestId('bot-routines-view').waitFor()
-    await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('UTC')
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await botsPage.getByTestId('bot-routines-view').waitFor()
+    await expect.poll(() => botsPage.getByTestId('bot-routines-timezone').innerText()).toBe('UTC')
 
     // All 3 routines should be present: Daily standup (cron), Dynamic follow-up (re-armed!), Follow-up check
-    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(3)
-    const dailyRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Daily standup' })
+    await expect.poll(() => botsPage.getByTestId('bot-routine-row').count()).toBe(3)
+    const dailyRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Daily standup' })
     await expect.poll(() => dailyRow.getByTestId('bot-routine-schedule').innerText()).toContain('Every day at 09:00 (UTC)')
-    const dynamicRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Dynamic follow-up' })
+    const dynamicRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Dynamic follow-up' })
     await expect.poll(() => dynamicRow.getByTestId('bot-routine-status').innerText()).toBe('Active')
 
     // Toggle Daily standup off -> paused; toggle back on -> active
@@ -352,16 +351,16 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     await page.evaluate(async () => {
       await window.opengit.invoke('app.updateSettings', [{ userContext: { timezone: 'Europe/London' } }])
     })
-    await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('Europe/London')
+    await expect.poll(() => botsPage.getByTestId('bot-routines-timezone').innerText()).toBe('Europe/London')
     await expect
       .poll(() => dailyRow.getByTestId('bot-routine-schedule').innerText())
       .toContain('Every day at 09:00 (Europe/London)')
 
     // Delete Follow-up check with confirmation
-    const followUpRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Follow-up check' })
+    const followUpRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Follow-up check' })
     await followUpRow.getByTestId('bot-routine-delete').click()
     await followUpRow.getByTestId('bot-routine-delete-confirm').click()
-    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(2)
+    await expect.poll(() => botsPage.getByTestId('bot-routine-row').count()).toBe(2)
 
     // Delete bot -> cascades routines & cancels pending routine.fire jobs
     await page.evaluate(async (id) => {
@@ -456,7 +455,7 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     const { page } = launched
     await configureAi(page, ai.url, 'stand-in', 'openai', AI_KEY)
 
-    const botId = await createAndOpenBot(launched, 'Retry Bot')
+    const { botId, botsPage } = await createAndOpenBot(launched, 'Retry Bot')
 
     // Create recoverable & doomed one-off routines firing shortly
     await page.evaluate(
@@ -473,11 +472,11 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
       { id: botId, at1: futureIsoSeconds(2), at2: futureIsoSeconds(2) },
     )
 
-    await page.getByTestId('bot-routines-toggle').click()
-    await page.getByTestId('bot-routines-view').waitFor()
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await botsPage.getByTestId('bot-routines-view').waitFor()
 
-    const recoverableRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Recoverable task' })
-    const doomedRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Doomed task' })
+    const recoverableRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Recoverable task' })
+    const doomedRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Doomed task' })
 
     // Recoverable task succeeds on retry attempt 2 -> Completed
     await expect
@@ -535,7 +534,7 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     // Boot #1: configure AI and create a bot
     app = await launchApp({ userDataDir })
     await configureAi(app.page, ai.url, 'stand-in', 'openai', AI_KEY)
-    const botId = await createAndOpenBot(app, 'Restart Bot')
+    const { botId } = await createAndOpenBot(app, 'Restart Bot')
     await app.close()
     app = null
 

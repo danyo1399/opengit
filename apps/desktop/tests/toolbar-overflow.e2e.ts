@@ -27,18 +27,18 @@ describe('toolbar right-hand menu overflow collapse', () => {
     const centerToolbar = page.locator('.og-toolbar__center')
     const overflowButton = rightToolbar.getByTestId('toolbar-right-overflow')
 
-    // At default width, all 7 buttons render in order and the overflow button is absent.
+    // At default width, all 6 buttons render in order and the overflow button is absent.
     await expect
       .poll(() =>
         rightToolbar
           .locator('button.og-tool__main')
           .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label'))),
       )
-      .toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+      .toEqual(['Graph', 'Files', 'Chat', 'Agent', 'Actions', 'Search'])
     expect(await overflowButton.count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-graph').getAttribute('aria-pressed')).toBe('true')
 
-    // Resize narrow so the right toolbar section cannot fit all 7 buttons.
+    // Resize narrow so the right toolbar section cannot fit all 6 buttons.
     const browserWindow = await app.electron.browserWindow(page)
     await browserWindow.evaluate((win) => win.setContentSize(960, 800))
 
@@ -46,7 +46,6 @@ describe('toolbar right-hand menu overflow collapse', () => {
     expect(await rightToolbar.getByTestId('toolbar-graph').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-explorer').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-chat').count()).toBe(0)
-    expect(await rightToolbar.getByTestId('toolbar-bots').count()).toBe(0)
     expect(await rightToolbar.getByTestId('toolbar-agent').count()).toBe(0)
     expect(await overflowButton.getAttribute('aria-label')).toBe('More')
     expect(await overflowButton.getAttribute('aria-haspopup')).toBe('menu')
@@ -81,7 +80,7 @@ describe('toolbar right-hand menu overflow collapse', () => {
     const labels = await menu
       .locator('.og-menu__item-label')
       .evaluateAll((items) => items.map((el) => el.textContent?.trim()))
-    expect(labels).toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+    expect(labels).toEqual(['Graph', 'Files', 'Chat', 'Agent', 'Actions', 'Search'])
 
     const itemDetails = await menu.locator('[role="menuitem"]').evaluateAll((items) =>
       items.map((item) => ({
@@ -129,18 +128,6 @@ describe('toolbar right-hand menu overflow collapse', () => {
     await overflowButton.click()
     await menu.waitFor({ state: 'visible' })
     expect(await menu.getByRole('menuitem', { name: /Chat/ }).locator('.og-menu__check').count()).toBe(1)
-    await page.keyboard.press('Escape')
-    await menu.waitFor({ state: 'hidden' })
-
-    // 2b. Bots: opens bots panel and reflects checked state in the collapsed menu.
-    await overflowButton.click()
-    await menu.waitFor({ state: 'visible' })
-    await menu.getByRole('menuitem', { name: /Bots/ }).click()
-    await page.getByTestId('bots-panel').waitFor({ state: 'visible' })
-
-    await overflowButton.click()
-    await menu.waitFor({ state: 'visible' })
-    expect(await menu.getByRole('menuitem', { name: /Bots/ }).locator('.og-menu__check').count()).toBe(1)
     await page.keyboard.press('Escape')
     await menu.waitFor({ state: 'hidden' })
 
@@ -204,11 +191,10 @@ describe('toolbar right-hand menu overflow collapse', () => {
           .locator('button.og-tool__main')
           .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label'))),
       )
-      .toEqual(['Graph', 'Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
+      .toEqual(['Graph', 'Files', 'Chat', 'Agent', 'Actions', 'Search'])
 
     expect(await rightToolbar.getByTestId('toolbar-graph').getAttribute('aria-pressed')).toBe('true')
     expect(await rightToolbar.getByTestId('toolbar-explorer').getAttribute('aria-pressed')).toBe('true')
     expect(await rightToolbar.getByTestId('toolbar-chat').getAttribute('aria-pressed')).toBe('true')
-    expect(await rightToolbar.getByTestId('toolbar-bots').getAttribute('aria-pressed')).toBe('true')
   })
 })

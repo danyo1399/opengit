@@ -28,6 +28,7 @@ import {
 } from '@shared/routines'
 import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
+import { navigateToPreferences } from '@renderer/util/windowNavigation'
 import { cx } from '@renderer/util/cx'
 
 function statusLabel(status: RoutineStatus): string {
@@ -279,7 +280,6 @@ export function BotRoutinesView({
   const loadError = useBots((state) => state.routinesErrorByBot[bot.id] ?? null)
   const loadBotRoutines = useBots((state) => state.loadBotRoutines)
   const userTimezone = useApp((state) => state.settings.userContext.timezone)
-  const showPreferences = useApp((state) => state.showPreferences)
 
   const timezone = safeRoutineTimezone(userTimezone)
 
@@ -318,7 +318,7 @@ export function BotRoutinesView({
         <button
           type="button"
           className="og-bots__routines-tz-link"
-          onClick={() => showPreferences('bots', undefined, 'about-me')}
+          onClick={() => navigateToPreferences('bots', undefined, 'about-me')}
           data-testid="bot-routines-timezone-link"
         >
           Preferences › Bots → About me

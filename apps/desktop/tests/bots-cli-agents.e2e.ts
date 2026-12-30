@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { configureAi, launchApp, waitFor, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -140,23 +140,23 @@ async function startMultiTurnAi(
   }
 }
 
-async function createBot(page: LaunchedApp['page'], name: string, profile: string): Promise<void> {
-  await page.getByTestId('toolbar-bots').click()
-  await page.getByTestId('bots-pane').waitFor()
-  await page.getByTestId('bots-new').click()
-  const dialog = page.getByRole('dialog', { name: 'New bot' })
+async function createBot(launched: LaunchedApp, name: string, profile: string): Promise<LaunchedApp['page']> {
+  const botsPage = await openBotsWindow(launched, { trigger: 'tab-bar' })
+  await botsPage.getByTestId('bots-new').click()
+  const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
   await dialog.getByLabel('About').fill(profile)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
-  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+  await botsPage.getByTestId('bot-chat-title').getByText(name).waitFor()
+  return botsPage
 }
 
-async function sendBotMessage(page: LaunchedApp['page'], text: string, expectReplyText: string): Promise<void> {
-  const input = page.getByTestId('bot-input')
+async function sendBotMessage(botsPage: LaunchedApp['page'], text: string, expectReplyText: string): Promise<void> {
+  const input = botsPage.getByTestId('bot-input')
   await input.fill(text)
   await input.press('Enter')
-  await page.getByTestId('bot-transcript').getByText(expectReplyText).waitFor({ timeout: 30_000 })
+  await botsPage.getByTestId('bot-transcript').getByText(expectReplyText).waitFor({ timeout: 30_000 })
 }
 
 /** Interactive fake `claude` CLI supporting `--settings`, `--resume`, hook notes, JSONL transcripts, and stdin follow-up prompts. */
@@ -477,10 +477,10 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
       { repoPath: realRepoPath, secret: secretToken },
     )
 
-    await createBot(page, 'CLI Orchestrator', 'Manages CLI coding agents end-to-end.')
+    const botsPage = await createBot(app, 'CLI Orchestrator', 'Manages CLI coding agents end-to-end.')
 
     // Phase 1: list, start in new worktree, wait idle, inspect, send follow-up prompt, wait, read transcript.
-    await sendBotMessage(page, 'PHASE_1_WORKTREE_FLOW', 'PHASE_1_COMPLETE:')
+    await sendBotMessage(botsPage, 'PHASE_1_WORKTREE_FLOW', 'PHASE_1_COMPLETE:')
     expect(worktreeAgentId).toBeTruthy()
     expect(existsSync(worktreePath)).toBe(true)
 
@@ -526,7 +526,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     await fs.writeFile(path.join(worktreePath, 'uncommitted.txt'), 'dirty\n')
 
     // Phase 2: stop, resume with message, remove_cli_worktree refused -> forced, start in main checkout, reject main removal.
-    await sendBotMessage(page, 'PHASE_2_LIFECYCLE_AND_CLEANUP', 'PHASE_2_COMPLETE:')
+    await sendBotMessage(botsPage, 'PHASE_2_LIFECYCLE_AND_CLEANUP', 'PHASE_2_COMPLETE:')
     expect(resumedAgentId).toBeTruthy()
     expect(resumedAgentId).toBe(worktreeAgentId)
     expect(mainAgentId).toBeTruthy()
@@ -690,8 +690,8 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
-    await createBot(page, 'Wait Watcher', 'Verifies wait_cli_agent coherent ended status.')
-    await sendBotMessage(page, 'STOP_DURING_WAIT', 'STOP_DURING_WAIT_DONE:')
+    const botsPage = await createBot(app, 'Wait Watcher', 'Verifies wait_cli_agent coherent ended status.')
+    await sendBotMessage(botsPage, 'STOP_DURING_WAIT', 'STOP_DURING_WAIT_DONE:')
     await stopTriggered
 
     expect(stoppedAgentId).toBeTruthy()
@@ -879,16 +879,16 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
-    await createBot(page, 'Cleanup Orchestrator', 'Tests stop_cli_agent with optional managed worktree cleanup.')
+    const botsPage = await createBot(app, 'Cleanup Orchestrator', 'Tests stop_cli_agent with optional managed worktree cleanup.')
 
     // Phase 1: stop-only preserves worktree and local branch.
-    await sendBotMessage(page, 'PHASE_1_STOP_ONLY', 'PHASE_1_DONE:')
+    await sendBotMessage(botsPage, 'PHASE_1_STOP_ONLY', 'PHASE_1_DONE:')
     expect(stopOnlyAgentId).toBeTruthy()
     expect(existsSync(stopOnlyWtPath)).toBe(true)
     expect(gitIn(realRepoPath, ['branch', '--list', 'feat-stop-only'])).toContain('feat-stop-only')
 
     // Phase 2: unsafe cleanup refused (agent stays running), then merged worktree + branch removed cleanly.
-    await sendBotMessage(page, 'PHASE_2_STOP_CLEANUP', 'PHASE_2_DONE:')
+    await sendBotMessage(botsPage, 'PHASE_2_STOP_CLEANUP', 'PHASE_2_DONE:')
     expect(cleanupAgentId).toBeTruthy()
 
     const byStep = new Map(toolResults.map((r) => [r.step, r.text]))

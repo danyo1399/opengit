@@ -20,13 +20,14 @@ describe('application shell', () => {
     expect(menus).toEqual(['opengit', 'File', 'Edit', 'View', 'Window', 'Help'])
 
     const view = await electron.evaluate(({ Menu }) => Menu.getApplicationMenu()!.getMenuItemById('view')!.submenu!.items.map((item) => item.label))
-    expect(view.slice(0, 10)).toEqual([
+    expect(view.slice(0, 11)).toEqual([
       'Launchpad',
       'Fuzzy finder…',
       'Terminal',
       'Toggle Commit Graph',
       'Activity log',
       'Background jobs',
+      'Bots',
       'Bots Dashboard',
       'CLI Sessions',
       'Workflows',

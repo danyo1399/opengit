@@ -4,7 +4,6 @@ import { X } from 'lucide-react'
 import type { CenterView, RepoState } from '@renderer/state/repoStore'
 import { RepoContext, isWorktreeTerminal, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { useApp } from '@renderer/state/appStore'
-import { useBots } from '@renderer/state/botStore'
 import { useUi } from '@renderer/state/uiStore'
 import { LeftPanel } from '@renderer/panels/LeftPanel'
 import { OperationBanner } from '@renderer/panels/OperationBanner'
@@ -46,7 +45,6 @@ import { LeftRail } from '@renderer/panels/LeftRail'
 import { SearchView } from './SearchView'
 import { TodoScanView } from './TodoScanView'
 import { AgentChatView } from './AgentChatView'
-import { BotsPane } from '@renderer/components/bots/BotsPane'
 import '../styles/panels.css'
 import '../styles/views.css'
 
@@ -64,7 +62,6 @@ export function readPanelWidths(): Record<PanelSide, number> {
       right: typeof saved?.right === 'number' ? clampPanelWidth('right', saved.right) : DEFAULT_PANEL_WIDTHS.right,
       explorer: typeof saved?.explorer === 'number' ? clampPanelWidth('explorer', saved.explorer) : DEFAULT_PANEL_WIDTHS.explorer,
       chat: typeof saved?.chat === 'number' ? clampPanelWidth('chat', saved.chat) : DEFAULT_PANEL_WIDTHS.chat,
-      bots: typeof saved?.bots === 'number' ? clampPanelWidth('bots', saved.bots) : DEFAULT_PANEL_WIDTHS.bots,
     }
   } catch {
     return { ...DEFAULT_PANEL_WIDTHS }
@@ -213,7 +210,6 @@ function RepoLayout() {
   const panelOpen = useRepo((state) => state.panelOpen)
   const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
-  const botsOpen = useBots((state) => state.paneOpen)
   const selected = useRepo((state) => state.selected)
   const repoPath = useRepo((state) => state.path)
   const worktrees = useRepo((state) => state.worktrees)
@@ -232,13 +228,12 @@ function RepoLayout() {
     panelOpen,
     explorerOpen,
     chatOpen,
-    botsOpen,
     hasWorktreeTerminals,
     terminalOpen,
     terminalMaximized,
   })
-  const fillPane = pickFillPane({ centerHidden, panelOpen, explorerOpen, chatOpen, botsOpen })
-  const firstRightPane = pickFirstRightPane({ centerHidden, panelOpen, explorerOpen, chatOpen, botsOpen })
+  const fillPane = pickFillPane({ centerHidden, panelOpen, explorerOpen, chatOpen })
+  const firstRightPane = pickFirstRightPane({ centerHidden, panelOpen, explorerOpen, chatOpen })
   const [widths, setWidths] = useState(readPanelWidths)
   const columnsRef = useRef<HTMLDivElement>(null)
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
@@ -303,7 +298,6 @@ function RepoLayout() {
         panelOpen,
         explorerOpen,
         chatOpen,
-        botsOpen,
         centerHidden,
         fillPane,
       })
@@ -327,7 +321,6 @@ function RepoLayout() {
   const detailsResizer = getRightPaneResizer('right', { centerHidden, fillPane })
   const explorerResizer = getRightPaneResizer('explorer', { centerHidden, fillPane })
   const chatResizer = getRightPaneResizer('chat', { centerHidden, fillPane })
-  const botsResizer = getRightPaneResizer('bots', { centerHidden, fillPane })
 
   return (
     <div className="og-repo" data-testid="repo-view">
@@ -438,28 +431,6 @@ function RepoLayout() {
               </div>
               {chatResizer?.placement === 'after' && (
                 <Resizer side={chatResizer.side} label="Resize agent chat" testId="chat-resizer" onResize={resize(chatResizer.target)} />
-              )}
-            </>
-          )}
-          {/* Profile-scoped persistent AI bots pane, toggled from the top-right toolbar. */}
-          {botsOpen && (
-            <>
-              {botsResizer?.placement === 'before' && (
-                <Resizer side={botsResizer.side} label="Resize bots panel" testId="bots-resizer" onResize={resize(botsResizer.target)} />
-              )}
-              <div
-                className={cx(
-                  'og-repo__pane og-repo__pane--bots',
-                  fillPane === 'bots' && 'og-repo__pane--fill',
-                  firstRightPane === 'bots' && 'og-repo__pane--adjacent-left',
-                )}
-                style={fillPane === 'bots' ? undefined : { width: widths.bots }}
-                data-testid="bots-panel"
-              >
-                <BotsPane onClose={() => useBots.getState().togglePane(false)} />
-              </div>
-              {botsResizer?.placement === 'after' && (
-                <Resizer side={botsResizer.side} label="Resize bots panel" testId="bots-resizer" onResize={resize(botsResizer.target)} />
               )}
             </>
           )}

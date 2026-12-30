@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { parseBotAgentsMd } from '../src/shared/bots'
 import { effectivePiShellTool } from '../src/shared/settings'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, findBotsWindow, launchApp, openBotsWindow, releaseDataFolder, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
 
@@ -159,18 +159,17 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
 
     // Create a bot directly from the Welcome screen without any repository open.
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Welcome Bot')
     await dialog.getByLabel('About').fill('Assist across all projects.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
 
-    await page.getByTestId('bot-chat-title').getByText('Welcome Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Welcome Bot').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const botFolders = await fs.readdir(botsDir)
@@ -225,36 +224,32 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Open Bots pane from top-right toolbar button (distinct from Agent).
-    const botsBtn = page.getByTestId('toolbar-bots')
-    expect(await botsBtn.getAttribute('aria-pressed')).toBe('false')
-    await botsBtn.click()
-    await page.getByTestId('bots-panel').waitFor()
-    expect(await botsBtn.getAttribute('aria-pressed')).toBe('true')
+    // Open dedicated Bots window from the top-right tab-bar button.
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
-    // Drag the resizer to verify the right-side Bots pane is resizable.
-    const initialBox = await page.getByTestId('bots-panel').boundingBox()
-    const handle = await page.getByTestId('bots-resizer').boundingBox()
+    // Drag the sidebar resizer to verify the Bots list sidebar is resizable.
+    const initialBox = await botsPage.getByTestId('bots-sidebar').boundingBox()
+    const handle = await botsPage.getByTestId('bots-sidebar-resizer').boundingBox()
     expect(initialBox).not.toBeNull()
     expect(handle).not.toBeNull()
-    await page.mouse.move(handle!.x + handle!.width / 2, handle!.y + handle!.height / 2)
-    await page.mouse.down()
-    await page.mouse.move(handle!.x - 80, handle!.y + handle!.height / 2, { steps: 5 })
-    await page.mouse.up()
-    const resizedBox = await page.getByTestId('bots-panel').boundingBox()
+    await botsPage.mouse.move(handle!.x + handle!.width / 2, handle!.y + handle!.height / 2)
+    await botsPage.mouse.down()
+    await botsPage.mouse.move(handle!.x + 80, handle!.y + handle!.height / 2, { steps: 5 })
+    await botsPage.mouse.up()
+    const resizedBox = await botsPage.getByTestId('bots-sidebar').boundingBox()
     expect(resizedBox!.width).toBeGreaterThan(initialBox!.width + 40)
 
     // 1. Create bot -> writes home folder + AGENTS.md, with no pi/ folder or session .jsonl yet.
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     expect(await createDialog.getByTestId('bot-edit-id-row').count()).toBe(0)
     await createDialog.getByLabel('Name').fill('SQLite Expert')
     await createDialog.getByLabel('About').fill('Be concise and focus on SQLite internals.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
 
-    await page.getByTestId('bot-chat-title').getByText('SQLite Expert').waitFor()
-    expect(await page.getByRole('radiogroup', { name: 'Bot tool access' }).count()).toBe(0)
+    await botsPage.getByTestId('bot-chat-title').getByText('SQLite Expert').waitFor()
+    expect(await botsPage.getByRole('radiogroup', { name: 'Bot tool access' }).count()).toBe(0)
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
     expect(botId).toMatch(/^[a-z]+-[a-z]+$/)
@@ -282,9 +277,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(existsSync(chatHistoryPath)).toBe(false)
 
     // 2. Send first message -> chat-history.jsonl created lazily with no pi/ folder and AGENTS.md loaded once.
-    await page.getByTestId('bot-input').fill('First hello')
-    await page.getByTestId('bot-input').press('Enter')
-    const firstReply = page.getByTestId('bot-message-assistant').first()
+    await botsPage.getByTestId('bot-input').fill('First hello')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    const firstReply = botsPage.getByTestId('bot-message-assistant').first()
     await firstReply.getByText(/use WAL mode\./).waitFor()
     expect(await firstReply.locator('strong').textContent()).toBe('markdown')
     expect(await firstReply.locator('code').textContent()).toBe('WAL')
@@ -304,29 +299,29 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     // 3. Quote-reply flow: quote the bot's reply -> composer shows quote block -> send -> bubble shows quote & model receives quoted context.
     await firstReply.hover()
     await firstReply.getByTestId('bot-quote-btn').click()
-    const composerQuote = page.getByTestId('bot-composer-quote')
+    const composerQuote = botsPage.getByTestId('bot-composer-quote')
     await composerQuote.waitFor()
     expect(await composerQuote.textContent()).toContain('SQLite Expert')
     expect(await composerQuote.textContent()).toContain('WAL')
 
-    await page.getByTestId('bot-input').fill('Explain WAL')
-    await page.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Explain WAL')
+    await botsPage.getByTestId('bot-input').press('Enter')
     await composerQuote.waitFor({ state: 'detached' })
 
-    const quotedUserBubble = page.getByTestId('bot-message-user').nth(1)
+    const quotedUserBubble = botsPage.getByTestId('bot-message-user').nth(1)
     await quotedUserBubble.getByTestId('bot-message-quote').waitFor()
     expect(await quotedUserBubble.getByTestId('bot-message-quote').textContent()).toContain('WAL')
-    await page.getByTestId('bot-message-assistant').nth(1).getByText('WAL keeps readers and writers smooth.').waitFor()
+    await botsPage.getByTestId('bot-message-assistant').nth(1).getByText('WAL keeps readers and writers smooth.').waitFor()
     expect(endpoint.requests[1].lastUser).toContain('> Here is a **markdown** tip')
     expect(endpoint.requests[1].lastUser).toContain('Explain WAL')
 
     // 4. Update bot -> verify read-only canonical Bot ID + Copy action, no Copy bot ID menu item, then save rename.
-    await page.getByTestId('bot-menu').click()
-    expect(await page.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
-    await page.keyboard.press('Escape')
+    await botsPage.getByTestId('bot-menu').click()
+    expect(await botsPage.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
+    await botsPage.keyboard.press('Escape')
 
-    await page.getByTestId('bot-edit').click()
-    const editDialog = page.getByRole('dialog', { name: 'Edit bot' })
+    await botsPage.getByTestId('bot-edit').click()
+    const editDialog = botsPage.getByRole('dialog', { name: 'Edit bot' })
     await editDialog.waitFor()
     const idRow = editDialog.getByTestId('bot-edit-id-row')
     await idRow.waitFor()
@@ -336,16 +331,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const copyBtn = editDialog.getByTestId('bot-edit-id-copy')
     await copyBtn.click()
     await expect.poll(() => copyBtn.innerText()).toBe('Copied')
-    await page.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
+    await botsPage.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
     expect(await editDialog.isVisible()).toBe(true)
-    const copiedResult = await page.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
+    const copiedResult = await botsPage.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
     expect(copiedResult).toEqual({ ok: true, value: botId })
 
     await editDialog.getByLabel('Name').fill('DB Guide')
     await editDialog.getByLabel('About').fill('Updated SQLite about.')
     expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(botId)
     await editDialog.getByRole('button', { name: 'Save changes' }).click()
-    await page.getByTestId('bot-chat-title').getByText('DB Guide').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('DB Guide').waitFor()
     const updatedAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
     expect(updatedAgentsMd).toContain('\n\n## About\n\nUpdated SQLite about.')
     expect(updatedAgentsMd).not.toContain('## Profile')
@@ -355,9 +350,8 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       about: 'Updated SQLite about.',
     })
 
-    // Return to list view and verify persisted avatar, name, and last-message preview.
-    await page.getByTestId('bot-back').click()
-    const row = page.getByTestId('bot-row').first()
+    // Verify persisted avatar, name, and last-message preview in the sidebar list.
+    const row = botsPage.getByTestId('bot-row').first()
     await row.waitFor()
     const rowAvatar = row.getByTestId('bot-avatar')
     expect(await rowAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
@@ -377,7 +371,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     page = app.page
     await page.getByTestId('repo-view').waitFor()
 
-    // Startup sweep refreshes AGENTS.md even before the Bots pane is opened.
+    // Startup sweep refreshes AGENTS.md even before the Bots window is opened.
     await expect
       .poll(async () => await fs.readFile(agentsMdPath, 'utf8'))
       .toContain('## OpenGit tools')
@@ -390,15 +384,15 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(refreshedOnStartup).toContain('\n\n## Bot-to-bot messaging\n\n')
     expect(refreshedOnStartup).toContain('\n\n## Sub-bots and monitoring\n\n')
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()
 
-    await page.getByTestId('bot-message-user').nth(1).getByTestId('bot-message-quote').waitFor()
-    expect(await page.getByTestId('bot-message-assistant').nth(1).textContent()).toContain('WAL keeps readers and writers smooth.')
+    await botsPage.getByTestId('bot-message-user').nth(1).getByTestId('bot-message-quote').waitFor()
+    expect(await botsPage.getByTestId('bot-message-assistant').nth(1).textContent()).toContain('WAL keeps readers and writers smooth.')
 
-    await page.getByTestId('bot-input').fill('After restart')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').nth(2).getByText('Continuing right where we left off!').waitFor()
+    await botsPage.getByTestId('bot-input').fill('After restart')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').nth(2).getByText('Continuing right where we left off!').waitFor()
 
     // Same chat-history.jsonl file resumed and prior conversation replayed to the model!
     expect(existsSync(path.join(botHome, 'pi'))).toBe(false)
@@ -419,13 +413,13 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()
 
-    await page.getByTestId('bot-message-assistant').nth(2).getByText('Continuing right where we left off!').waitFor()
-    await page.getByTestId('bot-input').fill('After missing pi file')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').nth(3).getByText('Recovered cleanly into a fresh session.').waitFor()
+    await botsPage.getByTestId('bot-message-assistant').nth(2).getByText('Continuing right where we left off!').waitFor()
+    await botsPage.getByTestId('bot-input').fill('After missing pi file')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').nth(3).getByText('Recovered cleanly into a fresh session.').waitFor()
 
     expect(existsSync(path.join(botHome, 'pi'))).toBe(false)
     expect(existsSync(chatHistoryPath)).toBe(true)
@@ -433,11 +427,11 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(recoveredHeader).toMatchObject({ type: 'session', id: botId })
 
     // 7. Delete bot -> confirm dialog -> removes folder and row.
-    await page.getByTestId('bot-delete').click()
-    const confirmDialog = page.getByRole('dialog', { name: 'Delete "DB Guide"?' })
+    await botsPage.getByTestId('bot-delete').click()
+    const confirmDialog = botsPage.getByRole('dialog', { name: 'Delete "DB Guide"?' })
     await confirmDialog.waitFor()
     await confirmDialog.getByRole('button', { name: 'Delete bot' }).click()
-    await page.getByTestId('bots-empty-new').waitFor()
+    await botsPage.getByTestId('bots-empty-new').waitFor()
     expect(existsSync(path.join(botsDir, botId))).toBe(false)
   })
 
@@ -558,17 +552,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
     // Create bot.
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Archivist')
     await createDialog.getByLabel('About').fill('Track decisions and exact details.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Archivist').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Archivist').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
@@ -577,41 +570,41 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
 
     // Turn 1: saves rule via `add_rule` without requiring user approval and refreshes AGENTS.md.
-    await page.getByTestId('bot-input').fill('Remember deployment code ORION-9942, and I always prefer pnpm over npm.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved your pnpm preference' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Remember deployment code ORION-9942, and I always prefer pnpm over npm.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Saved your pnpm preference' }).waitFor()
     const agentsAfterAdd = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterAdd).toContain('\n\n## Rules\n\n- User always prefers pnpm over npm')
     expect(agentsAfterAdd.indexOf('\n## OpenGit tools\n')).toBeLessThan(agentsAfterAdd.indexOf('\n## Rules\n'))
 
     // Turn 2: another topic so Turn 1 is older history ready to compact.
-    await page.getByTestId('bot-input').fill('Now give me quick gardening tips.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Water tomatoes deeply' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Now give me quick gardening tips.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Water tomatoes deeply' }).waitFor()
 
     // Manual "Compact now…" from the Bot menu with optional focus instructions.
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: 'Compact now…' }).click()
-    const compactDialog = page.getByRole('dialog', { name: 'Compact conversation' })
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'Compact now…' }).click()
+    const compactDialog = botsPage.getByRole('dialog', { name: 'Compact conversation' })
     await compactDialog.waitFor()
     await compactDialog.getByLabel('Focus instructions (optional)').fill('Preserve deployment notes')
     await compactDialog.getByRole('button', { name: 'Compact now' }).click()
 
     // Both compaction_start and compaction_end notices round-trip to the transcript UI.
-    await page.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
-    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+    await botsPage.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
+    await botsPage.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
 
     // Compaction endpoint received focus instructions, chat-history.jsonl recorded compaction, and SQLite transcript stayed intact.
     expect(compactionRequest).not.toBeNull()
     expect(compactionRequest!.lastUser).toContain('Preserve deployment notes')
     expect(existsSync(path.join(botsDir, botId, 'pi'))).toBe(false)
     expect(await fs.readFile(chatHistoryPath, 'utf8')).toContain('"type":"compaction"')
-    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
+    expect(await botsPage.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
 
     // Ask for the pre-compaction code -> bot_search_history + bot_read_message succeed without prompting.
-    await page.getByTestId('bot-input').fill('What was the exact deployment code I gave you earlier?')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('What was the exact deployment code I gave you earlier?')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'From earlier history: the deployment code is ORION-9942.' })
       .waitFor()
@@ -631,16 +624,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Archivist' }).click()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Archivist' }).click()
 
     // Pre-compaction messages and compaction notices survive restart intact.
-    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
-    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
+    await botsPage.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+    expect(await botsPage.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
 
-    await page.getByTestId('bot-input').fill('Which package manager do I prefer?')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'You prefer pnpm over npm.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Which package manager do I prefer?')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'You prefer pnpm over npm.' }).waitFor()
 
     expect(postRestartRequest).not.toBeNull()
     expect(postRestartRequest!.system).toContain('## Rules\n\n- User always prefers pnpm over npm')
@@ -650,16 +643,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(postRestartRequest!.system)).toBeNull()
 
     // Turn 5: remove_rule refreshes AGENTS.md on disk and live next-turn context drops the rule.
-    await page.getByTestId('bot-input').fill('Forget my package manager preference.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Removed your package manager preference.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Forget my package manager preference.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Removed your package manager preference.' }).waitFor()
     const agentsAfterRemove = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterRemove).not.toContain('\n## Rules\n')
     expect(agentsAfterRemove).not.toContain('User always prefers pnpm over npm')
 
-    await page.getByTestId('bot-input').fill('Confirm rules cleared.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'No package manager preference is saved.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Confirm rules cleared.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'No package manager preference is saved.' }).waitFor()
     expect(postRemoveRequest).not.toBeNull()
     expect(postRemoveRequest!.system).not.toContain('## Rules\n\n- User always prefers pnpm over npm')
     expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(postRemoveRequest!.system)).toBeNull()
@@ -719,27 +712,26 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
     // 1. Create Bot A (default 60 min idle threshold, 100k token floor, 128k model) and build a >100k / <111.6k transcript.
-    await page.getByTestId('bots-new').click()
-    const createA = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const createA = botsPage.getByRole('dialog', { name: 'New bot' })
     await createA.waitFor()
     await createA.getByLabel('Name').fill('Large Idle Bot')
     await createA.getByLabel('About').fill('Be concise.')
     await createA.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill(`COLD-CACHE-SECRET-8821 ${'alpha '.repeat(2_000)}`)
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').first().getByText(/First detailed response\./).waitFor()
-    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-input').fill(`COLD-CACHE-SECRET-8821 ${'alpha '.repeat(2_000)}`)
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').first().getByText(/First detailed response\./).waitFor()
+    await botsPage.getByTestId('bot-abort').waitFor({ state: 'detached' })
 
-    await page.getByTestId('bot-input').fill(`Second topic follow-up: ${'beta '.repeat(2_000)}`)
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').nth(1).getByText(/Second detailed response\./).waitFor()
-    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-input').fill(`Second topic follow-up: ${'beta '.repeat(2_000)}`)
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').nth(1).getByText(/Second detailed response\./).waitFor()
+    await botsPage.getByTestId('bot-abort').waitFor({ state: 'detached' })
 
     // No mid-session compaction should have triggered yet (transcript is >100k and <111.6k).
     expect(
@@ -749,17 +741,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     ).toBe(false)
 
     // 2. Create Bot B with a short transcript (<100k floor) and verify Edit bot only shows Name, About, and Model.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    const createB = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const createB = botsPage.getByRole('dialog', { name: 'New bot' })
     await createB.waitFor()
     await createB.getByLabel('Name').fill('Small Idle Bot')
     await createB.getByLabel('About').fill('Short answers.')
     await createB.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
 
-    await page.getByTestId('bot-edit').click()
-    const editB = page.getByRole('dialog', { name: 'Edit bot' })
+    await botsPage.getByTestId('bot-edit').click()
+    const editB = botsPage.getByRole('dialog', { name: 'Edit bot' })
     await editB.waitFor()
     expect(await editB.getByLabel('Name').isVisible()).toBe(true)
     expect(await editB.getByLabel('About').isVisible()).toBe(true)
@@ -773,9 +764,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await editB.getByRole('button', { name: 'Cancel' }).click()
     await editB.waitFor({ state: 'detached' })
 
-    await page.getByTestId('bot-input').fill('Short hello before idle')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Short hello before idle')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
 
     // 2b. Configure global idle compaction settings in Preferences › Bots › Idle compaction.
     await page.keyboard.press('ControlOrMeta+,')
@@ -851,17 +842,17 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
     // 4. Resume Large Idle Bot -> emits compaction_start & compaction_end notices BEFORE responding with compacted context.
-    await page.getByTestId('bot-row').filter({ hasText: 'Large Idle Bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
-    await page.getByTestId('bot-input').fill('Resume large bot after idle')
-    await page.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Large Idle Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Resume large bot after idle')
+    await botsPage.getByTestId('bot-input').press('Enter')
 
-    await page.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
-    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
-    await page
+    await botsPage.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
+    await botsPage.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Resumed cleanly with a compact context!' })
       .waitFor()
@@ -873,15 +864,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('Compacted idle summary preserved.'))).toBe(true)
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('COLD-CACHE-SECRET-8821'))).toBe(false)
     // UI transcript in SQLite still holds the untouched pre-idle Turn 1 message.
-    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('COLD-CACHE-SECRET-8821')
+    expect(await botsPage.getByTestId('bot-message-user').first().textContent()).toContain('COLD-CACHE-SECRET-8821')
 
     // 5. Resume Small Idle Bot (90 min idle > 75 min threshold, but well under 100k token floor) -> skips compaction.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Small Idle Bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
-    await page.getByTestId('bot-input').fill('Resume small bot after idle')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Small Idle Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Resume small bot after idle')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Small bot resumed directly without compaction.' })
       .waitFor()
@@ -889,7 +879,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(resumePhaseOrder).toEqual(['compaction', 'large_prompt', 'small_prompt'])
     expect(smallResumePromptReq).not.toBeNull()
     expect(smallResumePromptReq!.messages.some((m) => m.text.includes('Short hello before idle'))).toBe(true)
-    expect(await page.getByTestId('bot-notice').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-notice').count()).toBe(0)
   })
 
   test('runs sandbox write and opengit-action tools without prompting (including across restart and for new bots) and logs mutating bot actions', async () => {
@@ -937,41 +927,40 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
     // Create Bot A (always runs in full access mode).
-    await page.getByTestId('bots-new').click()
-    const dialogA = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialogA = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialogA.waitFor()
     await dialogA.getByLabel('Name').fill('Builder')
     await dialogA.getByLabel('About').fill('Write files and open files when asked.')
     await dialogA.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Builder').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Builder').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botAId] = await fs.readdir(botsDir)
     const botAHome = path.join(botsDir, botAId)
 
     // 1. Sandbox `write` runs without prompting in full access mode and writes directly.
-    await page.getByTestId('bot-input').fill('WRITE:direct.txt:full-access-body')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:direct.txt' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('WRITE:direct.txt:full-access-body')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:direct.txt' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(await fs.readFile(path.join(botAHome, 'direct.txt'), 'utf8')).toBe('full-access-body')
 
     // 2. opengit-action `open_file_in_editor` executes directly without prompting in full access mode.
-    await page.getByTestId('bot-input').fill('OPEN:first')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:first' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN:first')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:first' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toEqual([readmePath])
 
     // 3. Subsequent calls in the same session also execute without prompting.
-    await page.getByTestId('bot-input').fill('OPEN:second')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:second' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN:second')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:second' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(2)
 
     // 4. Activity log under the Bots scope recorded the executed mutating actions with bot attribution.
@@ -992,29 +981,28 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Builder' }).click()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Builder' }).click()
 
-    await page.getByTestId('bot-input').fill('OPEN:after-restart')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:after-restart' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN:after-restart')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:after-restart' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(3)
 
     // 6. Create Bot B -> also runs open_file_in_editor without prompting in full access mode.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    const dialogB = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialogB = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialogB.waitFor()
     await dialogB.getByLabel('Name').fill('Fresh Bot')
     await dialogB.getByLabel('About').fill('Open files when asked.')
     await dialogB.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Fresh Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Fresh Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('OPEN:fresh')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:fresh' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN:fresh')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:fresh' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(4)
   })
 
@@ -1083,15 +1071,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Unconfined Bot')
     await dialog.getByLabel('About').fill('Access files wherever requested.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Unconfined Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Unconfined Bot').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
@@ -1099,35 +1086,35 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await fs.writeFile(path.join(botHome, 'inside.txt'), 'SAFE-HOME-CONTENT-77\n', 'utf8')
 
     // 1. Out-of-home read succeeds without prompting.
-    await page.getByTestId('bot-input').fill('Read outside relative')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Read outside relative')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
 
     // 2. Out-of-home write runs without prompting in always-on full access mode.
-    await page.getByTestId('bot-input').fill('Write outside ask')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (ask) done.' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Write outside ask')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (ask) done.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(await fs.readFile(outsideAskWritePath, 'utf8')).toBe('written-outside-ask')
 
     // 3. Out-of-home shell command runs without prompting in always-on full access mode.
-    await page.getByTestId('bot-input').fill('Bash read outside')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside bash:' }).filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Bash read outside')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Outside bash:' }).filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
 
     // 4. Second out-of-home write also runs without prompting.
-    await page.getByTestId('bot-input').fill('Write outside full')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (full) done.' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Write outside full')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (full) done.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(await fs.readFile(outsideFullWritePath, 'utf8')).toBe('written-outside-full')
 
     // 5. In-home relative read still resolves against the bot's home folder cwd.
-    await page.getByTestId('bot-input').fill('Read in-home note')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'SAFE-HOME-CONTENT-77' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Read in-home note')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'SAFE-HOME-CONTENT-77' }).waitFor()
   })
 
   test('delivers message_bot headless across two fake AI endpoints with origin attribution, system-origin styling, unread badges, and notification', async () => {
@@ -1244,7 +1231,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(createdB.ok).toBe(true)
     botBId = createdB.value.id
 
-    expect(await page.getByTestId('bots-panel').count()).toBe(0)
+    expect(findBotsWindow(app)).toBeNull()
 
     // Trigger Bot A headless -> calls message_bot(botBId, ...) -> Bot B wakes & replies headless.
     const promptRes = (await page.evaluate(
@@ -1291,21 +1278,21 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       verifyDb.close()
     }
 
-    // Verify toolbar Bots unread badge and notification bell entry while pane is still closed.
-    await expect.poll(() => page.getByTestId('toolbar-bots-badge').getAttribute('data-badge'), { timeout: 15_000 }).toBe('unread')
+    // Verify tab-bar Bots unread badge and notification bell entry while Bots window is still closed.
+    await expect.poll(() => page.getByTestId('tab-bots-badge').getAttribute('data-badge'), { timeout: 15_000 }).toBe('unread')
     await expect.poll(() => page.getByTestId('notification-badge').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
     await page.getByTestId('notification-bell').click()
     await page.getByTestId('notification-popover').getByText(/Reviewer replied/).waitFor()
     await page.getByTestId('notification-bell').click()
 
-    // Open Bots pane -> verify unread badge on Reviewer row -> open Reviewer -> verify "from Architect" & avatar.
-    await page.getByTestId('toolbar-bots').click()
-    const reviewerRow = page.locator(`[data-testid="bot-row"][data-bot-id="${botBId}"]`)
+    // Open Bots window -> verify unread badge on Reviewer row -> open Reviewer -> verify "from Architect" & avatar.
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    const reviewerRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${botBId}"]`)
     await reviewerRow.waitFor()
     await reviewerRow.getByTestId('bot-unread-badge').waitFor()
     await reviewerRow.click()
 
-    const inboundBubble = page.getByTestId('bot-message-user').first()
+    const inboundBubble = botsPage.getByTestId('bot-message-user').first()
     await inboundBubble.waitFor()
     expect(await inboundBubble.getAttribute('data-origin')).toBe('bot')
     expect(await inboundBubble.getByTestId('bot-message-origin').textContent()).toContain('from Architect')
@@ -1313,7 +1300,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await originAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await originAvatar.getAttribute('data-avatar-color')).toBeTruthy()
     expect((await originAvatar.textContent())?.trim().length).toBeGreaterThan(0)
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Checklist reviewed headless: all green.' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Checklist reviewed headless: all green.' }).waitFor()
 
     // Send a system-origin message and verify distinct system styling.
     const sysRes = (await page.evaluate(
@@ -1327,7 +1314,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     )) as { ok: boolean }
     expect(sysRes.ok).toBe(true)
 
-    const systemBubble = page.getByTestId('bot-message-system')
+    const systemBubble = botsPage.getByTestId('bot-message-system')
     await systemBubble.waitFor()
     expect(await systemBubble.getAttribute('data-origin')).toBe('system')
     expect(await systemBubble.getByTestId('bot-message-origin').textContent()).toContain('System · Monitor')
@@ -1622,53 +1609,52 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY, { reasoning: true })
 
     // Create Bot A (default hidden).
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const dialogA = page.getByRole('dialog', { name: 'New bot' })
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialogA = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialogA.waitFor()
     await dialogA.getByLabel('Name').fill('Trace Bot')
     await dialogA.getByLabel('About').fill('Use tools when asked.')
     await dialogA.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
 
-    const toggle = page.getByTestId('bot-toggle-traces')
+    const toggle = botsPage.getByTestId('bot-toggle-traces')
     expect(await toggle.getAttribute('aria-pressed')).toBe('false')
 
     // 1. Reply with thinking + read-only tool call hides both by default without rendering an inline transcript pill.
-    await page.getByTestId('bot-input').fill('LIST_HOME')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LIST_HOME' }).waitFor()
-    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
-    expect(await page.getByTestId('bot-tool').count()).toBe(0)
-    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('LIST_HOME')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LIST_HOME' }).waitFor()
+    expect(await botsPage.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
 
     // 2. While hidden, unprompted open_file_in_editor completes without prompting and keeps its tool chip hidden.
-    await page.getByTestId('bot-input').fill('OPEN_ALLOW')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
-    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
-    expect(await page.getByTestId('bot-tool').count()).toBe(0)
-    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN_ALLOW')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
 
     // 3. Reveal via the header toggle: thinking blocks and both tool chips (with attribution) appear.
     await toggle.click()
     expect(await toggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
-    expect(await page.getByTestId('bot-tool').count()).toBe(2)
-    const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
+    expect(await botsPage.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(2)
+    const actors = await botsPage.getByTestId('bot-tool-actor').allInnerTexts()
     expect(actors.every((text) => text === 'Trace Bot')).toBe(true)
 
     // 4. Create a second bot: stays default-hidden (per-bot scoping).
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    const dialogB = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialogB = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialogB.waitFor()
     await dialogB.getByLabel('Name').fill('Clean Bot')
     await dialogB.getByLabel('About').fill('Stay clean.')
     await dialogB.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Clean Bot').waitFor()
-    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
+    await botsPage.getByTestId('bot-chat-title').getByText('Clean Bot').waitFor()
+    expect(await botsPage.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
 
     // 5. Restart Electron: Trace Bot retains showThinkingAndTools=true and renders persisted items from SQLite.
     await app.close()
@@ -1678,19 +1664,19 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir, env: { OPENGIT_TEST_OPEN_PATH_FILE: openedPathsFile } })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Trace Bot' }).click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
-    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
-    expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
-    expect(await page.getByTestId('bot-tool').count()).toBe(2)
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Trace Bot' }).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
+    expect(await botsPage.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
+    expect(await botsPage.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(2)
 
     // 6. Toggle off via bot menu and confirm it persists as false in SQLite.
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: 'Show thinking & tool calls' }).click()
-    await expect.poll(() => page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
-    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
-    expect(await page.getByTestId('bot-tool').count()).toBe(0)
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'Show thinking & tool calls' }).click()
+    await expect.poll(() => botsPage.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
+    expect(await botsPage.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(0)
 
     const { DatabaseSync } = require('node:sqlite') as {
       DatabaseSync: new (file: string) => {
@@ -1735,31 +1721,31 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Shell Bot')
     await dialog.getByLabel('About').fill('Run requested commands.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Shell Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Shell Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('LONG_SHELL')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LONG_SHELL' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('LONG_SHELL')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LONG_SHELL' }).waitFor()
 
     // Reveal traces and expand the tool chip to inspect both the full command arguments and output.
-    await page.getByTestId('bot-toggle-traces').click()
-    const tool = page.getByTestId('bot-tool').first()
+    await botsPage.getByTestId('bot-toggle-traces').click()
+    const tool = botsPage.getByTestId('bot-tool').first()
     await tool.waitFor()
     await tool.locator('button.og-chat__tool-head').click()
-    await page.getByTestId('bot-tool-call').waitFor()
-    await page.getByTestId('bot-tool-output').waitFor()
+    await botsPage.getByTestId('bot-tool-call').waitFor()
+    await botsPage.getByTestId('bot-tool-output').waitFor()
     await vi.waitFor(async () => {
-      const callText = (await page.getByTestId('bot-tool-call').textContent()) ?? ''
+      const callText = (await botsPage.getByTestId('bot-tool-call').textContent()) ?? ''
       expect(JSON.parse(callText)).toEqual({ command: longCommand })
     })
-    expect(await page.getByTestId('bot-tool-output').textContent()).toContain('BOT_TAIL_MARKER')
+    expect(await botsPage.getByTestId('bot-tool-output').textContent()).toContain('BOT_TAIL_MARKER')
 
     // Activity Log -> Bots expands the full command detail on click.
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
@@ -1855,9 +1841,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Legacy Guide' }).click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Stored LEGACY_MEMORY_TOKEN_77.' }).waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Legacy Guide' }).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Stored LEGACY_MEMORY_TOKEN_77.' }).waitFor()
 
     // Startup refreshed AGENTS.md and opening the legacy bot lazily migrated chat-history.jsonl.
     const entries = await fs.readdir(homeDir)
@@ -1872,9 +1858,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(migratedAgents).toContain('## Chat history')
     expect(migratedAgents).toContain('chat-history.jsonl')
 
-    await page.getByTestId('bot-input').fill('Check legacy resume')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Resumed with LEGACY_MEMORY_TOKEN_77!' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Check legacy resume')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Resumed with LEGACY_MEMORY_TOKEN_77!' }).waitFor()
   })
 
   test('steers a streaming bot run with a queued message via Pi SDK and removes queued messages', async () => {
@@ -1987,29 +1973,29 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, `http://127.0.0.1:${port}/v1`, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Steer Bot')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Steer Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Steer Bot').waitFor()
 
     // Start the first turn and hold its SSE stream open after an initial text delta.
-    await page.getByTestId('bot-input').fill('Start working')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Working on the first task…' }).waitFor()
-    await expect.poll(() => page.getByTestId('bot-send').textContent()).toBe('Queue')
+    await botsPage.getByTestId('bot-input').fill('Start working')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Working on the first task…' }).waitFor()
+    await expect.poll(() => botsPage.getByTestId('bot-send').textContent()).toBe('Queue')
 
     // Queue three follow-up messages while the bot is streaming.
-    await page.getByTestId('bot-input').fill('Wait for later')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-input').fill('Steer me now')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-input').fill('Cancel me')
-    await page.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Wait for later')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Steer me now')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Cancel me')
+    await botsPage.getByTestId('bot-input').press('Enter')
 
-    const queuedItems = page.getByTestId('bot-queued-item')
+    const queuedItems = botsPage.getByTestId('bot-queued-item')
     await expect.poll(() => queuedItems.count()).toBe(3)
 
     // Remove "Cancel me" before it runs.
@@ -2027,12 +2013,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     // Release turn 1 so it calls `read`, letting Pi SDK deliver the steer right after the tool step.
     releaseFirst()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Acknowledged steer!' }).waitFor()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Handled queued follow-up!' }).waitFor()
-    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
-    await page.getByTestId('bot-queued').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Acknowledged steer!' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Handled queued follow-up!' }).waitFor()
+    await botsPage.getByTestId('bot-abort').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-queued').waitFor({ state: 'detached' })
 
-    const userTexts = await page.getByTestId('bot-message-user').allTextContents()
+    const userTexts = await botsPage.getByTestId('bot-message-user').allTextContents()
     expect(userTexts.some((t) => t.includes('Cancel me'))).toBe(false)
     const startIdx = userTexts.findIndex((t) => t.includes('Start working'))
     const steerIdx = userTexts.findIndex((t) => t.includes('Steer me now'))

@@ -77,6 +77,7 @@ import { TranscriptActivity } from '@renderer/components/chat/ChatTranscriptItem
 import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
 import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/components/chat/useTranscriptVirtualizer'
 import { cx } from '@renderer/util/cx'
+import { BOTS_CLOSE_OVERLAY_EVENT } from '@renderer/util/windowNavigation'
 import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
 import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
 import { joinPath } from '@renderer/util/paths'
@@ -777,6 +778,17 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     prevSigRef.current = subBotsSignature
     void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
   }, [subBotsSignature, bot.id, filter, debouncedSearch, loadChannel])
+
+  useEffect(() => {
+    if (!drawerBotId) return
+    const onCloseOverlay = (event: Event) => {
+      if (event.defaultPrevented) return
+      event.preventDefault()
+      setDrawerBotId(null)
+    }
+    window.addEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay)
+    return () => window.removeEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay)
+  }, [drawerBotId])
 
   useEffect(() => {
     if (detail) {

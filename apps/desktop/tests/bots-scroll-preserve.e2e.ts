@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -29,7 +29,7 @@ function extractText(content: unknown): string {
 
 function makeLongReply(label: string): string {
   return Array.from(
-    { length: 8 },
+    { length: 4 },
     (_, i) =>
       `${label} paragraph ${i + 1}: This is a multi-line response block used to create a tall scrollable bot transcript for scroll-position verification.`,
   ).join('\n\n')
@@ -147,30 +147,29 @@ describe('Bots chat scroll preservation across sub-views E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    const botsPage = await openBotsWindow(app)
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Scroll Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Scroll Bot' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Scroll Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Scroll Bot' }).waitFor()
 
     // Turn 1 includes a text attachment so we can later test Attachments -> jump to origin message.
-    await page.getByTestId('bot-file-input').setInputFiles([noteFile])
-    await page.getByTestId('bot-attachments').waitFor()
-    await page.getByTestId('bot-input').fill('Turn 1 origin message')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Reply-1 paragraph 8' }).waitFor()
+    await botsPage.getByTestId('bot-file-input').setInputFiles([noteFile])
+    await botsPage.getByTestId('bot-attachments').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Turn 1 origin message')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Reply-1 paragraph 4' }).waitFor()
 
     // Send additional turns so the transcript overflows well past the viewport height.
-    for (const turn of [2, 3, 4]) {
-      await page.getByTestId('bot-input').fill(`Turn ${turn} prompt`)
-      await page.getByTestId('bot-send').click()
-      await page.getByTestId('bot-message-assistant').filter({ hasText: `Reply-${turn} paragraph 8` }).waitFor()
+    for (const turn of [2, 3, 4, 5, 6]) {
+      await botsPage.getByTestId('bot-input').fill(`Turn ${turn} prompt`)
+      await botsPage.getByTestId('bot-send').click()
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: `Reply-${turn} paragraph 4` }).waitFor()
     }
 
     const readScrollMetrics = () =>
-      page.getByTestId('bot-transcript').evaluate((el) => ({
+      botsPage.getByTestId('bot-transcript').evaluate((el) => ({
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
         clientHeight: el.clientHeight,
@@ -186,47 +185,47 @@ describe('Bots chat scroll preservation across sub-views E2E', () => {
     // 1. Scroll up into the middle of the transcript (not top, not bottom) -> Rules -> back.
     const savedTarget = Math.round(maxScroll * 0.4)
     expect(savedTarget).toBeGreaterThan(100)
-    await page.getByTestId('bot-transcript').evaluate((el, y) => {
+    await botsPage.getByTestId('bot-transcript').evaluate((el, y) => {
       el.scrollTop = y
     }, savedTarget)
-    await page.getByTestId('bot-scroll-bottom').waitFor()
+    await botsPage.getByTestId('bot-scroll-bottom').waitFor()
     const beforeRules = await readScrollMetrics()
     expect(Math.abs(beforeRules.scrollTop - savedTarget)).toBeLessThanOrEqual(4)
 
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page.getByTestId('bot-knowledge-back').click()
-    await page.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-transcript').waitFor()
 
     const afterRules = await readScrollMetrics()
     expect(Math.abs(afterRules.scrollTop - beforeRules.scrollTop)).toBeLessThanOrEqual(4)
     expect(afterRules.scrollTop).toBeGreaterThan(50)
-    expect(await page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
 
     // Also preserve the saved position when hopping Knowledge -> Attachments -> Chat.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    await page.getByTestId('bot-attachments-back').click()
-    await page.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    await botsPage.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-transcript').waitFor()
 
     const afterSubViewHop = await readScrollMetrics()
     expect(Math.abs(afterSubViewHop.scrollTop - beforeRules.scrollTop)).toBeLessThanOrEqual(4)
-    expect(await page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
 
     // 2. Pin to bottom -> send message whose reply arrives while in Attachments -> return at bottom.
-    await page.getByTestId('bot-scroll-bottom').click()
-    await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-scroll-bottom').click()
+    await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
     await expect.poll(async () => (await readScrollMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
 
-    await page.getByTestId('bot-input').fill('Away turn prompt')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Away turn prompt')
+    await botsPage.getByTestId('bot-send').click()
     await awayTurnReady
 
     // Switch to Attachments while the bot reply is still in-flight.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
 
     // Release the reply and wait until the bot finishes while we stay in Attachments.
     releaseAwayReply()
@@ -245,23 +244,23 @@ describe('Bots chat scroll preservation across sub-views E2E', () => {
       .toBe(true)
 
     // Return to Chat: new reply must be visible and scroller must be pinned at the bottom.
-    await page.getByTestId('bot-attachments-back').click()
-    await page.getByTestId('bot-transcript').waitFor()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'AwayReplyMarker paragraph 8' }).waitFor()
+    await botsPage.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'AwayReplyMarker paragraph 4' }).waitFor()
     await expect.poll(async () => (await readScrollMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
-    expect(await page.getByTestId('bot-scroll-bottom').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-scroll-bottom').count()).toBe(0)
 
     // 3. Attachments "jump to message" takes precedence over saved scroll position and highlights target.
     const bottomBeforeJump = await readScrollMetrics()
     expect(bottomBeforeJump.scrollTop).toBeGreaterThan(300)
 
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    const noteRow = page.getByTestId('bot-attachment-item').filter({ hasText: 'origin-note.txt' })
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    const noteRow = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'origin-note.txt' })
     await noteRow.getByTestId('bot-attachment-jump').click()
 
-    await page.getByTestId('bot-transcript').waitFor()
-    const originMessage = page.getByTestId('bot-message-user').filter({ hasText: 'Turn 1 origin message' })
+    await botsPage.getByTestId('bot-transcript').waitFor()
+    const originMessage = botsPage.getByTestId('bot-message-user').filter({ hasText: 'Turn 1 origin message' })
     await expect.poll(async () => originMessage.evaluate((el) => el.classList.contains('og-bots__row--highlight'))).toBe(true)
 
     // Origin message at the top of the transcript must be scrolled into view (well above the old bottom position).

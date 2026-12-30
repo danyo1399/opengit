@@ -47,8 +47,8 @@ import {
   type BotTaskStatus,
   type BotTaskSummary,
 } from '@shared/bots'
-import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
+import { navigateToCliSessions, navigateToJobs, navigateToWorkflows } from '@renderer/util/windowNavigation'
 import { toast } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { confirm } from '@renderer/ui/confirm'
@@ -187,15 +187,15 @@ function TaskRow({
       return
     }
     if (task.kind === 'background_job') {
-      useApp.getState().showJobs()
+      navigateToJobs()
       return
     }
     if (task.kind === 'workflow_run') {
-      useApp.getState().showWorkflows()
+      navigateToWorkflows()
       return
     }
     if (task.kind === 'cli_watch') {
-      useApp.getState().showCliSessions(task.refs.cliAgentId ?? undefined)
+      navigateToCliSessions(task.refs.cliAgentId ?? undefined)
     }
   }
 

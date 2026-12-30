@@ -7,6 +7,8 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { _electron, type ElectronApplication, type Page } from 'playwright-core'
 import type { AiChatReasoningEffortSetting, AiReasoningEffort, Gallery } from '../src/shared/types'
+import type { BotSubView } from '../src/shared/botsWindow'
+import type { NotificationSource } from '../src/shared/notifications'
 import { clearAgentStatusEnv } from './agentStatusEnv'
 
 const require = createRequire(import.meta.url)
@@ -338,6 +340,135 @@ export async function waitFor<T>(
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${message}`)
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
+}
+
+const instrumentedPages = new WeakSet<Page>()
+
+function attachPageErrorListeners(page: Page): void {
+  if (instrumentedPages.has(page)) return
+  instrumentedPages.add(page)
+  page.on('pageerror', (error) => console.error('[renderer error]', error.stack ?? error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') console.error('[renderer console]', message.text())
+  })
+}
+
+/** True when a Playwright `Page` belongs to the dedicated Bots window (`?window=bots`). */
+export function isBotsWindowPage(page: Page): boolean {
+  try {
+    return new URL(page.url()).searchParams.get('window') === 'bots'
+  } catch {
+    return page.url().includes('window=bots')
+  }
+}
+
+/** Find the currently open Bots window page, or null if not open. */
+export function findBotsWindow(launched: LaunchedApp): Page | null {
+  return launched.electron.windows().find((win) => !win.isClosed() && isBotsWindowPage(win)) ?? null
+}
+
+/** Find the currently open primary repository window page, or null if closed. */
+export function findPrimaryWindow(launched: LaunchedApp): Page | null {
+  return launched.electron.windows().find((win) => !win.isClosed() && !isBotsWindowPage(win)) ?? null
+}
+
+/** Wait for the primary application window to appear (e.g. after cross-window recreation). */
+export async function waitForPrimaryWindow(launched: LaunchedApp, timeoutMs = 15_000): Promise<Page> {
+  const win = await waitFor(
+    () => findPrimaryWindow(launched),
+    (candidate) => candidate !== null,
+    'primary window to open',
+    timeoutMs,
+  )
+  if (!win) throw new Error('Timed out waiting for primary window to open')
+  attachPageErrorListeners(win)
+  await win.waitForLoadState('domcontentloaded')
+  return win
+}
+
+export interface OpenBotsWindowHelperOptions {
+  /** Which UI entry point or IPC channel to use to open the Bots window. */
+  trigger?: 'auto' | 'tab-bar' | 'welcome' | 'ipc'
+  /** Optional bot ID to open immediately inside the Bots window. */
+  botId?: string
+  /** Optional bot sub-view to open immediately inside the Bots window. */
+  subView?: BotSubView
+  /** Optional content size to apply to the Bots window once opened. */
+  size?: { width: number; height: number }
+}
+
+/**
+ * Deterministically open (or focus) the singleton dedicated Bots window under
+ * `OPENGIT_HIDDEN_WINDOW=1` and return its Playwright `Page`.
+ */
+export async function openBotsWindow(
+  launched: LaunchedApp,
+  options: OpenBotsWindowHelperOptions = {},
+): Promise<Page> {
+  const trigger = options.trigger ?? 'auto'
+  const existing = findBotsWindow(launched)
+  const needsInvoke = Boolean(options.botId || options.subView || trigger === 'ipc')
+
+  if (needsInvoke) {
+    const caller = findPrimaryWindow(launched) ?? existing ?? launched.page
+    const res = (await caller.evaluate(
+      (arg) => window.opengit.invoke('app.openBotsWindow', [arg]),
+      options.botId || options.subView
+        ? { ...(options.botId ? { botId: options.botId } : {}), ...(options.subView ? { subView: options.subView } : {}) }
+        : undefined,
+    )) as { ok: boolean; error?: { message: string } }
+    if (!res.ok) throw new Error(res.error?.message ?? 'Failed to open Bots window via IPC')
+  } else if (trigger === 'welcome') {
+    await launched.page.getByTestId('welcome-bots').click()
+  } else if (trigger === 'tab-bar') {
+    await launched.page.getByTestId('tab-bots').click()
+  } else if (!existing) {
+    const primary = findPrimaryWindow(launched)
+    if (primary && (await primary.getByTestId('tab-bots').isVisible().catch(() => false))) {
+      await primary.getByTestId('tab-bots').click()
+    } else if (primary && (await primary.getByTestId('welcome-bots').isVisible().catch(() => false))) {
+      await primary.getByTestId('welcome-bots').click()
+    } else {
+      const caller = primary ?? launched.page
+      await caller.evaluate(() => window.opengit.invoke('app.openBotsWindow', []))
+    }
+  }
+
+  const botsPage = await waitFor(
+    () => findBotsWindow(launched),
+    (candidate) => candidate !== null,
+    'dedicated Bots window to open',
+    15_000,
+  )
+  if (!botsPage) throw new Error('Timed out waiting for dedicated Bots window to open')
+  attachPageErrorListeners(botsPage)
+  await botsPage.waitForLoadState('domcontentloaded')
+  await botsPage.getByTestId('bots-pane').waitFor({ state: 'visible', timeout: 15_000 })
+
+  if (options.size) {
+    const bw = await launched.electron.browserWindow(botsPage)
+    await bw.evaluate((win, sz) => win.setContentSize(sz.width, sz.height), options.size)
+  }
+
+  return botsPage
+}
+
+/** Invoke the main-process OS notification click handler for tests running with `OPENGIT_NOTIFICATIONS_LOG`. */
+export async function clickSystemNotification(
+  launched: LaunchedApp,
+  id: string,
+  source?: NotificationSource,
+): Promise<void> {
+  await launched.electron.evaluate(
+    async (_electron, arg: { id: string; source?: NotificationSource }) => {
+      const fn = (globalThis as Record<string, unknown>).__opengitClickNotification as
+        | ((id: string, source?: NotificationSource) => Promise<void>)
+        | undefined
+      if (!fn) throw new Error('__opengitClickNotification test hook is not registered')
+      await fn(arg.id, arg.source)
+    },
+    { id, source },
+  )
 }
 
 /** The two forms of AI endpoint the app speaks: the OpenAI-compatible one, and Anthropic's Messages API. */

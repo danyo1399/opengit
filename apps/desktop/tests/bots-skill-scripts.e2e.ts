@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { openSqliteConnection } from '../src/main/db/sqlite'
 import { createFixture } from './fixture'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -272,18 +272,17 @@ describe('Bots skill attachments and first-class script runner E2E', () => {
       const { page } = app
 
       await page.getByTestId('welcome-view').waitFor()
-      await page.getByTestId('welcome-bots').click()
-      await page.getByTestId('bots-pane').waitFor()
+      const botsPage = await openBotsWindow(app)
 
-      await page.getByTestId('bots-new').click()
-      await page.getByLabel('Name').fill('Script Bot')
-      await page.getByRole('button', { name: 'Create bot' }).click()
-      await page.getByTestId('bot-chat-title').filter({ hasText: 'Script Bot' }).waitFor()
+      await botsPage.getByTestId('bots-new').click()
+      await botsPage.getByLabel('Name').fill('Script Bot')
+      await botsPage.getByRole('button', { name: 'Create bot' }).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Script Bot' }).waitFor()
 
       // Drive the full bot workflow: write -> bot_attachment_add -> add_skill(attachmentIds) -> get_skill -> run_skill_script.
-      await page.getByTestId('bot-input').fill('Build and run report-formatter')
-      await page.getByTestId('bot-input').press('Enter')
-      await page
+      await botsPage.getByTestId('bot-input').fill('Build and run report-formatter')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
         .getByTestId('bot-message-assistant')
         .filter({ hasText: 'CANARY-HELPER-42|$(echo literal)|two words' })
         .waitFor()
@@ -317,45 +316,45 @@ describe('Bots skill attachments and first-class script runner E2E', () => {
       expect(await fs.readFile(helperStoredPath, 'utf8')).toBe(helperSource)
 
       // Open Knowledge panel -> Skill detail view shows script badge on format.mjs and no script badge on config.json.
-      await page.getByTestId('bot-knowledge-toggle').click()
-      await page.getByTestId('bot-knowledge-view').waitFor()
-      const skillRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'report-formatter' })
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      await botsPage.getByTestId('bot-knowledge-view').waitFor()
+      const skillRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'report-formatter' })
       await skillRow.waitFor()
       await skillRow.getByTestId('bot-knowledge-open').click()
-      await page.getByTestId('bot-skill-detail').waitFor()
+      await botsPage.getByTestId('bot-skill-detail').waitFor()
 
-      const scriptDetailItem = page.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'format.mjs' })
+      const scriptDetailItem = botsPage.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'format.mjs' })
       await scriptDetailItem.waitFor()
       expect(await scriptDetailItem.getAttribute('data-script-runtime')).toBe('node')
       expect(await scriptDetailItem.getByTestId('bot-skill-detail-script-badge').textContent()).toBe('Script · Node')
 
-      const helperDetailItem = page.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'config.json' })
+      const helperDetailItem = botsPage.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'config.json' })
       await helperDetailItem.waitFor()
       expect(await helperDetailItem.getAttribute('data-script-runtime')).toBeNull()
       expect(await helperDetailItem.getByTestId('bot-skill-detail-script-badge').count()).toBe(0)
 
       // User edits skill to remove helper attachment -> stored helper file is cleaned up on disk.
-      await page.getByTestId('bot-skill-detail-edit').click()
-      await page.getByTestId('bot-skill-editor').waitFor()
-      expect(await page.getByTestId('bot-skill-script-hint').textContent()).toContain('run_skill_script')
-      await page
+      await botsPage.getByTestId('bot-skill-detail-edit').click()
+      await botsPage.getByTestId('bot-skill-editor').waitFor()
+      expect(await botsPage.getByTestId('bot-skill-script-hint').textContent()).toContain('run_skill_script')
+      await botsPage
         .getByTestId('bot-skill-attachment-item')
         .filter({ hasText: 'config.json' })
         .getByTestId('bot-skill-attachment-remove')
         .click()
-      await page.getByTestId('bot-skill-save').click()
-      await page.getByTestId('bot-skill-detail').waitFor()
+      await botsPage.getByTestId('bot-skill-save').click()
+      await botsPage.getByTestId('bot-skill-detail').waitFor()
 
-      expect(await page.getByTestId('bot-skill-detail-attachment').count()).toBe(1)
+      expect(await botsPage.getByTestId('bot-skill-detail-attachment').count()).toBe(1)
       await expect(fs.stat(helperStoredPath)).rejects.toThrow()
       expect((await fs.stat(scriptStoredPath)).isFile()).toBe(true)
 
       // User deletes the skill -> remaining script attachment file is cascade-deleted from disk.
-      await page.getByTestId('bot-skill-detail-remove').click()
-      const confirmDelete = page.getByRole('dialog', { name: 'Remove skill?' })
+      await botsPage.getByTestId('bot-skill-detail-remove').click()
+      const confirmDelete = botsPage.getByRole('dialog', { name: 'Remove skill?' })
       await confirmDelete.waitFor()
       await confirmDelete.getByRole('button', { name: 'Remove skill' }).click()
-      await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+      await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
       await expect(fs.stat(scriptStoredPath)).rejects.toThrow()
 
       // Activity log -> Bots scope shows audited add_skill (with attachments), run_skill_script, and user edit/remove.
@@ -464,60 +463,59 @@ describe('Bots skill attachments and first-class script runner E2E', () => {
       await page.getByTestId('repo-view').waitFor()
 
       // 1. User creates a bot and authors a skill with a script + reference file via Knowledge UI.
-      await page.getByTestId('toolbar-bots').click()
-      await page.getByTestId('bots-pane').waitFor()
-      await page.getByTestId('bots-new').click()
-      await page.getByLabel('Name').fill('User Skill Bot')
-      await page.getByRole('button', { name: 'Create bot' }).click()
-      await page.getByTestId('bot-chat-title').filter({ hasText: 'User Skill Bot' }).waitFor()
+      const botsPage = await openBotsWindow(app)
+      await botsPage.getByTestId('bots-new').click()
+      await botsPage.getByLabel('Name').fill('User Skill Bot')
+      await botsPage.getByRole('button', { name: 'Create bot' }).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'User Skill Bot' }).waitFor()
 
-      await page.getByTestId('bot-knowledge-toggle').click()
-      await page.getByTestId('bot-knowledge-view').waitFor()
-      await page.getByTestId('bot-knowledge-new-skill').click()
-      await page.getByTestId('bot-skill-editor').waitFor()
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      await botsPage.getByTestId('bot-knowledge-view').waitFor()
+      await botsPage.getByTestId('bot-knowledge-new-skill').click()
+      await botsPage.getByTestId('bot-skill-editor').waitFor()
 
-      await page.getByTestId('bot-skill-name').fill('user-greet')
-      await page.getByTestId('bot-skill-description').fill('Greet users with a bundled Node script')
-      await page.getByTestId('bot-skill-content').fill('Run `greet.mjs` with `run_skill_script`.')
-      await page.getByTestId('bot-skill-file-input').setInputFiles([userScriptPath, userNotesPath])
+      await botsPage.getByTestId('bot-skill-name').fill('user-greet')
+      await botsPage.getByTestId('bot-skill-description').fill('Greet users with a bundled Node script')
+      await botsPage.getByTestId('bot-skill-content').fill('Run `greet.mjs` with `run_skill_script`.')
+      await botsPage.getByTestId('bot-skill-file-input').setInputFiles([userScriptPath, userNotesPath])
 
       // Pending script badge appears on greet.mjs, not notes.txt.
-      const pendingGreet = page.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'greet.mjs' })
+      const pendingGreet = botsPage.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'greet.mjs' })
       await pendingGreet.waitFor()
       expect(await pendingGreet.getByTestId('bot-skill-attachment-script-badge').textContent()).toBe('Script · Node')
-      const pendingNotes = page.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'notes.txt' })
+      const pendingNotes = botsPage.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'notes.txt' })
       expect(await pendingNotes.getByTestId('bot-skill-attachment-script-badge').count()).toBe(0)
 
-      await page.getByTestId('bot-skill-save').click()
-      await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+      await botsPage.getByTestId('bot-skill-save').click()
+      await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
       // Open detail view -> edit to detach notes.txt and attach check.sh -> save back to detail.
-      await page.getByTestId('bot-knowledge-item').filter({ hasText: 'user-greet' }).getByTestId('bot-knowledge-open').click()
-      await page.getByTestId('bot-skill-detail').waitFor()
-      await page.getByTestId('bot-skill-detail-edit').click()
-      await page.getByTestId('bot-skill-editor').waitFor()
+      await botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'user-greet' }).getByTestId('bot-knowledge-open').click()
+      await botsPage.getByTestId('bot-skill-detail').waitFor()
+      await botsPage.getByTestId('bot-skill-detail-edit').click()
+      await botsPage.getByTestId('bot-skill-editor').waitFor()
 
-      await page
+      await botsPage
         .getByTestId('bot-skill-attachment-item')
         .filter({ hasText: 'notes.txt' })
         .getByTestId('bot-skill-attachment-remove')
         .click()
-      await page.getByTestId('bot-skill-file-input').setInputFiles([extraBashPath])
-      await page.getByTestId('bot-skill-save').click()
-      await page.getByTestId('bot-skill-detail').waitFor()
+      await botsPage.getByTestId('bot-skill-file-input').setInputFiles([extraBashPath])
+      await botsPage.getByTestId('bot-skill-save').click()
+      await botsPage.getByTestId('bot-skill-detail').waitFor()
 
-      const detailGreet = page.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'greet.mjs' })
-      const detailCheck = page.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'check.sh' })
+      const detailGreet = botsPage.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'greet.mjs' })
+      const detailCheck = botsPage.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'check.sh' })
       expect(await detailGreet.getByTestId('bot-skill-detail-script-badge').textContent()).toBe('Script · Node')
       expect(await detailCheck.getByTestId('bot-skill-detail-script-badge').textContent()).toBe('Script · Bash')
-      expect(await page.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'notes.txt' }).count()).toBe(0)
+      expect(await botsPage.getByTestId('bot-skill-detail-attachment').filter({ hasText: 'notes.txt' }).count()).toBe(0)
 
       // Return to chat: bot loads user-authored skill via get_skill and executes greet.mjs via run_skill_script.
-      await page.getByTestId('bot-skill-detail-back').click()
-      await page.getByTestId('bot-knowledge-back').click()
-      await page.getByTestId('bot-input').fill('Inspect and run user-greet')
-      await page.getByTestId('bot-input').press('Enter')
-      await page.getByTestId('bot-message-assistant').filter({ hasText: 'USER-SCRIPT:hello,world' }).waitFor()
+      await botsPage.getByTestId('bot-skill-detail-back').click()
+      await botsPage.getByTestId('bot-knowledge-back').click()
+      await botsPage.getByTestId('bot-input').fill('Inspect and run user-greet')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'USER-SCRIPT:hello,world' }).waitFor()
 
       expect(capturedGetSkill).toContain('greet.mjs')
       expect(capturedGetSkill).toContain('runtime: node')

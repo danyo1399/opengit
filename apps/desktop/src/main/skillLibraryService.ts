@@ -4,6 +4,7 @@
  */
 import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
+import { senderWindow } from './rpc'
 import {
   botMessagePreview,
   normalizeSkillNameKey,
@@ -1526,7 +1527,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       }
       if (!process.versions.electron) return null
       const electron = await import('electron')
-      const win = electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      const win = senderWindow() ?? electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
       const res = win
         ? await electron.dialog.showOpenDialog(win, {
             title: 'Select External Skill Source Folder',

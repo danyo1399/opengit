@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -151,7 +151,9 @@ async function openBackgroundJobsView(launched: LaunchedApp): Promise<void> {
   await launched.electron.evaluate(({ BrowserWindow, Menu }) => {
     const viewMenu = Menu.getApplicationMenu()!.getMenuItemById('view')!
     const item = viewMenu.submenu!.items.find((entry) => entry.label === 'Background jobs')!
-    const win = BrowserWindow.getAllWindows()[0]
+    const win =
+      BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().includes('window=bots')) ??
+      BrowserWindow.getAllWindows()[0]
     item.click(undefined as never, win, win.webContents)
   })
   await launched.page.getByTestId('jobs-view').waitFor()
@@ -210,21 +212,20 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     await page.getByTestId('welcome-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Open Bots panel and create a bot.
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    // Open Bots window and create a bot.
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Build Bot')
     await createDialog.getByLabel('About').fill('Run builds in the background and stay responsive.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Build Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Build Bot').waitFor()
 
     // 1. Bot launches the slow command in the background and returns immediately.
-    await page.getByTestId('bot-input').fill('Run the slow build')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').getByText('Started the slow build in the background.').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Run the slow build')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').getByText('Started the slow build in the background.').waitFor()
 
     // Verify both background tools were advertised to the model.
     expect(endpoint.requests[0].tools).toContain('run_in_background')
@@ -245,9 +246,9 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     expect(runningJobs[0].target).toContain('Build Bot · ')
 
     // 2. Send a user message while the background command is still running -> bot responds immediately!
-    await page.getByTestId('bot-input').fill('What is 2 + 2?')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').getByText('2 + 2 = 4').waitFor()
+    await botsPage.getByTestId('bot-input').fill('What is 2 + 2?')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').getByText('2 + 2 = 4').waitFor()
 
     // Still running before we release the gate file!
     const stillRunning = await listJobs(['running'])
@@ -255,8 +256,8 @@ describe('Bots background tool execution E2E (issue #130)', () => {
 
     // 3. Release the slow command -> job finishes -> bot wakes automatically and reports the result!
     await fs.writeFile(releaseFile, 'go\n', 'utf8')
-    await page.getByTestId('bot-message-system').getByText(/BUILD_RESULT_OK_42/).waitFor({ timeout: 15_000 })
-    await page
+    await botsPage.getByTestId('bot-message-system').getByText(/BUILD_RESULT_OK_42/).waitFor({ timeout: 15_000 })
+    await botsPage
       .getByTestId('bot-message-assistant')
       .getByText('Your background build finished successfully with BUILD_RESULT_OK_42.')
       .waitFor({ timeout: 15_000 })
@@ -297,19 +298,18 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
     // Create bot and start a long-running background job.
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Cancel Bot')
     await createDialog.getByLabel('About').fill('Handle cancellations cleanly.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Cancel Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Cancel Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('Start long task')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').getByText('Launched long background task.').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Start long task')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').getByText('Launched long background task.').waitFor()
 
     // Open Background jobs view from View menu and verify owning bot is named in the running row.
     await openBackgroundJobsView(app)
@@ -322,13 +322,13 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     await jobRow.getByTestId('job-cancel').click()
     await expect.poll(() => jobRow.getAttribute('data-job-state')).toBe('cancelled')
 
-    // Close the Background jobs tab to return to WelcomeView (where the Bots pane is open) and observe the headless wake result.
+    // Close the Background jobs tab and observe the headless wake result in the dedicated Bots window.
     await page.getByRole('button', { name: 'Close Background jobs' }).click()
-    await page.getByTestId('bots-panel').waitFor()
+    await botsPage.getByTestId('bots-pane').waitFor()
 
     // Bot is woken with the cancellation notice and responds cleanly.
-    await page.getByTestId('bot-message-system').getByText(/cancelled/i).first().waitFor({ timeout: 15_000 })
-    await page
+    await botsPage.getByTestId('bot-message-system').getByText(/cancelled/i).first().waitFor({ timeout: 15_000 })
+    await botsPage
       .getByTestId('bot-message-assistant')
       .getByText('Understood — the background task was cancelled.')
       .waitFor({ timeout: 15_000 })
@@ -492,15 +492,14 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
     // Create bot "Ops Manager".
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Ops Manager')
     await createDialog.getByLabel('About').fill('Manage background jobs and routines.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Ops Manager').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Ops Manager').waitFor()
 
     // Look up bot ID.
     const botsListRes = await page.evaluate(() =>
@@ -568,9 +567,9 @@ describe('Bots background tool execution E2E (issue #130)', () => {
       .toBe('succeeded')
 
     // Turn 1: Bot launches the slow command and the flaky command.
-    await page.getByTestId('bot-input').fill('Launch test jobs')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').getByText('Launched both background commands.').waitFor({ timeout: 15_000 })
+    await botsPage.getByTestId('bot-input').fill('Launch test jobs')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').getByText('Launched both background commands.').waitFor({ timeout: 15_000 })
 
     // Verify all 4 new job tools were advertised to the bot model.
     expect(endpoint.requests[0].tools).toEqual(
@@ -591,12 +590,12 @@ describe('Bots background tool execution E2E (issue #130)', () => {
       .toBe('running:failed')
 
     // Wait for the wake turn from the flaky failure to settle before sending Turn 2.
-    await page.getByTestId('bot-message-assistant').getByText('Acknowledged wake.').first().waitFor({ timeout: 15_000 })
+    await botsPage.getByTestId('bot-message-assistant').getByText('Acknowledged wake.').first().waitFor({ timeout: 15_000 })
 
     // Turn 2: Bot executes list_jobs (default + includeInternal), get_job, cancel_job (internal & slow), retry_job (internal & flaky).
-    await page.getByTestId('bot-input').fill('Inspect and manage jobs')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('Inspect and manage jobs')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .getByText('Finished inspecting and managing all background jobs.')
       .waitFor({ timeout: 15_000 })

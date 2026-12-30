@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { configureAi, launchApp, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -581,10 +581,10 @@ describe('Bots AI usage/cost metrics and Bots Dashboard E2E', () => {
         .toContain('Recording paused')
       expect(await readRequestCount()).toBe(beforeLiveReq + 2)
 
-      // Also verify Bots pane header shortcut opens/focuses Bots Dashboard
+      // Also verify Bots window header shortcut opens/focuses Bots Dashboard in the primary window
       await page.getByRole('button', { name: 'New tab' }).click()
-      await page.getByTestId('welcome-bots').click()
-      await page.getByTestId('bots-open-dashboard').click()
+      const botsPage = await openBotsWindow(app)
+      await botsPage.getByTestId('bots-open-dashboard').click()
       await page.getByTestId('bots-dashboard-view').waitFor()
     },
     120_000,

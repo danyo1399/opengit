@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { defaultBotSettings, parseBotAgentsMd } from '../src/shared/bots'
 import { openBotsDb } from '../src/main/botsDb'
-import { launchApp, type LaunchedApp } from './harness'
+import { launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -90,16 +90,16 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     let { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-list').waitFor()
+    let botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-list').waitFor()
 
     const agentsMdPath = (botId: string) => path.join(userDataDir, 'bots', botId, 'AGENTS.md')
     const readAgentsMd = (botId: string) => fs.readFile(agentsMdPath(botId), 'utf8')
 
     // 1. Flat headerless list when no custom sections and no pinned bots exist; sub-bots are hidden
-    expect(await page.getByTestId('bot-group').count()).toBe(0)
-    expect(await page.getByTestId('bot-row').count()).toBe(2)
-    expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-group').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-row').count()).toBe(2)
+    expect(await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
     for (const botId of ['bot-alpha', 'bot-beta', 'bot-child']) {
       const md = await readAgentsMd(botId)
       expect(parseBotAgentsMd(md).section).toBeUndefined()
@@ -107,71 +107,71 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     }
 
     // 2. Create first section via New section button and inline rename with Enter
-    await page.getByTestId('bot-new-section').click()
-    const renameInput = page.getByTestId('bot-group-rename-input')
+    await botsPage.getByTestId('bot-new-section').click()
+    const renameInput = botsPage.getByTestId('bot-group-rename-input')
     await renameInput.waitFor()
     await renameInput.fill('Work')
     await renameInput.press('Enter')
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'Ungrouped'])
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'Ungrouped'])
 
     // Empty custom section shows empty/drop placeholder
-    const workSection = page.locator('[data-testid="bot-group"]').filter({ hasText: 'Work' })
+    const workSection = botsPage.locator('[data-testid="bot-group"]').filter({ hasText: 'Work' })
     expect(await workSection.getByTestId('bot-group-empty').isVisible()).toBe(true)
 
     // 3. Create second section, cancel rename with Escape -> keeps generated default name, then rename via header context menu
-    await page.getByTestId('bot-new-section').click()
-    await page.getByTestId('bot-group-rename-input').waitFor()
-    await page.getByTestId('bot-group-rename-input').press('Escape')
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'New section', 'Ungrouped'])
+    await botsPage.getByTestId('bot-new-section').click()
+    await botsPage.getByTestId('bot-group-rename-input').waitFor()
+    await botsPage.getByTestId('bot-group-rename-input').press('Escape')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'New section', 'Ungrouped'])
 
     // Duplicate rename is rejected with error toast and restores previous name
-    const newSecHeader = page
+    const newSecHeader = botsPage
       .locator('[data-testid="bot-group"]')
       .filter({ hasText: 'New section' })
       .getByTestId('bot-group-header')
     await newSecHeader.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Rename' }).click()
-    await page.getByTestId('bot-group-rename-input').fill('work')
-    await page.getByTestId('bot-group-rename-input').press('Enter')
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'New section', 'Ungrouped'])
+    await botsPage.getByRole('menuitem', { name: 'Rename' }).click()
+    await botsPage.getByTestId('bot-group-rename-input').fill('work')
+    await botsPage.getByTestId('bot-group-rename-input').press('Enter')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'New section', 'Ungrouped'])
 
     // Valid rename to Ops
     await newSecHeader.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Rename' }).click()
-    await page.getByTestId('bot-group-rename-input').fill('Ops')
-    await page.getByTestId('bot-group-rename-input').press('Enter')
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'Ops', 'Ungrouped'])
+    await botsPage.getByRole('menuitem', { name: 'Rename' }).click()
+    await botsPage.getByTestId('bot-group-rename-input').fill('Ops')
+    await botsPage.getByTestId('bot-group-rename-input').press('Enter')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'Ops', 'Ungrouped'])
 
     // 4. Reorder Ops above Work via Move up control on custom header
-    const opsGroup = page.locator('[data-testid="bot-group"]').filter({ hasText: 'Ops' })
+    const opsGroup = botsPage.locator('[data-testid="bot-group"]').filter({ hasText: 'Ops' })
     await opsGroup.getByTestId('bot-group-header').hover()
     await opsGroup.getByTestId('bot-group-move-up').click()
-    await expect.poll(() => sectionNames(page)).toEqual(['Ops', 'Work', 'Ungrouped'])
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Ops', 'Work', 'Ungrouped'])
 
     // Reorder back via keyboard ArrowDown on the drag handle
     const opsHandle = opsGroup.getByTestId('bot-group-drag-handle')
     await opsHandle.focus()
-    await page.keyboard.press('ArrowDown')
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'Ops', 'Ungrouped'])
+    await botsPage.keyboard.press('ArrowDown')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'Ops', 'Ungrouped'])
 
     // Built-in Ungrouped has no menu or drag handle
-    const ungroupedSection = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
+    const ungroupedSection = botsPage.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
     expect(await ungroupedSection.getByTestId('bot-group-menu').count()).toBe(0)
     expect(await ungroupedSection.getByTestId('bot-group-drag-handle').count()).toBe(0)
 
     // 5. Move Alpha Bot to Work via context menu "Move to section" submenu -> sub-bot follows Alpha into Work
-    const alphaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
+    const alphaRow = botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
     await alphaRow.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Move to section' }).hover()
-    await page.getByRole('menuitem', { name: 'Work' }).click()
+    await botsPage.getByRole('menuitem', { name: 'Move to section' }).hover()
+    await botsPage.getByRole('menuitem', { name: 'Work' }).click()
 
     const workGroupId = await workSection.getAttribute('data-group-id')
     expect(workGroupId).toBeTruthy()
     const workSel = `[data-testid="bot-group"][data-group-id="${workGroupId}"]`
     // Sub-bot is hidden from main Bots list and section counts; only top-level Alpha appears in Work.
-    await expect.poll(() => botIdsInSection(page, workSel)).toEqual(['bot-alpha'])
-    expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
-    expect(await page.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
+    await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha'])
+    expect(await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
 
     // Moving Alpha to Work still updates both Alpha's and its hidden sub-bot's AGENTS.md on disk; ungrouped Beta omits section
     for (const botId of ['bot-alpha', 'bot-child']) {
@@ -183,12 +183,12 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     expect(parseBotAgentsMd(await readAgentsMd('bot-beta')).section).toBeUndefined()
 
     // 6. Pin Alpha -> appears in built-in Pinned at top, keeps groupId=Work; context menu Move to Ops keeps it in Pinned; unpin returns it to Ops!
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Pin to top' }).click()
-    await expect.poll(() => sectionNames(page)).toEqual(['Pinned', 'Work', 'Ops', 'Ungrouped'])
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: 'Pin to top' }).click()
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Pinned', 'Work', 'Ops', 'Ungrouped'])
     const pinnedSel = '[data-testid="bot-group"][data-builtin-group="pinned"]'
-    await expect.poll(() => botIdsInSection(page, pinnedSel)).toEqual(['bot-alpha'])
-    expect(await page.locator(workSel).getByTestId('bot-row').count()).toBe(0)
+    await expect.poll(() => botIdsInSection(botsPage, pinnedSel)).toEqual(['bot-alpha'])
+    expect(await botsPage.locator(workSel).getByTestId('bot-row').count()).toBe(0)
     // Pinned bot retains its custom section in AGENTS.md and never renders "Pinned"
     for (const botId of ['bot-alpha', 'bot-child']) {
       const md = await readAgentsMd(botId)
@@ -198,34 +198,34 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     }
 
     // Context menu move of pinned bot updates stored groupId to Ops while staying in Pinned
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Move to section' }).hover()
-    await page.getByRole('menuitem', { name: 'Ops' }).click()
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: 'Move to section' }).hover()
+    await botsPage.getByRole('menuitem', { name: 'Ops' }).click()
     const opsGroupId = await opsGroup.getAttribute('data-group-id')
     const opsSel = `[data-testid="bot-group"][data-group-id="${opsGroupId}"]`
     await expect
-      .poll(() => page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getAttribute('data-group-id'))
+      .poll(() => botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getAttribute('data-group-id'))
       .toBe(opsGroupId)
-    expect(await botIdsInSection(page, pinnedSel)).toEqual(['bot-alpha'])
+    expect(await botIdsInSection(botsPage, pinnedSel)).toEqual(['bot-alpha'])
     for (const botId of ['bot-alpha', 'bot-child']) {
       await expect.poll(async () => parseBotAgentsMd(await readAgentsMd(botId)).section).toBe('Ops')
       expect(await readAgentsMd(botId)).toContain('You belong to the "Ops" section.')
     }
 
     // Drag pinned Alpha onto Work section -> moves to Work AND unpins atomically!
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').dragTo(page.locator(workSel))
-    await expect.poll(() => sectionNames(page)).toEqual(['Work', 'Ops', 'Ungrouped'])
-    await expect.poll(() => botIdsInSection(page, workSel)).toEqual(['bot-alpha'])
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').dragTo(botsPage.locator(workSel))
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Work', 'Ops', 'Ungrouped'])
+    await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha'])
     for (const botId of ['bot-alpha', 'bot-child']) {
       await expect.poll(async () => parseBotAgentsMd(await readAgentsMd(botId)).section).toBe('Work')
     }
 
     // Rename populated Work section -> Engineering updates both Alpha's and sub-bot's AGENTS.md on disk
-    await page.locator(workSel).getByTestId('bot-group-header').click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Rename' }).click()
-    await page.getByTestId('bot-group-rename-input').fill('Engineering')
-    await page.getByTestId('bot-group-rename-input').press('Enter')
-    await expect.poll(() => sectionNames(page)).toEqual(['Engineering', 'Ops', 'Ungrouped'])
+    await botsPage.locator(workSel).getByTestId('bot-group-header').click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: 'Rename' }).click()
+    await botsPage.getByTestId('bot-group-rename-input').fill('Engineering')
+    await botsPage.getByTestId('bot-group-rename-input').press('Enter')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Engineering', 'Ops', 'Ungrouped'])
     for (const botId of ['bot-alpha', 'bot-child']) {
       await expect.poll(async () => parseBotAgentsMd(await readAgentsMd(botId)).section).toBe('Engineering')
       expect(await readAgentsMd(botId)).toContain('You belong to the "Engineering" section.')
@@ -233,10 +233,10 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     expect(parseBotAgentsMd(await readAgentsMd('bot-beta')).section).toBeUndefined()
 
     // 7. Collapse Work and Ungrouped -> hides rows while preserving Work's unread badge (2)
-    await page.locator(workSel).getByTestId('bot-group-collapse').click()
-    await expect.poll(() => page.locator(workSel).getAttribute('data-collapsed')).toBe('true')
-    expect(await page.locator(workSel).getByTestId('bot-row').count()).toBe(0)
-    expect(await page.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
+    await botsPage.locator(workSel).getByTestId('bot-group-collapse').click()
+    await expect.poll(() => botsPage.locator(workSel).getAttribute('data-collapsed')).toBe('true')
+    expect(await botsPage.locator(workSel).getByTestId('bot-row').count()).toBe(0)
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
 
     await ungroupedSection.getByTestId('bot-group-collapse').click()
     await expect.poll(() => ungroupedSection.getAttribute('data-collapsed')).toBe('true')
@@ -248,12 +248,12 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     app = await launchApp({ userDataDir })
     page = app.page
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-list').waitFor()
+    botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-list').waitFor()
 
-    await expect.poll(() => sectionNames(page)).toEqual(['Engineering', 'Ops', 'Ungrouped'])
-    expect(await page.locator(workSel).getAttribute('data-collapsed')).toBe('true')
-    expect(await page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]').getAttribute('data-collapsed')).toBe('true')
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Engineering', 'Ops', 'Ungrouped'])
+    expect(await botsPage.locator(workSel).getAttribute('data-collapsed')).toBe('true')
+    expect(await botsPage.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]').getAttribute('data-collapsed')).toBe('true')
 
     // After restart, AGENTS.md on disk still reflects Engineering for Alpha and its sub-bot, and Ungrouped for Beta
     for (const botId of ['bot-alpha', 'bot-child']) {
@@ -264,21 +264,21 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     expect(parseBotAgentsMd(await readAgentsMd('bot-beta')).section).toBeUndefined()
 
     // 9. Delete empty Ops section (no confirmation dialog)
-    await page.locator(opsSel).getByTestId('bot-group-header').click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Delete section…' }).click()
-    await expect.poll(() => sectionNames(page)).toEqual(['Engineering', 'Ungrouped'])
+    await botsPage.locator(opsSel).getByTestId('bot-group-header').click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: 'Delete section…' }).click()
+    await expect.poll(() => sectionNames(botsPage)).toEqual(['Engineering', 'Ungrouped'])
 
     // 10. Delete non-empty Engineering section -> confirmation dialog explains bots move to Ungrouped -> returns to flat list!
-    await page.locator(workSel).getByTestId('bot-group-header').click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Delete section…' }).click()
-    const confirmDialog = page.getByRole('dialog')
+    await botsPage.locator(workSel).getByTestId('bot-group-header').click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: 'Delete section…' }).click()
+    const confirmDialog = botsPage.getByRole('dialog')
     await confirmDialog.waitFor()
     expect(await confirmDialog.textContent()).toContain('Ungrouped')
     await confirmDialog.getByRole('button', { name: 'Delete section' }).click()
 
     // No custom sections and no pinned bots -> back to flat headerless list with both top-level bots preserved (sub-bot remains hidden)!
-    await expect.poll(() => page.getByTestId('bot-group').count()).toBe(0)
-    expect(await page.getByTestId('bot-row').count()).toBe(2)
+    await expect.poll(() => botsPage.getByTestId('bot-group').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-row').count()).toBe(2)
 
     // Deleting the section removes section frontmatter and intro sentence from Alpha and its sub-bot
     for (const botId of ['bot-alpha', 'bot-beta', 'bot-child']) {

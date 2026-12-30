@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync, promises as fs } from '
 import os from 'node:os'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
-import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, windowTitle, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
+import { DEFAULT_PROFILE, botsWindowTitle, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, windowTitle, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
 import { recordActivity } from './activity'
 import { appName } from './appIdentity'
 import { applyGitCredentials, withoutCredentialEnv } from './gitCredentials'
@@ -189,12 +189,28 @@ export function markRunning(): void {
   })
 }
 
-/** What the app's windows are called: the profile's name among them where there is more than one profile. */
+/** What the app's primary window is called: the profile's name among them where there is more than one profile. */
 export function currentWindowTitle(): string {
   return windowTitle(listProfiles(), appName())
 }
 
+/** What the app's Bots window is called: `Bots — opengit` or `Bots — <profile>` when multiple profiles exist. */
+export function currentBotsWindowTitle(): string {
+  return botsWindowTitle(listProfiles(), appName())
+}
+
+let retitleWindowsHandler: (() => void) | null = null
+
+/** Register a role-aware window retitling callback (wired by `WindowManager`). */
+export function setRetitleWindowsHandler(handler: (() => void) | null): void {
+  retitleWindowsHandler = handler
+}
+
 function retitleWindows(): void {
+  if (retitleWindowsHandler) {
+    retitleWindowsHandler()
+    return
+  }
   const title = currentWindowTitle()
   for (const window of BrowserWindow.getAllWindows()) window.setTitle(title)
 }

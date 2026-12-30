@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -133,16 +133,15 @@ async function startMultiTurnAi(
   }
 }
 
-async function createBot(page: LaunchedApp['page'], name: string, profile: string): Promise<void> {
-  await page.getByTestId('toolbar-bots').click()
-  await page.getByTestId('bots-pane').waitFor()
-  await page.getByTestId('bots-new').click()
-  const dialog = page.getByRole('dialog', { name: 'New bot' })
+async function createBot(botsPage: LaunchedApp['page'], name: string, profile: string): Promise<void> {
+  await botsPage.getByTestId('bots-pane').waitFor()
+  await botsPage.getByTestId('bots-new').click()
+  const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
   await dialog.getByLabel('About').fill(profile)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
-  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+  await botsPage.getByTestId('bot-chat-title').getByText(name).waitFor()
 }
 
 describe('Bots OpenGit repository metadata E2E', () => {
@@ -282,7 +281,8 @@ describe('Bots OpenGit repository metadata E2E', () => {
     expect(Object.values(pinsDisk.worktrees).flat()).toContain(wtAlpha)
 
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
-    await createBot(page, 'Metadata Bot', 'Inspect repository metadata.')
+    let botsPage = await openBotsWindow(app)
+    await createBot(botsPage, 'Metadata Bot', 'Inspect repository metadata.')
 
     // Phase 2: Restart app WITHOUT opening the repository tab (proving main-store persistence
     // and headless bot access without an open repository renderer).
@@ -294,20 +294,19 @@ describe('Bots OpenGit repository metadata E2E', () => {
     await page.getByTestId('welcome-view').waitFor()
     expect(await page.getByTestId('repo-view').count()).toBe(0)
 
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
-    const botRow = page.getByTestId('bot-row').filter({ hasText: 'Metadata Bot' })
+    botsPage = await openBotsWindow(app)
+    const botRow = botsPage.getByTestId('bot-row').filter({ hasText: 'Metadata Bot' })
     if (await botRow.isVisible().catch(() => false)) {
       await botRow.click()
     }
-    await page.getByTestId('bot-chat-title').getByText('Metadata Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Metadata Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('Check repository metadata and default branch.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Metadata inspection completed.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Check repository metadata and default branch.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Metadata inspection completed.' }).waitFor()
 
     // Zero approval prompts and zero bot activity-log tool-mutation entries (ignoring AI exchange diagnostics).
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     const botToolActivity = await page.evaluate(async () => {
       const res = await window.opengit.invoke<Array<{ label?: string; aiExchangeId?: string }>>('app.activityLog', ['bot'])
       if (!res.ok) throw new Error(res.error.message)

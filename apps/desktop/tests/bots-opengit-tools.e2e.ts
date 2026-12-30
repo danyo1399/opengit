@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, releaseDataFolder, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -590,16 +590,15 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
   }
 }
 
-async function createBot(page: LaunchedApp['page'], name: string, about: string): Promise<void> {
-  await page.getByTestId('toolbar-bots').click()
-  await page.getByTestId('bots-pane').waitFor()
-  await page.getByTestId('bots-new').click()
-  const dialog = page.getByRole('dialog', { name: 'New bot' })
+async function createBot(botsPage: LaunchedApp['page'], name: string, about: string): Promise<void> {
+  await botsPage.getByTestId('bots-pane').waitFor()
+  await botsPage.getByTestId('bots-new').click()
+  const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
   await dialog.getByLabel('About').fill(about)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
-  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+  await botsPage.getByTestId('bot-chat-title').getByText(name).waitFor()
 }
 
 describe('Bots OpenGit read and action tools E2E', () => {
@@ -668,12 +667,13 @@ describe('Bots OpenGit read and action tools E2E', () => {
     )
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await createBot(page, 'Inspector Bot', 'Inspect repositories and issues.')
-    await page.getByTestId('bot-input').fill('Inspect the repo and issue #7')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All read inspections completed.' }).waitFor()
+    const botsPage = await openBotsWindow(app)
+    await createBot(botsPage, 'Inspector Bot', 'Inspect repositories and issues.')
+    await botsPage.getByTestId('bot-input').fill('Inspect the repo and issue #7')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'All read inspections completed.' }).waitFor()
 
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(toolOutputs.list_repositories).toContain(fixture.dir)
     expect(toolOutputs.git_status).toContain('dirty.md')
     expect(toolOutputs.git_list_branches).toContain('feature/alpha')
@@ -694,9 +694,9 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(toolOutputs.view_workflow_run).toContain('completed (failure)')
 
     // Tool-call chips are hidden by default until revealed, and then visibly attribute each call to the bot.
-    expect(await page.getByTestId('bot-tool').count()).toBe(0)
-    await page.getByTestId('bot-toggle-traces').click()
-    const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
+    expect(await botsPage.getByTestId('bot-tool').count()).toBe(0)
+    await botsPage.getByTestId('bot-toggle-traces').click()
+    const actors = await botsPage.getByTestId('bot-tool-actor').allInnerTexts()
     expect(actors.length).toBe(queue.length)
     expect(actors.every((text) => text === 'Inspector Bot')).toBe(true)
   })
@@ -837,45 +837,46 @@ describe('Bots OpenGit read and action tools E2E', () => {
     )
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await createBot(page, 'Release Bot', 'Help manage issues and PRs.')
+    let botsPage = await openBotsWindow(app)
+    await createBot(botsPage, 'Release Bot', 'Help manage issues and PRs.')
 
     // 1. comment_on_issue executes directly without approval prompt.
-    await page.getByTestId('bot-input').fill('COMMENT:posted-without-prompt')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT:posted-without-prompt' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('COMMENT:posted-without-prompt')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT:posted-without-prompt' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'posted-without-prompt')).toBe(true)
 
     // 2. label_issue executes directly without prompting.
-    await page.getByTestId('bot-input').fill('LABEL:triaged')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:triaged' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('LABEL:triaged')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:triaged' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('triaged')
 
-    await page.getByTestId('bot-input').fill('LABEL:priority')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:priority' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('LABEL:priority')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:priority' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('priority')
 
     // 3. Create issue, delete issue, merge PR, and open file in editor (all unprompted).
-    await page.getByTestId('bot-input').fill('CREATE:Bot follow-up')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE:Bot follow-up' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('CREATE:Bot follow-up')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE:Bot follow-up' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(8)?.title).toBe('Bot follow-up')
 
-    await page.getByTestId('bot-input').fill('DELETE:8')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Deleted github issue #8: Bot follow-up' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('DELETE:8')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Deleted github issue #8: Bot follow-up' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.has(8)).toBe(false)
 
-    await page.getByTestId('bot-input').fill('CREATE_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('CREATE_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.prs.get(13)).toMatchObject({
       title: 'Draft bot PR',
       isDraft: true,
@@ -883,40 +884,40 @@ describe('Bots OpenGit read and action tools E2E', () => {
       labels: ['enhancement'],
     })
 
-    await page.getByTestId('bot-input').fill('READY_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:READY_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('READY_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:READY_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.prs.get(13)?.isDraft).toBe(false)
 
-    await page.getByTestId('bot-input').fill('COMMENT_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('COMMENT_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.prs.get(13)?.comments.some((c) => c.body === 'Ready for CI check.')).toBe(true)
 
-    await page.getByTestId('bot-input').fill('REVIEW_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:REVIEW_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('REVIEW_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:REVIEW_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.prs.get(13)?.reviewDecision).toBe('APPROVED')
 
-    await page.getByTestId('bot-input').fill('CLOSE_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CLOSE_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('CLOSE_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CLOSE_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.prs.get(13)?.state).toBe('CLOSED')
 
-    await page.getByTestId('bot-input').fill('MERGE_PR')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:MERGE_PR' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('MERGE_PR')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:MERGE_PR' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.mergedPrs).toEqual([{ number: 12, method: 'squash' }])
 
-    await page.getByTestId('bot-input').fill('OPEN_README')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:OPEN_README' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('OPEN_README')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:OPEN_README' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     const openedPaths = await fs.readFile(path.join(userDataDir, 'opened-paths.txt'), 'utf8')
     expect(openedPaths).toContain(path.join(await fs.realpath(fixture.dir), 'README.md'))
 
@@ -950,14 +951,14 @@ describe('Bots OpenGit read and action tools E2E', () => {
     })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Release Bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Release Bot').waitFor()
+    botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Release Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Release Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('LABEL:after-restart')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:after-restart' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('LABEL:after-restart')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:after-restart' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('after-restart')
   })
 
@@ -1012,14 +1013,15 @@ describe('Bots OpenGit read and action tools E2E', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await createBot(page, 'Commit Bot', 'Stage and commit changes when approved.')
-    await page.getByTestId('bot-input').fill('Stage and commit bot-note.txt')
-    await page.getByTestId('bot-input').press('Enter')
+    const botsPage = await openBotsWindow(app)
+    await createBot(botsPage, 'Commit Bot', 'Stage and commit changes when approved.')
+    await botsPage.getByTestId('bot-input').fill('Stage and commit bot-note.txt')
+    await botsPage.getByTestId('bot-input').press('Enter')
 
     // git_stage and git_commit run without approval prompts in full access mode.
-    const reply = page.getByTestId('bot-message-assistant').filter({ hasText: 'Commit completed:' })
+    const reply = botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Commit completed:' })
     await reply.waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     const replyText = await reply.innerText()
     expect(replyText).toContain('Profile Bot Author')
     expect(replyText).toContain('profile-bot-author@example.com')

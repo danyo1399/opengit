@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { parseBotAgentsMd } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
 
@@ -196,22 +196,22 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.getByLabel('Name').fill('Lead Bot')
     await dialog.getByLabel('About').fill('Coordinate sub-bots.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Lead Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Lead Bot').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [parentId] = await fs.readdir(botsDir)
 
     // create_bot runs without prompting and creates child bot with DB row, home folder, AGENTS.md, and UI listing.
-    await page.getByTestId('bot-input').fill('Spawn helper')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Child bot created.' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Spawn helper')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Child bot created.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
 
     const folders = await fs.readdir(botsDir)
     const childId = folders.find((id) => id !== parentId)
@@ -240,13 +240,12 @@ describe('Bots: sub-bots and monitoring', () => {
     }
 
     // Sub-bot is hidden from main Bots list and visible inside Lead Bot's Channel sub-view.
-    await page.getByTestId('bot-back').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).waitFor()
-    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${childId}"]`).count()).toBe(0)
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).hover()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).getByTestId('bot-row-channel-btn').click()
-    await page.getByTestId('bot-channel-view').waitFor()
-    const childParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${childId}"]`)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).waitFor()
+    expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${childId}"]`).count()).toBe(0)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).hover()
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).getByTestId('bot-row-channel-btn').click()
+    await botsPage.getByTestId('bot-channel-view').waitFor()
+    const childParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${childId}"]`)
     await childParticipant.waitFor()
     expect(await childParticipant.textContent()).toContain('Docs Worker')
   })
@@ -366,15 +365,15 @@ describe('Bots: sub-bots and monitoring', () => {
       db.close()
     }
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
-    const systemBubble = page.getByTestId('bot-message-system').first()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    const systemBubble = botsPage.getByTestId('bot-message-system').first()
     await systemBubble.waitFor()
     expect(await systemBubble.getAttribute('data-origin')).toBe('system')
     expect(await systemBubble.getByTestId('bot-message-origin').textContent()).toContain('System · Channel · Runner')
     expect(await systemBubble.textContent()).toContain('read_channel')
     expect(await systemBubble.textContent()).not.toContain('SUBBOT_DONE_TOKEN_99')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Received summary from Runner.' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Received summary from Runner.' }).waitFor()
   })
 
   test('list_bots and bot_status report live state and stop_bot aborts a live child without approval prompts', async () => {
@@ -454,28 +453,28 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.evaluate((cid: string) => window.opengit.invoke('bots.prompt', [cid, 'Run long task']), childId)
     await expect.poll(() => childConnected, { timeout: 15_000 }).toBe(true)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
 
     // list_bots + bot_status run without prompting and report running.
-    await page.getByTestId('bot-input').fill('Check children')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Checked running state.' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Check children')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Checked running state.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(toolReplies.some((t) => t.includes('Long Runner') && t.includes('running'))).toBe(true)
     expect(toolReplies.some((t) => t.includes('State: running'))).toBe(true)
 
     // stop_bot runs without prompting and aborts the live child run.
-    await page.getByTestId('bot-input').fill('Stop child')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Child stopped.' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    await botsPage.getByTestId('bot-input').fill('Stop child')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Child stopped.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(toolReplies.some((t) => t.includes('Stopped live run'))).toBe(true)
 
     // Follow-up bot_status confirms idle.
-    await page.getByTestId('bot-input').fill('Confirm idle')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed idle.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Confirm idle')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed idle.' }).waitFor()
     expect(toolReplies.some((t) => t.includes('State: idle'))).toBe(true)
   })
 
@@ -607,18 +606,18 @@ describe('Bots: sub-bots and monitoring', () => {
       })
       .toBe(true)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
 
-    await page.getByTestId('bot-input').fill('Find Support billing bot')
-    await page.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Find Support billing bot')
+    await botsPage.getByTestId('bot-input').press('Enter')
 
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Support Desk confirmed refund #404 triage.' })
       .waitFor({ timeout: 20_000 })
 
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
     expect(listReplyText).toContain(`Support Desk (@support-desk / @${supportBotId})`)
     expect(listReplyText).toContain('top-level, peer')
     expect(listReplyText).toContain('section: Support')
@@ -777,19 +776,19 @@ describe('Bots: sub-bots and monitoring', () => {
       })
       .toBe(true)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
 
-    await page.getByTestId('bot-input').fill('Inspect Support Desk profile')
-    await page.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-input').fill('Inspect Support Desk profile')
+    await botsPage.getByTestId('bot-input').press('Enter')
 
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Confirmed Support Desk handled refund #909.' })
       .waitFor({ timeout: 20_000 })
 
     // Zero approval prompts.
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-approval').count()).toBe(0)
 
     // list_bots truncated preview omits the tail beyond 500 chars; get_bot returns full untruncated about + section + kind + relationship!
     expect(listReplyText).toContain(`Support Desk (@support-desk / @${supportBotId})`)

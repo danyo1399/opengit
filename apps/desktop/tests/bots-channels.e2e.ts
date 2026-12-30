@@ -27,7 +27,7 @@ import { openBotsDb } from '../src/main/botsDb'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
 
@@ -274,22 +274,22 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     const scribeId = createdScribe.value.id
 
     // 1. Desktop Bots list shows ONLY top-level Channel Owner; sub-bots are hidden from list rows.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-list').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-list').waitFor()
 
-    const ownerRow = page.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
+    const ownerRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
     await ownerRow.waitFor()
-    expect(await page.getByTestId('bot-row').count()).toBe(1)
-    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${analystId}"]`).count()).toBe(0)
-    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${scribeId}"]`).count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-row').count()).toBe(1)
+    expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${analystId}"]`).count()).toBe(0)
+    expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${scribeId}"]`).count()).toBe(0)
     expect(await ownerRow.getByTestId('bot-row-channel-indicator').textContent()).toContain('2')
 
     // 2. Open owner chat and trigger an @mention to Analyst -> live channel message + settle event.
     await ownerRow.click()
-    await page.getByTestId('bot-chat-title').getByText('Channel Owner').waitFor()
-    await page.getByTestId('bot-input').fill('Ask Analyst to check release')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Owner acknowledged Analyst completion.' }).waitFor({
+    await botsPage.getByTestId('bot-chat-title').getByText('Channel Owner').waitFor()
+    await botsPage.getByTestId('bot-input').fill('Ask Analyst to check release')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Owner acknowledged Analyst completion.' }).waitFor({
       timeout: 15_000,
     })
 
@@ -328,19 +328,19 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     }
 
     // 3. Open the Channel sub-view from the root bot header button.
-    await page.getByTestId('bot-channel-toggle').click()
-    await page.getByTestId('bot-channel-view').waitFor()
-    expect(await page.getByTestId('bot-channel-readonly-badge').textContent()).toContain('Read-only')
+    await botsPage.getByTestId('bot-channel-toggle').click()
+    await botsPage.getByTestId('bot-channel-view').waitFor()
+    expect(await botsPage.getByTestId('bot-channel-readonly-badge').textContent()).toContain('Read-only')
 
     // Participant roster lists Owner + Analyst + Scribe.
-    const roster = page.getByTestId('bot-channel-participants')
+    const roster = botsPage.getByTestId('bot-channel-participants')
     await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(3)
     expect(await roster.textContent()).toContain('Channel Owner')
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
 
     // Chronological event stream contains lifecycle events, message.posted with @Analyst mention, and bot.turn.settled.
-    const stream = page.getByTestId('bot-channel-events')
+    const stream = botsPage.getByTestId('bot-channel-events')
     await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').waitFor()
     await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').waitFor()
     expect(await stream.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
@@ -348,28 +348,28 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await stream.getByTestId('bot-channel-mention').first().textContent()).toBe('@Analyst')
 
     // 4. Filter messages vs lifecycle & search.
-    await page.getByTestId('bot-channel-filter-messages').click()
+    await botsPage.getByTestId('bot-channel-filter-messages').click()
     await expect
       .poll(() => stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.joined"]').count())
       .toBe(0)
     expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count()).toBe(1)
 
-    await page.getByTestId('bot-channel-filter-lifecycle').click()
+    await botsPage.getByTestId('bot-channel-filter-lifecycle').click()
     await expect
       .poll(() => stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count())
       .toBe(0)
     expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.joined"]').count()).toBeGreaterThanOrEqual(3)
 
-    await page.getByTestId('bot-channel-filter-all').click()
-    await page.getByTestId('bot-channel-search').fill('CHANNEL_TASK_TOKEN_77')
+    await botsPage.getByTestId('bot-channel-filter-all').click()
+    await botsPage.getByTestId('bot-channel-search').fill('CHANNEL_TASK_TOKEN_77')
     await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBe(1)
-    await page.getByTestId('bot-channel-search').fill('')
+    await botsPage.getByTestId('bot-channel-search').fill('')
     await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(5)
 
     // 5. Clicking Analyst opens its individual read-only transcript drawer using the shared Bot chat row UI.
-    const analystParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${analystId}"]`)
+    const analystParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${analystId}"]`)
     await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
-    const drawer = page.getByTestId('bot-channel-transcript-drawer')
+    const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
     await drawer.waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Analyst')
     expect(await drawer.getAttribute('aria-label')).toBe('Transcript for Analyst')
@@ -392,11 +392,11 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await drawer.getByTestId('bot-approval').count()).toBe(0)
     expect((await drawer.textContent()) ?? '').not.toContain('message_bot')
     await drawer.getByTestId('bot-channel-drawer-close').click()
-    await expect.poll(() => page.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
+    await expect.poll(() => botsPage.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
 
     // 6. Deleting an individual sub-bot (Analyst) asks confirmation, removes its home, appends bot.left, and retains channel history.
     await analystParticipant.getByTestId('channel-subbot-delete').click()
-    const subDeleteDialog = page.getByRole('dialog')
+    const subDeleteDialog = botsPage.getByRole('dialog')
     await subDeleteDialog.waitFor()
     expect(await subDeleteDialog.textContent()).toContain('Delete sub-bot "Analyst"?')
     expect(await subDeleteDialog.textContent()).toContain('Channel event history will be retained')
@@ -409,15 +409,15 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await analystParticipant.getAttribute('data-status')).toBe('left')
 
     // 7. Deleting the root owner asks confirmation explicitly stating how many sub-bots (1 remaining: Scribe) will be deleted, and cascades deletion.
-    await page.getByTestId('bot-delete').click()
-    const rootDeleteDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-delete').click()
+    const rootDeleteDialog = botsPage.getByRole('dialog')
     await rootDeleteDialog.waitFor()
     expect(await rootDeleteDialog.textContent()).toContain('1 sub-bot')
     await rootDeleteDialog.getByRole('button', { name: 'Delete bot' }).click()
 
     await expect.poll(() => existsSync(createdOwner.value.homeDir)).toBe(false)
     await expect.poll(() => existsSync(createdScribe.value.homeDir)).toBe(false)
-    await expect.poll(() => page.getByTestId('bot-row').count()).toBe(0)
+    await expect.poll(() => botsPage.getByTestId('bot-row').count()).toBe(0)
   })
 
   test('hides sub-bots from Remote Web Bots list and shows cascaded sub-bot count in root delete confirmation', async () => {
@@ -725,16 +725,16 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
     // Open Owner chat -> verify root chat message is present, then switch to Channel view.
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`).click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
-    await page.getByTestId('bot-channel-toggle').click()
-    await page.getByTestId('bot-channel-view').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
+    await botsPage.getByTestId('bot-channel-toggle').click()
+    await botsPage.getByTestId('bot-channel-view').waitFor()
 
     // Click Research Sub to open the shared read-only transcript drawer.
-    const workerParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${workerId}"]`)
+    const workerParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${workerId}"]`)
     await workerParticipant.locator('button.og-bots__channel-participant-btn').click()
-    const drawer = page.getByTestId('bot-channel-transcript-drawer')
+    const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
     await drawer.waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Research Sub')
 
@@ -791,11 +791,11 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
 
     // Verify image attachment preview lightbox opens cleanly from the drawer.
     await pinnedAssistant.getByTestId('chat-message-image-preview').click()
-    const modal = page.getByTestId('image-preview-modal')
+    const modal = botsPage.getByTestId('image-preview-modal')
     await modal.waitFor()
     expect(await modal.getByTestId('image-preview-name').textContent()).toBe('preview.png')
     await modal.getByTestId('image-preview-close').click()
-    await expect.poll(() => page.getByTestId('image-preview-modal').count()).toBe(0)
+    await expect.poll(() => botsPage.getByTestId('image-preview-modal').count()).toBe(0)
 
     // Verify older-message pagination loads older messages in the drawer.
     await drawerScroller.evaluate((el) => {
@@ -832,14 +832,14 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
 
     // Verify #178 cleared-transcript broadcast immediately clears the open drawer to empty state.
     await workerParticipant.getByTestId('channel-subbot-new-conversation').click()
-    const clearDialog = page.getByRole('dialog')
+    const clearDialog = botsPage.getByRole('dialog')
     await clearDialog.waitFor()
     await clearDialog.getByRole('button', { name: 'New conversation' }).click()
     await drawer.getByTestId('bot-channel-drawer-empty').waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-empty').textContent()).toContain('New conversation started')
 
     // Verify returning to root bot chat preserved the root bot's own transcript untouched.
-    await page.getByTestId('bot-channel-back').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
+    await botsPage.getByTestId('bot-channel-back').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
   })
 })

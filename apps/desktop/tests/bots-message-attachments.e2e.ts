@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -395,22 +395,20 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     })
     await fs.writeFile(videoPath, Buffer.from(webmBase64, 'base64'))
 
-    // Open Bots pane and create Bot B first, then Bot A.
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    // Open Bots window and create Bot B first, then Bot A.
+    const botsPage = await openBotsWindow(app)
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Bot Receiver')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Receiver' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Bot Receiver')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Receiver' }).waitFor()
 
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Bot Author')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Author' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Bot Author')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Author' }).waitFor()
 
-    const listRes = await page.evaluate(async () =>
+    const listRes = await botsPage.evaluate(async () =>
       window.opengit.invoke<{ bots: Array<{ id: string; name: string }> }>('bots.list', []),
     )
     expect(listRes.ok).toBe(true)
@@ -420,29 +418,29 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     expect(botBId).toBeTruthy()
 
     // 1. User attaches handbook.pdf, then bot attaches it back by attachmentId -> NO duplicate row!
-    await page.getByTestId('bot-file-input').setInputFiles([pdfPath])
-    await page.getByTestId('bot-input').fill('STORE_PDF_SEED')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'PDF stored safely.' }).waitFor()
+    await botsPage.getByTestId('bot-file-input').setInputFiles([pdfPath])
+    await botsPage.getByTestId('bot-input').fill('STORE_PDF_SEED')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'PDF stored safely.' }).waitFor()
     expect(storedPdfId).toBeTruthy()
 
-    await page.getByTestId('bot-input').fill('SEND_EXISTING_PDF')
-    await page.getByTestId('bot-send').click()
-    const pdfReplyBubble = page.getByTestId('bot-message-assistant').filter({ hasText: 'Here is that PDF back.' })
+    await botsPage.getByTestId('bot-input').fill('SEND_EXISTING_PDF')
+    await botsPage.getByTestId('bot-send').click()
+    const pdfReplyBubble = botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Here is that PDF back.' })
     await pdfReplyBubble.waitFor()
     expect(await pdfReplyBubble.getByTestId('chat-attachment-chip').textContent()).toContain('handbook.pdf')
 
     // Attachments list must still have ONLY 1 row (handbook.pdf), with 2 message jump pills!
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    expect(await page.getByTestId('bot-attachment-item').count()).toBe(1)
-    expect(await page.getByTestId('bot-attachment-jumps').count()).toBe(1)
-    await page.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(1)
+    expect(await botsPage.getByTestId('bot-attachment-jumps').count()).toBe(1)
+    await botsPage.getByTestId('bot-attachments-back').click()
 
     // 2. Bot attaches newly created image + video + audio with store: true -> thumbnails + playback + range streaming!
-    await page.getByTestId('bot-input').fill('SEND_MEDIA_FILES')
-    await page.getByTestId('bot-send').click()
-    const mediaReplyBubble = page
+    await botsPage.getByTestId('bot-input').fill('SEND_MEDIA_FILES')
+    await botsPage.getByTestId('bot-send').click()
+    const mediaReplyBubble = botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Attached image, video, and audio!' })
     await mediaReplyBubble.waitFor()
@@ -450,8 +448,8 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     // Image thumbnail & lightbox preview work.
     await mediaReplyBubble.getByTestId('chat-message-image-preview').waitFor()
     await mediaReplyBubble.getByTestId('chat-message-image-preview').click()
-    await page.getByTestId('image-preview-modal').waitFor()
-    await page.getByTestId('image-preview-close').click()
+    await botsPage.getByTestId('image-preview-modal').waitFor()
+    await botsPage.getByTestId('image-preview-close').click()
 
     // Video poster thumbnail captured & persisted via <video> + <canvas>!
     await mediaReplyBubble.getByTestId('chat-attachment-video').waitFor()
@@ -465,7 +463,7 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     expect(videoSrc).toMatch(/^opengit-media:\/\/attachment\//)
 
     // Verify HTTP Range 206 streaming works against the opengit-media:// URL directly from the renderer!
-    const rangeCheck = await page.evaluate(async (url) => {
+    const rangeCheck = await botsPage.evaluate(async (url) => {
       const res = await fetch(url, { headers: { Range: 'bytes=0-15' } })
       const bytes = new Uint8Array(await res.arrayBuffer())
       return { status: res.status, len: bytes.length, acceptRanges: res.headers.get('accept-ranges') }
@@ -480,7 +478,7 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     expect(await audioEl.getAttribute('src')).toMatch(/^opengit-media:\/\/attachment\//)
 
     // Wait for persisted video thumbnail to be saved in DB!
-    await page.waitForFunction(
+    await botsPage.waitForFunction(
       async (id) => {
         const res = await window.opengit.invoke<{
           attachments: Array<{ kind: string; thumbnailPath?: string | null }>
@@ -494,57 +492,55 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     )
 
     // Attachments view shows 4 items (PDF, image, video with thumbnail, audio).
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    expect(await page.getByTestId('bot-attachment-item').count()).toBe(4)
-    await page.getByTestId('bot-attachment-video-thumb').waitFor()
-    await page.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(4)
+    await botsPage.getByTestId('bot-attachment-video-thumb').waitFor()
+    await botsPage.getByTestId('bot-attachments-back').click()
 
     // Hash duplicate import reuses banner.png row (count stays 4, NOT 5!).
-    await page.getByTestId('bot-input').fill('SEND_DUP_IMAGE')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Sent duplicate image.' }).waitFor()
-    const afterDupList = await page.evaluate(
+    await botsPage.getByTestId('bot-input').fill('SEND_DUP_IMAGE')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Sent duplicate image.' }).waitFor()
+    const afterDupList = await botsPage.evaluate(
       async (id) => window.opengit.invoke<{ attachments: Array<{ id: string }> }>('bots.listAttachments', [id]),
       botAId,
     )
     expect(afterDupList.ok && afterDupList.value.attachments.length).toBe(4)
 
     // 3. Bot attaches path with store: false -> chip renders on assistant bubble WITHOUT adding to Attachments list!
-    await page.getByTestId('bot-input').fill('SEND_PATH_ONLY')
-    await page.getByTestId('bot-send').click()
-    const pathOnlyBubble = page.getByTestId('bot-message-assistant').filter({ hasText: 'Sent path-only file.' })
+    await botsPage.getByTestId('bot-input').fill('SEND_PATH_ONLY')
+    await botsPage.getByTestId('bot-send').click()
+    const pathOnlyBubble = botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Sent path-only file.' })
     await pathOnlyBubble.waitFor()
     const pathOnlyChip = pathOnlyBubble.getByTestId('chat-attachment-chip')
     expect(await pathOnlyChip.textContent()).toContain('ephemeral-note.txt')
     expect(await pathOnlyChip.getAttribute('data-stored')).toBe('false')
-    const afterPathOnlyList = await page.evaluate(
+    const afterPathOnlyList = await botsPage.evaluate(
       async (id) => window.opengit.invoke<{ attachments: Array<{ id: string }> }>('bots.listAttachments', [id]),
       botAId,
     )
     expect(afterPathOnlyList.ok && afterPathOnlyList.value.attachments.length).toBe(4)
 
     // 4. Bot-to-bot message_bot with attachments -> Bot Receiver gets chip + prompt context and inspects via bot_read_attachment!
-    await page.getByTestId('bot-input').fill('MESSAGE_BOT_B_WITH_FILE')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Forwarded to Bot B.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('MESSAGE_BOT_B_WITH_FILE')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Forwarded to Bot B.' }).waitFor()
 
     // Switch to Bot Receiver and confirm inbound message chip + bot_read_attachment output.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Bot Receiver' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Receiver' }).waitFor()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Inspected handoff notes!' }).waitFor({ timeout: 10_000 })
-    const inboundBotMsg = page.getByTestId('bot-message-user').filter({ hasText: 'Please inspect the attached handoff notes.' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Bot Receiver' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Receiver' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Inspected handoff notes!' }).waitFor({ timeout: 10_000 })
+    const inboundBotMsg = botsPage.getByTestId('bot-message-user').filter({ hasText: 'Please inspect the attached handoff notes.' })
     expect(await inboundBotMsg.getAttribute('data-origin')).toBe('bot')
     expect(await inboundBotMsg.getByTestId('chat-attachment-chip').textContent()).toContain('handoff-notes.txt')
     expect(botBReadResult).toContain('HandoffSecretMarker42')
 
     // 5. Switch back to Bot Author, delete shared banner.png (referenced by 2 messages) -> BOTH chips turn deleted and stored file + thumbnail deleted from disk!
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Bot Author' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Author' }).waitFor()
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Bot Author' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Author' }).waitFor()
 
-    const preDeleteAtts = await page.evaluate(
+    const preDeleteAtts = await botsPage.evaluate(
       async (id) =>
         window.opengit.invoke<{
           attachments: Array<{ id: string; originalName: string; storedPath: string; thumbnailPath?: string | null }>
@@ -559,12 +555,12 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     expect(bannerAtt!.storedPath && existsSync(bannerAtt!.storedPath)).toBe(true)
     expect(bannerAtt!.thumbnailPath && existsSync(bannerAtt!.thumbnailPath)).toBe(true)
 
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    const bannerRow = page.getByTestId('bot-attachment-item').filter({ hasText: 'banner.png' })
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    const bannerRow = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'banner.png' })
     await bannerRow.getByTestId('bot-attachment-delete').click()
-    await page.getByRole('button', { name: 'Delete attachment' }).click()
-    await page.waitForFunction(
+    await botsPage.getByRole('button', { name: 'Delete attachment' }).click()
+    await botsPage.waitForFunction(
       () => document.querySelectorAll('[data-testid="bot-attachment-item"]').length === 3,
       undefined,
       { timeout: 5_000 },
@@ -573,9 +569,9 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
     expect(existsSync(bannerAtt!.thumbnailPath!)).toBe(false)
 
     // Back in transcript, BOTH referencing messages now render deleted chips for banner.png / banner-alias.png!
-    await page.getByTestId('bot-attachments-back').click()
-    await page.getByTestId('bot-transcript').waitFor()
-    const deletedChips = page.getByTestId('chat-attachment-deleted')
+    await botsPage.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-transcript').waitFor()
+    const deletedChips = botsPage.getByTestId('chat-attachment-deleted')
     expect(await deletedChips.count()).toBe(2)
   })
 })

@@ -82,10 +82,16 @@ export function relaunchArgs(argv: readonly string[], packaged: boolean, id: str
   return [...(packaged ? [] : positional.slice(0, 1)), `${PROFILE_SWITCH}${id}`]
 }
 
-/** What the app's windows are called: with the profile's name, so copies side by side are told apart, where there is more than one. */
+/** What the app's primary window is called: with the profile's name, so copies side by side are told apart, where there is more than one. */
 export function windowTitle({ current, profiles }: ProfileList, appTitle = 'opengit'): string {
   const profile = profiles.find((item) => item.id === current)
   return profile && profiles.length > 1 ? `${appTitle} — ${profile.name}` : appTitle
+}
+
+/** What the app's Bots window is called: `Bots — opengit` for single-profile setups, or `Bots — <profile>` when multiple profiles exist. */
+export function botsWindowTitle({ current, profiles }: ProfileList, appTitle = 'opengit'): string {
+  const profile = profiles.find((item) => item.id === current)
+  return profile && profiles.length > 1 ? `Bots — ${profile.name}` : `Bots — ${appTitle}`
 }
 
 /** Who a profile commits as, where it says: `Ada Lovelace <ada@example.com>`. */

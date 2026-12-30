@@ -1,12 +1,14 @@
 import type { MouseEvent } from 'react'
-import { BarChart3, Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
+import { BarChart3, BotMessageSquare, Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
 import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
+import { openBotsWindow } from '@renderer/util/windowNavigation'
 import { openRepositoryContextMenu } from '@renderer/state/actions/repoContextMenu'
 import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
 import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/actions/profiles'
@@ -161,6 +163,38 @@ export function ProfileButton() {
   )
 }
 
+/** Application-level Bots window launcher button carrying busy/unread badge state. */
+function BotsWindowButton() {
+  const bots = useBots((state) => state.bots)
+  const hasBusyBot = bots.some((bot) => bot.busy)
+  const unreadBotsCount = bots.reduce(
+    (total, bot) => total + (bot.parentBotId === null && bot.unread > 0 ? bot.unread : 0),
+    0,
+  )
+  const badge = hasBusyBot ? 'busy' : unreadBotsCount > 0 ? 'unread' : undefined
+  const tip = unreadBotsCount > 0 ? `Open Bots window (${unreadBotsCount} unread)` : 'Open Bots window'
+  return (
+    <button
+      type="button"
+      className="og-icon-btn og-tabs__bots-btn"
+      aria-label={tip}
+      data-tip={tip}
+      data-testid="tab-bots"
+      onClick={() => void openBotsWindow()}
+    >
+      <BotMessageSquare aria-hidden />
+      {badge && (
+        <span
+          className={cx('og-tabs__bots-badge', badge === 'busy' && 'og-tabs__bots-badge--busy')}
+          data-testid="tab-bots-badge"
+          data-badge={badge}
+          aria-hidden
+        />
+      )}
+    </button>
+  )
+}
+
 /** The row of tabs above the main area. */
 export function TabBar() {
   const tabs = useApp((state) => state.tabs)
@@ -179,6 +213,7 @@ export function TabBar() {
       { type: 'separator' },
       { label: 'Repository Management', onSelect: showRepoManagement },
       { label: 'Launchpad', shortcut: shortcutLabel('Mod+Shift+L', platform()), onSelect: showLaunchpad },
+      { label: 'Bots', onSelect: () => void openBotsWindow() },
       { label: 'Bots Dashboard', onSelect: () => app.showBotsDashboard() },
       { label: 'CLI Sessions', onSelect: () => app.showCliSessions() },
       { label: 'Database', onSelect: showDatabase },
@@ -247,6 +282,7 @@ export function TabBar() {
         <UpdateButton />
         <RunningAgentsIndicator />
         <NotificationBell />
+        <BotsWindowButton />
         <ProfileButton />
         <IconButton icon={Database} label="Database" tip="Database" active={activeId === 'database'} data-testid="tab-database" onClick={showDatabase} />
         <IconButton icon={Settings} label="Preferences" tip={`Preferences (${shortcutLabel('Mod+,', platform())})`} onClick={() => useApp.getState().showPreferences()} />

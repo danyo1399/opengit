@@ -2,16 +2,31 @@
  * The application menu. Menu items tell the interface what to do over IPC;
  * they never act on repositories themselves.
  */
-import { Menu, type MenuItemConstructorOptions } from 'electron'
+import { Menu, type BaseWindow, type MenuItemConstructorOptions } from 'electron'
 import type { MenuAction } from '../shared/types'
 import { appName } from './appIdentity'
 import { broadcast } from './rpc'
 
 type Item = MenuItemConstructorOptions
 
-/** Tell every window's interface to carry out a command. */
+type MenuActionHandler = (action: MenuAction, browserWindow?: BaseWindow) => void
+
+let menuActionHandler: MenuActionHandler | null = null
+
+/** Register a focused-window / role-aware menu dispatcher (wired by `index.ts`). */
+export function setMenuActionHandler(handler: MenuActionHandler | null): void {
+  menuActionHandler = handler
+}
+
+/** Route a menu command to the registered focused/role dispatcher (fallback to broadcast in unit tests). */
 function send(action: MenuAction): NonNullable<Item['click']> {
-  return () => broadcast('menu:action', { action })
+  return (_menuItem, browserWindow) => {
+    if (menuActionHandler) {
+      menuActionHandler(action, browserWindow)
+      return
+    }
+    broadcast('menu:action', { action })
+  }
 }
 
 /** An item that names a shortcut without registering it: the interface handles the key itself. */
@@ -96,6 +111,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean; app
         shortcut('Toggle Commit Graph', 'CmdOrCtrl+Alt+G', 'toggle-graph'),
         { label: 'Activity log', click: send('activity') },
         { label: 'Background jobs', click: send('jobs') },
+        { label: 'Bots', click: send('bots') },
         { label: 'Bots Dashboard', click: send('bots-dashboard') },
         { label: 'CLI Sessions', click: send('cli-sessions') },
         { label: 'Workflows', click: send('workflows') },

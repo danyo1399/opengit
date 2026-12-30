@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#notifications", "#agent-chat", "#agents", "#ux"]
 created: 2026-12-18
-updated: 2026-12-18
-related: [docs/specs/system-notifications-default-off.md]
+updated: 2026-12-30
+related: [docs/specs/system-notifications-default-off.md, docs/specs/bots/dedicated-bots-window.md]
 ---
 
 # Completion notification suppression while actively engaged
@@ -38,6 +38,7 @@ To avoid noisy notification spam without hiding completions for unattended agent
 - **FR-7** — Once 60 seconds or more have elapsed since a source's last interaction and the source is not currently visible, the very next non-failing completion must post an OS notification (when OS notifications are enabled), with no extra grace response.
 - **FR-8** — Failed completions (failed chat runs, failed terminal agent status transitions, and non-zero exits of unhooked terminal agents) must always post an OS notification when OS notifications are enabled, even while the source is visible or within the quiet window.
 - **FR-9** — A terminal belonging to another worktree that is hosted in the background and not displayed in the active repository tab must not be treated as visible.
+- **FR-10** — For profile-scoped Bots running in the dedicated Desktop **Bots** window (see `docs/specs/bots/dedicated-bots-window.md`), main-process OS bot notification suppression must treat a bot as actively visible only when the Bots window is open, focused, and displaying that bot (not Skill Library); selecting a bot in an unfocused or closed Bots window must not suppress OS notifications, and OS bot notifications must continue to be posted when the primary window is closed.
 
 ## Technical requirements
 
@@ -66,5 +67,6 @@ To avoid noisy notification spam without hiding completions for unattended agent
 | FR-3, FR-9 | Store unit tests confirming terminal visibility requires the terminal panel to be open showing that terminal in the active repository tab, excluding background foreign-worktree terminals, with no keystroke tracking |
 | FR-4, FR-5, FR-7, TR-1, TR-2 | Unit tests checking the 60 000 ms constant and pure decision boundary (`< 60 000 ms` suppressed, `>= 60 000 ms` notifies immediately on next settle, visible always suppressed), plus Electron E2E test confirming skipped OS notifications while engaged and within the window, and emission after lapse |
 | FR-8 | Unit and store unit tests confirming failed chat and terminal runs still emit OS notifications while visible and recently interacted with |
+| FR-10 | Unit tests and Electron E2E test confirming OS bot notifications suppress only when the Bots window is open and focused on that bot, and still emit when unfocused, closed, or when the primary window is closed |
 | TR-3 | Store unit test and code review confirming closing a terminal removes its stored interaction timestamp |
 | TR-4, C-1, C-2, C-3, C-4 | Passing unit and Electron E2E suites using the test notification log file in a hidden window, confirming in-app entries are always written and OS notifications remain gated by the system notifications preference |

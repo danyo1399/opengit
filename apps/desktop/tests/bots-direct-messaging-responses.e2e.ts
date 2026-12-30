@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
 
@@ -348,11 +348,11 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
     }
 
     // Verify Desktop UI shows direct replies with attribution and quotes, and ZERO system settle bubbles!
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Release confirmed and closed cleanly.' }).waitFor()
-    expect(await page.getByTestId('bot-message-system').count()).toBe(0)
-    const botOriginMessages = page.locator('[data-testid="bot-message-user"][data-origin="bot"]')
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Release confirmed and closed cleanly.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-message-system').count()).toBe(0)
+    const botOriginMessages = botsPage.locator('[data-testid="bot-message-user"][data-origin="bot"]')
     await expect.poll(() => botOriginMessages.count()).toBe(2)
     expect(await botOriginMessages.last().textContent()).toContain('FINAL_RESULT: v9 deployed to staging')
   })
@@ -563,10 +563,10 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
       verifyDb.close()
     }
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
-    await page.locator('[data-testid="bot-message-user"][data-origin="bot"]').filter({ hasText: 'ALERT_PR_169_FAILED' }).waitFor()
-    expect(await page.getByTestId('bot-message-system').count()).toBe(0)
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    await botsPage.locator('[data-testid="bot-message-user"][data-origin="bot"]').filter({ hasText: 'ALERT_PR_169_FAILED' }).waitFor()
+    expect(await botsPage.getByTestId('bot-message-system').count()).toBe(0)
   })
 
   test('direct reply settles silently on parent with zero acknowledgement loop, zero reciprocal wait task, and accurate Tasks view (issue #194)', async () => {
@@ -701,9 +701,9 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
     }
 
     // Verify Desktop UI: parent shows final assistant answer & only 1 outgoing bubble, and Tasks view shows completed task with no failed/waiting tasks.
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All repository checks passed.' }).waitFor()
-    expect(await page.getByTestId('bot-message-outgoing').count()).toBe(1)
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'All repository checks passed.' }).waitFor()
+    expect(await botsPage.getByTestId('bot-message-outgoing').count()).toBe(1)
   })
 })

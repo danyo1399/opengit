@@ -25,7 +25,7 @@ import { createWorkflowsService } from '../src/main/workflows'
 import type { CliAgentRecord } from '../src/shared/cliAgents'
 import type { CliAgentRuntimeSnapshot } from '../src/main/cliAgentRuntime'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -288,9 +288,9 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     })
     workerBotId = subId
 
-    // Open Bots pane
-    await page.getByTestId('toolbar-bots').click()
-    const leadRow = page.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`)
+    // Open Bots window
+    const botsPage = await openBotsWindow(app)
+    const leadRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`)
     await leadRow.waitFor({ state: 'visible' })
 
     // 1. Trigger direct wait: Lead Bot messages Worker Sub and finishes its own turn while Worker Sub is held!
@@ -312,8 +312,8 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
 
     // Open Lead Bot -> open Tasks sub-view -> verify direct_wait row is visible!
     await leadRow.click()
-    await page.getByTestId('bot-tasks-toggle').click()
-    const tasksView = page.getByTestId('bot-tasks-view')
+    await botsPage.getByTestId('bot-tasks-toggle').click()
+    const tasksView = botsPage.getByTestId('bot-tasks-view')
     await tasksView.waitFor({ state: 'visible' })
 
     const directRow = tasksView.locator('[data-testid="bot-task-row"][data-task-kind="direct_wait"]')
@@ -352,7 +352,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     await channelRow.getByTestId('bot-task-cancel-btn').click()
 
     // Confirmation dialog explains channel wait cancellation and precision scoping
-    const confirmDialog = page.locator('[role="dialog"]')
+    const confirmDialog = botsPage.locator('[role="dialog"]')
     await confirmDialog.waitFor({ state: 'visible' })
     const dialogText = (await confirmDialog.textContent()) ?? ''
     expect(dialogText).toContain('Cancel channel wait')
@@ -363,9 +363,9 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     releaseChannelWorker()
 
     // 3. Sub-bot detail Tasks view (#185) + background job + Channel roster waiting indicator
-    await page.getByTestId('bot-tasks-back').click()
-    await page.getByTestId('bot-channel-toggle').click()
-    const subParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+    await botsPage.getByTestId('bot-tasks-back').click()
+    await botsPage.getByTestId('bot-channel-toggle').click()
+    const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
     await subParticipant.waitFor({ state: 'visible' })
 
     // Start a slow background command job on Worker Sub
@@ -381,17 +381,17 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
 
     // Open Worker Sub detail view (#185) -> open Tasks sub-view -> cancel background job!
     await subParticipant.getByTestId('channel-subbot-open').click()
-    await page.getByTestId('bot-subbot-banner').waitFor({ state: 'visible' })
-    await page.getByTestId('bot-tasks-toggle').click()
+    await botsPage.getByTestId('bot-subbot-banner').waitFor({ state: 'visible' })
+    await botsPage.getByTestId('bot-tasks-toggle').click()
 
-    const subTasksView = page.getByTestId('bot-tasks-view')
+    const subTasksView = botsPage.getByTestId('bot-tasks-view')
     const bgJobRow = subTasksView.locator('[data-testid="bot-task-row"][data-task-kind="background_job"]')
     await bgJobRow.waitFor({ state: 'visible', timeout: 10_000 })
     // Never leaks raw command line "sleep 30" in task title!
     expect(await bgJobRow.getByTestId('bot-task-title').textContent()).toBe('Background command')
 
     await bgJobRow.getByTestId('bot-task-cancel-btn').click()
-    const jobConfirm = page.locator('[role="dialog"]')
+    const jobConfirm = botsPage.locator('[role="dialog"]')
     await jobConfirm.waitFor({ state: 'visible' })
     await jobConfirm.getByRole('button', { name: 'Cancel job' }).click()
     await expect.poll(async () => await bgJobRow.getAttribute('data-task-status'), { timeout: 10_000 }).toBe('cancelled')
@@ -402,10 +402,10 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     app = await launchApp({ openPath: repoPath, userDataDir })
     const page2 = app.page
     await page2.getByTestId('repo-view').waitFor()
-    await page2.getByTestId('toolbar-bots').click()
-    await page2.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
-    await page2.getByTestId('bot-tasks-toggle').click()
-    const restartedView = page2.getByTestId('bot-tasks-view')
+    const botsPage2 = await openBotsWindow(app)
+    await botsPage2.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
+    await botsPage2.getByTestId('bot-tasks-toggle').click()
+    const restartedView = botsPage2.getByTestId('bot-tasks-view')
     await restartedView.locator('[data-testid="bot-task-row"][data-task-kind="direct_wait"]').waitFor({ state: 'visible' })
     expect(
       await restartedView.locator('[data-testid="bot-task-row"][data-task-kind="direct_wait"]').getAttribute('data-task-status'),

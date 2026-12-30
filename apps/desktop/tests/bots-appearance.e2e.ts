@@ -5,7 +5,7 @@ import path from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, test } from 'vitest'
 import { BOT_AVATAR_COLORS, BOT_AVATAR_EMOJIS } from '../src/shared/bots'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -78,40 +78,38 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     let { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    let botsPage = await openBotsWindow(app, { trigger: 'welcome' })
 
     // 1. New bot dialog prefilled with first auto-suggested color + emoji; validate custom emoji + pick color & custom emoji.
-    await page.getByTestId('bots-new').click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
-    const previewAvatar = page.getByTestId('bot-appearance-preview-avatar')
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
+    const previewAvatar = botsPage.getByTestId('bot-appearance-preview-avatar')
     expect(await previewAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await previewAvatar.getAttribute('data-avatar-color')).toBe(BOT_AVATAR_COLORS[0].id)
     expect(await previewAvatar.textContent()).toContain(BOT_AVATAR_EMOJIS[0])
 
     // Multi-char custom emoji shows validation error; valid single emoji clears error and updates live preview.
-    await page.getByTestId('bot-avatar-custom-emoji').fill('abc')
-    await page.getByTestId('bot-avatar-emoji-error').waitFor()
-    await page.getByTestId('bot-avatar-custom-emoji').fill('🦖')
-    await expect.poll(() => page.getByTestId('bot-avatar-emoji-error').count()).toBe(0)
+    await botsPage.getByTestId('bot-avatar-custom-emoji').fill('abc')
+    await botsPage.getByTestId('bot-avatar-emoji-error').waitFor()
+    await botsPage.getByTestId('bot-avatar-custom-emoji').fill('🦖')
+    await expect.poll(() => botsPage.getByTestId('bot-avatar-emoji-error').count()).toBe(0)
     expect(await previewAvatar.textContent()).toContain('🦖')
 
-    await page.getByTestId('bot-avatar-color-teal').click()
+    await botsPage.getByTestId('bot-avatar-color-teal').click()
     expect(await previewAvatar.getAttribute('data-avatar-color')).toBe('teal')
 
-    await page.getByLabel('Name').fill('Dino Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').waitFor()
+    await botsPage.getByLabel('Name').fill('Dino Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').waitFor()
 
     // Verify chat header and empty intro render persisted emoji + color.
-    const headerAvatar = page.locator('.og-bots__header [data-testid="bot-avatar"]')
+    const headerAvatar = botsPage.locator('.og-bots__header [data-testid="bot-avatar"]')
     expect(await headerAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await headerAvatar.getAttribute('data-avatar-color')).toBe('teal')
     expect(await headerAvatar.textContent()).toContain('🦖')
 
-    // Go back to list and verify row avatar.
-    await page.getByTestId('bot-back').click()
-    const dinoRow = page.locator('[data-testid="bot-row"]').filter({ hasText: 'Dino Bot' })
+    // Verify row avatar in the sidebar list.
+    const dinoRow = botsPage.locator('[data-testid="bot-row"]').filter({ hasText: 'Dino Bot' })
     await dinoRow.waitFor()
     const dinoAvatar = dinoRow.getByTestId('bot-avatar')
     expect(await dinoAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
@@ -119,25 +117,25 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     expect(await dinoAvatar.textContent()).toContain('🦖')
 
     // 2. Create second bot with image upload; verify SVG rejected client-side, then upload valid PNG.
-    await page.getByTestId('bots-new').click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
     // Auto-suggested color skips teal (already used by Dino Bot).
-    expect(await page.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-color')).not.toBe('teal')
+    expect(await botsPage.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-color')).not.toBe('teal')
 
-    await page.getByTestId('bot-avatar-color-purple').click()
-    await page.getByTestId('bot-avatar-mode-image').click()
-    await page.getByTestId('bot-avatar-image-input').setInputFiles(svgPath)
-    await page.getByTestId('bot-avatar-image-error').waitFor()
+    await botsPage.getByTestId('bot-avatar-color-purple').click()
+    await botsPage.getByTestId('bot-avatar-mode-image').click()
+    await botsPage.getByTestId('bot-avatar-image-input').setInputFiles(svgPath)
+    await botsPage.getByTestId('bot-avatar-image-error').waitFor()
 
-    await page.getByTestId('bot-avatar-image-input').setInputFiles(png1Path)
-    await expect.poll(() => page.getByTestId('bot-avatar-image-error').count()).toBe(0)
-    expect(await page.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-kind')).toBe('image')
+    await botsPage.getByTestId('bot-avatar-image-input').setInputFiles(png1Path)
+    await expect.poll(() => botsPage.getByTestId('bot-avatar-image-error').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-kind')).toBe('image')
 
-    await page.getByLabel('Name').fill('Photo Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').waitFor()
+    await botsPage.getByLabel('Name').fill('Photo Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').waitFor()
 
-    const photoHeaderAvatar = page.locator('.og-bots__header [data-testid="bot-avatar"]')
+    const photoHeaderAvatar = botsPage.locator('.og-bots__header [data-testid="bot-avatar"]')
     await expect.poll(() => photoHeaderAvatar.getAttribute('data-avatar-kind')).toBe('image')
     expect(await photoHeaderAvatar.getAttribute('data-avatar-color')).toBe('purple')
     const imgSrc1 = await photoHeaderAvatar.locator('img').getAttribute('src')
@@ -145,57 +143,55 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     await expect.poll(() => photoHeaderAvatar.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
 
     // 3. Edit bot -> change color & replace image -> Cancel leaves existing avatar untouched!
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: 'Edit bot…' }).click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
-    await page.getByTestId('bot-avatar-color-red').click()
-    await page.getByTestId('bot-avatar-remove-btn').click()
-    expect(await page.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-kind')).toBe('emoji')
-    await page.getByRole('button', { name: 'Cancel' }).click()
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'Edit bot…' }).click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
+    await botsPage.getByTestId('bot-avatar-color-red').click()
+    await botsPage.getByTestId('bot-avatar-remove-btn').click()
+    expect(await botsPage.getByTestId('bot-appearance-preview-avatar').getAttribute('data-avatar-kind')).toBe('emoji')
+    await botsPage.getByRole('button', { name: 'Cancel' }).click()
     expect(await photoHeaderAvatar.getAttribute('data-avatar-kind')).toBe('image')
     expect(await photoHeaderAvatar.getAttribute('data-avatar-color')).toBe('purple')
     expect(await photoHeaderAvatar.locator('img').getAttribute('src')).toBe(imgSrc1)
 
     // 4. Edit bot -> change color behind image & replace image -> Save persists new version & color.
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: 'Edit bot…' }).click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
-    await page.getByTestId('bot-avatar-color-amber').click()
-    await page.getByTestId('bot-avatar-image-input').setInputFiles(png2Path)
-    await page.getByRole('button', { name: 'Save changes' }).click()
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'Edit bot…' }).click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
+    await botsPage.getByTestId('bot-avatar-color-amber').click()
+    await botsPage.getByTestId('bot-avatar-image-input').setInputFiles(png2Path)
+    await botsPage.getByRole('button', { name: 'Save changes' }).click()
 
     await expect.poll(() => photoHeaderAvatar.getAttribute('data-avatar-color')).toBe('amber')
     await expect.poll(() => photoHeaderAvatar.locator('img').getAttribute('src')).not.toBe(imgSrc1)
 
     // 5. Create-with-image failure fallback: corrupt .png passes client ext check, fails main decode -> bot stays created with emoji fallback!
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
-    await page.getByTestId('bot-avatar-color-indigo').click()
-    await page.getByTestId('bot-avatar-mode-image').click()
-    await page.getByTestId('bot-avatar-image-input').setInputFiles(corruptPngPath)
-    await page.getByLabel('Name').fill('Fallback Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').waitFor()
-    expect(await page.getByTestId('bot-chat-title').textContent()).toBe('Fallback Bot')
-    const fallbackHeaderAvatar = page.locator('.og-bots__header [data-testid="bot-avatar"]')
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
+    await botsPage.getByTestId('bot-avatar-color-indigo').click()
+    await botsPage.getByTestId('bot-avatar-mode-image').click()
+    await botsPage.getByTestId('bot-avatar-image-input').setInputFiles(corruptPngPath)
+    await botsPage.getByLabel('Name').fill('Fallback Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').waitFor()
+    expect(await botsPage.getByTestId('bot-chat-title').textContent()).toBe('Fallback Bot')
+    const fallbackHeaderAvatar = botsPage.locator('.og-bots__header [data-testid="bot-avatar"]')
     expect(await fallbackHeaderAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await fallbackHeaderAvatar.getAttribute('data-avatar-color')).toBe('indigo')
     // Verify clear error toast surfaced for the failed upload and dismiss it so subsequent clicks aren't occluded.
-    const uploadErrorToast = page.locator('.og-toast--error').filter({ hasText: /Avatar image could not be uploaded/i })
+    const uploadErrorToast = botsPage.locator('.og-toast--error').filter({ hasText: /Avatar image could not be uploaded/i })
     await uploadErrorToast.waitFor()
     await uploadErrorToast.getByRole('button', { name: 'Dismiss' }).click()
     await expect.poll(() => uploadErrorToast.count()).toBe(0)
 
     // 6. Edit Photo Bot -> Remove image -> Save reverts cleanly to emoji + retained amber color.
-    await page.getByTestId('bot-back').click()
-    await page.locator('[data-testid="bot-row"]').filter({ hasText: 'Photo Bot' }).click()
-    await page.getByTestId('bot-chat-title').waitFor()
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: 'Edit bot…' }).click()
-    await page.getByTestId('bot-appearance-picker').waitFor()
-    await page.getByTestId('bot-avatar-remove-btn').click()
-    await page.getByRole('button', { name: 'Save changes' }).click()
+    await botsPage.locator('[data-testid="bot-row"]').filter({ hasText: 'Photo Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').waitFor()
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'Edit bot…' }).click()
+    await botsPage.getByTestId('bot-appearance-picker').waitFor()
+    await botsPage.getByTestId('bot-avatar-remove-btn').click()
+    await botsPage.getByRole('button', { name: 'Save changes' }).click()
     await expect.poll(() => photoHeaderAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await photoHeaderAvatar.getAttribute('data-avatar-color')).toBe('amber')
 
@@ -204,15 +200,15 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     app = await launchApp({ userDataDir })
     page = app.page
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-list').waitFor()
+    botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-list').waitFor()
 
-    const dinoAfter = page.locator('[data-testid="bot-row"]').filter({ hasText: 'Dino Bot' }).getByTestId('bot-avatar')
+    const dinoAfter = botsPage.locator('[data-testid="bot-row"]').filter({ hasText: 'Dino Bot' }).getByTestId('bot-avatar')
     expect(await dinoAfter.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await dinoAfter.getAttribute('data-avatar-color')).toBe('teal')
     expect(await dinoAfter.textContent()).toContain('🦖')
 
-    const photoAfter = page.locator('[data-testid="bot-row"]').filter({ hasText: 'Photo Bot' }).getByTestId('bot-avatar')
+    const photoAfter = botsPage.locator('[data-testid="bot-row"]').filter({ hasText: 'Photo Bot' }).getByTestId('bot-avatar')
     expect(await photoAfter.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await photoAfter.getAttribute('data-avatar-color')).toBe('amber')
   }, 120_000)
@@ -322,15 +318,14 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     )) as { ok: boolean; value: { id: string; avatarColor: string; avatarEmoji: string } }
     expect(leadRes.ok).toBe(true)
 
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadRes.value.id}"]`).click()
-    await page.getByTestId('bot-chat-title').getByText('Squad Lead').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${leadRes.value.id}"]`).click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Squad Lead').waitFor()
 
     // Trigger a single parent turn that creates 4 sub-bots via create_bot tool calls.
-    await page.getByTestId('bot-input').fill('Create four specialist sub-bots right now.')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All four sub-bots are ready.' }).waitFor({
+    await botsPage.getByTestId('bot-input').fill('Create four specialist sub-bots right now.')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'All four sub-bots are ready.' }).waitFor({
       timeout: 20_000,
     })
 
@@ -359,9 +354,9 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     expect(new Set(allBots.map((b) => b.avatarEmoji)).size).toBe(9)
 
     // Open Squad Lead's Channel sub-view and verify the participant roster renders 5 visually distinct avatars.
-    await page.getByTestId('bot-channel-toggle').click()
-    await page.getByTestId('bot-channel-view').waitFor()
-    const roster = page.getByTestId('bot-channel-participants')
+    await botsPage.getByTestId('bot-channel-toggle').click()
+    await botsPage.getByTestId('bot-channel-view').waitFor()
+    const roster = botsPage.getByTestId('bot-channel-participants')
     await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(5)
 
     const participantCount = await roster.getByTestId('bot-channel-participant').count()

@@ -173,6 +173,26 @@
   flex: none;
 }
 
+.og-tabs__bots-btn {
+  position: relative;
+}
+
+.og-tabs__bots-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg-app);
+  pointer-events: none;
+}
+
+.og-tabs__bots-badge--busy {
+  background: var(--warning);
+}
+
 /* The profile the app runs in, shown by its initials inside a circular avatar. */
 .og-profile__avatar {
   display: inline-flex;

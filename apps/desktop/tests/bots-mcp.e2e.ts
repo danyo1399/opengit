@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Page } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
-import { configureAi, launchApp, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -364,19 +364,6 @@ async function openPreferencesSection(page: Page, sectionName: string, testId: s
   await page.getByTestId(testId).waitFor()
 }
 
-async function openBotsPane(page: Page): Promise<void> {
-  if (await page.getByTestId('preferences').isVisible().catch(() => false)) {
-    await page.keyboard.press('ControlOrMeta+w')
-    await page.getByTestId('preferences').waitFor({ state: 'hidden' })
-  }
-  const panelVisible = await page.getByTestId('bots-panel').isVisible().catch(() => false)
-  if (!panelVisible) {
-    await page.getByTestId('welcome-bots').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-  }
-}
-
 describe('bots MCP server support', () => {
   test('configures stdio MCP servers in Preferences, resolves secrets, runs tools in bot chat, audits mutating calls, respects opt-out/defaultForNewBots, live-reloads, and shows failing-server errors', async () => {
     const fixtureScript = path.resolve(import.meta.dirname, 'fixtures/mockMcpStdioServer.mjs')
@@ -476,26 +463,26 @@ describe('bots MCP server support', () => {
     expect(rawMcpDisk).not.toContain('defaultForNewBots')
 
     // 3. Create a bot and verify `mock-stdio` is pre-checked while `broken-stdio` (defaultForNewBots off) is unchecked.
-    await openBotsPane(page)
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     expect(await createDialog.getByTestId('bot-mcp-server-mock-stdio').isChecked()).toBe(true)
     expect(await createDialog.getByTestId('bot-mcp-server-broken-stdio').isChecked()).toBe(false)
     await createDialog.getByLabel('Name').fill('MCP Bot')
     await createDialog.getByLabel('About').fill('Use MCP tools.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('MCP Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('MCP Bot').waitFor()
 
     // 4. Send prompt; bot invokes both read-only (with resolved secret) and mutating MCP tools without approval prompts.
-    await page.getByTestId('bot-input').fill('Run both MCP tools')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('Run both MCP tools')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'DONE:' })
       .waitFor({ timeout: 20_000 })
 
-    const assistantText = (await page.getByTestId('bot-message-assistant').last().textContent()) ?? ''
+    const assistantText = (await botsPage.getByTestId('bot-message-assistant').last().textContent()) ?? ''
     expect(turnStep).toBe(2)
     expect(assistantText).toContain('echo:hello-mcp|secret:secret-token-e2e-98')
     expect(assistantText).toContain('mutated:audit-me')
@@ -509,16 +496,16 @@ describe('bots MCP server support', () => {
     expect(botActivity.some((entry) => entry.label.includes('mock-stdio/echo_secret'))).toBe(false)
 
     // 5. Per-bot opt-out + live reload: uncheck `mock-stdio` in Edit bot without restarting.
-    await page.getByTestId('bot-edit').click()
-    const editDialog = page.getByRole('dialog', { name: 'Edit bot' })
+    await botsPage.getByTestId('bot-edit').click()
+    const editDialog = botsPage.getByRole('dialog', { name: 'Edit bot' })
     await editDialog.waitFor()
     await editDialog.getByTestId('bot-mcp-server-mock-stdio').uncheck()
     await editDialog.getByRole('button', { name: 'Save changes' }).click()
     await editDialog.waitFor({ state: 'hidden' })
 
-    await page.getByTestId('bot-input').fill('Check available MCP tools')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('Check available MCP tools')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'TOOLS_SEEN:none' })
       .waitFor({ timeout: 20_000 })
@@ -529,10 +516,9 @@ describe('bots MCP server support', () => {
     await defaultCheckbox.uncheck()
     await expect.poll(async () => defaultCheckbox.isChecked()).toBe(false)
 
-    await openBotsPane(page)
-    await page.getByTestId('bots-panel').getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    const secondCreate = page.getByRole('dialog', { name: 'New bot' })
+    await openBotsWindow(app)
+    await botsPage.getByTestId('bots-new').click()
+    const secondCreate = botsPage.getByRole('dialog', { name: 'New bot' })
     await secondCreate.waitFor()
     expect(await secondCreate.getByTestId('bot-mcp-server-mock-stdio').isChecked()).toBe(false)
     await secondCreate.getByRole('button', { name: 'Cancel' }).click()
@@ -624,18 +610,18 @@ describe('bots MCP server support', () => {
     expect(await fs.readFile(authFile, 'utf8')).toContain(oauthServer.issuedToken)
 
     // 5. Create a bot (pre-selected with `mock-oauth`) and invoke `mcp__mock_oauth__ping_oauth`.
-    await openBotsPane(page)
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('OAuth Bot')
     await createDialog.getByLabel('About').fill('Call OAuth tools.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('OAuth Bot').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('OAuth Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill('Ping OAuth now')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('Ping OAuth now')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'OAUTH_RESULT:oauth-pong-1' })
       .waitFor({ timeout: 20_000 })

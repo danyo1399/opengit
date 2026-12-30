@@ -8,7 +8,7 @@ import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { openBotsDb } from '../src/main/botsDb'
 import { registerRetrievalBotTools } from '../src/main/botTools'
 import { createPiBackend } from '../src/main/piBackend'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -267,44 +267,43 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    const botsPage = await openBotsWindow(app)
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Knowledge Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Knowledge Bot' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Knowledge Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Knowledge Bot' }).waitFor()
 
     // Empty state via header toggle.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page.getByText('No knowledge saved yet').waitFor()
-    expect(await page.getByTestId('bot-knowledge-view').textContent()).toContain('add_rule')
-    expect(await page.getByTestId('bot-knowledge-count').textContent()).toBe('0 items')
-    await page.getByTestId('bot-knowledge-back').click()
-    await page.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage.getByText('No knowledge saved yet').waitFor()
+    expect(await botsPage.getByTestId('bot-knowledge-view').textContent()).toContain('add_rule')
+    expect(await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('0 items')
+    await botsPage.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
 
     // Add 7 rules via add_rule tool, then remove the 7th via list_rules + remove_rule (leaving 6).
-    await page.getByTestId('bot-input').fill('Add all 7 rules')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Added all 7 rules.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Add all 7 rules')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Added all 7 rules.' }).waitFor()
 
-    await page.getByTestId('bot-input').fill('Remove the temporary rule')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Removed the temporary rule.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Remove the temporary rule')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Removed the temporary rule.' }).waitFor()
 
     // Open Knowledge panel: 6 items, 5 initially visible, Show more toggle present.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(5)
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(5)
 
-    const showMoreBtn = page.getByTestId('bot-knowledge-show-more')
+    const showMoreBtn = botsPage.getByTestId('bot-knowledge-show-more')
     expect(await showMoreBtn.textContent()).toBe('Show more (1 more)')
     await showMoreBtn.click()
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(6)
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(6)
     expect(await showMoreBtn.textContent()).toBe('Show less')
-    const allContents = await page.getByTestId('bot-knowledge-content').allTextContents()
+    const allContents = await botsPage.getByTestId('bot-knowledge-content').allTextContents()
     expect(allContents[0]).toBe('Rule Zeta: never touch main directly')
     expect(allContents[5]).toBe('Rule Alpha: prefer pnpm')
 
@@ -317,78 +316,78 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(agentsBeforeUiDelete).toContain('- Rule Alpha: prefer pnpm')
     expect(agentsBeforeUiDelete).toContain('list_skills')
 
-    const alphaRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'Rule Alpha: prefer pnpm' })
+    const alphaRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'Rule Alpha: prefer pnpm' })
     await alphaRow.getByTestId('bot-knowledge-menu').click()
     // Rules only expose Remove (never Edit).
-    expect(await page.getByRole('menuitem', { name: 'Edit' }).count()).toBe(0)
-    await page.getByRole('menuitem', { name: 'Remove' }).click()
-    const confirmRuleDialog = page.getByRole('dialog', { name: 'Remove rule?' })
+    expect(await botsPage.getByRole('menuitem', { name: 'Edit' }).count()).toBe(0)
+    await botsPage.getByRole('menuitem', { name: 'Remove' }).click()
+    const confirmRuleDialog = botsPage.getByRole('dialog', { name: 'Remove rule?' })
     await confirmRuleDialog.waitFor()
     await confirmRuleDialog.getByRole('button', { name: 'Remove rule' }).click()
 
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
     const agentsAfterUiDelete = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterUiDelete).not.toContain('Rule Alpha: prefer pnpm')
     expect(agentsAfterUiDelete).toContain('- Rule Zeta: never touch main directly')
 
     // Create a user-authored skill with an attached file via New skill form.
-    await page.getByTestId('bot-knowledge-new-skill').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    await page.getByTestId('bot-skill-name').fill('deploy-checklist')
-    await page.getByTestId('bot-skill-description').fill('Safe production deployment checklist')
-    await page.getByTestId('bot-skill-content').fill('1. Check CI green\n2. Run canary smoke test')
-    await page.getByTestId('bot-skill-file-input').setInputFiles(skillAttachmentPath)
-    await page.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'deploy-notes.txt' }).waitFor()
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-knowledge-new-skill').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-name').fill('deploy-checklist')
+    await botsPage.getByTestId('bot-skill-description').fill('Safe production deployment checklist')
+    await botsPage.getByTestId('bot-skill-content').fill('1. Check CI green\n2. Run canary smoke test')
+    await botsPage.getByTestId('bot-skill-file-input').setInputFiles(skillAttachmentPath)
+    await botsPage.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'deploy-notes.txt' }).waitFor()
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
     // Skill appears in Knowledge panel (6 items total: 5 rules + 1 skill) and in AGENTS.md ## Skills catalog (without instructions or attachment list).
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
     const agentsAfterSkillCreate = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterSkillCreate).toContain('## Skills\n\n- deploy-checklist: Safe production deployment checklist\n')
     expect(agentsAfterSkillCreate).not.toContain('Run canary smoke test')
     expect(agentsAfterSkillCreate).not.toContain('deploy-notes.txt')
 
     // Filter chips: Skills shows only deploy-checklist, Rules shows only rules.
-    await page.getByTestId('bot-knowledge-filter-skill').click()
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(1)
-    expect(await page.getByTestId('bot-knowledge-skill-name').textContent()).toBe('deploy-checklist')
-    expect(await page.getByTestId('bot-knowledge-att-count').textContent()).toContain('1')
+    await botsPage.getByTestId('bot-knowledge-filter-skill').click()
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(1)
+    expect(await botsPage.getByTestId('bot-knowledge-skill-name').textContent()).toBe('deploy-checklist')
+    expect(await botsPage.getByTestId('bot-knowledge-att-count').textContent()).toContain('1')
 
     // Edit the skill description and verify saving an edit returns to the rendered detail view.
-    const deployRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'deploy-checklist' })
+    const deployRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'deploy-checklist' })
     await deployRow.getByTestId('bot-knowledge-menu').click()
-    await page.getByRole('menuitem', { name: 'Edit' }).click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    await page.getByTestId('bot-skill-attachment-item').filter({ hasText: 'deploy-notes.txt' }).waitFor()
-    await page.getByTestId('bot-skill-description').fill('Updated production deploy checklist')
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
-    await page.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByRole('menuitem', { name: 'Edit' }).click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-attachment-item').filter({ hasText: 'deploy-notes.txt' }).waitFor()
+    await botsPage.getByTestId('bot-skill-description').fill('Updated production deploy checklist')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
     await expect
-      .poll(async () => await page.getByTestId('bot-skill-detail-description').textContent())
+      .poll(async () => await botsPage.getByTestId('bot-skill-detail-description').textContent())
       .toBe('Updated production deploy checklist')
-    await page.getByTestId('bot-skill-detail-back').click()
-    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail-back').click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
     await expect
-      .poll(async () => await page.getByTestId('bot-knowledge-description').first().textContent())
+      .poll(async () => await botsPage.getByTestId('bot-knowledge-description').first().textContent())
       .toBe('Updated production deploy checklist')
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(
       '## Skills\n\n- deploy-checklist: Updated production deploy checklist\n',
     )
 
     // Attachments panel labels the skill-owned attachment.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    const skillBadge = page.getByTestId('bot-attachment-skill-badge')
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    const skillBadge = botsPage.getByTestId('bot-attachment-skill-badge')
     await skillBadge.waitFor()
     expect(await skillBadge.textContent()).toContain('deploy-checklist')
 
     // Return to chat and run stand-in model list_skills -> get_skill flow, plus bot-authored add_skill.
-    await page.getByTestId('bot-attachments-back').click()
-    await page.getByTestId('bot-input').fill('Run the deploy skill')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-input').fill('Run the deploy skill')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Loaded deploy-checklist skill and found deploy-notes.txt.' })
       .waitFor()
@@ -396,49 +395,49 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(capturedGetSkillOutput).toContain('deploy-notes.txt')
 
     // Bot creates its own skill via add_skill -> appears in Knowledge panel with source-message jump.
-    await page.getByTestId('bot-input').fill('Learn the triage workflow')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved the bug-triage skill.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Learn the triage workflow')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Saved the bug-triage skill.' }).waitFor()
 
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('7 items')
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('7 items')
     const agentsAfterBotSkill = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterBotSkill).toContain('- bug-triage: Triage incoming GitHub issues consistently')
     expect(agentsAfterBotSkill).toContain('- deploy-checklist: Updated production deploy checklist')
     expect(agentsAfterBotSkill).not.toContain('Check reproduction steps')
 
     // Search FTS across All / Skills.
-    await page.getByTestId('bot-knowledge-search').fill('triage')
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(1)
-    const triageRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'bug-triage' })
+    await botsPage.getByTestId('bot-knowledge-search').fill('triage')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(1)
+    const triageRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'bug-triage' })
     await triageRow.waitFor()
 
     // Jump to source message from bot-created skill returns to chat.
     await triageRow.getByTestId('bot-knowledge-jump').click()
-    await page.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
-    await page.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-transcript').waitFor()
 
     // Reopen Knowledge panel and delete deploy-checklist -> cascades its attachment file.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page.getByTestId('bot-knowledge-filter-skill').click()
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(2)
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage.getByTestId('bot-knowledge-filter-skill').click()
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(2)
 
-    const deployRowToDelete = page.getByTestId('bot-knowledge-item').filter({ hasText: 'deploy-checklist' })
+    const deployRowToDelete = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'deploy-checklist' })
     await deployRowToDelete.getByTestId('bot-knowledge-menu').click()
-    await page.getByRole('menuitem', { name: 'Remove' }).click()
-    const confirmSkillDialog = page.getByRole('dialog', { name: 'Remove skill?' })
+    await botsPage.getByRole('menuitem', { name: 'Remove' }).click()
+    const confirmSkillDialog = botsPage.getByRole('dialog', { name: 'Remove skill?' })
     await confirmSkillDialog.waitFor()
     await confirmSkillDialog.getByRole('button', { name: 'Remove skill' }).click()
 
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(1)
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(1)
     const agentsAfterSkillDelete = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsAfterSkillDelete).not.toContain('deploy-checklist')
     expect(agentsAfterSkillDelete).toContain('- bug-triage: Triage incoming GitHub issues consistently')
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    await page.getByText('No attachments yet').waitFor()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    await botsPage.getByText('No attachments yet').waitFor()
   })
 
   test('renders skill Markdown detail view, supports keyboard/menu navigation, preserves list state, and fills Knowledge pane height in the skill editor', async () => {
@@ -508,38 +507,41 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     })
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    const botsPage = await openBotsWindow(app)
+    botsPage.on('console', (msg) => {
+      if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+        cspErrors.push(msg.text())
+      }
+    })
 
     // Create two bots so we can verify bot switching resets skill detail state cleanly.
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Other Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Other Bot' }).waitFor()
-    await page.getByTestId('bot-back').click()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Other Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Other Bot' }).waitFor()
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Skill Detail Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Skill Detail Bot' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Skill Detail Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Skill Detail Bot' }).waitFor()
 
     // Seed 5 rules so adding 2 skills creates > 5 total items (testing Show more preservation).
-    await page.getByTestId('bot-input').fill('Seed 5 rules')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Seeded 5 rules.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Seed 5 rules')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Seeded 5 rules.' }).waitFor()
 
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
 
     // --- Full-height skill editor layout checks (New skill) ---
-    await page.getByTestId('bot-knowledge-new-skill').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-knowledge-new-skill').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
 
     // No fixed rows={8} cap on the instructions textarea.
-    expect(await page.getByTestId('bot-skill-content').getAttribute('rows')).toBeNull()
+    expect(await botsPage.getByTestId('bot-skill-content').getAttribute('rows')).toBeNull()
 
-    const newEditorMetrics = await page.evaluate(() => {
+    const newEditorMetrics = await botsPage.evaluate(() => {
       const view = document.querySelector<HTMLElement>('[data-testid="bot-knowledge-view"]')!
       const body = document.querySelector<HTMLElement>('.og-bots__knowledge-body')!
       const editor = document.querySelector<HTMLElement>('[data-testid="bot-skill-editor"]')!
@@ -573,15 +575,15 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(newEditorMetrics.editorBodyOverflowX).toBeLessThanOrEqual(1)
 
     // Validation stays inside editor with visible error.
-    await page.getByTestId('bot-skill-name').fill('Invalid_Name')
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-editor').isVisible()).toBe(true)
+    await botsPage.getByTestId('bot-skill-name').fill('Invalid_Name')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-error').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-editor').isVisible()).toBe(true)
 
     // Cancel discards unsaved new skill.
-    await page.getByTestId('bot-skill-cancel').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
-    expect(await page.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
+    await botsPage.getByTestId('bot-skill-cancel').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    expect(await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('5 items')
 
     // Create a rich, long Markdown skill with an attachment and verify scrolling/visibility in editor.
     const longFiller = Array.from({ length: 45 }, (_, i) => `- Checklist step ${i + 1}: verify artifact #${i + 1}`).join(
@@ -613,15 +615,15 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
       longFiller,
     ].join('\n')
 
-    await page.getByTestId('bot-knowledge-new-skill').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    await page.getByTestId('bot-skill-name').fill('release-guide')
-    await page.getByTestId('bot-skill-description').fill('End-to-end release playbook with checklists')
-    await page.getByTestId('bot-skill-content').fill(richMarkdown)
-    await page.getByTestId('bot-skill-file-input').setInputFiles(attachmentPath)
-    await page.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'guide-notes.txt' }).waitFor()
+    await botsPage.getByTestId('bot-knowledge-new-skill').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-name').fill('release-guide')
+    await botsPage.getByTestId('bot-skill-description').fill('End-to-end release playbook with checklists')
+    await botsPage.getByTestId('bot-skill-content').fill(richMarkdown)
+    await botsPage.getByTestId('bot-skill-file-input').setInputFiles(attachmentPath)
+    await botsPage.getByTestId('bot-skill-attachment-pending').filter({ hasText: 'guide-notes.txt' }).waitFor()
 
-    const longDocMetrics = await page.evaluate(() => {
+    const longDocMetrics = await botsPage.evaluate(() => {
       const textarea = document.querySelector<HTMLTextAreaElement>('[data-testid="bot-skill-content"]')!
       const saveBtn = document.querySelector<HTMLButtonElement>('[data-testid="bot-skill-save"]')!
       const editor = document.querySelector<HTMLElement>('[data-testid="bot-skill-editor"]')!
@@ -635,52 +637,52 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(longDocMetrics.saveVisible).toBe(true)
     expect(longDocMetrics.editorOverflowX).toBeLessThanOrEqual(1)
 
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
     // Create a second skill without attachments.
-    await page.getByTestId('bot-knowledge-new-skill').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    await page.getByTestId('bot-skill-name').fill('quick-note')
-    await page.getByTestId('bot-skill-description').fill('Compact note skill without attachments')
-    await page.getByTestId('bot-skill-content').fill('## Quick Note\n\n- Keep things simple')
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-knowledge-new-skill').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-name').fill('quick-note')
+    await botsPage.getByTestId('bot-skill-description').fill('Compact note skill without attachments')
+    await botsPage.getByTestId('bot-skill-content').fill('## Quick Note\n\n- Keep things simple')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('7 items')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('7 items')
 
     // --- Rule rows remain compact and non-clickable ---
-    const ruleRow = page.locator('[data-testid="bot-knowledge-item"][data-knowledge-kind="rule"]').first()
+    const ruleRow = botsPage.locator('[data-testid="bot-knowledge-item"][data-knowledge-kind="rule"]').first()
     expect(await ruleRow.getByTestId('bot-knowledge-open').count()).toBe(0)
     await ruleRow.getByTestId('bot-knowledge-content').click()
-    expect(await page.getByTestId('bot-skill-detail').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-skill-detail').count()).toBe(0)
     await ruleRow.getByTestId('bot-knowledge-menu').click()
-    expect(await page.getByRole('menuitem', { name: 'View' }).count()).toBe(0)
-    expect(await page.getByRole('menuitem', { name: 'Edit' }).count()).toBe(0)
-    expect(await page.getByRole('menuitem', { name: 'Remove' }).count()).toBe(1)
-    await page.keyboard.press('Escape')
+    expect(await botsPage.getByRole('menuitem', { name: 'View' }).count()).toBe(0)
+    expect(await botsPage.getByRole('menuitem', { name: 'Edit' }).count()).toBe(0)
+    expect(await botsPage.getByRole('menuitem', { name: 'Remove' }).count()).toBe(1)
+    await botsPage.keyboard.press('Escape')
 
     // --- Open skill by row click and verify rendered Markdown, metadata, attachments, and safety ---
-    const releaseRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'release-guide' })
+    const releaseRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'release-guide' })
     await releaseRow.getByTestId('bot-knowledge-open').click()
-    await page.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
 
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
-    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
+    expect(await botsPage.getByTestId('bot-skill-detail-description').textContent()).toBe(
       'End-to-end release playbook with checklists',
     )
-    expect(await page.getByTestId('bot-skill-detail-back').textContent()).toContain('Back to Knowledge')
+    expect(await botsPage.getByTestId('bot-skill-detail-back').textContent()).toContain('Back to Knowledge')
 
     // Linked attachments shown with name, size, and actions.
-    const detailAttachment = page.getByTestId('bot-skill-detail-attachment')
+    const detailAttachment = botsPage.getByTestId('bot-skill-detail-attachment')
     expect(await detailAttachment.count()).toBe(1)
     expect(await detailAttachment.textContent()).toContain('guide-notes.txt')
     expect(await detailAttachment.textContent()).toContain('40 B')
-    expect(await page.getByTestId('bot-skill-detail-attachment-reveal').count()).toBe(1)
-    expect(await page.getByTestId('bot-skill-detail-attachment-open').count()).toBe(1)
+    expect(await botsPage.getByTestId('bot-skill-detail-attachment-reveal').count()).toBe(1)
+    expect(await botsPage.getByTestId('bot-skill-detail-attachment-open').count()).toBe(1)
 
     // Rendered Markdown elements (not raw syntax).
-    const detailContent = page.getByTestId('bot-skill-detail-content')
+    const detailContent = botsPage.getByTestId('bot-skill-detail-content')
     await detailContent.locator('h1').filter({ hasText: 'Release Guide' }).waitFor()
     await detailContent.locator('h2').filter({ hasText: 'Pre-flight Checklist' }).waitFor()
     expect(await detailContent.locator('input[type="checkbox"]').count()).toBe(2)
@@ -692,79 +694,79 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     // Raw HTML is rendered safely as text, never injected as a <script> tag.
     expect(await detailContent.locator('script').count()).toBe(0)
     expect(await detailContent.textContent()).toContain('<script>window.__skillXss = true</script>')
-    expect(await page.evaluate(() => (window as unknown as { __skillXss?: boolean }).__skillXss)).toBeUndefined()
+    expect(await botsPage.evaluate(() => (window as unknown as { __skillXss?: boolean }).__skillXss)).toBeUndefined()
     expect(cspErrors).toEqual([])
 
-    const detailOverflowX = await page.evaluate(() => {
+    const detailOverflowX = await botsPage.evaluate(() => {
       const detail = document.querySelector<HTMLElement>('[data-testid="bot-skill-detail"]')!
       return detail.scrollWidth - detail.clientWidth
     })
     expect(detailOverflowX).toBeLessThanOrEqual(1)
 
     // --- Back to Knowledge preserves filter, search, and expanded state ---
-    await page.getByTestId('bot-skill-detail-back').click()
-    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail-back').click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
 
     // Verify Show more expanded state is preserved across detail round-trip.
-    await page.getByTestId('bot-knowledge-show-more').click()
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(7)
-    const quickRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'quick-note' })
+    await botsPage.getByTestId('bot-knowledge-show-more').click()
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(7)
+    const quickRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'quick-note' })
     await quickRow.getByTestId('bot-knowledge-open').click()
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
     // Attachments section omitted when skill has no linked attachments.
-    expect(await page.getByTestId('bot-skill-detail-attachments').count()).toBe(0)
-    await page.getByTestId('bot-skill-detail-back').click()
-    expect(await page.getByTestId('bot-knowledge-item').count()).toBe(7)
-    expect(await page.getByTestId('bot-knowledge-show-more').textContent()).toBe('Show less')
+    expect(await botsPage.getByTestId('bot-skill-detail-attachments').count()).toBe(0)
+    await botsPage.getByTestId('bot-skill-detail-back').click()
+    expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(7)
+    expect(await botsPage.getByTestId('bot-knowledge-show-more').textContent()).toBe('Show less')
 
     // Verify Skills filter + search query preserved when opening via `…` -> View menu.
-    await page.getByTestId('bot-knowledge-filter-skill').click()
-    await page.getByTestId('bot-knowledge-search').fill('release')
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(1)
+    await botsPage.getByTestId('bot-knowledge-filter-skill').click()
+    await botsPage.getByTestId('bot-knowledge-search').fill('release')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(1)
 
-    await page.getByTestId('bot-knowledge-item').first().getByTestId('bot-knowledge-menu').click()
-    await page.getByRole('menuitem', { name: 'View' }).click()
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
+    await botsPage.getByTestId('bot-knowledge-item').first().getByTestId('bot-knowledge-menu').click()
+    await botsPage.getByRole('menuitem', { name: 'View' }).click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
 
-    await page.getByTestId('bot-skill-detail-back').click()
-    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
-    expect(await page.getByTestId('bot-knowledge-filter-skill').getAttribute('aria-selected')).toBe('true')
-    expect(await page.getByTestId('bot-knowledge-search').inputValue()).toBe('release')
+    await botsPage.getByTestId('bot-skill-detail-back').click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    expect(await botsPage.getByTestId('bot-knowledge-filter-skill').getAttribute('aria-selected')).toBe('true')
+    expect(await botsPage.getByTestId('bot-knowledge-search').inputValue()).toBe('release')
 
     // Clear search and test keyboard accessibility (Enter and Space on skill row trigger).
-    await page.getByTestId('bot-knowledge-search').fill('')
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(2)
+    await botsPage.getByTestId('bot-knowledge-search').fill('')
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(2)
 
-    const quickTrigger = page
+    const quickTrigger = botsPage
       .getByTestId('bot-knowledge-item')
       .filter({ hasText: 'quick-note' })
       .getByTestId('bot-knowledge-open')
     await quickTrigger.focus()
-    await page.keyboard.press('Enter')
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
-    await page.getByTestId('bot-skill-detail-back').click()
+    await botsPage.keyboard.press('Enter')
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
+    await botsPage.getByTestId('bot-skill-detail-back').click()
 
     await quickTrigger.focus()
-    await page.keyboard.press('Space')
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
-    await page.getByTestId('bot-skill-detail-back').click()
+    await botsPage.keyboard.press('Space')
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('quick-note')
+    await botsPage.getByTestId('bot-skill-detail-back').click()
 
     // --- Edit from detail: validation, cancel, and save returning to rendered detail ---
-    await page
+    await botsPage
       .getByTestId('bot-knowledge-item')
       .filter({ hasText: 'release-guide' })
       .getByTestId('bot-knowledge-open')
       .click()
-    await page.getByTestId('bot-skill-detail').waitFor()
-    await page.getByTestId('bot-skill-detail-edit').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByTestId('bot-skill-detail-edit').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
 
     // Full-height editor check on edit mode as well.
-    const editMetrics = await page.evaluate(() => {
+    const editMetrics = await botsPage.evaluate(() => {
       const textarea = document.querySelector<HTMLTextAreaElement>('[data-testid="bot-skill-content"]')!
       const saveBtn = document.querySelector<HTMLButtonElement>('[data-testid="bot-skill-save"]')!
       return {
@@ -777,85 +779,83 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(editMetrics.saveBottom).toBeLessThanOrEqual(editMetrics.viewportHeight)
 
     // Validation error stays in editor.
-    await page.getByTestId('bot-skill-content').fill('   ')
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-editor').isVisible()).toBe(true)
+    await botsPage.getByTestId('bot-skill-content').fill('   ')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-error').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-editor').isVisible()).toBe(true)
 
     // Cancel returns to detail without saving.
-    await page.getByTestId('bot-skill-cancel').click()
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
-    await page.getByTestId('bot-skill-detail-content').locator('h1').filter({ hasText: 'Release Guide' }).waitFor()
+    await botsPage.getByTestId('bot-skill-cancel').click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide')
+    await botsPage.getByTestId('bot-skill-detail-content').locator('h1').filter({ hasText: 'Release Guide' }).waitFor()
 
     // Edit again: rename skill, update Markdown content, remove attachment, save -> returns to updated detail.
-    await page.getByTestId('bot-skill-detail-edit').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    await page.getByTestId('bot-skill-name').fill('release-guide-v2')
-    await page.getByTestId('bot-skill-description').fill('Updated v2 release playbook')
-    await page.getByTestId('bot-skill-content').fill('# Release Guide v2\n\n- Updated step one\n- Updated step two')
-    await page.getByTestId('bot-skill-attachment-remove').click()
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail-edit').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-skill-name').fill('release-guide-v2')
+    await botsPage.getByTestId('bot-skill-description').fill('Updated v2 release playbook')
+    await botsPage.getByTestId('bot-skill-content').fill('# Release Guide v2\n\n- Updated step one\n- Updated step two')
+    await botsPage.getByTestId('bot-skill-attachment-remove').click()
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide-v2')
-    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe('Updated v2 release playbook')
-    await page.getByTestId('bot-skill-detail-content').locator('h1').filter({ hasText: 'Release Guide v2' }).waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-skill-detail-attachments').count()).toBe(0)
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-name').textContent()).toBe('release-guide-v2')
+    expect(await botsPage.getByTestId('bot-skill-detail-description').textContent()).toBe('Updated v2 release playbook')
+    await botsPage.getByTestId('bot-skill-detail-content').locator('h1').filter({ hasText: 'Release Guide v2' }).waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-skill-detail-attachments').count()).toBe(0)
 
     // --- Subview and bot switching reset detail cleanly (no stale detail) ---
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    expect(await page.getByTestId('bot-skill-detail').count()).toBe(0)
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail').count()).toBe(0)
 
-    await page
+    await botsPage
       .getByTestId('bot-knowledge-item')
       .filter({ hasText: 'release-guide-v2' })
       .getByTestId('bot-knowledge-open')
       .click()
-    await page.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
 
     // Switch to Other Bot and confirm its Knowledge panel starts cleanly on the empty list.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Other Bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Other Bot' }).waitFor()
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    expect(await page.getByTestId('bot-skill-detail').count()).toBe(0)
-    expect(await page.getByTestId('bot-knowledge-count').textContent()).toBe('0 items')
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Other Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Other Bot' }).waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('0 items')
 
     // Return to Skill Detail Bot and verify Remove confirmation flow from detail view.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Skill Detail Bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Skill Detail Bot' }).waitFor()
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Skill Detail Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Skill Detail Bot' }).waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage
       .getByTestId('bot-knowledge-item')
       .filter({ hasText: 'release-guide-v2' })
       .getByTestId('bot-knowledge-open')
       .click()
-    await page.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
 
     // Cancel confirmation stays on detail view.
-    await page.getByTestId('bot-skill-detail-remove').click()
-    const cancelDialog = page.getByRole('dialog', { name: 'Remove skill?' })
+    await botsPage.getByTestId('bot-skill-detail-remove').click()
+    const cancelDialog = botsPage.getByRole('dialog', { name: 'Remove skill?' })
     await cancelDialog.waitFor()
     await cancelDialog.getByRole('button', { name: 'Cancel' }).click()
-    expect(await page.getByTestId('bot-skill-detail').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-skill-detail').isVisible()).toBe(true)
 
     // Confirm removal deletes skill and returns to Knowledge list.
-    await page.getByTestId('bot-skill-detail-remove').click()
-    const confirmDialog = page.getByRole('dialog', { name: 'Remove skill?' })
+    await botsPage.getByTestId('bot-skill-detail-remove').click()
+    const confirmDialog = botsPage.getByRole('dialog', { name: 'Remove skill?' })
     await confirmDialog.waitFor()
     await confirmDialog.getByRole('button', { name: 'Remove skill' }).click()
-    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
+    await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
     expect(
-      await page.getByTestId('bot-knowledge-item').filter({ hasText: 'release-guide-v2' }).count(),
+      await botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'release-guide-v2' }).count(),
     ).toBe(0)
   })
 
@@ -957,13 +957,12 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     let { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    let botsPage = await openBotsWindow(app)
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Catalog Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Catalog Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
@@ -976,46 +975,46 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(initialAgents).toContain('listed under `## Skills`')
 
     // Open Knowledge -> New skill: verify live character counter & 1,000-char rejection.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page.getByTestId('bot-knowledge-new-skill').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage.getByTestId('bot-knowledge-new-skill').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
 
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('0 / 1000')
-    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-skill-description-count').textContent()).toBe('0 / 1000')
+    expect(await botsPage.getByTestId('bot-skill-description-warning').count()).toBe(0)
 
-    await page.getByTestId('bot-skill-name').fill('release-playbook')
+    await botsPage.getByTestId('bot-skill-name').fill('release-playbook')
     const tooLongDesc = 'x'.repeat(1_005)
-    await page.getByTestId('bot-skill-description').fill(tooLongDesc)
-    await page.getByTestId('bot-skill-content').fill('CANARY-PLAYBOOK-STEP: verify release build')
+    await botsPage.getByTestId('bot-skill-description').fill(tooLongDesc)
+    await botsPage.getByTestId('bot-skill-content').fill('CANARY-PLAYBOOK-STEP: verify release build')
 
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('1005 / 1000')
-    await page.getByTestId('bot-skill-description-warning').waitFor()
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('1000')
-    expect(await page.getByTestId('bot-skill-editor').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-skill-description-count').textContent()).toBe('1005 / 1000')
+    await botsPage.getByTestId('bot-skill-description-warning').waitFor()
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-error').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-error').textContent()).toContain('1000')
+    expect(await botsPage.getByTestId('bot-skill-editor').isVisible()).toBe(true)
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('release-playbook')
 
     // Shorten to a rich 201-1,000 char description -> warning clears, save succeeds, AGENTS.md updates immediately.
     const conciseDesc = `Verify release builds, changelog entries, and canary rollout steps with detailed routing context: ${'v'.repeat(160)}`
     expect(conciseDesc.length).toBeGreaterThan(200)
     expect(conciseDesc.length).toBeLessThanOrEqual(1_000)
-    await page.getByTestId('bot-skill-description').fill(conciseDesc)
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe(`${conciseDesc.length} / 1000`)
-    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-description').fill(conciseDesc)
+    expect(await botsPage.getByTestId('bot-skill-description-count').textContent()).toBe(`${conciseDesc.length} / 1000`)
+    expect(await botsPage.getByTestId('bot-skill-description-warning').count()).toBe(0)
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
     const afterCreateAgents = await fs.readFile(agentsMdPath, 'utf8')
     expect(afterCreateAgents).toContain(`## Skills\n\n- release-playbook: ${conciseDesc}\n`)
     expect(afterCreateAgents).not.toContain('CANARY-PLAYBOOK-STEP')
 
     // Return to chat: verify model request context includes ## Skills entry without calling list_skills.
-    await page.getByTestId('bot-knowledge-back').click()
-    await page.getByTestId('bot-input').fill('Use the release skill directly')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-input').fill('Use the release skill directly')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Loaded release-playbook directly from AGENTS.md catalog.' })
       .waitFor()
@@ -1025,42 +1024,42 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(directTurnTools).toEqual(['get_skill'])
 
     // Bot add_skill updates AGENTS.md; bot remove_skill removes it from AGENTS.md.
-    await page.getByTestId('bot-input').fill('Add bot-managed skill')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved incident-triage skill.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Add bot-managed skill')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Saved incident-triage skill.' }).waitFor()
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(
       '- incident-triage: Guide severity classification and escalation for incidents',
     )
 
-    await page.getByTestId('bot-input').fill('Remove bot-managed skill')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Removed incident-triage skill.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Remove bot-managed skill')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Removed incident-triage skill.' }).waitFor()
     const afterBotRemove = await fs.readFile(agentsMdPath, 'utf8')
     expect(afterBotRemove).not.toContain('incident-triage')
     expect(afterBotRemove).toContain(`- release-playbook: ${conciseDesc}`)
 
     // Edit/rename and delete in UI update AGENTS.md.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await page
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await botsPage
       .getByTestId('bot-knowledge-item')
       .filter({ hasText: 'release-playbook' })
       .getByTestId('bot-knowledge-open')
       .click()
-    await page.getByTestId('bot-skill-detail-edit').click()
-    await page.getByTestId('bot-skill-name').fill('release-playbook-v2')
-    await page.getByTestId('bot-skill-description').fill('Updated v2 release verification steps')
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-detail').waitFor()
+    await botsPage.getByTestId('bot-skill-detail-edit').click()
+    await botsPage.getByTestId('bot-skill-name').fill('release-playbook-v2')
+    await botsPage.getByTestId('bot-skill-description').fill('Updated v2 release verification steps')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
     const afterRenameAgents = await fs.readFile(agentsMdPath, 'utf8')
     expect(afterRenameAgents).toContain('## Skills\n\n- release-playbook-v2: Updated v2 release verification steps\n')
     expect(afterRenameAgents).not.toContain('release-playbook:')
 
-    await page.getByTestId('bot-skill-detail-remove').click()
-    const confirmDelete = page.getByRole('dialog', { name: 'Remove skill?' })
+    await botsPage.getByTestId('bot-skill-detail-remove').click()
+    const confirmDelete = botsPage.getByRole('dialog', { name: 'Remove skill?' })
     await confirmDelete.waitFor()
     await confirmDelete.getByRole('button', { name: 'Remove skill' }).click()
-    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Skills\n')
 
     // Close app, seed a legacy >1,000-char skill + 51 additional skills in bots.sqlite (52 total -> overflow of 2),
@@ -1091,8 +1090,7 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     page = app.page
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    botsPage = await openBotsWindow(app)
 
     // Startup refresh rendered 50 whole skills (including the full legacy >1,000-char description) + overflow of 2.
     await expect.poll(async () => await fs.readFile(agentsMdPath, 'utf8')).toContain('…and 2 more skills; use `list_skills` and `get_skill`.')
@@ -1106,41 +1104,41 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(skillBullets).toHaveLength(50)
 
     // Open bot -> Knowledge -> verify legacy skill is readable in list and detail view.
-    await page.getByTestId('bot-row').filter({ hasText: 'Catalog Bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    const legacyRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'legacy-long-skill' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Catalog Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    const legacyRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'legacy-long-skill' })
     await legacyRow.waitFor()
     expect(await legacyRow.getByTestId('bot-knowledge-description').textContent()).toBe(legacyDesc)
 
     await legacyRow.getByTestId('bot-knowledge-open').click()
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(legacyDesc)
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-description').textContent()).toBe(legacyDesc)
 
     // Opening in editor shows immediate legacy >1,000 warning and blocks save until shortened.
-    await page.getByTestId('bot-skill-detail-edit').click()
-    await page.getByTestId('bot-skill-editor').waitFor()
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('1040 / 1000')
-    const legacyWarning = page.getByTestId('bot-skill-description-warning')
+    await botsPage.getByTestId('bot-skill-detail-edit').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-description-count').textContent()).toBe('1040 / 1000')
+    const legacyWarning = botsPage.getByTestId('bot-skill-description-warning')
     await legacyWarning.waitFor()
     expect(await legacyWarning.textContent()).toContain('1000')
 
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('1000')
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-error').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-error').textContent()).toContain('1000')
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-long-skill: ${legacyDesc}`)
 
     // Shortening the legacy description to <=1,000 chars (including >200 chars) clears the warning, saves cleanly, and updates AGENTS.md.
     const shortenedLegacy = `Shortened legacy skill summary: ${'s'.repeat(228)}`
     expect(shortenedLegacy.length).toBe(260)
-    await page.getByTestId('bot-skill-description').fill(shortenedLegacy)
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('260 / 1000')
-    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
-    await page.getByTestId('bot-skill-save').click()
-    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
-    await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(shortenedLegacy)
+    await botsPage.getByTestId('bot-skill-description').fill(shortenedLegacy)
+    expect(await botsPage.getByTestId('bot-skill-description-count').textContent()).toBe('260 / 1000')
+    expect(await botsPage.getByTestId('bot-skill-description-warning').count()).toBe(0)
+    await botsPage.getByTestId('bot-skill-save').click()
+    await botsPage.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-skill-detail').waitFor()
+    expect(await botsPage.getByTestId('bot-skill-detail-description').textContent()).toBe(shortenedLegacy)
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-long-skill: ${shortenedLegacy}`)
   })
 
@@ -1295,13 +1293,12 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     let { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    let botsPage = await openBotsWindow(app)
 
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Rule Updater Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Rule Updater Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
@@ -1309,9 +1306,9 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('`update_rule`')
 
     // 1. Add two baseline rules.
-    await page.getByTestId('bot-input').fill('Save two baseline rules')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved two baseline rules.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Save two baseline rules')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Saved two baseline rules.' }).waitFor()
     expect(botToolNames).toContain('update_rule')
 
     const readDbRules = () => {
@@ -1342,9 +1339,9 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(commitsRow).toBeDefined()
 
     // 2. Bot calls list_rules -> update_rule to revise the npm rule in place.
-    await page.getByTestId('bot-input').fill('Revise the npm rule in place')
-    await page.getByTestId('bot-input').press('Enter')
-    await page
+    await botsPage.getByTestId('bot-input').fill('Revise the npm rule in place')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: `Revised rule #${originalNpmRow.id} in place.` })
       .waitFor()
@@ -1365,29 +1362,29 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(agentsAfterUpdate).not.toContain('- Use npm for workspace scripts')
 
     // Knowledge view shows the updated rule live (still 2 items, no duplicate).
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
-    const knowledgeTexts = await page.getByTestId('bot-knowledge-content').allTextContents()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
+    const knowledgeTexts = await botsPage.getByTestId('bot-knowledge-content').allTextContents()
     expect(knowledgeTexts).toContain('Use pnpm for all workspace scripts')
     expect(knowledgeTexts).not.toContain('Use npm for workspace scripts')
-    await page.getByTestId('bot-knowledge-back').click()
-    await page.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
+    await botsPage.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
 
     // 3. Same-content normalized update is an idempotent no-op (timestamps and AGENTS.md unchanged).
     const mtimeBeforeNoop = (await fs.stat(agentsMdPath)).mtimeMs
-    await page.getByTestId('bot-input').fill('Re-apply the same normalized rule')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed rule was unchanged.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Re-apply the same normalized rule')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed rule was unchanged.' }).waitFor()
     expect(capturedNoopToolResult.toLowerCase()).toContain('unchanged')
     const afterNoopRow = readDbRules().find((r) => r.id === originalNpmRow.id)!
     expect(afterNoopRow).toEqual(updatedRow)
     expect((await fs.stat(agentsMdPath)).mtimeMs).toBe(mtimeBeforeNoop)
 
     // 4. Duplicate collision names the conflicting #id and leaves both rows unchanged.
-    await page.getByTestId('bot-input').fill('Try colliding with the commits rule')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Duplicate collision rejected.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Try colliding with the commits rule')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Duplicate collision rejected.' }).waitFor()
     expect(capturedCollisionToolResult).toContain(`#${commitsRow.id}`)
     const afterCollisionRows = readDbRules()
     expect(afterCollisionRows.find((r) => r.id === originalNpmRow.id)?.content).toBe('Use pnpm for all workspace scripts')
@@ -1401,14 +1398,13 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     page = app.page
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
-    await page.getByTestId('bot-row').filter({ hasText: 'Rule Updater Bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor()
-    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
-    const afterRestartTexts = await page.getByTestId('bot-knowledge-content').allTextContents()
+    botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Rule Updater Bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
+    const afterRestartTexts = await botsPage.getByTestId('bot-knowledge-content').allTextContents()
     expect(afterRestartTexts).toContain('Use pnpm for all workspace scripts')
     expect(afterRestartTexts).not.toContain('Use npm for workspace scripts')
 

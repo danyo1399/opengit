@@ -23,6 +23,7 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
   'app.replaceMisspelling',
   'app.addWordToDictionary',
   'app.editCommand',
+  'app.reportBotsWindowState',
   'secrets.set',
   'secrets.replaceValue',
 ])
@@ -35,6 +36,14 @@ const senderStorage = new AsyncLocalStorage<WebContents>()
 /** The WebContents that invoked the currently executing IPC method, if any. */
 export function currentSender(): WebContents | null {
   return senderStorage.getStore() ?? null
+}
+
+/** The live BrowserWindow that invoked the currently executing IPC method, if any. */
+export function senderWindow(): BrowserWindow | null {
+  const sender = currentSender()
+  if (!sender || sender.isDestroyed()) return null
+  const win = BrowserWindow.fromWebContents(sender)
+  return win && !win.isDestroyed() ? win : null
 }
 
 /** A call that takes longer than this is logged as slow. */
@@ -206,10 +215,22 @@ export function registerApi(api: OpenGitApi, options: { onRepoMutated?: (repoPat
   })
 }
 
+/** Send an event to one specific window. Returns false if the window is missing or destroyed. */
+export function sendToWindow<K extends keyof AppEvents>(
+  win: BrowserWindow | null | undefined,
+  event: K,
+  payload: AppEvents[K],
+): boolean {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return false
+  if (!UNLOGGED_EVENTS.has(event)) log.debug(`event ${event} -> window:${win.webContents.id}`, payload)
+  win.webContents.send('opengit:event', event, payload)
+  return true
+}
+
 /** Send an event to every open window. */
 export function broadcast<K extends keyof AppEvents>(event: K, payload: AppEvents[K]): void {
   if (!UNLOGGED_EVENTS.has(event)) log.debug(`event ${event}`, payload)
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send('opengit:event', event, payload)
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('opengit:event', event, payload)
   }
 }

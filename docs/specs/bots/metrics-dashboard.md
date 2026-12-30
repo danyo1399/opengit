@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#bots", "#ai", "#tools", "#skills", "#sqlite", "#migrations", "#retention", "#settings", "#ux"]
 created: 2026-12-27
-updated: 2026-12-29
-related: [docs/specs/bots/bots.md, docs/specs/bots/skill-library.md, docs/specs/bots/ai-request-inspector.md, docs/specs/bots/routines.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/background-tool-execution.md, docs/specs/app/sqlite-migrations.md]
+updated: 2026-12-30
+related: [docs/specs/bots/bots.md, docs/specs/bots/dedicated-bots-window.md, docs/specs/bots/skill-library.md, docs/specs/bots/ai-request-inspector.md, docs/specs/bots/routines.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/background-tool-execution.md, docs/specs/app/sqlite-migrations.md]
 ---
 
 # Bot AI usage/cost metrics and Bots Dashboard with delegation correlation and causation
@@ -21,7 +21,7 @@ This spec defines lightweight local AI usage and cost metric recording (independ
 - Record allowlisted skill lookup and usage metrics (`list_skills`, `get_skill` hits/misses, `run_skill_script` script runs/outcomes, and `add_skill`/`remove_skill` management calls) using structured skill identifiers and bounded snapshots only (never skill descriptions, instructions, search queries, or attachment contents) so per-skill usage, deleted/renamed skill history, unresolved targets, and never-looked-up skills remain visible over time.
 - Track end-to-end correlation (`traceId`) and causation (`turnId`, `parentTurnId`, `causeKind`, `causeRef`, `triggerKind`, `delegationDepth`) across user prompts, steered inputs, queued follow-ups, `message_bot`, sub-bot settle notifications, routines (scheduled, manual, and retries), background-job wakes, and CLI agent watch wakes, surviving app restarts and durable inbox delivery.
 - Report both **direct** and **inclusive** (turn plus descendants) token and cost metrics so parent and child bot costs are never double-counted.
-- Provide a Desktop top-level **Bots Dashboard** view (opened from the **View** menu or from the Bots pane header) with **Overview**, **Tools**, and **Skills** tabs powered by main-process aggregated SQL queries over date ranges, time buckets, period comparisons, multi-dimensional filters, KPI cards, charts, leaderboards, parent-to-child delegation edges, unused-tool exploration, skill analytics, and a Causation Explorer tree with drill-down into retained AI exchanges and the Bots activity log.
+- Provide a Desktop top-level **Bots Dashboard** view in the primary application window (opened from the **View** menu or from the dedicated Bots window header shortcut) with **Overview**, **Tools**, and **Skills** tabs powered by main-process aggregated SQL queries over date ranges, time buckets, period comparisons, multi-dimensional filters, KPI cards, charts, leaderboards, parent-to-child delegation edges, unused-tool exploration, skill analytics, and a Causation Explorer tree with drill-down into retained AI exchanges and the Bots activity log.
 - Give users an independent profile-level toggle in **Preferences › Bots › Diagnostics** (enabled by default) to pause or resume new metric recording without deleting stored metrics or affecting full AI exchange capture.
 
 ## Non-goals
@@ -53,7 +53,7 @@ This spec defines lightweight local AI usage and cost metric recording (independ
   - Cost breakdown in USD: input, output, cache-read, cache-write, and total cost with `costSource` (`provider`, `model_price`, or `unknown`). Provider-reported cost must be preferred when present; otherwise cost must be computed from model pricing metadata; unpriced or custom models without provider cost must record `costSource = 'unknown'` and `null` total cost rather than fabricating `$0`.
 - **FR-5** — Turn and root-trace aggregation rows must persist bot snapshots, lineage fields, start/finish timestamps, status (`running`, `succeeded`, `failed`, `aborted`, or `interrupted`), direct totals (tokens, known/unknown cost counts, estimated usage counts, exchange count, duration, tool calls, steer count), and root-trace summaries sufficient to compute direct and inclusive totals without counting any descendant exchange or turn more than once per trace. Active `running` turns left behind by an unclean exit must be marked `interrupted` on next startup.
 - **FR-6** — **Preferences › Bots › Diagnostics** must expose an independent boolean toggle (`Record AI usage & cost metrics`, defaulting to `true`) alongside `Record full AI requests and responses`. Disabling metrics recording must stop new metric writes immediately without deleting existing stored metrics or disabling full exchange capture, and re-enabling must resume recording immediately.
-- **FR-7** — The Desktop application must provide a top-level **Bots Dashboard** view reachable from the **View** menu (`Bots Dashboard`) and from a shortcut action in the Bots pane header, opening as a top-level workspace tab.
+- **FR-7** — The Desktop application must provide a top-level **Bots Dashboard** view hosted in the primary application window, reachable from the **View** menu (`Bots Dashboard`) and from a shortcut action in the dedicated Bots window header (which focuses or recreates the primary window and opens the tab), opening as a top-level workspace tab. Relocating Bots Dashboard into the Bots window is out of scope.
 - **FR-8** — **Bots Dashboard** must support date/time and dimensional filtering with clear-all reset:
   - Date range presets (`Today`, `24h`, `7d`, `30d`, `90d`, and `Custom` start/end dates) and time bucket selection (`Auto`, `Hour`, `Day`, `Week`, `Month`).
   - Period comparison against the previous equal-length range or an arbitrary custom comparison date range, surfacing absolute and percentage deltas.

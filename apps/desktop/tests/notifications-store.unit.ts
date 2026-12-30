@@ -5,6 +5,7 @@ import type { RepoState } from '@renderer/state/repoStore'
 import type { Tab } from '@renderer/state/appStore'
 
 const showNotificationMock = vi.fn(async (_input: unknown) => undefined)
+const openBotsWindowMock = vi.fn(async (_options?: unknown) => undefined)
 const activateTabMock = vi.fn((id: string | null) => {
   appStore.setState({ activeTabId: id })
 })
@@ -39,6 +40,7 @@ vi.mock('@renderer/api/client', () => ({
   api: {
     app: {
       showNotification: showNotificationMock,
+      openBotsWindow: openBotsWindowMock,
     },
     terminal: {
       open: vi.fn(),
@@ -105,6 +107,7 @@ describe('notificationsStore engagement suppression', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-18T00:00:00.000Z'))
     showNotificationMock.mockClear()
+    openBotsWindowMock.mockClear()
     activateTabMock.mockClear()
     openRepoMock.mockClear()
     toastMock.mockClear()
@@ -359,35 +362,33 @@ describe('notificationsStore engagement suppression', () => {
     expect(showNotificationMock).toHaveBeenCalledTimes(1)
   })
 
-  test('notify_user creates bell entry, suppresses OS alert while bot chat is visible, shows OS alert when hidden, and navigates to bot chat', async () => {
-    const openBotMock = vi.fn(async () => null)
-    const prevOpenBot = useBots.getState().openBot
+  test('in-app bot and bots-database notifications route to the dedicated Bots window and receiveExternal avoids duplicate OS dispatch', async () => {
     useBots.setState({
-      paneOpen: true,
-      activeBotId: 'bot-alpha',
+      activeBotId: null,
       bots: [
         {
           id: 'bot-alpha',
           name: 'Release Helper',
         } as never,
       ],
-      openBot: openBotMock,
     })
 
     try {
-      // 1. Visible bot chat: bell entry is added, OS notification is suppressed.
-      notifyBotEvent('bot-alpha', {
-        type: 'notification',
-        notificationId: 'notif_1',
-        botId: 'bot-alpha',
-        botName: 'Release Helper',
+      // 1. Main-generated bot notification received via receiveExternal populates Bell without calling showNotification.
+      useNotifications.getState().receiveExternal({
+        id: 'main-bot-notif-1',
+        kind: 'bot-notification',
         title: 'Build complete',
-        message: 'All checks passed.',
-        timestamp: Date.now(),
+        body: 'All checks passed.',
+        context: 'Release Helper',
+        source: { kind: 'bot', botId: 'bot-alpha' },
+        createdAt: Date.now(),
+        read: false,
       })
 
       expect(useNotifications.getState().items).toHaveLength(1)
       expect(useNotifications.getState().items[0]).toMatchObject({
+        id: 'main-bot-notif-1',
         kind: 'bot-notification',
         title: 'Build complete',
         body: 'All checks passed.',
@@ -397,32 +398,36 @@ describe('notificationsStore engagement suppression', () => {
       })
       expect(showNotificationMock).not.toHaveBeenCalled()
 
-      // 2. Hidden bot chat (and outside quiet window): bell entry AND OS notification are emitted.
-      useBots.setState({ paneOpen: false, activeBotId: null })
-      notifyBotEvent('bot-alpha', {
-        type: 'notification',
-        notificationId: 'notif_2',
-        botId: 'bot-alpha',
-        botName: 'Release Helper',
-        message: 'Action needed on PR #99.',
-        timestamp: Date.now(),
-      })
+      // 2. Clicking / navigating routes to openBotsWindow with the target botId without auto-marking read.
+      const latest = useNotifications.getState().items[0]
+      await navigateToNotification(latest)
+      expect(openBotsWindowMock).toHaveBeenCalledWith({ botId: 'bot-alpha' })
+      expect(useNotifications.getState().items[0].read).toBe(false)
 
-      expect(useNotifications.getState().items).toHaveLength(2)
-      expect(useNotifications.getState().items[0]).toMatchObject({
-        kind: 'bot-notification',
-        title: 'Release Helper',
-        body: 'Action needed on PR #99.',
-        context: 'Bot notification',
-        source: { kind: 'bot', botId: 'bot-alpha' },
-      })
-      expect(showNotificationMock).toHaveBeenCalledTimes(1)
-      expect(showNotificationMock.mock.calls[0]?.[0]).toMatchObject({
-        title: 'Release Helper',
-        body: 'Bot notification: Action needed on PR #99.',
-      })
+      openBotsWindowMock.mockClear()
+      await navigateToNotificationById(latest.id)
+      expect(openBotsWindowMock).toHaveBeenCalledWith({ botId: 'bot-alpha' })
 
-      // 3. Respects quiet window after user interaction when away.
+      // 3. Bot-scoped database alert routes to openBotsWindow().
+      openBotsWindowMock.mockClear()
+      notifyDatabaseAlert({
+        id: 'db-alert-bots-nav',
+        database: 'bots',
+        severity: 'error',
+        kind: 'degraded',
+        title: 'bots database unavailable',
+        body: 'Corrupt database',
+        at: Date.now(),
+      })
+      const dbNotif = useNotifications.getState().items[0]
+      await navigateToNotification(dbNotif)
+      expect(openBotsWindowMock).toHaveBeenCalledWith(undefined)
+
+      // 4. Mark read works cleanly.
+      useNotifications.getState().markRead(latest.id)
+      expect(useNotifications.getState().items.find((item) => item.id === latest.id)?.read).toBe(true)
+
+      // 5. Fallback renderer notifyBotEvent still respects quiet window and systemNotifications=false.
       showNotificationMock.mockClear()
       recordBotInteraction('bot-alpha')
       vi.advanceTimersByTime(10_000)
@@ -434,10 +439,8 @@ describe('notificationsStore engagement suppression', () => {
         title: 'Quiet check',
         message: 'Within 60s window',
       })
-      expect(useNotifications.getState().items).toHaveLength(3)
       expect(showNotificationMock).not.toHaveBeenCalled()
 
-      // 4. Respects systemNotifications === false.
       vi.advanceTimersByTime(NOTIFICATION_QUIET_WINDOW_MS + 1_000)
       appStore.setState({ settings: { systemNotifications: false } })
       notifyBotEvent('bot-alpha', {
@@ -448,39 +451,9 @@ describe('notificationsStore engagement suppression', () => {
         title: 'Muted OS',
         message: 'Bell only',
       })
-      expect(useNotifications.getState().items).toHaveLength(4)
       expect(showNotificationMock).not.toHaveBeenCalled()
-
-      // 5. Turn that ONLY calls notify_user (no assistant reply text) does not emit a duplicate settle notification.
-      appStore.setState({ settings: { systemNotifications: true } })
-      const beforeCount = useNotifications.getState().items.length
-      notifyBotEvent('bot-alpha', { type: 'user', text: 'run check', origin: { kind: 'system', source: 'routine' } })
-      notifyBotEvent('bot-alpha', {
-        type: 'notification',
-        notificationId: 'notif_5',
-        botId: 'bot-alpha',
-        botName: 'Release Helper',
-        title: 'Routine done',
-        message: 'Zero issues found.',
-      })
-      notifyBotEvent('bot-alpha', { type: 'settled', aborted: false })
-      expect(useNotifications.getState().items).toHaveLength(beforeCount + 1)
-      expect(showNotificationMock).toHaveBeenCalledTimes(1)
-
-      // 6. Clicking / navigating opens that bot chat without auto-marking read; markRead works.
-      const latest = useNotifications.getState().items[0]
-      await navigateToNotification(latest)
-      expect(openBotMock).toHaveBeenCalledWith('bot-alpha')
-      expect(useNotifications.getState().items[0].read).toBe(false)
-
-      openBotMock.mockClear()
-      await navigateToNotificationById(latest.id)
-      expect(openBotMock).toHaveBeenCalledWith('bot-alpha')
-
-      useNotifications.getState().markRead(latest.id)
-      expect(useNotifications.getState().items[0].read).toBe(true)
     } finally {
-      useBots.setState({ openBot: prevOpenBot, paneOpen: false, activeBotId: null, bots: [] })
+      useBots.setState({ activeBotId: null, bots: [] })
     }
   })
 })

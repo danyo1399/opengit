@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileIdentity, profileInitials, profileInputError, profileLabel, relaunchArgs, windowTitle } from '../src/shared/profiles'
+import { DEFAULT_PROFILE, botsWindowTitle, isProfileId, profileArg, profileIdOf, profileIdentity, profileInitials, profileInputError, profileLabel, relaunchArgs, windowTitle } from '../src/shared/profiles'
 
 const work = { ...DEFAULT_PROFILE, id: 'work', name: 'Work', authorName: 'Ada Lovelace', email: 'ada@example.com' }
 
@@ -96,10 +96,17 @@ describe('how a profile is shown', () => {
   })
 })
 
-describe('windowTitle', () => {
+describe('windowTitle and botsWindowTitle', () => {
   it('names the profile where there is more than one, so copies side by side are told apart', () => {
     expect(windowTitle({ current: 'default', profiles: [DEFAULT_PROFILE] })).toBe('opengit')
     expect(windowTitle({ current: 'work', profiles: [DEFAULT_PROFILE, work] })).toBe('opengit — Work')
     expect(windowTitle({ current: 'default', profiles: [DEFAULT_PROFILE, work] })).toBe('opengit — Default')
+  })
+
+  it('formats the dedicated Bots window title as Bots — opengit or Bots — <profile>', () => {
+    expect(botsWindowTitle({ current: 'default', profiles: [DEFAULT_PROFILE] })).toBe('Bots — opengit')
+    expect(botsWindowTitle({ current: 'work', profiles: [DEFAULT_PROFILE, work] })).toBe('Bots — Work')
+    expect(botsWindowTitle({ current: 'default', profiles: [DEFAULT_PROFILE, work] })).toBe('Bots — Default')
+    expect(botsWindowTitle({ current: 'default', profiles: [DEFAULT_PROFILE] }, 'opengit (local)')).toBe('Bots — opengit (local)')
   })
 })

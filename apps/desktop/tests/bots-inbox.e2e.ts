@@ -12,7 +12,7 @@ import {
 import { generateUuidV7 } from '../src/shared/uuid'
 import { openBotsDb } from '../src/main/botsDb'
 import { openSqliteConnection } from '../src/main/db/sqlite'
-import { AI_KEY, configureAi, launchApp, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -152,37 +152,36 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
     await page1.getByTestId('welcome-view').waitFor()
     await configureAi(page1, ai1.url, 'stand-in', 'openai', AI_KEY)
 
-    await page1.getByTestId('welcome-bots').click()
-    await page1.getByTestId('bots-panel').waitFor()
-    await page1.getByTestId('bots-new').click()
-    const dialog = page1.getByRole('dialog', { name: 'New bot' })
+    const botsPage1 = await openBotsWindow(app)
+    await botsPage1.getByTestId('bots-new').click()
+    const dialog = botsPage1.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('AutoDrain Bot')
     await dialog.getByLabel('About').fill('Tests durable inbox survival across restart')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page1.getByTestId('bot-input').waitFor()
+    await botsPage1.getByTestId('bot-input').waitFor()
 
     // Send first slow turn.
-    await page1.getByTestId('bot-input').fill('Hold turn 1')
-    await page1.getByTestId('bot-send').click()
+    await botsPage1.getByTestId('bot-input').fill('Hold turn 1')
+    await botsPage1.getByTestId('bot-send').click()
     await waitFor(() => ai1.seenPrompts.length, (n) => n >= 1, 'slow turn 1 to reach AI endpoint')
 
     // Queue three items while busy: one to remove live, two to survive restart.
-    await page1.getByTestId('bot-input').fill('Drop me before restart')
-    await page1.getByTestId('bot-send').click()
-    await page1.getByTestId('bot-input').fill('Survive restart first')
-    await page1.getByTestId('bot-send').click()
-    await page1.getByTestId('bot-input').fill('Survive restart second')
-    await page1.getByTestId('bot-send').click()
+    await botsPage1.getByTestId('bot-input').fill('Drop me before restart')
+    await botsPage1.getByTestId('bot-send').click()
+    await botsPage1.getByTestId('bot-input').fill('Survive restart first')
+    await botsPage1.getByTestId('bot-send').click()
+    await botsPage1.getByTestId('bot-input').fill('Survive restart second')
+    await botsPage1.getByTestId('bot-send').click()
 
     await waitFor(
-      () => page1.getByTestId('bot-queued-item').count(),
+      () => botsPage1.getByTestId('bot-queued-item').count(),
       (count) => count === 3,
       'three queued items in dock',
     )
 
     // Origin label, age, and Steer button are rendered while streaming.
-    const firstQueued = page1.getByTestId('bot-queued-item').first()
+    const firstQueued = botsPage1.getByTestId('bot-queued-item').first()
     expect(await firstQueued.getByTestId('bot-queued-origin').textContent()).toBe('You')
     expect((await firstQueued.getByTestId('bot-queued-age').textContent())?.trim()).toBeTruthy()
     expect(await firstQueued.getByTestId('bot-queued-steer').isVisible()).toBe(true)
@@ -190,14 +189,13 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
     // Remove the first queued item live.
     await firstQueued.getByTestId('bot-queued-remove').click()
     await waitFor(
-      () => page1.getByTestId('bot-queued-item').count(),
+      () => botsPage1.getByTestId('bot-queued-item').count(),
       (count) => count === 2,
       'queued dock to show 2 remaining items',
     )
 
-    // Back to Bots list -> verify Desktop Bots list row shows queued-count badge = 2!
-    await page1.getByTestId('bot-back').click()
-    const autoRow = page1.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
+    // Verify Desktop Bots list row in sidebar shows queued-count badge = 2!
+    const autoRow = botsPage1.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
     await autoRow.waitFor()
     await waitFor(
       () => autoRow.getByTestId('bot-queued-badge').textContent(),
@@ -234,15 +232,14 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
     )
     expect(ai2.seenPrompts).toEqual(['Survive restart first', 'Survive restart second'])
 
-    await page2.getByTestId('welcome-bots').click()
-    await page2.getByTestId('bots-panel').waitFor()
-    const autoRow2 = page2.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
+    const botsPage2 = await openBotsWindow(app)
+    const autoRow2 = botsPage2.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
     await autoRow2.waitFor()
     expect(await autoRow2.getByTestId('bot-queued-badge').count()).toBe(0)
     await autoRow2.locator('.og-bots__row-btn').click()
-    await page2.getByTestId('bot-transcript').waitFor()
+    await botsPage2.getByTestId('bot-transcript').waitFor()
     await waitFor(
-      () => page2.getByTestId('bot-transcript').textContent(),
+      () => botsPage2.getByTestId('bot-transcript').textContent(),
       (txt) => Boolean(txt?.includes('Launch2 reply: Survive restart second')),
       'auto-drained replies to appear in transcript',
     )
@@ -298,10 +295,9 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
     app = await launchApp({ userDataDir })
     const page3 = app.page
     await page3.getByTestId('welcome-view').waitFor()
-    await page3.getByTestId('welcome-bots').click()
-    await page3.getByTestId('bots-panel').waitFor()
+    const botsPage3 = await openBotsWindow(app)
 
-    const blockedRow = page3.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
+    const blockedRow = botsPage3.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
     await blockedRow.waitFor()
     await waitFor(
       () => blockedRow.getByTestId('bot-queued-badge').textContent(),
@@ -312,8 +308,8 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
 
     // Open the non-live bot -> Queued dock hydrates both items with origins, ages, blocked explanation, NO Steer button!
     await blockedRow.locator('.og-bots__row-btn').click()
-    await page3.getByTestId('bot-queued').waitFor()
-    const items = page3.getByTestId('bot-queued-item')
+    await botsPage3.getByTestId('bot-queued').waitFor()
+    const items = botsPage3.getByTestId('bot-queued-item')
     expect(await items.count()).toBe(2)
     expect(await items.nth(0).getByTestId('bot-queued-origin').textContent()).toBe('You')
     expect(await items.nth(1).getByTestId('bot-queued-origin').textContent()).toBe('Routine · Daily Check')
@@ -324,7 +320,6 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
     await items.nth(0).getByTestId('bot-queued-remove').click()
     await waitFor(() => items.count(), (c) => c === 1, 'blocked queued item to be removed')
 
-    await page3.getByTestId('bot-back').click()
     await waitFor(
       () => blockedRow.getByTestId('bot-queued-badge').textContent(),
       (txt) => txt?.trim() === '1',

@@ -136,7 +136,6 @@ describe('botStore', () => {
     expect(useBots.getState().loaded).toBe(true)
 
     await useBots.getState().openBot(bot.id)
-    expect(useBots.getState().paneOpen).toBe(true)
     expect(useBots.getState().activeBotId).toBe(bot.id)
 
     useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Hi', messageId: '1', timestamp: 2000 })
@@ -176,7 +175,7 @@ describe('botStore', () => {
 
   it('clears activeBotId when syncBots reports that the open bot was removed', () => {
     const bot = makeBot()
-    useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
+    useBots.setState({ activeBotId: bot.id, bots: [bot] })
     useBots.getState().syncBots({ bots: [] })
     expect(useBots.getState().activeBotId).toBeNull()
   })
@@ -217,7 +216,7 @@ describe('botStore', () => {
 
   it('tracks degraded database status on hydrate and syncBots and clears activeBotId', async () => {
     const bot = makeBot()
-    useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
+    useBots.setState({ activeBotId: bot.id, bots: [bot] })
     botsApiMock.list.mockResolvedValue({
       bots: [],
       groups: [],

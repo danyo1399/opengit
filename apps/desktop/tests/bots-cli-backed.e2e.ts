@@ -15,7 +15,7 @@ import { BotToolRegistry } from '../src/main/botToolRegistry'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { cleanupFixtures, createFixture } from './fixture'
 import { createFakeInteractiveAntigravityBin, type FakeInteractiveAgyScript } from './fakeInteractiveAgy'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const buildDir = path.resolve(__dirname, '../out')
@@ -222,11 +222,11 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     })
     const { page } = app
 
-    // 1. Open Bots pane and create an Antigravity CLI-backed bot through the modal UI.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
+    // 1. Open Bots window and create an Antigravity CLI-backed bot through the modal UI.
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
 
-    const dialog = page.getByRole('dialog')
+    const dialog = botsPage.getByRole('dialog')
     await dialog.getByLabel('Name').fill('Antigravity Clip Bot')
     await dialog.getByLabel('About').fill('Inspects videos natively via Antigravity CLI.')
     await dialog.getByTestId('bot-backend-select').selectOption('cli-agent')
@@ -237,21 +237,18 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     await dialog.getByTestId('bot-cli-reasoning').selectOption('high')
     await dialog.getByRole('button', { name: 'Create' }).click()
 
-    // 2. Verify CLI badge in header & list, and Pi-only controls hidden.
-    await page.getByTestId('bot-cli-header-badge').waitFor()
-    expect(await page.getByTestId('bot-cli-header-badge').textContent()).toContain('Antigravity')
-    expect(await page.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-pro')
-    expect(await page.getByTestId('bot-cli-effort-display').textContent()).toMatch(/high/i)
-    expect(await page.getByTestId('bot-model').count()).toBe(0)
-    expect(await page.getByTestId('bot-reasoning').count()).toBe(0)
+    // 2. Verify CLI badge in header & sidebar list, and Pi-only controls hidden.
+    await botsPage.getByTestId('bot-cli-header-badge').waitFor()
+    expect(await botsPage.getByTestId('bot-cli-header-badge').textContent()).toContain('Antigravity')
+    expect(await botsPage.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-pro')
+    expect(await botsPage.getByTestId('bot-cli-effort-display').textContent()).toMatch(/high/i)
+    expect(await botsPage.getByTestId('bot-model').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-reasoning').count()).toBe(0)
 
-    // Verify CLI badge also appears in the Bots list view.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-cli-badge').first().waitFor()
-    expect(await page.getByTestId('bot-cli-badge').first().textContent()).toContain('gemini-2.5-pro')
-    expect(await page.getByTestId('bot-cli-badge').first().getAttribute('title')).toMatch(/antigravity/i)
-    await page.locator('[data-testid="bot-row"]').first().click()
-    await page.getByTestId('bot-cli-header-badge').waitFor()
+    // Verify CLI badge also appears in the Bots sidebar list.
+    await botsPage.getByTestId('bot-cli-badge').first().waitFor()
+    expect(await botsPage.getByTestId('bot-cli-badge').first().textContent()).toContain('gemini-2.5-pro')
+    expect(await botsPage.getByTestId('bot-cli-badge').first().getAttribute('title')).toMatch(/antigravity/i)
 
     // 3. Send a prompt with a video attachment via IPC (exercising real attachment storage + CLI turn + MCP tool).
     const cliBotId = await page.evaluate(async () => {
@@ -277,7 +274,7 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       return bot.id
     })
 
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Inspected clip.mp4: banner flickers at 0:03.' })
       .waitFor({ timeout: 10_000 })
@@ -298,24 +295,24 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(invs1[0].envHookPresent).toBe(false)
 
     // 4. Open Edit Bot dialog: backend is fixed, edit CLI model & effort, save.
-    await page.getByTestId('bot-cli-configure').click()
-    const editDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-cli-configure').click()
+    const editDialog = botsPage.getByRole('dialog')
     await editDialog.getByTestId('bot-backend-fixed').waitFor()
     expect(await editDialog.getByTestId('bot-backend-select').count()).toBe(0)
     await editDialog.getByTestId('bot-cli-model').fill('gemini-2.5-flash')
     await editDialog.getByTestId('bot-cli-reasoning').selectOption('low')
     await editDialog.getByRole('button', { name: 'Save' }).click()
-    await expect.poll(() => page.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-flash')
+    await expect.poll(() => botsPage.getByTestId('bot-cli-model-display').textContent()).toContain('gemini-2.5-flash')
 
     // 5. Send turn 2 (350ms delay) and immediately queue turn 3 -> verify Steer button is hidden and both turns finish with --conversation continuity!
-    await page.getByTestId('bot-input').fill('Follow-up after model edit')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Follow-up after model edit')
+    await botsPage.getByTestId('bot-send').click()
     await page.evaluate(async (id: string) => {
       await window.opengit.invoke('bots.prompt', [id, 'Mid-turn queued follow-up'])
     }, cliBotId)
-    expect(await page.getByTestId('bot-queued-steer').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-queued-steer').count()).toBe(0)
 
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Third turn queued mid-turn and drained in FIFO order.' })
       .waitFor({ timeout: 10_000 })
@@ -334,42 +331,42 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     // 6. Issue #176: Open persistent CLI terminal view -> attaches to EXISTING PTY (no 3rd process!),
     // shows scrollback + per-bot --log-file diagnostics, starts read-only, toggles to interactive, runs /compact,
     // closes view leaving bot alive, and triggers Reset conversation preserving history!
-    await page.getByTestId('bot-cli-open-terminal').click()
-    await page.getByTestId('bot-cli-terminal-view').waitFor({ timeout: 10_000 })
-    await expect.poll(() => page.getByTestId('bot-cli-log-file-path').textContent()).toContain('antigravity.log')
-    expect(await page.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe('readonly')
+    await botsPage.getByTestId('bot-cli-open-terminal').click()
+    await botsPage.getByTestId('bot-cli-terminal-view').waitFor({ timeout: 10_000 })
+    await expect.poll(() => botsPage.getByTestId('bot-cli-log-file-path').textContent()).toContain('antigravity.log')
+    expect(await botsPage.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe('readonly')
     await expect
-      .poll(() => page.getByTestId('bot-cli-terminal-text').textContent())
+      .poll(() => botsPage.getByTestId('bot-cli-terminal-text').textContent())
       .toContain('Third turn queued mid-turn and drained in FIFO order.')
     // Still 2 processes total (attached to existing PTY, never spawned a duplicate!).
     expect((await fakeCli.readProcesses())).toHaveLength(2)
 
     // Toggle to interactive control and invoke native /compact directly through the terminal!
-    await page.getByTestId('bot-cli-terminal-control-toggle').click()
-    expect(await page.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe(
+    await botsPage.getByTestId('bot-cli-terminal-control-toggle').click()
+    expect(await botsPage.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe(
       'interactive',
     )
-    await page.getByTestId('bot-cli-terminal-send-compact').click()
+    await botsPage.getByTestId('bot-cli-terminal-send-compact').click()
     await expect
-      .poll(() => page.getByTestId('bot-cli-terminal-text').textContent(), { timeout: 10_000 })
+      .poll(() => botsPage.getByTestId('bot-cli-terminal-text').textContent(), { timeout: 10_000 })
       .toContain('Conversation compacted')
 
     // Close terminal view -> returns to chat showing compaction notice, and process stays alive!
-    await page.getByTestId('bot-cli-terminal-back').click()
-    await page
+    await botsPage.getByTestId('bot-cli-terminal-back').click()
+    await botsPage
       .getByTestId('bot-notice')
       .filter({ hasText: 'Conversation compacted.' })
       .waitFor({ timeout: 10_000 })
     expect((await fakeCli.readProcesses())).toHaveLength(2)
 
     // Trigger unified New conversation from bot menu -> confirm -> transcript cleared with transient empty state!
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: /New conversation/i }).click()
-    const confirmDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
+    const confirmDialog = botsPage.getByRole('dialog')
     await confirmDialog.getByRole('button', { name: 'New conversation' }).click()
-    await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
-    expect(await page.getByTestId('bot-message-assistant').count()).toBe(0)
-    expect(await page.getByTestId('bot-notice').count()).toBe(0)
+    await botsPage.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+    expect(await botsPage.getByTestId('bot-message-assistant').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-notice').count()).toBe(0)
   })
 
   test('Desktop E2E (Issue #191): parallel Antigravity-style tool calls with omitted transcript IDs and POSIX hook relay render one row per call, clear all spinners, and record one metric per call', async () => {
@@ -446,52 +443,52 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       return created.value.id
     })
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${botId}"]`).click()
-    await page.getByTestId('bot-cli-header-badge').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${botId}"]`).click()
+    await botsPage.getByTestId('bot-cli-header-badge').waitFor()
 
     // Reveal thinking & tool calls so every tool row is rendered in the transcript.
-    await page.getByTestId('bot-toggle-traces').click()
-    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
+    await botsPage.getByTestId('bot-toggle-traces').click()
+    expect(await botsPage.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
 
-    await page.getByTestId('bot-input').fill('Inspect alpha.ts, beta.ts, run check, and save rule.')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Inspect alpha.ts, beta.ts, run check, and save rule.')
+    await botsPage.getByTestId('bot-send').click()
 
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Parallel Antigravity calls finished with zero duplicates.' })
       .waitFor({ timeout: 15_000 })
 
     // Assert EXACTLY 4 tool rows rendered, ZERO running/spinning rows, 3 done + 1 error!
-    await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(4)
-    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--running').count()).toBe(0)
-    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--done').count()).toBe(3)
-    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--error').count()).toBe(1)
+    await expect.poll(() => botsPage.getByTestId('bot-tool').count()).toBe(4)
+    expect(await botsPage.locator('[data-testid="bot-tool"].og-chat__tool--running').count()).toBe(0)
+    expect(await botsPage.locator('[data-testid="bot-tool"].og-chat__tool--done').count()).toBe(3)
+    expect(await botsPage.locator('[data-testid="bot-tool"].og-chat__tool--error').count()).toBe(1)
 
     // Issue #197: verify canonical names (read, bash) and friendly summaries (zero raw JSON headers).
-    const toolNames = await page.locator('[data-testid="bot-tool"] .og-chat__tool-name').allTextContents()
+    const toolNames = await botsPage.locator('[data-testid="bot-tool"] .og-chat__tool-name').allTextContents()
     expect(toolNames.filter((n) => n === 'read')).toHaveLength(2)
     expect(toolNames.filter((n) => n === 'bash')).toHaveLength(1)
     expect(toolNames.filter((n) => n === 'add_rule')).toHaveLength(1)
     expect(toolNames).not.toContain('read_file')
     expect(toolNames).not.toContain('run_command')
 
-    const toolSummaries = await page.getByTestId('bot-tool-summary').allTextContents()
+    const toolSummaries = await botsPage.getByTestId('bot-tool-summary').allTextContents()
     expect(toolSummaries).toContain('/repo/alpha.ts')
     expect(toolSummaries).toContain('/repo/beta.ts')
     expect(toolSummaries).toContain('false')
     expect(toolSummaries.every((s) => !s.trim().startsWith('{'))).toBe(true)
 
     // Expand every tool row and confirm expected outputs, Command section label on bash, and raw provider args.
-    const toolCount = await page.getByTestId('bot-tool').count()
+    const toolCount = await botsPage.getByTestId('bot-tool').count()
     for (let i = 0; i < toolCount; i++) {
-      await page.getByTestId('bot-tool').nth(i).locator('.og-chat__tool-head').click()
+      await botsPage.getByTestId('bot-tool').nth(i).locator('.og-chat__tool-head').click()
     }
-    const bashCard = page.locator('[data-testid="bot-tool"]', { hasText: 'bash' }).first()
+    const bashCard = botsPage.locator('[data-testid="bot-tool"]', { hasText: 'bash' }).first()
     await expect.poll(() => bashCard.locator('.og-chat__tool-section-label').first().textContent()).toContain('Command')
     await expect.poll(() => bashCard.getByTestId('bot-tool-call').textContent()).toContain('"CommandLine": "false"')
 
-    const renderedOutputs = await page.getByTestId('bot-tool-output').allTextContents()
+    const renderedOutputs = await botsPage.getByTestId('bot-tool-output').allTextContents()
     expect(renderedOutputs.some((text) => text.includes('ALPHA_CONTENT_191'))).toBe(true)
     expect(renderedOutputs.some((text) => text.includes('BETA_CONTENT_191'))).toBe(true)
     expect(renderedOutputs.some((text) => text.includes('EXIT_1_ERROR_191'))).toBe(true)
@@ -644,9 +641,9 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       return created.value.id
     })
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
-    await page
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'FINAL_SUMMARY: Antigravity sub-bot confirmed overlap is narrow-viewport only.' })
       .waitFor({ timeout: 15_000 })
@@ -687,18 +684,18 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     // Configure a Pi defaultModel to ensure unavailable CLI bots NEVER fall back to Pi's defaultModel (FR-2).
     await configureAi(page, aiEndpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const dialog = page.getByRole('dialog')
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const dialog = botsPage.getByRole('dialog')
     await dialog.getByLabel('Name').fill('Unavailable CLI Bot')
     await dialog.getByTestId('bot-backend-select').selectOption('cli-agent')
     await dialog.getByTestId('bot-cli-unavailable-warning').waitFor()
     await dialog.getByRole('button', { name: 'Create' }).click()
 
-    await page.getByTestId('bot-cli-unavailable-banner').waitFor()
-    expect(await page.getByTestId('bot-cli-unavailable-banner').textContent()).toMatch(/antigravity cli/i)
-    expect(await page.getByTestId('bot-attach').isDisabled()).toBe(true)
-    expect(await page.getByTestId('bot-send').isDisabled()).toBe(true)
+    await botsPage.getByTestId('bot-cli-unavailable-banner').waitFor()
+    expect(await botsPage.getByTestId('bot-cli-unavailable-banner').textContent()).toMatch(/antigravity cli/i)
+    expect(await botsPage.getByTestId('bot-attach').isDisabled()).toBe(true)
+    expect(await botsPage.getByTestId('bot-send').isDisabled()).toBe(true)
   })
 
   test('Remote Web E2E: creates, views, chats with, and edits an Antigravity CLI-backed bot with Pi-only controls hidden', async () => {

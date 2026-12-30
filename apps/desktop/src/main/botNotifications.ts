@@ -1,0 +1,187 @@
+/**
+ * Main-process owner for bot completion, `notify_user`, and routine-failure
+ * notifications. Keeps OS notifications working even when the primary window
+ * is closed, suppresses duplicate OS notifications only when the relevant bot
+ * is actively visible in the focused Bots window, and forwards entries to the
+ * primary window's Notification Bell without duplicate OS dispatch.
+ */
+import crypto from 'node:crypto'
+import type { AgentChatEvent } from '../shared/agentChat'
+import {
+  isBotActivelyVisible,
+  shouldSuppressBotSystemNotification,
+  type BotsWindowPresenceState,
+  type BotsWindowPresenceUpdate,
+} from '../shared/botsWindow'
+import {
+  BotCompletionTracker,
+  MAX_NOTIFICATIONS,
+  firstNonEmptyLine,
+  formatSystemNotificationBody,
+  type AppNotification,
+  type SystemNotificationInput,
+} from '../shared/notifications'
+import type { BotRoutineFailureNotification } from '../shared/routines'
+
+export interface BotNotificationServiceDeps {
+  getBotsPresence: () => BotsWindowPresenceState
+  resolveBotName: (botId: string) => string | null
+  isSystemNotificationsEnabled: () => Promise<boolean>
+  showSystemNotification: (input: SystemNotificationInput) => Promise<void>
+  deliverToPrimaryBell: (notification: AppNotification) => boolean
+  now?: () => number
+  randomId?: () => string
+}
+
+export interface BotNotificationService {
+  handleBotEvent(botId: string, event: AgentChatEvent): void
+  handleRoutineFailure(payload: BotRoutineFailureNotification): void
+  handlePresenceChanged(presence: BotsWindowPresenceState, update?: BotsWindowPresenceUpdate): void
+  flushPendingToPrimary(): void
+  getLastInteractionAt(botId: string): number | undefined
+}
+
+export function createBotNotificationService(deps: BotNotificationServiceDeps): BotNotificationService {
+  const now = deps.now ?? Date.now
+  const randomId = deps.randomId ?? (() => crypto.randomUUID())
+  const tracker = new BotCompletionTracker()
+  const lastInteractionAt = new Map<string, number>()
+  const pendingForPrimary: AppNotification[] = []
+
+  const emitNotification = (
+    input: Omit<AppNotification, 'id' | 'createdAt' | 'read'>,
+    options: { failed: boolean; botId: string },
+  ): void => {
+    const timestamp = now()
+    const notification: AppNotification = {
+      ...input,
+      id: randomId(),
+      createdAt: timestamp,
+      read: false,
+    }
+    const delivered = deps.deliverToPrimaryBell(notification)
+    if (!delivered) {
+      pendingForPrimary.push(notification)
+      if (pendingForPrimary.length > MAX_NOTIFICATIONS) {
+        pendingForPrimary.splice(0, pendingForPrimary.length - MAX_NOTIFICATIONS)
+      }
+    }
+
+    const presence = deps.getBotsPresence()
+    const suppressed = shouldSuppressBotSystemNotification({
+      presence,
+      botId: options.botId,
+      failed: options.failed,
+      lastInteractionAt: lastInteractionAt.get(options.botId),
+      now: timestamp,
+    })
+    if (suppressed) return
+
+    void deps
+      .isSystemNotificationsEnabled()
+      .then((enabled) => {
+        if (!enabled) return
+        return deps.showSystemNotification({
+          id: notification.id,
+          title: notification.title,
+          body: formatSystemNotificationBody(notification),
+          source: notification.source,
+        })
+      })
+      .catch(() => undefined)
+  }
+
+  return {
+    handlePresenceChanged(presence, update) {
+      const currentVisibleBotId =
+        presence.open && presence.focused && !presence.skillLibraryOpen ? presence.activeBotId : null
+      if (currentVisibleBotId && update?.interacted) {
+        lastInteractionAt.set(currentVisibleBotId, now())
+      }
+    },
+
+    handleBotEvent(botId, event) {
+      if (event.type === 'user' && (!event.origin || event.origin.kind === 'user')) {
+        lastInteractionAt.set(botId, now())
+      }
+      if (event.type === 'notification') {
+        tracker.observe(botId, event)
+        const botName = deps.resolveBotName(botId) ?? event.botName ?? botId
+        const trimmedTitle = event.title?.trim() ?? ''
+        const title = trimmedTitle || botName
+        const context = trimmedTitle ? botName : 'Bot notification'
+        const body = firstNonEmptyLine(event.message, 240) || event.message.trim()
+        emitNotification(
+          {
+            kind: 'bot-notification',
+            title,
+            body,
+            context,
+            source: { kind: 'bot', botId },
+          },
+          { failed: false, botId },
+        )
+        return
+      }
+
+      const completion = tracker.observe(botId, event)
+      if (!completion) return
+
+      const presence = deps.getBotsPresence()
+      const visible = isBotActivelyVisible(presence, botId)
+      if (visible && !completion.failed) return
+
+      const origin = completion.origin
+      if (origin?.kind === 'system' && origin.source === 'routine' && completion.failed) {
+        // Routine failure notifications are emitted authoritatively on final failure.
+        return
+      }
+      const botName = deps.resolveBotName(botId) ?? botId
+      const senderLabel =
+        origin?.kind === 'bot'
+          ? `from ${deps.resolveBotName(origin.botId) ?? origin.botName ?? origin.botId}`
+          : origin?.kind === 'system'
+            ? origin.label || 'System'
+            : 'Bot'
+      emitNotification(
+        {
+          kind: 'bot-message',
+          title: completion.failed ? `${botName} failed` : `${botName} replied`,
+          body: completion.body,
+          context: senderLabel,
+          source: { kind: 'bot', botId },
+        },
+        { failed: completion.failed, botId },
+      )
+    },
+
+    handleRoutineFailure(payload) {
+      emitNotification(
+        {
+          kind: 'bot-message',
+          title: `${payload.botName} — Routine failed`,
+          body:
+            payload.error ||
+            `Routine "${payload.routineName}" failed after ${payload.attempt} of ${payload.maxAttempts} attempt(s).`,
+          context: `Routine: ${payload.routineName}`,
+          source: { kind: 'bot', botId: payload.botId },
+        },
+        { failed: true, botId: payload.botId },
+      )
+    },
+
+    flushPendingToPrimary() {
+      if (pendingForPrimary.length === 0) return
+      const queued = pendingForPrimary.splice(0)
+      for (const item of queued) {
+        if (!deps.deliverToPrimaryBell(item)) {
+          pendingForPrimary.push(item)
+        }
+      }
+    },
+
+    getLastInteractionAt(botId) {
+      return lastInteractionAt.get(botId)
+    },
+  }
+}

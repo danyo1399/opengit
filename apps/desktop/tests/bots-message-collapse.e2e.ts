@@ -41,7 +41,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { defaultBotSettings } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
-import { buildDir, launchApp, type LaunchedApp } from './harness'
+import { buildDir, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -205,19 +205,6 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       app = await launchApp({ openPath: fixture.dir, userDataDir })
       const { page } = app
       await page.getByTestId('repo-view').waitFor()
-
-      // Stub clipboard write so Copy verification works deterministically in headless Electron.
-      await page.evaluate(() => {
-        ;(window as unknown as { __copiedTexts?: string[] }).__copiedTexts = []
-        Object.defineProperty(navigator, 'clipboard', {
-          configurable: true,
-          value: {
-            writeText: async (text: string) => {
-              ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts.push(text)
-            },
-          },
-        })
-      })
 
       const createdMain = (await page.evaluate(() =>
         window.opengit.invoke('bots.create', [{ name: 'Main Bot', about: 'Primary bot.' }]),
@@ -385,17 +372,28 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         db.close()
       }
 
-      // Open Bots pane and Main Bot
-      await page.getByTestId('toolbar-bots').click()
-      await page.getByTestId('bots-pane').waitFor()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
-      await page.getByTestId('bot-transcript-list').waitFor()
+      // Open Bots window and Main Bot
+      const botsPage = await openBotsWindow(app)
+      // Stub clipboard write so Copy verification works deterministically in headless Electron.
+      await botsPage.evaluate(() => {
+        ;(window as unknown as { __copiedTexts?: string[] }).__copiedTexts = []
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async (text: string) => {
+              ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts.push(text)
+            },
+          },
+        })
+      })
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-transcript-list').waitFor()
 
       // Reveal thinking & tools so we can also assert tool rows are never clamped
-      await page.getByTestId('bot-toggle-traces').click()
+      await botsPage.getByTestId('bot-toggle-traces').click()
 
       // 1. Exact 15-line message is NOT collapsed and has no toggle
-      const shortRow = page.locator(`[data-message-id="${shortUserId}"]`)
+      const shortRow = botsPage.locator(`[data-message-id="${shortUserId}"]`)
       await shortRow.scrollIntoViewIfNeeded()
       await expect
         .poll(() => shortRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
@@ -412,7 +410,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         longNotifId,
       ]
       for (const msgId of overflowIds) {
-        const row = page.locator(`[data-message-id="${msgId}"]`)
+        const row = botsPage.locator(`[data-message-id="${msgId}"]`)
         await row.scrollIntoViewIfNeeded()
         await expect
           .poll(() => row.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
@@ -454,22 +452,22 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       }
 
       // 3. Excluded kinds (tool, routine trigger, notice) have NO collapsible body
-      const toolRow = page.getByTestId('bot-tool').first()
+      const toolRow = botsPage.getByTestId('bot-tool').first()
       await toolRow.scrollIntoViewIfNeeded()
       await toolRow.locator('button.og-chat__tool-head').click()
       expect(await toolRow.locator('[data-collapsible="true"]').count()).toBe(0)
 
-      const routineRow = page.getByTestId('bot-routine-trigger').first()
+      const routineRow = botsPage.getByTestId('bot-routine-trigger').first()
       await routineRow.scrollIntoViewIfNeeded()
       await routineRow.locator('summary').click()
       expect(await routineRow.locator('[data-collapsible="true"]').count()).toBe(0)
 
-      const noticeRow = page.getByTestId('bot-notice').first()
+      const noticeRow = botsPage.getByTestId('bot-notice').first()
       await noticeRow.scrollIntoViewIfNeeded()
       expect(await noticeRow.locator('[data-collapsible="true"]').count()).toBe(0)
 
       // 4. Hidden focusables & keyboard toggle (Enter / Space) on collapsed assistant message
-      const assistantRow = page.locator(`[data-message-id="${longAssistantId}"]`)
+      const assistantRow = botsPage.locator(`[data-message-id="${longAssistantId}"]`)
       await assistantRow.scrollIntoViewIfNeeded()
       const focusableStateCollapsed = await assistantRow.evaluate((el) => {
         const topLink = el.querySelector<HTMLAnchorElement>('a[href*="assistant-top"]')
@@ -494,7 +492,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       // Copy while collapsed copies FULL untruncated text
       await assistantRow.hover()
       await assistantRow.getByTestId('bot-copy-btn').click({ force: true })
-      const copiedText = await page.evaluate(
+      const copiedText = await botsPage.evaluate(
         () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? '',
       )
       expect(copiedText).toBe(longAssistantText)
@@ -503,7 +501,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       // Expand via keyboard Enter
       const assistantToggle = assistantRow.getByTestId('bot-message-collapse-toggle')
       await assistantToggle.focus()
-      await page.keyboard.press('Enter')
+      await botsPage.keyboard.press('Enter')
       await expect
         .poll(() => assistantRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
         .toBe('false')
@@ -534,15 +532,15 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
 
       // Collapse back via keyboard Space
       await assistantToggle.focus()
-      await page.keyboard.press('Space')
+      await botsPage.keyboard.press('Space')
       await expect
         .poll(() => assistantRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
         .toBe('true')
       expect(await assistantToggle.getAttribute('aria-expanded')).toBe('false')
 
       // 5. Auto-expand on Quote jump
-      const outgoingRow = page.locator(`[data-message-id="${longOutgoingId}"]`)
-      const quoteReplyRow = page.locator(`[data-message-id="${quoteReplyId}"]`)
+      const outgoingRow = botsPage.locator(`[data-message-id="${longOutgoingId}"]`)
+      const quoteReplyRow = botsPage.locator(`[data-message-id="${quoteReplyId}"]`)
       await quoteReplyRow.scrollIntoViewIfNeeded()
       await quoteReplyRow.getByTestId('bot-message-quote').click()
       await expect
@@ -551,32 +549,32 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       expect(await outgoingRow.getByTestId('bot-message-collapse-toggle').textContent()).toContain('Show less')
 
       // 6. Auto-expand on Search jump (searching marker in clipped tail of incoming bot-origin message)
-      const originBotRow = page.locator(`[data-message-id="${longOriginBotId}"]`)
-      await page.getByTestId('bot-search-toggle').click()
-      await page.getByTestId('bot-search-input').fill('TAIL_MARKER_ORIGINBOT')
-      await page.getByTestId('bot-search-result').first().waitFor()
-      await page.getByTestId('bot-search-result').first().click()
+      const originBotRow = botsPage.locator(`[data-message-id="${longOriginBotId}"]`)
+      await botsPage.getByTestId('bot-search-toggle').click()
+      await botsPage.getByTestId('bot-search-input').fill('TAIL_MARKER_ORIGINBOT')
+      await botsPage.getByTestId('bot-search-result').first().waitFor()
+      await botsPage.getByTestId('bot-search-result').first().click()
       await expect
         .poll(() => originBotRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
         .toBe('false')
 
       // 7. Switching bots and returning resets expansion to collapsed default
-      await page.getByTestId('bot-back').click()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${secondId}"] button.og-bots__row-btn`).click()
-      await page.getByTestId('bot-back').click()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${secondId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Second Bot' }).waitFor()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Main Bot' }).waitFor()
       await expect
         .poll(() => originBotRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
         .toBe('true')
 
       // 8. Desktop read-only Channel participant transcript drawer parity
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      await page
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
+      await botsPage
         .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
         .getByTestId('channel-subbot-transcript')
         .click()
-      const drawer = page.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
       await drawer.waitFor()
       const drawerMsg = drawer.locator(`[data-message-id="${subLongAssistantId}"]`)
       await drawerMsg.waitFor()

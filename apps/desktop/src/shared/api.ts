@@ -273,6 +273,7 @@ import type {
   DiscoveredDatabaseFile,
 } from './database'
 import type { DatabaseAlert, SystemNotificationInput } from './notifications'
+import type { BotsWindowPresenceUpdate, OpenBotsWindowOptions, PrimaryWindowNavigationTarget, WindowRole } from './botsWindow'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
 import type { PromptLibrary, PromptListResult, PromptSaveInput, PromptSaveResult } from './prompts'
@@ -414,6 +415,16 @@ export interface AppApi {
   openProfileWindow(id: string): Promise<void>
   /** Post an operating system notification. */
   showNotification(input: SystemNotificationInput): Promise<void>
+  /** Open or focus the singleton dedicated Bots window for this profile, optionally selecting a bot/sub-view. */
+  openBotsWindow(options?: OpenBotsWindowOptions): Promise<void>
+  /** Focus or recreate the primary application window, wait for readiness, and navigate to the requested view. */
+  navigatePrimaryWindow(target: PrimaryWindowNavigationTarget): Promise<void>
+  /** Report active Bots window selection and visibility state to the main process for notification suppression. */
+  reportBotsWindowState(state: BotsWindowPresenceUpdate): Promise<void>
+  /** Signal to the main process that a window role's renderer has mounted and is ready for routed commands. */
+  markWindowReady(role: WindowRole): Promise<void>
+  /** Close the window that invoked this IPC call. */
+  closeCurrentWindow(): Promise<void>
   /** Current auto-update state (including app-wide `autoUpdate` and `receiveReleaseCandidates` preferences) without hitting the network. */
   getUpdateState(): Promise<UpdateState>
   /** Persist the app-wide automatic download setting; starts downloading immediately if an update is already available. */

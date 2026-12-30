@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -188,13 +188,12 @@ describe('Desktop Bots tagged memory documents & wikilinks E2E (issue #208)', ()
       const { page } = app
 
       await page.getByTestId('welcome-view').waitFor()
-      await page.getByTestId('welcome-bots').click()
-      await page.getByTestId('bots-pane').waitFor()
+      const botsPage = await openBotsWindow(app)
 
-      await page.getByTestId('bots-new').click()
-      await page.getByLabel('Name').fill('Memory Bot')
-      await page.getByRole('button', { name: 'Create bot' }).click()
-      await page.getByTestId('bot-chat-title').filter({ hasText: 'Memory Bot' }).waitFor()
+      await botsPage.getByTestId('bots-new').click()
+      await botsPage.getByLabel('Name').fill('Memory Bot')
+      await botsPage.getByRole('button', { name: 'Create bot' }).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Memory Bot' }).waitFor()
 
       const botsDir = path.join(userDataDir, 'bots')
       const [botId] = await fs.readdir(botsDir)
@@ -204,56 +203,56 @@ describe('Desktop Bots tagged memory documents & wikilinks E2E (issue #208)', ()
       expect(initialAgentsMd).toContain('get_memory')
 
       // 1. Trigger bot memory tools via stand-in AI.
-      await page.getByTestId('bot-input').fill('Save architecture memory')
-      await page.getByTestId('bot-input').press('Enter')
-      await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved Auth Flow memory.' }).waitFor({ timeout: 20_000 })
+      await botsPage.getByTestId('bot-input').fill('Save architecture memory')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Saved Auth Flow memory.' }).waitFor({ timeout: 20_000 })
 
       // AGENTS.md must remain completely untouched after memory mutations.
       expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(initialAgentsMd)
       expect(initialAgentsMd).not.toContain('Auth Flow')
 
       // 2. Open Knowledge panel -> Memories filter shows accurate counts and unresolved link badge.
-      await page.getByTestId('bot-knowledge-toggle').click()
-      await page.getByTestId('bot-knowledge-view').waitFor()
-      await expect.poll(async () => await page.getByTestId('bot-knowledge-filter-memory').textContent()).toContain('1')
-      await page.getByTestId('bot-knowledge-filter-memory').click()
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      await botsPage.getByTestId('bot-knowledge-view').waitFor()
+      await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-filter-memory').textContent()).toContain('1')
+      await botsPage.getByTestId('bot-knowledge-filter-memory').click()
 
-      const authRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'Auth Flow' })
+      const authRow = botsPage.getByTestId('bot-knowledge-item').filter({ hasText: 'Auth Flow' })
       await authRow.waitFor()
       expect(await authRow.getAttribute('data-knowledge-kind')).toBe('memory')
       await authRow.getByTestId('bot-knowledge-unresolved-badge').waitFor()
 
       // 3. Create second memory "Deploy Guide" with a new tag "#Ops" via UI editor.
-      await page.getByTestId('bot-knowledge-new-memory').click()
-      await page.getByTestId('bot-memory-editor').waitFor()
-      await page.getByTestId('bot-memory-title').fill('Deploy Guide')
-      await page.getByTestId('bot-memory-summary').fill('Production release steps')
-      await page.getByTestId('bot-memory-editor-new-tag-input').fill('#Ops')
-      await page.getByTestId('bot-memory-editor-new-tag-btn').click()
-      await page.getByTestId('bot-memory-content').fill('Check [[Auth Flow]] before releasing.\n\n```bash\nif [[ -f deploy.sh ]]; then echo ok; fi\n```')
-      await page.getByTestId('bot-memory-save').click()
+      await botsPage.getByTestId('bot-knowledge-new-memory').click()
+      await botsPage.getByTestId('bot-memory-editor').waitFor()
+      await botsPage.getByTestId('bot-memory-title').fill('Deploy Guide')
+      await botsPage.getByTestId('bot-memory-summary').fill('Production release steps')
+      await botsPage.getByTestId('bot-memory-editor-new-tag-input').fill('#Ops')
+      await botsPage.getByTestId('bot-memory-editor-new-tag-btn').click()
+      await botsPage.getByTestId('bot-memory-content').fill('Check [[Auth Flow]] before releasing.\n\n```bash\nif [[ -f deploy.sh ]]; then echo ok; fi\n```')
+      await botsPage.getByTestId('bot-memory-save').click()
 
       // Lands on Deploy Guide detail view.
-      await page.getByTestId('bot-memory-detail').waitFor()
-      expect(await page.getByTestId('bot-memory-detail-title').textContent()).toBe('Deploy Guide')
+      await botsPage.getByTestId('bot-memory-detail').waitFor()
+      expect(await botsPage.getByTestId('bot-memory-detail-title').textContent()).toBe('Deploy Guide')
 
       // 4. Click internal wikilink [[Auth Flow]] -> navigates directly to Auth Flow detail view!
-      const resolvedLink = page
+      const resolvedLink = botsPage
         .getByTestId('bot-memory-detail-content')
         .locator('[data-testid="memory-wikilink"][data-wikilink-status="resolved"]')
       await expect.poll(async () => await resolvedLink.count()).toBe(1)
       // Bash [[ -f deploy.sh ]] in code block is NOT turned into a wikilink!
       expect(
-        await page.getByTestId('bot-memory-detail-content').locator('[data-testid="memory-wikilink"]').count(),
+        await botsPage.getByTestId('bot-memory-detail-content').locator('[data-testid="memory-wikilink"]').count(),
       ).toBe(1)
       await resolvedLink.click()
 
-      await expect.poll(async () => await page.getByTestId('bot-memory-detail-title').textContent()).toBe('Auth Flow')
+      await expect.poll(async () => await botsPage.getByTestId('bot-memory-detail-title').textContent()).toBe('Auth Flow')
       // On Auth Flow: [[Deploy Guide|prod deploy]] is resolved, [[Missing Note]] is visibly unresolved (span, not button), and inline code is untouched!
-      const authResolved = page
+      const authResolved = botsPage
         .getByTestId('bot-memory-detail-content')
         .locator('[data-testid="memory-wikilink"][data-wikilink-status="resolved"]')
-      const authUnresolved = page
+      const authUnresolved = botsPage
         .getByTestId('bot-memory-detail-content')
         .locator('[data-testid="memory-wikilink"][data-wikilink-status="unresolved"]')
       expect(await authResolved.textContent()).toBe('prod deploy')
@@ -262,29 +261,29 @@ describe('Desktop Bots tagged memory documents & wikilinks E2E (issue #208)', ()
 
       // 5. Navigate back to Deploy Guide via alias link, rename it to "Release Guide" -> verify Auth Flow's link updates!
       await authResolved.click()
-      await expect.poll(async () => await page.getByTestId('bot-memory-detail-title').textContent()).toBe('Deploy Guide')
-      await page.getByTestId('bot-memory-detail-edit').click()
-      await page.getByTestId('bot-memory-title').fill('Release Guide')
-      await page.getByTestId('bot-memory-save').click()
-      await expect.poll(async () => await page.getByTestId('bot-memory-detail-title').textContent()).toBe('Release Guide')
+      await expect.poll(async () => await botsPage.getByTestId('bot-memory-detail-title').textContent()).toBe('Deploy Guide')
+      await botsPage.getByTestId('bot-memory-detail-edit').click()
+      await botsPage.getByTestId('bot-memory-title').fill('Release Guide')
+      await botsPage.getByTestId('bot-memory-save').click()
+      await expect.poll(async () => await botsPage.getByTestId('bot-memory-detail-title').textContent()).toBe('Release Guide')
 
       // Back to Knowledge list -> test tag filter and tag rename/delete.
-      await page.getByTestId('bot-memory-detail-back').click()
-      await page.getByTestId('bot-memory-tag-filter').filter({ hasText: '#Ops' }).click()
-      await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(1)
-      expect(await page.getByTestId('bot-knowledge-item').textContent()).toContain('Release Guide')
-      await page.getByTestId('bot-memory-tag-filter-clear').click()
-      await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(2)
+      await botsPage.getByTestId('bot-memory-detail-back').click()
+      await botsPage.getByTestId('bot-memory-tag-filter').filter({ hasText: '#Ops' }).click()
+      await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(1)
+      expect(await botsPage.getByTestId('bot-knowledge-item').textContent()).toContain('Release Guide')
+      await botsPage.getByTestId('bot-memory-tag-filter-clear').click()
+      await expect.poll(async () => await botsPage.getByTestId('bot-knowledge-item').count()).toBe(2)
 
       // Open Auth Flow and verify renamed target still navigates to Release Guide while keeping alias "prod deploy" and inline code intact!
-      await page.getByTestId('bot-knowledge-open-memory').filter({ hasText: 'Auth Flow' }).click()
-      await page.getByTestId('bot-memory-detail').waitFor()
-      const updatedLink = page
+      await botsPage.getByTestId('bot-knowledge-open-memory').filter({ hasText: 'Auth Flow' }).click()
+      await botsPage.getByTestId('bot-memory-detail').waitFor()
+      const updatedLink = botsPage
         .getByTestId('bot-memory-detail-content')
         .locator('[data-testid="memory-wikilink"][data-wikilink-status="resolved"]')
       expect(await updatedLink.textContent()).toBe('prod deploy')
       expect(await updatedLink.getAttribute('data-wikilink-target')).toBe('Release Guide')
-      expect(await page.getByTestId('bot-memory-detail-content').textContent()).toContain('[[Deploy Guide]]')
+      expect(await botsPage.getByTestId('bot-memory-detail-content').textContent()).toContain('[[Deploy Guide]]')
 
       // AGENTS.md is STILL untouched.
       expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(initialAgentsMd)

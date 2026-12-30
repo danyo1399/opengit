@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -221,57 +221,54 @@ describe('Bots attachments E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-pane').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
 
     // Create Bot A and Bot B to verify clearing pending attachments on bot switch.
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Bot Alpha')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Alpha' }).waitFor()
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Bot Alpha')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Alpha' }).waitFor()
 
     // Attach files via hidden file input.
-    await page.getByTestId('bot-file-input').setInputFiles([imgFile, pdfFile, videoFile])
-    await page.getByTestId('bot-attachments').waitFor()
-    expect(await page.getByTestId('bot-attachment-preview').count()).toBe(1)
+    await botsPage.getByTestId('bot-file-input').setInputFiles([imgFile, pdfFile, videoFile])
+    await botsPage.getByTestId('bot-attachments').waitFor()
+    expect(await botsPage.getByTestId('bot-attachment-preview').count()).toBe(1)
 
     // Switch to non-vision model -> image guard appears and Send is disabled.
-    await page.getByTestId('bot-model').selectOption('custom-standin/text-only')
-    await page.getByTestId('bot-no-images').waitFor()
-    expect(await page.getByTestId('bot-send').isDisabled()).toBe(true)
+    await botsPage.getByTestId('bot-model').selectOption('custom-standin/text-only')
+    await botsPage.getByTestId('bot-no-images').waitFor()
+    expect(await botsPage.getByTestId('bot-send').isDisabled()).toBe(true)
 
     // Switch back to vision model -> guard clears and Send is enabled even with empty text (attachment-only send!).
-    await page.getByTestId('bot-model').selectOption('custom-standin/vision-standin')
-    await page.getByTestId('bot-no-images').waitFor({ state: 'detached', timeout: 5_000 })
-    expect(await page.getByTestId('bot-send').isDisabled()).toBe(false)
+    await botsPage.getByTestId('bot-model').selectOption('custom-standin/vision-standin')
+    await botsPage.getByTestId('bot-no-images').waitFor({ state: 'detached', timeout: 5_000 })
+    expect(await botsPage.getByTestId('bot-send').isDisabled()).toBe(false)
 
     // Preview pending image in ImagePreviewModal.
-    await page.getByTestId('bot-attachment-preview').click()
-    await page.getByTestId('image-preview-modal').waitFor()
-    await page.getByTestId('image-preview-close').click()
+    await botsPage.getByTestId('bot-attachment-preview').click()
+    await botsPage.getByTestId('image-preview-modal').waitFor()
+    await botsPage.getByTestId('image-preview-close').click()
 
     // Create Bot B while pending attachments exist on Bot A, then confirm pending tray cleared.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Bot Beta')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Beta' }).waitFor()
-    expect(await page.getByTestId('bot-attachments').count()).toBe(0)
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Bot Beta')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Beta' }).waitFor()
+    expect(await botsPage.getByTestId('bot-attachments').count()).toBe(0)
 
     // Go back to Bot Alpha, attach all 3 files, and send attachment-only message.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bot-row').filter({ hasText: 'Bot Alpha' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot Alpha' }).waitFor()
-    await page.getByTestId('bot-file-input').setInputFiles([imgFile, pdfFile, videoFile])
-    await page.getByTestId('bot-attachments').waitFor()
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Bot Alpha' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Alpha' }).waitFor()
+    await botsPage.getByTestId('bot-file-input').setInputFiles([imgFile, pdfFile, videoFile])
+    await botsPage.getByTestId('bot-attachments').waitFor()
+    await botsPage.getByTestId('bot-send').click()
 
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Got your attachments!' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Got your attachments!' }).waitFor()
 
     // Verify transcript image chip opens preview modal.
-    await page.getByTestId('chat-message-image-preview').click()
-    await page.getByTestId('image-preview-modal').waitFor()
-    await page.getByTestId('image-preview-close').click()
+    await botsPage.getByTestId('chat-message-image-preview').click()
+    await botsPage.getByTestId('image-preview-modal').waitFor()
+    await botsPage.getByTestId('image-preview-close').click()
 
     // Verify prompt manifest + inline image reached the stand-in AI endpoint.
     const chatReq = ai.requests.find((r) => r.lastUser.includes('<attachments-manifest>'))
@@ -280,14 +277,14 @@ describe('Bots attachments E2E', () => {
     expect(chatReq!.lastUser).not.toContain('UniqueTokenCobalt42')
 
     // Open Attachments view and wait for async PDF extraction + post-turn image description.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    expect(await page.getByTestId('bot-attachment-item').count()).toBe(3)
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(3)
 
-    const pdfRow = page.getByTestId('bot-attachment-item').filter({ hasText: 'quarterly.pdf' })
+    const pdfRow = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'quarterly.pdf' })
     await pdfRow.locator('[data-status="done"]').waitFor({ timeout: 10_000 })
     await pdfRow.getByTestId('bot-attachment-inspect-toggle').click()
-    await page.waitForFunction(
+    await botsPage.waitForFunction(
       () =>
         Array.from(document.querySelectorAll('[data-testid="bot-attachment-inspect"]')).some((el) =>
           (el.textContent ?? '').includes('UniqueTokenCobalt42'),
@@ -297,10 +294,10 @@ describe('Bots attachments E2E', () => {
     )
     expect(await pdfRow.getByTestId('bot-attachment-inspect').textContent()).toContain('UniqueTokenCobalt42')
 
-    const imgRow = page.getByTestId('bot-attachment-item').filter({ hasText: 'mock-shot.png' })
+    const imgRow = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'mock-shot.png' })
     await imgRow.locator('[data-status="done"]').waitFor({ timeout: 10_000 })
     await imgRow.getByTestId('bot-attachment-inspect-toggle').click()
-    await page.waitForFunction(
+    await botsPage.waitForFunction(
       () =>
         Array.from(document.querySelectorAll('[data-testid="bot-attachment-inspect"]')).some((el) =>
           (el.textContent ?? '').includes('SapphireChart'),
@@ -310,26 +307,26 @@ describe('Bots attachments E2E', () => {
     )
     expect(await imgRow.getByTestId('bot-attachment-inspect').textContent()).toContain('SapphireChart')
 
-    const vidRow = page.getByTestId('bot-attachment-item').filter({ hasText: 'clip.mp4' })
+    const vidRow = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'clip.mp4' })
     expect(await vidRow.locator('[data-status="skipped"]').textContent()).toMatch(/Metadata only/i)
 
     // Delete the PDF attachment with confirmation and verify file removed from disk + deleted chip in transcript.
     const storedPath = await pdfRow.locator('.og-bots__att-stored').getAttribute('title')
     expect(storedPath && existsSync(storedPath)).toBe(true)
     await pdfRow.getByTestId('bot-attachment-delete').click()
-    await page.getByRole('button', { name: 'Delete attachment' }).click()
-    await page.waitForFunction(
+    await botsPage.getByRole('button', { name: 'Delete attachment' }).click()
+    await botsPage.waitForFunction(
       () => document.querySelectorAll('[data-testid="bot-attachment-item"]').length === 2,
       undefined,
       { timeout: 5_000 },
     )
-    expect(await page.getByTestId('bot-attachment-item').count()).toBe(2)
+    expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(2)
     expect(storedPath && existsSync(storedPath)).toBe(false)
 
     // Jump back to originating message from the video attachment.
     await vidRow.getByTestId('bot-attachment-jump').click()
-    await page.getByTestId('bot-transcript').waitFor()
-    expect(await page.getByTestId('chat-attachment-deleted').textContent()).toContain('quarterly.pdf')
+    await botsPage.getByTestId('bot-transcript').waitFor()
+    expect(await botsPage.getByTestId('chat-attachment-deleted').textContent()).toContain('quarterly.pdf')
   })
 
   test('degrades gracefully when sidecar is unavailable', async () => {
@@ -350,19 +347,19 @@ describe('Bots attachments E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Offline Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Offline Bot' }).waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Offline Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Offline Bot' }).waitFor()
 
-    await page.getByTestId('bot-file-input').setInputFiles([pdfFile])
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Acknowledged without extractor.' }).waitFor()
+    await botsPage.getByTestId('bot-file-input').setInputFiles([pdfFile])
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Acknowledged without extractor.' }).waitFor()
 
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    const row = page.getByTestId('bot-attachment-item').filter({ hasText: 'manual.pdf' })
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    const row = botsPage.getByTestId('bot-attachment-item').filter({ hasText: 'manual.pdf' })
     await row.locator('[data-status="unavailable"]').waitFor({ timeout: 10_000 })
   })
 
@@ -453,34 +450,34 @@ describe('Bots attachments E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-new').click()
-    await page.getByLabel('Name').fill('Queue Tools Bot')
-    await page.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Queue Tools Bot' }).waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-new').click()
+    await botsPage.getByLabel('Name').fill('Queue Tools Bot')
+    await botsPage.getByRole('button', { name: 'Create bot' }).click()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Queue Tools Bot' }).waitFor()
 
     // Start slow turn one.
-    await page.getByTestId('bot-input').fill('Hold turn one')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Hold turn one')
+    await botsPage.getByTestId('bot-send').click()
     await firstTurnReady
 
     // While busy, attach a file and send attachment-only -> must queue instead of erroring.
-    await page.getByTestId('bot-file-input').setInputFiles([queuedFile])
-    await page.getByTestId('bot-attachments').waitFor()
-    expect(await page.getByTestId('bot-send').textContent()).toContain('Queue')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-queued').waitFor()
-    expect(await page.getByTestId('bot-queued-item').textContent()).toContain('queued-note.txt')
+    await botsPage.getByTestId('bot-file-input').setInputFiles([queuedFile])
+    await botsPage.getByTestId('bot-attachments').waitFor()
+    expect(await botsPage.getByTestId('bot-send').textContent()).toContain('Queue')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-queued').waitFor()
+    expect(await botsPage.getByTestId('bot-queued-item').textContent()).toContain('queued-note.txt')
 
     // Release turn one and confirm queued turn two runs with the attachment.
     releaseFirstTurn()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Turn one finished.' }).waitFor()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Turn two processed queued attachment.' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Turn one finished.' }).waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Turn two processed queued attachment.' }).waitFor()
 
     // Wait for plain-text indexing to complete, verify lightweight list payload, then compact BEFORE search/retrieval.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    await page
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    await botsPage
       .getByTestId('bot-attachment-item')
       .filter({ hasText: 'queued-note.txt' })
       .locator('[data-status="done"]')
@@ -504,7 +501,7 @@ describe('Bots attachments E2E', () => {
       expect(listAttRes.value.attachments[0].extractedText).toBe('')
       expect(listAttRes.value.attachments[0].hasExtractedText).toBe(true)
     }
-    await page.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-attachments-back').click()
 
     // Trigger compaction before searching so post-compaction attachment retrieval is exercised end-to-end.
     const compactRes = await page.evaluate(
@@ -512,22 +509,22 @@ describe('Bots attachments E2E', () => {
       botId,
     )
     expect(compactRes.ok).toBe(true)
-    await page.getByTestId('bot-notice').filter({ hasText: /Compacted/i }).waitFor({ timeout: 10_000 })
+    await botsPage.getByTestId('bot-notice').filter({ hasText: /Compacted/i }).waitFor({ timeout: 10_000 })
 
     // Run tool sequence: bot_search_history -> bot_read_attachment -> bot_attachment_add -> bot_attachment_delete.
-    await page.getByTestId('bot-input').fill('Run attachment tools')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Attachment tools completed.' }).waitFor()
+    await botsPage.getByTestId('bot-input').fill('Run attachment tools')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Attachment tools completed.' }).waitFor()
 
     expect(searchedAttachmentId).toBeTruthy()
     expect(readOutput).toContain('QueuedUniqueNeedle77')
     expect(addedAttachmentId).toBeTruthy()
 
     // Verify added attachment was hard-deleted while the original queued attachment remains.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor()
-    expect(await page.getByTestId('bot-attachment-item').count()).toBe(1)
-    expect(await page.getByTestId('bot-attachment-item').textContent()).toContain('queued-note.txt')
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor()
+    expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(1)
+    expect(await botsPage.getByTestId('bot-attachment-item').textContent()).toContain('queued-note.txt')
 
     // Verify activity log recorded bot-attributed add and delete operations.
     const botActivity = await page.evaluate(async () =>

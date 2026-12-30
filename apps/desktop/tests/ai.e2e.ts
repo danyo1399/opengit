@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { AI_KEY, configureAi, launchApp, openChanges, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, openChanges, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -758,15 +758,15 @@ describe('AI assistance', () => {
     await expect.poll(() => chatReasoning.locator('option[value="xhigh"]').textContent()).toBe('Reasoning: Extra high')
     await expect.poll(() => chatReasoning.locator('option[value="max"]').textContent()).toBe('Reasoning: Max')
 
-    await app.page.getByTestId('toolbar-bots').click()
-    await app.page.getByTestId('bots-new').click()
-    const createDialog = app.page.getByRole('dialog', { name: 'New bot' })
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Extended Effort Bot')
     await createDialog.getByLabel('About').fill('Use extended reasoning.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
 
-    const botReasoning = app.page.getByTestId('bot-reasoning')
+    const botReasoning = botsPage.getByTestId('bot-reasoning')
     await botReasoning.waitFor()
     await expect
       .poll(() => botReasoning.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)))

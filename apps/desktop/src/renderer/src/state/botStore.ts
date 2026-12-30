@@ -77,7 +77,6 @@ import { createStreamEventBatcher } from '@renderer/components/chat/streamEventB
 import { toast } from '@renderer/state/uiStore'
 
 export interface BotStoreState {
-  paneOpen: boolean
   activeBotId: string | null
   bots: BotSummary[]
   groups: BotGroup[]
@@ -171,7 +170,6 @@ export interface BotStoreState {
   skillInclusionsErrorByBot: Record<string, string | null>
 
   hydrate: () => Promise<void>
-  togglePane: (open?: boolean) => void
   openBot: (
     botId: string,
     options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' },
@@ -295,7 +293,6 @@ export interface BotStoreState {
 }
 
 const INITIAL_STATE = {
-  paneOpen: false,
   activeBotId: null as string | null,
   bots: [] as BotSummary[],
   groups: [] as BotGroup[],
@@ -696,24 +693,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    togglePane: (open) => {
-      const next = open ?? !get().paneOpen
-      set({ paneOpen: next })
-      if (next && !get().loaded) {
-        void get().hydrate()
-      } else if (next && get().activeBotId) {
-        const activeId = get().activeBotId!
-        const active = get().bots.find((bot) => bot.id === activeId)
-        if (active?.unread) void api.bots.markRead(activeId).catch(() => undefined)
-      }
-    },
-
     openBot: async (botId, openOptions) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
       const knownTarget = get().bots.find((bot) => bot.id === botId) ?? null
       set({
-        paneOpen: true,
         activeBotId: botId,
         skillLibraryOpen: false,
         skillLibrarySelectedRef: null,
@@ -1355,7 +1339,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
       if (
         ((event.type === 'settled' && !event.aborted) || event.type === 'notification') &&
-        state.paneOpen &&
+        !state.skillLibraryOpen &&
         state.activeBotId === botId
       ) {
         void api.bots.markRead(botId).catch(() => undefined)
@@ -2118,7 +2102,6 @@ export const useBots = create<BotStoreState>()((set, get) => {
       const prevActive = get().activeBotId
       if (prevActive) eventBatcher.flush(prevActive)
       set({
-        paneOpen: true,
         activeBotId: null,
         skillLibraryOpen: true,
         skillLibrarySelectedRef: ref,

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { openBotsDb } from '../src/main/botsDb'
 import { defaultBotSettings } from '../src/shared/bots'
-import { launchApp, type LaunchedApp } from './harness'
+import { launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 // Valid 1x1 red PNG bytes (68 bytes).
 const PNG_1X1_BYTES = Buffer.from(
@@ -191,16 +191,16 @@ describe('Bots lazy subviews, media thumbnails, and on-demand tool outputs E2E (
     const { page } = app
     await page.getByTestId('welcome-view').waitFor()
 
-    // Open Bots pane and select the seeded bot.
-    await page.getByTestId('welcome-bots').click()
-    const botRow = page.getByTestId('bot-row').filter({ hasText: 'Lazy Scale Bot' })
+    // Open Bots window and select the seeded bot.
+    const botsPage = await openBotsWindow(app)
+    const botRow = botsPage.getByTestId('bot-row').filter({ hasText: 'Lazy Scale Bot' })
     await botRow.waitFor({ state: 'visible', timeout: 15_000 })
     await botRow.click()
 
-    await page.getByTestId('bot-transcript').waitFor({ state: 'visible', timeout: 15_000 })
+    await botsPage.getByTestId('bot-transcript').waitFor({ state: 'visible', timeout: 15_000 })
 
     // Verify raw IPC bots.open payload is slim (omits subview arrays, no base64, large tool output truncated, bounded bytes).
-    const ipcDetail = (await page.evaluate((id) => window.opengit.invoke('bots.open', [id]), botId)) as {
+    const ipcDetail = (await botsPage.evaluate((id) => window.opengit.invoke('bots.open', [id]), botId)) as {
       ok: boolean
       value?: Record<string, unknown>
     }
@@ -215,16 +215,16 @@ describe('Bots lazy subviews, media thumbnails, and on-demand tool outputs E2E (
     expect(ipcDetail.value?.routines).toBeUndefined()
 
     // Pinned bar displays accurate count & excerpt immediately from slim detail without opening popover.
-    await page.getByTestId('bot-pinned-bar').waitFor({ state: 'visible', timeout: 10_000 })
-    expect(await page.getByTestId('bot-pinned-count').textContent()).toBe('1')
-    expect(await page.getByTestId('bot-pinned-bar-excerpt').textContent()).toContain('PINNED_DECISION_SUMMARY')
+    await botsPage.getByTestId('bot-pinned-bar').waitFor({ state: 'visible', timeout: 10_000 })
+    expect(await botsPage.getByTestId('bot-pinned-count').textContent()).toBe('1')
+    expect(await botsPage.getByTestId('bot-pinned-bar-excerpt').textContent()).toContain('PINNED_DECISION_SUMMARY')
 
     // Deleted attachment chip resolves immediately from referencedAttachments BEFORE Attachments subview is opened!
-    await page.getByTestId('chat-attachment-deleted').waitFor({ state: 'visible', timeout: 10_000 })
-    expect(await page.getByTestId('chat-attachment-deleted').textContent()).toContain('deleted-spec.pdf')
+    await botsPage.getByTestId('chat-attachment-deleted').waitFor({ state: 'visible', timeout: 10_000 })
+    expect(await botsPage.getByTestId('chat-attachment-deleted').textContent()).toContain('deleted-spec.pdf')
 
     // Transcript image uses lazy thumbnail URL (no base64 data URI) and `loading="lazy"`.
-    const imgBtn = page.getByTestId('chat-message-image-preview')
+    const imgBtn = botsPage.getByTestId('chat-message-image-preview')
     await imgBtn.waitFor({ state: 'visible', timeout: 10_000 })
     const imgEl = imgBtn.locator('img')
     expect(await imgEl.getAttribute('loading')).toBe('lazy')
@@ -234,12 +234,12 @@ describe('Bots lazy subviews, media thumbnails, and on-demand tool outputs E2E (
 
     // Clicking the thumbnail opens full-size lightbox.
     await imgBtn.click()
-    const modalImg = page.locator('.og-img-preview__img, img[alt="chart.png"]').last()
+    const modalImg = botsPage.locator('.og-img-preview__img, img[alt="chart.png"]').last()
     await modalImg.waitFor({ state: 'visible', timeout: 10_000 })
-    await page.keyboard.press('Escape')
+    await botsPage.keyboard.press('Escape')
 
     // Expanding truncated tool card fetches full output on demand and reveals tail marker.
-    const toolCard = page.getByTestId('bot-tool').first()
+    const toolCard = botsPage.getByTestId('bot-tool').first()
     await toolCard.waitFor({ state: 'visible', timeout: 10_000 })
     await toolCard.locator('.og-chat__tool-head').click()
     const toolOutput = toolCard.getByTestId('bot-tool-output')
@@ -251,32 +251,32 @@ describe('Bots lazy subviews, media thumbnails, and on-demand tool outputs E2E (
     )
 
     // Open Pinned popover -> lazy-loads pins list.
-    await page.getByTestId('bot-pinned-bar').click()
-    await page.getByTestId('bot-pinned-popover').waitFor({ state: 'visible', timeout: 10_000 })
-    await vi.waitFor(async () => expect(await page.getByTestId('bot-pinned-item').count()).toBe(1))
-    await page.getByTestId('bot-pinned-popover-close').click()
+    await botsPage.getByTestId('bot-pinned-bar').click()
+    await botsPage.getByTestId('bot-pinned-popover').waitFor({ state: 'visible', timeout: 10_000 })
+    await vi.waitFor(async () => expect(await botsPage.getByTestId('bot-pinned-item').count()).toBe(1))
+    await botsPage.getByTestId('bot-pinned-popover-close').click()
 
     // Open Attachments subview -> lazy-loads stored attachments with lazy-loaded thumbnail.
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByTestId('bot-attachments-view').waitFor({ state: 'visible', timeout: 10_000 })
-    await vi.waitFor(async () => expect(await page.getByTestId('bot-attachment-item').count()).toBe(1))
-    expect(await page.getByTestId('bot-attachments-view').locator('img.og-bots__att-thumb').getAttribute('loading')).toBe('lazy')
-    await page.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByTestId('bot-attachments-view').waitFor({ state: 'visible', timeout: 10_000 })
+    await vi.waitFor(async () => expect(await botsPage.getByTestId('bot-attachment-item').count()).toBe(1))
+    expect(await botsPage.getByTestId('bot-attachments-view').locator('img.og-bots__att-thumb').getAttribute('loading')).toBe('lazy')
+    await botsPage.getByTestId('bot-attachments-back').click()
 
     // Open Knowledge subview -> lazy-loads rules and skills.
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByTestId('bot-knowledge-view').waitFor({ state: 'visible', timeout: 10_000 })
-    await vi.waitFor(async () => expect(await page.getByTestId('bot-knowledge-item').count()).toBe(2))
-    await page.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByTestId('bot-knowledge-view').waitFor({ state: 'visible', timeout: 10_000 })
+    await vi.waitFor(async () => expect(await botsPage.getByTestId('bot-knowledge-item').count()).toBe(2))
+    await botsPage.getByTestId('bot-knowledge-back').click()
 
     // Open Routines subview -> lazy-loads routines.
-    await page.getByTestId('bot-routines-toggle').click()
-    await page.getByTestId('bot-routines-view').waitFor({ state: 'visible', timeout: 10_000 })
-    await vi.waitFor(async () => expect(await page.getByTestId('bot-routine-row').count()).toBe(1))
-    expect(await page.getByTestId('bot-routine-name').textContent()).toBe('Nightly Check')
-    await page.getByTestId('bot-routines-back').click()
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await botsPage.getByTestId('bot-routines-view').waitFor({ state: 'visible', timeout: 10_000 })
+    await vi.waitFor(async () => expect(await botsPage.getByTestId('bot-routine-row').count()).toBe(1))
+    expect(await botsPage.getByTestId('bot-routine-name').textContent()).toBe('Nightly Check')
+    await botsPage.getByTestId('bot-routines-back').click()
 
     // Back in chat without regressions.
-    await page.getByTestId('bot-transcript').waitFor({ state: 'visible', timeout: 10_000 })
+    await botsPage.getByTestId('bot-transcript').waitFor({ state: 'visible', timeout: 10_000 })
   }, 60_000)
 })

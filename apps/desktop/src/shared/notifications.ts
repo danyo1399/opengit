@@ -51,6 +51,8 @@ export interface SystemNotificationInput {
   id: string
   title: string
   body: string
+  /** Optional origin metadata used by the main process to route OS notification clicks to the right window. */
+  source?: NotificationSource
 }
 
 export const MAX_NOTIFICATIONS = 100

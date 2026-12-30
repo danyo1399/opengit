@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { openSqliteConnection } from '../src/main/db/sqlite'
 import { cleanupFixtures, createFixture } from './fixture'
-import { configureAi, launchApp, waitFor, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: Array<() => Promise<void>> = []
@@ -151,23 +151,23 @@ async function startMultiTurnAi(
   }
 }
 
-async function createBot(page: LaunchedApp['page'], name: string, profile: string): Promise<void> {
-  await page.getByTestId('toolbar-bots').click()
-  await page.getByTestId('bots-pane').waitFor()
-  await page.getByTestId('bots-new').click()
-  const dialog = page.getByRole('dialog', { name: 'New bot' })
+async function createBot(launched: LaunchedApp, name: string, profile: string): Promise<LaunchedApp['page']> {
+  const botsPage = await openBotsWindow(launched, { trigger: 'tab-bar' })
+  await botsPage.getByTestId('bots-new').click()
+  const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
   await dialog.getByLabel('About').fill(profile)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
-  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+  await botsPage.getByTestId('bot-chat-title').getByText(name).waitFor()
+  return botsPage
 }
 
-async function sendBotMessage(page: LaunchedApp['page'], text: string, expectReplyText: string): Promise<void> {
-  const input = page.getByTestId('bot-input')
+async function sendBotMessage(botsPage: LaunchedApp['page'], text: string, expectReplyText: string): Promise<void> {
+  const input = botsPage.getByTestId('bot-input')
   await input.fill(text)
   await input.press('Enter')
-  await page.getByTestId('bot-transcript').getByText(expectReplyText).waitFor({ timeout: 30_000 })
+  await botsPage.getByTestId('bot-transcript').getByText(expectReplyText).waitFor({ timeout: 30_000 })
 }
 
 /**
@@ -526,15 +526,15 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
-    await createBot(page, 'Watch Coordinator', 'Watches CLI agents without polling.')
+    const botsPage = await createBot(app, 'Watch Coordinator', 'Watches CLI agents without polling.')
 
     // 1. Start + default attention watch -> bot finishes turn immediately, then wakes automatically when done with text-only output.
-    await sendBotMessage(page, 'SCENARIO_FINISH', 'SCENARIO_FINISH_WATCHING:')
+    await sendBotMessage(botsPage, 'SCENARIO_FINISH', 'SCENARIO_FINISH_WATCHING:')
     expect(finishWatchId).toBeTruthy()
     expect(toolResults.get('finish_watch')).toContain('Condition: attention')
     expect(toolResults.get('finish_list_active')).toContain(finishWatchId)
 
-    await page.getByTestId('bot-transcript').getByText(`WAKE_FINISH_OK:${finishWatchId}`).waitFor({ timeout: 30_000 })
+    await botsPage.getByTestId('bot-transcript').getByText(`WAKE_FINISH_OK:${finishWatchId}`).waitFor({ timeout: 30_000 })
     expect(toolResults.get('finish_wake_get')).toContain('Lifecycle: idle')
     expect(toolResults.get('finish_wake_msgs')).toContain('E2E_WATCH_DONE: FINISH_DELAYED build widget')
     expect(toolResults.get('finish_wake_msgs')).toContain('SECRET_CMD_MARKER')
@@ -552,8 +552,8 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     expect(wakePrompts[0]).not.toContain('Recent messages:')
 
     // 2. Default attention watch wakes on interactive waiting with waiting-specific guidance and no leaked tool/command.
-    await sendBotMessage(page, 'SCENARIO_WAITING', 'SCENARIO_WAITING_WATCHING:')
-    await page.getByTestId('bot-transcript').getByText(`WAKE_WAITING_OK:${waitingWatchId}`).waitFor({ timeout: 30_000 })
+    await sendBotMessage(botsPage, 'SCENARIO_WAITING', 'SCENARIO_WAITING_WATCHING:')
+    await botsPage.getByTestId('bot-transcript').getByText(`WAKE_WAITING_OK:${waitingWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[1]).toContain(waitingWatchId)
     expect(wakePrompts[1]).toContain('Condition: `attention`')
     expect(wakePrompts[1]).toContain('Outcome: `waiting`')
@@ -561,16 +561,16 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     expect(wakePrompts[1]).not.toContain('SHOULD_NOT_LEAK_CMD')
 
     // 3. Failed turn wake with failure guidance.
-    await sendBotMessage(page, 'SCENARIO_FAILED', 'SCENARIO_FAILED_WATCHING:')
-    await page.getByTestId('bot-transcript').getByText(`WAKE_FAILED_OK:${failedWatchId}`).waitFor({ timeout: 30_000 })
+    await sendBotMessage(botsPage, 'SCENARIO_FAILED', 'SCENARIO_FAILED_WATCHING:')
+    await botsPage.getByTestId('bot-transcript').getByText(`WAKE_FAILED_OK:${failedWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[2]).toContain(failedWatchId)
     expect(wakePrompts[2]).toContain('Outcome: `failed`')
     expect(wakePrompts[2]).toContain('Simulated turn failure')
     expect(wakePrompts[2]).toMatch(/silently retry/i)
 
     // 4. Timeout wake with timeout hint & non-polling guidance.
-    await sendBotMessage(page, 'SCENARIO_TIMEOUT', 'SCENARIO_TIMEOUT_WATCHING:')
-    await page.getByTestId('bot-transcript').getByText(`WAKE_TIMEOUT_OK:${timeoutWatchId}`).waitFor({ timeout: 30_000 })
+    await sendBotMessage(botsPage, 'SCENARIO_TIMEOUT', 'SCENARIO_TIMEOUT_WATCHING:')
+    await botsPage.getByTestId('bot-transcript').getByText(`WAKE_TIMEOUT_OK:${timeoutWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[3]).toContain(timeoutWatchId)
     expect(wakePrompts[3]).toContain('Outcome: `timed-out`')
     expect(wakePrompts[3]).toContain('timedOut: true')
@@ -661,8 +661,8 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await configureAi(app.page, ai.url)
-    await createBot(app.page, 'Restart Watcher', 'Recovers watches across restarts.')
-    await sendBotMessage(app.page, 'REGISTER_RESTART_WATCH', 'WATCH_REGISTERED_FOR_RESTART:')
+    const botsPage1 = await createBot(app, 'Restart Watcher', 'Recovers watches across restarts.')
+    await sendBotMessage(botsPage1, 'REGISTER_RESTART_WATCH', 'WATCH_REGISTERED_FOR_RESTART:')
     expect(agentId).toBeTruthy()
     expect(watchId).toBeTruthy()
     expect(wakePrompts).toHaveLength(0)
@@ -694,11 +694,10 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     expect(wakePrompts[0]).toContain(watchId)
     expect(wakePrompts[0]).toContain(agentId)
 
-    // Open Bots pane and verify the bot processed the wake and replied RESTART_RECOVERY_WAKE_OK.
-    await app.page.getByTestId('toolbar-bots').click()
-    await app.page.getByTestId('bots-pane').waitFor()
-    await app.page.getByText('Restart Watcher').first().click()
-    await app.page.getByTestId('bot-transcript').getByText(`RESTART_RECOVERY_WAKE_OK:${watchId}`).waitFor({ timeout: 20_000 })
+    // Open Bots window and verify the bot processed the wake and replied RESTART_RECOVERY_WAKE_OK.
+    const botsPage2 = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage2.getByText('Restart Watcher').first().click()
+    await botsPage2.getByTestId('bot-transcript').getByText(`RESTART_RECOVERY_WAKE_OK:${watchId}`).waitFor({ timeout: 20_000 })
 
     await app.close()
     app = null

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AI_KEY, configureAi, launchApp, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -272,27 +272,25 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await page.getByRole('button', { name: 'Close Preferences' }).click()
       await page.getByTestId('welcome-view').waitFor()
 
-      // Open Bots pane and create two bots: Release Watcher and Nightly Monitor.
-      await page.getByTestId('welcome-bots').click()
-      await page.getByTestId('bots-panel').waitFor()
+      // Open Bots window and create two bots: Release Watcher and Nightly Monitor.
+      let botsPage = await openBotsWindow(app)
 
-      await page.getByTestId('bots-new').click()
-      let dialog = page.getByRole('dialog', { name: 'New bot' })
+      await botsPage.getByTestId('bots-new').click()
+      let dialog = botsPage.getByRole('dialog', { name: 'New bot' })
       await dialog.waitFor()
       await dialog.getByLabel('Name').fill('Nightly Monitor')
       await dialog.getByLabel('About').fill('Monitors nightly health checks.')
       await dialog.getByRole('button', { name: 'Create bot' }).click()
-      await page.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
 
-      // Go back to bot list and create Release Watcher.
-      await page.getByTestId('bot-back').click()
-      await page.getByTestId('bots-new').click()
-      dialog = page.getByRole('dialog', { name: 'New bot' })
+      // Create Release Watcher from the visible sidebar.
+      await botsPage.getByTestId('bots-new').click()
+      dialog = botsPage.getByRole('dialog', { name: 'New bot' })
       await dialog.waitFor()
       await dialog.getByLabel('Name').fill('Release Watcher')
       await dialog.getByLabel('About').fill('Tracks deployment status.')
       await dialog.getByRole('button', { name: 'Create bot' }).click()
-      await page.getByTestId('bot-chat-title').getByText('Release Watcher').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Release Watcher').waitFor()
 
       // Discover bot IDs from `<userDataDir>/bots/` so Bot A can wake Bot B headless.
       const botsDir = path.join(userDataDir, 'bots')
@@ -338,25 +336,25 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await expect.poll(() => webPage.getByTestId('bot-chat-title').innerText()).toBe('Release Watcher')
 
       // 1. Trigger `notify_user` while Release Watcher chat is visibly open (simplified view default).
-      await page.getByTestId('bot-composer').locator('textarea').fill('RUN_NOTIFY_DEPLOY')
-      await page.getByTestId('bot-send').click()
+      await botsPage.getByTestId('bot-composer').locator('textarea').fill('RUN_NOTIFY_DEPLOY')
+      await botsPage.getByTestId('bot-send').click()
 
       // Card appears in Desktop simplified view (`showThinkingAndTools === false`) while tool chips remain hidden.
-      const desktopCard = page.getByTestId('bot-message-notification').first()
+      const desktopCard = botsPage.getByTestId('bot-message-notification').first()
       await desktopCard.waitFor({ timeout: 20_000 })
       expect(await desktopCard.getByTestId('bot-notification-sender').innerText()).toBe('Release Watcher')
       expect(await desktopCard.getByTestId('bot-notification-title').innerText()).toBe('Deploy v4.2 ready')
       expect(await desktopCard.getByTestId('bot-notification-body').innerText()).toContain('42 checks')
       expect(await desktopCard.locator('strong', { hasText: '42 checks' }).count()).toBe(1)
-      await page.getByTestId('bot-message-assistant').filter({ hasText: 'Deployment summary posted.' }).waitFor()
-      expect(await page.getByTestId('bot-tool').count()).toBe(0)
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Deployment summary posted.' }).waitFor()
+      expect(await botsPage.getByTestId('bot-tool').count()).toBe(0)
 
       // Toggling thinking & tools reveals the notify_user tool chip; hiding again keeps the notification card visible.
-      await page.getByTestId('bot-toggle-traces').click()
-      await expect.poll(() => page.getByTestId('bot-tool').count()).toBeGreaterThanOrEqual(1)
-      await page.getByTestId('bot-toggle-traces').click()
-      await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(0)
-      expect(await page.getByTestId('bot-message-notification').count()).toBe(1)
+      await botsPage.getByTestId('bot-toggle-traces').click()
+      await expect.poll(() => botsPage.getByTestId('bot-tool').count()).toBeGreaterThanOrEqual(1)
+      await botsPage.getByTestId('bot-toggle-traces').click()
+      await expect.poll(() => botsPage.getByTestId('bot-tool').count()).toBe(0)
+      expect(await botsPage.getByTestId('bot-message-notification').count()).toBe(1)
 
       // Verify Pi session JSONL has NO synthetic assistant duplicate of the notification body.
       const piHistoryPath = path.join(botsDir, releaseBotId, 'chat-history.jsonl')
@@ -387,11 +385,11 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await popover.waitFor({ state: 'detached' })
 
       // In-chat search finds the notification card and jumps cleanly without errors.
-      await page.getByTestId('bot-search-toggle').click()
-      await page.getByTestId('bot-search-input').fill('42 checks')
-      await expect.poll(() => page.getByTestId('bot-search-result').count()).toBeGreaterThanOrEqual(1)
-      await page.getByTestId('bot-search-result').first().click()
-      await expect.poll(() => page.getByTestId('bot-search-panel').count()).toBe(0)
+      await botsPage.getByTestId('bot-search-toggle').click()
+      await botsPage.getByTestId('bot-search-input').fill('42 checks')
+      await expect.poll(() => botsPage.getByTestId('bot-search-result').count()).toBeGreaterThanOrEqual(1)
+      await botsPage.getByTestId('bot-search-result').first().click()
+      await expect.poll(() => botsPage.getByTestId('bot-search-panel').count()).toBe(0)
 
       // Remote Web received the notification card live over SSE in simplified view.
       const remoteCard = webPage.getByTestId('bot-message-notification').first()
@@ -408,9 +406,9 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await expect.poll(() => webPage.getByTestId('bot-search-panel').count()).toBe(0)
 
       // 2. Wake Nightly Monitor headless while its chat is NOT open: verify unread, preview, bell + OS notification, and click navigation.
-      await page.getByTestId('bot-composer').locator('textarea').fill('WAKE_BG_BOT')
-      await page.getByTestId('bot-send').click()
-      await page.getByTestId('bot-message-assistant').filter({ hasText: 'Dispatched check to Nightly Monitor.' }).waitFor({ timeout: 20_000 })
+      await botsPage.getByTestId('bot-composer').locator('textarea').fill('WAKE_BG_BOT')
+      await botsPage.getByTestId('bot-send').click()
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Dispatched check to Nightly Monitor.' }).waitFor({ timeout: 20_000 })
 
       // OS notification IS emitted for Nightly Monitor because it is hidden and outside any quiet window.
       const osAlerts = await waitFor(
@@ -422,9 +420,8 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       expect(osAlerts[0].body).toContain('Nightly Monitor')
       expect(osAlerts[0].body).toContain('Found 2 stale branches needing review.')
 
-      // Verify unread badge and list preview updated in Desktop Bots list.
-      await page.getByTestId('bot-back').click()
-      const bgRow = page.locator(`[data-testid="bot-row"][data-bot-id="${targetBgBotId}"]`)
+      // Verify unread badge and list preview updated in Desktop Bots sidebar.
+      const bgRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${targetBgBotId}"]`)
       await bgRow.waitFor()
       await expect.poll(() => bgRow.getAttribute('data-unread')).not.toBe('0')
       expect(await bgRow.innerText()).toContain('Nightly audit alert')
@@ -443,8 +440,8 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await bgBellItem.waitFor()
       await bgBellItem.getByTestId('notification-open').click()
       await popover.waitFor({ state: 'detached' })
-      await page.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
-      const bgDesktopCard = page.getByTestId('bot-message-notification').first()
+      await botsPage.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
+      const bgDesktopCard = botsPage.getByTestId('bot-message-notification').first()
       await bgDesktopCard.waitFor()
       expect(await bgDesktopCard.getByTestId('bot-notification-title').innerText()).toBe('Nightly audit alert')
       expect(await bgDesktopCard.getByTestId('bot-notification-body').innerText()).toContain('Found 2 stale branches needing review.')
@@ -487,20 +484,18 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       app = await launchApp({ userDataDir })
       page = app.page
       await page.getByTestId('welcome-view').waitFor()
-      await page.getByTestId('welcome-bots').click()
-      await page.getByTestId('bots-panel').waitFor()
+      botsPage = await openBotsWindow(app)
 
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${releaseBotId}"]`).click()
-      await page.getByTestId('bot-chat-title').getByText('Release Watcher').waitFor()
-      const persistedCard = page.getByTestId('bot-message-notification').first()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${releaseBotId}"]`).click()
+      await botsPage.getByTestId('bot-chat-title').getByText('Release Watcher').waitFor()
+      const persistedCard = botsPage.getByTestId('bot-message-notification').first()
       await persistedCard.waitFor()
       expect(await persistedCard.getByTestId('bot-notification-title').innerText()).toBe('Deploy v4.2 ready')
       expect(await persistedCard.getByTestId('bot-notification-body').innerText()).toContain('42 checks')
 
-      await page.getByTestId('bot-back').click()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${targetBgBotId}"]`).click()
-      await page.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
-      const persistedBgCard = page.getByTestId('bot-message-notification').first()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${targetBgBotId}"]`).click()
+      await botsPage.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
+      const persistedBgCard = botsPage.getByTestId('bot-message-notification').first()
       await persistedBgCard.waitFor()
       expect(await persistedBgCard.getByTestId('bot-notification-title').innerText()).toBe('Nightly audit alert')
     },

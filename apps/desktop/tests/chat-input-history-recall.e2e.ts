@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, releaseDataFolder, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -277,22 +277,21 @@ describe('chat composer sent-message recall via ghost-text preview', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
 
-    // Create Bot A and Bot B.
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    // Create Bot A and Bot B in the dedicated Bots window.
+    let botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
 
-    await page.getByTestId('bots-new').click()
-    let dialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    let dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name', { exact: true }).fill('Bot A')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot A' }).waitFor()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot A' }).waitFor()
 
-    const botInput = page.getByTestId('bot-input')
-    const botGhost = page.getByTestId('bot-input-ghost')
-    const botGhostText = page.locator('[data-testid="bot-input-ghost"] .og-chat__ghost-text')
-    const botBadge = page.getByTestId('bot-input-ghost-badge')
-    const botSend = page.getByTestId('bot-send')
+    const botInput = botsPage.getByTestId('bot-input')
+    const botGhost = botsPage.getByTestId('bot-input-ghost')
+    const botGhostText = botsPage.locator('[data-testid="bot-input-ghost"] .og-chat__ghost-text')
+    const botBadge = botsPage.getByTestId('bot-input-ghost-badge')
+    const botSend = botsPage.getByTestId('bot-send')
 
     // No history on Bot A: ArrowUp is a no-op and badge never renders.
     await botInput.focus()
@@ -303,12 +302,12 @@ describe('chat composer sent-message recall via ghost-text preview', () => {
     // Send two messages to Bot A.
     await botInput.fill('Alpha bot question')
     await botInput.press('Enter')
-    await page.getByText('BotAck: Alpha bot question').waitFor()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'BotAck: Alpha bot question' }).waitFor()
 
     await botInput.fill('Beta bot question')
     await botInput.press('Enter')
-    await page.getByText('BotAck: Beta bot question').waitFor()
-    await expect.poll(() => page.getByTestId('bot-abort').count()).toBe(0)
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'BotAck: Beta bot question' }).waitFor()
+    await expect.poll(() => botsPage.getByTestId('bot-abort').count()).toBe(0)
 
     const sentBeforeRecall = model.receivedUserMessages.length
 
@@ -333,21 +332,21 @@ describe('chat composer sent-message recall via ghost-text preview', () => {
     expect(await botGhostText.textContent()).toBe('Beta bot question')
 
     // Escape dismisses ghost FIRST without clearing an attached pending quote.
-    const assistantBubble = page.getByTestId('bot-message-assistant').last()
+    const assistantBubble = botsPage.getByTestId('bot-message-assistant').last()
     await assistantBubble.hover()
     await assistantBubble.getByTestId('bot-quote-btn').click()
-    await page.getByTestId('bot-composer-quote').waitFor()
+    await botsPage.getByTestId('bot-composer-quote').waitFor()
 
     await botInput.focus()
     await botInput.press('ArrowUp')
     await botGhost.waitFor()
     await botInput.press('Escape')
     expect(await botGhost.count()).toBe(0)
-    expect(await page.getByTestId('bot-composer-quote').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-composer-quote').isVisible()).toBe(true)
 
     // Second Escape clears the pending quote.
     await botInput.press('Escape')
-    expect(await page.getByTestId('bot-composer-quote').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-composer-quote').count()).toBe(0)
 
     // Tab accepts ghost text with caret at end.
     await botInput.press('ArrowUp')
@@ -367,13 +366,12 @@ describe('chat composer sent-message recall via ghost-text preview', () => {
     })
 
     // Switch to Bot B: ghost dismissed and Bot A's history is not shared with Bot B.
-    await page.getByTestId('bot-back').click()
-    await page.getByTestId('bots-new').click()
-    dialog = page.getByRole('dialog', { name: 'New bot' })
+    await botsPage.getByTestId('bots-new').click()
+    dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name', { exact: true }).fill('Bot B')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').filter({ hasText: 'Bot B' }).waitFor()
+    await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot B' }).waitFor()
 
     await botInput.focus()
     await botInput.press('ArrowUp')
@@ -388,13 +386,12 @@ describe('chat composer sent-message recall via ghost-text preview', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bot-row').filter({ hasText: 'Bot A' }).click()
-    await page.getByText('BotAck: Beta bot question').waitFor()
+    botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Bot A' }).click()
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'BotAck: Beta bot question' }).waitFor()
 
-    const restartedBotInput = page.getByTestId('bot-input')
-    const restartedBotGhostText = page.locator('[data-testid="bot-input-ghost"] .og-chat__ghost-text')
+    const restartedBotInput = botsPage.getByTestId('bot-input')
+    const restartedBotGhostText = botsPage.locator('[data-testid="bot-input-ghost"] .og-chat__ghost-text')
     await restartedBotInput.focus()
     await restartedBotInput.press('ArrowUp')
     await restartedBotGhostText.waitFor()

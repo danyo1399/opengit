@@ -39,7 +39,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import { registerWorkflowBotTools } from '../src/main/workflowBotTools'
 import { createWorkflowsService } from '../src/main/workflows'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const TINY_PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -379,14 +379,14 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
         }
       })) as typeof ids
 
-      // Open Bots pane -> Lead Owner -> prompt parent bot to run all sub-bot management tools
-      await page.getByTestId('toolbar-bots').click()
-      await page.getByTestId('bots-list').waitFor()
-      await page.locator(`[data-testid="bot-row"][data-bot-id="${ids.ownerId}"]`).click()
-      await page.getByTestId('bot-input').fill('RUN_OWNER_SUBBOT_MANAGEMENT')
-      await page.getByTestId('bot-input').press('Enter')
+      // Open Bots window -> Lead Owner -> prompt parent bot to run all sub-bot management tools
+      const botsPage = await openBotsWindow(app)
+      await botsPage.getByTestId('bots-list').waitFor()
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ids.ownerId}"]`).click()
+      await botsPage.getByTestId('bot-input').fill('RUN_OWNER_SUBBOT_MANAGEMENT')
+      await botsPage.getByTestId('bot-input').press('Enter')
 
-      await page
+      await botsPage
         .getByTestId('bot-message-assistant')
         .filter({ hasText: 'OWNER_SUBBOT_MANAGEMENT_COMPLETE' })
         .waitFor({ timeout: 30_000 })
@@ -407,52 +407,52 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
       expect(foreignState?.name).toBe('Foreign Sub')
 
       // Check Channel view live update: renamed participant + bot.renamed event!
-      await page.getByTestId('bot-channel-toggle').click()
-      await page.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-channel-toggle').click()
+      await botsPage.getByTestId('bot-channel-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-channel-participants').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-channel-participants').textContent()) ?? '')
         .toContain('Ops Specialist')
       await expect
-        .poll(() => page.locator('[data-testid="bot-channel-event"][data-event-type="bot.renamed"]').count())
+        .poll(() => botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.renamed"]').count())
         .toBeGreaterThanOrEqual(1)
 
       // Open full sub-bot detail view (#185 UI) and verify all target-scoped mutations are live!
-      const subParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${ids.subId}"]`)
+      const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${ids.subId}"]`)
       await subParticipant.getByTestId('channel-subbot-open').click()
-      await page.getByTestId('bot-chat-title').getByText('Ops Specialist').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Ops Specialist').waitFor()
 
       // Knowledge shows updated rule + new skill
-      await page.getByTestId('bot-knowledge-toggle').click()
-      await page.getByTestId('bot-knowledge-view').waitFor()
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      await botsPage.getByTestId('bot-knowledge-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-knowledge-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-knowledge-view').textContent()) ?? '')
         .toContain('Always verify signed release tags before deployment.')
-      expect(await page.getByTestId('bot-knowledge-view').textContent()).toContain('release-check')
-      await page.getByTestId('bot-knowledge-back').click()
+      expect(await botsPage.getByTestId('bot-knowledge-view').textContent()).toContain('release-check')
+      await botsPage.getByTestId('bot-knowledge-back').click()
 
       // Attachments shows added file
-      await page.getByTestId('bot-attachments-toggle').click()
-      await page.getByTestId('bot-attachments-view').waitFor()
+      await botsPage.getByTestId('bot-attachments-toggle').click()
+      await botsPage.getByTestId('bot-attachments-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-attachments-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-attachments-view').textContent()) ?? '')
         .toContain('release-notes.txt')
-      await page.getByTestId('bot-attachments-back').click()
+      await botsPage.getByTestId('bot-attachments-back').click()
 
       // Routines shows created routine
-      await page.getByTestId('bot-routines-toggle').click()
-      await page.getByTestId('bot-routines-view').waitFor()
+      await botsPage.getByTestId('bot-routines-toggle').click()
+      await botsPage.getByTestId('bot-routines-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-routines-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-routines-view').textContent()) ?? '')
         .toContain('Hourly Release Audit')
-      await page.getByTestId('bot-routines-back').click()
+      await botsPage.getByTestId('bot-routines-back').click()
 
       // Workflows shows created owned workflow
-      await page.getByTestId('bot-workflows-toggle').click()
-      await page.getByTestId('bot-workflows-view').waitFor()
+      await botsPage.getByTestId('bot-workflows-toggle').click()
+      await botsPage.getByTestId('bot-workflows-view').waitFor()
       await expect
-        .poll(async () => (await page.getByTestId('bot-workflows-view').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-workflows-view').textContent()) ?? '')
         .toContain('Sub Release Probe')
-      await page.getByTestId('bot-workflows-back').click()
+      await botsPage.getByTestId('bot-workflows-back').click()
 
       // Verify AGENTS.md on disk reflects updated name, about, rule, and skill
       const subAgentsMd = await fs.readFile(path.join(ids.subHomeDir, 'AGENTS.md'), 'utf8')
@@ -462,9 +462,9 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
       expect(subAgentsMd).toContain('release-check')
 
       // Send a prompt to the sub-bot and verify its next turn receives updated AGENTS.md context!
-      await page.getByTestId('bot-input').fill('SUB_VERIFY_UPDATED_CONTEXT')
-      await page.getByTestId('bot-input').press('Enter')
-      await page
+      await botsPage.getByTestId('bot-input').fill('SUB_VERIFY_UPDATED_CONTEXT')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
         .getByTestId('bot-message-assistant')
         .filter({ hasText: 'SUB_SAW_UPDATED_INSTRUCTIONS' })
         .waitFor({ timeout: 20_000 })
@@ -473,12 +473,12 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
       expect(subSystemPromptSeen).toContain('release-check')
 
       // User parity: edit the sub-bot via UI dialog (rename + change color)
-      await page.getByTestId('bot-edit').click()
-      const editDialog = page.getByRole('dialog')
+      await botsPage.getByTestId('bot-edit').click()
+      const editDialog = botsPage.getByRole('dialog')
       await editDialog.waitFor()
       await editDialog.getByLabel('Name').fill('Ops Specialist UI')
       await editDialog.getByRole('button', { name: 'Save changes' }).click()
-      await page.getByTestId('bot-chat-title').getByText('Ops Specialist UI').waitFor()
+      await botsPage.getByTestId('bot-chat-title').getByText('Ops Specialist UI').waitFor()
     },
   )
 

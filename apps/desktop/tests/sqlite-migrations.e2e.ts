@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, getUserVersion, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
-import { launchApp, type LaunchedApp } from './harness'
+import { launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -58,9 +58,8 @@ describe('SQLite migration framework & recovery E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
 
     // Confirm on-disk schema was upgraded to v12, access_mode was dropped, instructions was renamed to profile, bot_attachments has knowledge_id, bot_memory became bot_knowledge with kind/name/description, pinned and mcp_servers were added.
     const check = openSqliteConnection(dbPath)
@@ -149,9 +148,8 @@ describe('SQLite migration framework & recovery E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
-    await page.getByTestId('bot-row').filter({ hasText: 'Restored Bot' }).waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bot-row').filter({ hasText: 'Restored Bot' }).waitFor()
 
     // Quarantine file created and original backup preserved.
     expect(readdirSync(userDataDir).some((name) => name.startsWith('bots.failed-') && name.endsWith('.sqlite'))).toBe(true)
@@ -177,13 +175,12 @@ describe('SQLite migration framework & recovery E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
 
-    const banner = page.getByTestId('bots-degraded-banner')
+    const banner = botsPage.getByTestId('bots-degraded-banner')
     await banner.waitFor()
     expect(await banner.textContent()).toContain('v999')
-    expect(await page.getByTestId('bots-new').isDisabled()).toBe(true)
+    expect(await botsPage.getByTestId('bots-new').isDisabled()).toBe(true)
 
     // File must remain untouched with no quarantine file created.
     expect(readdirSync(userDataDir).some((name) => name.startsWith('bots.failed-'))).toBe(false)
@@ -212,11 +209,10 @@ describe('SQLite migration framework & recovery E2E', () => {
     const { page } = app
 
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
 
-    await page.getByTestId('bots-degraded-banner').waitFor()
-    expect(await page.getByTestId('bots-new').isDisabled()).toBe(true)
+    await botsPage.getByTestId('bots-degraded-banner').waitFor()
+    expect(await botsPage.getByTestId('bots-new').isDisabled()).toBe(true)
     expect(readdirSync(userDataDir).some((name) => name.startsWith('bots.failed-') && name.endsWith('.sqlite'))).toBe(true)
 
     await expect

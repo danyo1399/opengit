@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterAll, expect, test } from 'vitest'
 import { GIT_DOWNLOAD_URL, gitInstallGuidance } from '../src/shared/gitStatus'
 import { cleanupFixtures, createFixture } from './fixture'
-import { launchApp } from './harness'
+import { launchApp, openBotsWindow } from './harness'
 
 afterAll(cleanupFixtures)
 
@@ -73,8 +73,8 @@ test('missing Git shows non-dismissible banner, guards actions, keeps non-Git vi
     await page.getByTestId('activity-view').waitFor()
     await page.getByRole('tab', { name: /Activity log/i }).getByRole('button', { name: /Close/i }).click()
 
-    await page.getByTestId('welcome-bots').click()
-    await page.getByTestId('bots-panel').waitFor()
+    const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    await botsPage.getByTestId('bots-pane').waitFor()
 
     // Choose Git executable… opens Preferences › Git with live missing status.
     await page.getByTestId('git-banner-choose').click()

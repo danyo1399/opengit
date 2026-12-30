@@ -28,7 +28,7 @@ import {
 } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
 import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
-import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const buildDir = path.resolve(__dirname, '../out')
@@ -182,15 +182,15 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     const { page } = app
 
     await configureAi(page, ai.baseUrl, 'stand-in', 'openai', AI_KEY)
-    await page.getByTestId('toolbar-bots').waitFor()
+    await page.getByTestId('tab-bots').waitFor()
 
-    await page.getByTestId('toolbar-bots').click()
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog')
+    const botsPage = await openBotsWindow(app)
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog')
     await createDialog.getByLabel('Name').fill('Pi Reviewer')
     await createDialog.getByLabel('About').fill('Reviews changes carefully.')
     await createDialog.getByRole('button', { name: 'Create' }).click()
-    await page.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-transcript').waitFor()
 
     // Locate the created bot ID from the DB & seed a rule, a skill + skill attachment, and an unattached attachment.
     const db = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
@@ -260,19 +260,19 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     db.close()
 
     // 1. Send a message with a message-owned attachment and pin the assistant reply.
-    await page.getByTestId('bot-file-input').setInputFiles(msgDoc)
-    await page.getByTestId('bot-input').fill('Remember secret token ZETA-9911')
-    await page.getByTestId('bot-send').click()
-    await page
+    await botsPage.getByTestId('bot-file-input').setInputFiles(msgDoc)
+    await botsPage.getByTestId('bot-input').fill('Remember secret token ZETA-9911')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Echo (1 user turns in context)' })
       .waitFor({ timeout: 10_000 })
 
     // Pin the assistant reply via bubble context menu.
-    const assistantBubble = page.getByTestId('bot-message-assistant').first()
+    const assistantBubble = botsPage.getByTestId('bot-message-assistant').first()
     await assistantBubble.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Pin message' }).click()
-    await page.getByTestId('bot-pinned-bar').waitFor()
+    await botsPage.getByRole('menuitem', { name: 'Pin message' }).click()
+    await botsPage.getByTestId('bot-pinned-bar').waitFor()
 
     // Confirm chat-history.jsonl exists on disk.
     const historyFile = path.join(botHome, BOT_CHAT_HISTORY_FILENAME)
@@ -280,90 +280,86 @@ describe('Bots New conversation E2E (Issue #178)', () => {
 
     // 2. Busy / disabled guard: hold turn 2 in flight and verify New conversation is disabled in header menu AND bot list context menu!
     const hold = ai.armHold()
-    await page.getByTestId('bot-input').fill('Hold me busy while checking menu')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Hold me busy while checking menu')
+    await botsPage.getByTestId('bot-send').click()
     await hold.heldArrived
 
-    await page.getByTestId('bot-menu').click()
-    const busyMenuItem = page.getByRole('menuitem', { name: /New conversation/i })
+    await botsPage.getByTestId('bot-menu').click()
+    const busyMenuItem = botsPage.getByRole('menuitem', { name: /New conversation/i })
     await busyMenuItem.waitFor()
     expect(await busyMenuItem.isDisabled()).toBe(true)
-    await page.keyboard.press('Escape')
+    await botsPage.keyboard.press('Escape')
 
-    // Go back to list and check bot list context menu disabled while busy!
-    await page.getByTestId('bot-back').click()
-    const botRow = page.locator(`[data-testid="bot-row"][data-bot-id="${bot.id}"]`)
+    // Check bot list context menu in sidebar is disabled while busy!
+    const botRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${bot.id}"]`)
     await botRow.click({ button: 'right' })
-    const listBusyItem = page.getByRole('menuitem', { name: /New conversation/i })
+    const listBusyItem = botsPage.getByRole('menuitem', { name: /New conversation/i })
     await listBusyItem.waitFor()
     expect(await listBusyItem.isDisabled()).toBe(true)
-    await page.keyboard.press('Escape')
+    await botsPage.keyboard.press('Escape')
 
-    // Release turn 2 and reopen bot chat.
+    // Release turn 2 and wait for reply in open bot chat.
     hold.release()
-    await botRow.click()
-    await page
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Echo (2 user turns in context)' })
       .waitFor({ timeout: 10_000 })
 
     // 3. Cancel in confirmation dialog is a complete no-op!
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: /New conversation/i }).click()
-    const cancelDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
+    const cancelDialog = botsPage.getByRole('dialog')
     await cancelDialog.getByTestId('new-conversation-confirm-body').waitFor()
     const confirmText = await cancelDialog.textContent()
     expect(confirmText).toMatch(/permanently clears/i)
     expect(confirmText).toContain('chat-history.jsonl')
     expect(confirmText).toContain('AGENTS.md')
     await cancelDialog.getByRole('button', { name: 'Cancel' }).click()
-    expect(await page.getByTestId('bot-message-assistant').count()).toBe(2)
-    expect(await page.getByTestId('bot-pinned-bar').isVisible()).toBe(true)
+    expect(await botsPage.getByTestId('bot-message-assistant').count()).toBe(2)
+    expect(await botsPage.getByTestId('bot-pinned-bar').isVisible()).toBe(true)
     expect(existsSync(historyFile)).toBe(true)
 
     // 4. Confirm New conversation -> transcript immediately empty, pins/search/message-attachment cleared,
     //    skill & unattached attachments + knowledge preserved, list preview reset!
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: /New conversation/i }).click()
-    const confirmDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
+    const confirmDialog = botsPage.getByRole('dialog')
     await confirmDialog.getByRole('button', { name: 'New conversation' }).click()
 
-    await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
-    expect(await page.getByTestId('bot-message-assistant').count()).toBe(0)
-    expect(await page.getByTestId('bot-message-user').count()).toBe(0)
-    expect(await page.getByTestId('bot-notice').count()).toBe(0)
-    expect(await page.getByTestId('bot-pinned-bar').count()).toBe(0)
+    await botsPage.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+    expect(await botsPage.getByTestId('bot-message-assistant').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-message-user').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-notice').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-pinned-bar').count()).toBe(0)
     expect(existsSync(historyFile)).toBe(false)
 
     // In-chat search finds nothing for ZETA-9911.
-    await page.getByTestId('bot-search-toggle').click()
-    await page.getByTestId('bot-search-input').fill('ZETA-9911')
-    await page.getByTestId('bot-search-empty').waitFor({ timeout: 5_000 })
-    await page.getByTestId('bot-search-close').click()
+    await botsPage.getByTestId('bot-search-toggle').click()
+    await botsPage.getByTestId('bot-search-input').fill('ZETA-9911')
+    await botsPage.getByTestId('bot-search-empty').waitFor({ timeout: 5_000 })
+    await botsPage.getByTestId('bot-search-close').click()
 
     // Attachments sub-view removed ephemeral-note.txt while keeping keep-skill-doc.txt and keep-unattached-doc.txt!
-    await page.getByTestId('bot-attachments-toggle').click()
-    await page.getByText('keep-skill-doc.txt').waitFor({ timeout: 5_000 })
-    await page.getByText('keep-unattached-doc.txt').waitFor({ timeout: 5_000 })
-    expect(await page.getByText('ephemeral-note.txt').count()).toBe(0)
-    await page.getByTestId('bot-attachments-back').click()
+    await botsPage.getByTestId('bot-attachments-toggle').click()
+    await botsPage.getByText('keep-skill-doc.txt').waitFor({ timeout: 5_000 })
+    await botsPage.getByText('keep-unattached-doc.txt').waitFor({ timeout: 5_000 })
+    expect(await botsPage.getByText('ephemeral-note.txt').count()).toBe(0)
+    await botsPage.getByTestId('bot-attachments-back').click()
 
     // Knowledge sub-view preserved both rule and skill!
-    await page.getByTestId('bot-knowledge-toggle').click()
-    await page.getByText('Keep answers terse and direct.').waitFor({ timeout: 5_000 })
-    await page.getByText('release-check').waitFor({ timeout: 5_000 })
-    await page.getByTestId('bot-knowledge-back').click()
+    await botsPage.getByTestId('bot-knowledge-toggle').click()
+    await botsPage.getByText('Keep answers terse and direct.').waitFor({ timeout: 5_000 })
+    await botsPage.getByText('release-check').waitFor({ timeout: 5_000 })
+    await botsPage.getByTestId('bot-knowledge-back').click()
 
-    // Bots list preview reset to "No messages yet"!
-    await page.getByTestId('bot-back').click()
-    expect(await botRow.textContent()).toContain('No messages yet')
+    // Bots list preview in sidebar reset to "No messages yet"!
+    await expect.poll(() => botRow.textContent()).toContain('No messages yet')
     expect(await botRow.getAttribute('data-unread')).toBe('0')
 
     // 5. Next prompt starts a genuinely fresh Pi model conversation (1 user turn in context, zero old ZETA-9911 context)!
-    await botRow.click()
-    await page.getByTestId('bot-input').fill('Brand new question after clear')
-    await page.getByTestId('bot-send').click()
-    await page
+    await botsPage.getByTestId('bot-input').fill('Brand new question after clear')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Echo (1 user turns in context)' })
       .waitFor({ timeout: 10_000 })
@@ -435,17 +431,17 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     })
     const { page } = app
 
-    await page.getByTestId('toolbar-bots').waitFor()
-    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('tab-bots').waitFor()
+    const botsPage = await openBotsWindow(app)
 
     // 1. Queued bot shows queued badge -> right-click bot row -> New conversation… -> confirmation warns about pending queued prompt!
-    const queuedRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-queued-idle"]')
+    const queuedRow = botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-queued-idle"]')
     await queuedRow.waitFor()
     await expect.poll(() => queuedRow.getAttribute('data-queued-count')).toBe('1')
     await queuedRow.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: /New conversation/i }).click()
+    await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
 
-    const queuedDialog = page.getByRole('dialog')
+    const queuedDialog = botsPage.getByRole('dialog')
     const warning = queuedDialog.getByTestId('new-conversation-queued-warning')
     await warning.waitFor()
     expect(await warning.textContent()).toContain('1 pending queued prompt')
@@ -456,32 +452,32 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     await expect.poll(() => queuedRow.textContent()).toContain('No messages yet')
 
     // 2. CLI-backed bot: turn 1 -> New conversation -> empty transcript -> turn 2 starts fresh CLI process without `--conversation`!
-    await page.getByTestId('bots-new').click()
-    const createDialog = page.getByRole('dialog')
+    await botsPage.getByTestId('bots-new').click()
+    const createDialog = botsPage.getByRole('dialog')
     await createDialog.getByLabel('Name').fill('CLI Helper')
     await createDialog.getByTestId('bot-backend-select').selectOption('cli-agent')
     await createDialog.getByRole('button', { name: 'Create' }).click()
-    await page.getByTestId('bot-transcript').waitFor()
+    await botsPage.getByTestId('bot-transcript').waitFor()
 
-    await page.getByTestId('bot-input').fill('First CLI prompt')
-    await page.getByTestId('bot-send').click()
-    await page
+    await botsPage.getByTestId('bot-input').fill('First CLI prompt')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Old CLI response before new conversation.' })
       .waitFor({ timeout: 10_000 })
 
-    await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: /New conversation/i }).click()
-    const cliConfirm = page.getByRole('dialog')
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: /New conversation/i }).click()
+    const cliConfirm = botsPage.getByRole('dialog')
     expect(await cliConfirm.textContent()).toMatch(/Antigravity CLI conversation ID/i)
     await cliConfirm.getByRole('button', { name: 'New conversation' }).click()
 
-    await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
-    expect(await page.getByTestId('bot-message-assistant').count()).toBe(0)
+    await botsPage.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+    expect(await botsPage.getByTestId('bot-message-assistant').count()).toBe(0)
 
-    await page.getByTestId('bot-input').fill('Second CLI prompt in fresh conversation')
-    await page.getByTestId('bot-send').click()
-    await page
+    await botsPage.getByTestId('bot-input').fill('Second CLI prompt in fresh conversation')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'Fresh CLI response after new conversation.' })
       .waitFor({ timeout: 10_000 })

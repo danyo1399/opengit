@@ -5,6 +5,7 @@ import {
   Archive,
   ArrowDownToLine,
   Bot,
+  BotMessageSquare,
   ArrowUpToLine,
   CloudDownload,
   Database,
@@ -44,9 +45,9 @@ import type { EditorInfo, LiveServerInfo, TerminalInfo } from '@shared/types'
 import { api } from '@renderer/api/client'
 import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { useApp } from '@renderer/state/appStore'
-import { useBots } from '@renderer/state/botStore'
 import { getRepoVisibility, hideCommitGraph, requestCommitGraphSearch, showCommitGraph } from '@renderer/state/actions/graphPane'
 import { useUi } from '@renderer/state/uiStore'
+import { openBotsWindow } from '@renderer/util/windowNavigation'
 import {
   checkout,
   commitStaged,
@@ -395,6 +396,7 @@ function commands(
     { key: 'init', group: 'Commands', label: 'Create a repository…', icon: FolderGit2, run: () => void initRepository() },
     { key: 'workspace', group: 'Commands', label: 'Create a workspace…', icon: FolderGit2, run: () => void createWorkspaceDialog() },
     { key: 'launchpad', group: 'Commands', label: 'Open the Launchpad', icon: Rocket, run: () => app.showLaunchpad() },
+    { key: 'open-bots', group: 'Commands', label: 'Open Bots', keywords: 'bots assistants chat window', icon: BotMessageSquare, run: () => void openBotsWindow() },
     { key: 'repo-management', group: 'Commands', label: 'Open Repository Management', keywords: 'repos workspaces favorites', icon: Folder, run: () => app.showRepoManagement() },
     { key: 'database', group: 'Commands', label: 'Open Database Tool', keywords: 'sql sqlite query table maintenance datagrip', icon: Database, run: () => app.showDatabase() },
     { key: 'preferences', group: 'Commands', label: 'Open Preferences', icon: Settings, run: () => app.showPreferences() },
@@ -596,7 +598,6 @@ export function FuzzyFinder() {
   const repoAliases = useApp((state) => state.settings.repoAliases)
   const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const graphHidden = useUi((state) => state.graphHidden)
-  const botsOpen = useBots((state) => state.paneOpen)
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])
   const [files, setFiles] = useState<string[]>([])
@@ -644,7 +645,7 @@ export function FuzzyFinder() {
     if (mode === 'tabs') return tabCandidates(repoAliases, repoCommonDirs)
     if (mode === 'files') return store ? fileCandidates(store, files) : []
     return [...commands(store, editors, terminals, updateReadyVersion, liveServers), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, liveServerRoots, repoAliases, repoCommonDirs, graphHidden, botsOpen])
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, liveServerRoots, repoAliases, repoCommonDirs, graphHidden])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {

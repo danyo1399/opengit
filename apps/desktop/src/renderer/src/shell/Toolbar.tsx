@@ -3,7 +3,6 @@ import {
   ArrowDownToLine,
   ArrowUpToLine,
   Bot,
-  BotMessageSquare,
   ChevronDown,
   ChevronRight,
   Command,
@@ -33,7 +32,6 @@ import { resolveRepoDisplayName } from '@shared/settings'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
-import { useBots } from '@renderer/state/botStore'
 import { addTerminal, checkout, createBranch, forcePush, openBranchCleanup, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
@@ -234,7 +232,6 @@ export function Toolbar() {
   const repoTerminals = useRepo((state) => state.terminals)
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const terminalMaximized = useRepo((state) => state.terminalMaximized)
-  const botsOpen = useBots((state) => state.paneOpen)
   const graphHidden = useUi((state) => state.graphHidden)
   const hasWorktreeTerminals = repoTerminals.some((tab) => isWorktreeTerminal(tab, repoPath, worktrees))
   const { graphExposed } = deriveRepoVisibility({
@@ -243,19 +240,10 @@ export function Toolbar() {
     panelOpen,
     explorerOpen,
     chatOpen,
-    botsOpen,
     hasWorktreeTerminals,
     terminalOpen,
     terminalMaximized,
   })
-  const bots = useBots((state) => state.bots)
-  const hasBusyBot = bots.some((bot) => bot.busy)
-  const unreadBotsCount = bots.reduce(
-    (total, bot) => total + (bot.parentBotId === null && bot.unread > 0 ? bot.unread : 0),
-    0,
-  )
-  const hasUnreadBot = unreadBotsCount > 0
-  const botsBadge = hasBusyBot ? 'busy' : hasUnreadBot ? 'unread' : undefined
   const head = useRepo((state) => state.status?.head)
   const rebasing = useRepo(rebasingBranch)
   // HEAD off any branch, outside a stopped rebase (which detaches it without leaving its branch).
@@ -526,20 +514,6 @@ export function Toolbar() {
       active: chatOpen,
       testId: 'toolbar-chat',
       onClick: () => store.getState().toggleChat(),
-    },
-    {
-      id: 'bots',
-      icon: BotMessageSquare,
-      label: 'Bots',
-      tip: botsOpen
-        ? 'Close bots'
-        : unreadBotsCount > 0
-          ? `Open bots (${unreadBotsCount} unread)`
-          : 'Open bots',
-      active: botsOpen,
-      badge: botsBadge,
-      testId: 'toolbar-bots',
-      onClick: () => useBots.getState().togglePane(),
     },
     {
       id: 'agent',

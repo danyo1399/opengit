@@ -5,7 +5,6 @@ export const DEFAULT_PANEL_WIDTHS = {
   right: 320,
   explorer: 280,
   chat: 380,
-  bots: 380,
 } as const
 
 export type PanelSide = keyof typeof DEFAULT_PANEL_WIDTHS
@@ -16,7 +15,6 @@ export const PANEL_WIDTH_BOUNDS: Record<PanelSide, { min: number; max: number }>
   right: { min: 180, max: 640 },
   explorer: { min: 200, max: 640 },
   chat: { min: 260, max: 1050 },
-  bots: { min: 260, max: 1050 },
 }
 
 export const MIN_CENTER_WIDTH = 160
@@ -38,8 +36,6 @@ export interface RepoVisibilityInput {
   explorerOpen: boolean
   /** Whether the Agent Chat right panel is open. */
   chatOpen: boolean
-  /** Whether the Bots right panel is open. */
-  botsOpen: boolean
   /** Whether at least one terminal tab belongs to the current worktree. */
   hasWorktreeTerminals: boolean
   /** Whether the terminal panel is open. */
@@ -50,7 +46,7 @@ export interface RepoVisibilityInput {
 
 export interface RepoVisibility {
   isGraphCenter: boolean
-  /** True when at least one of Bots, Chat, Files, or Commit details is open (LeftPanel alone does not count). */
+  /** True when at least one of Chat, Files, or Commit details is open (LeftPanel alone does not count). */
   hasAnyRightPanel: boolean
   /** True when a worktree terminal is mounted and visible in the center container. */
   terminalActive: boolean
@@ -66,7 +62,7 @@ export interface RepoVisibility {
 
 export function deriveRepoVisibility(input: RepoVisibilityInput): RepoVisibility {
   const isGraphCenter = input.centerViewKind === null || input.centerViewKind === 'graph'
-  const hasAnyRightPanel = input.panelOpen || input.explorerOpen || input.chatOpen || input.botsOpen
+  const hasAnyRightPanel = input.panelOpen || input.explorerOpen || input.chatOpen
   const terminalActive = input.hasWorktreeTerminals && input.terminalOpen
   const terminalIsMaximized = terminalActive && input.terminalMaximized
   const graphSuppressed = input.graphHidden && isGraphCenter && hasAnyRightPanel
@@ -89,16 +85,14 @@ export interface RightPaneOpenState {
   panelOpen: boolean
   explorerOpen: boolean
   chatOpen: boolean
-  botsOpen: boolean
 }
 
 /**
  * When the center container is hidden, select the single right-side panel that expands to fill freed width.
- * Priority: Bots -> Chat -> Files -> Commit details.
+ * Priority: Chat -> Files -> Commit details.
  */
 export function pickFillPane(input: RightPaneOpenState): RightPanelSide | null {
   if (!input.centerHidden) return null
-  if (input.botsOpen) return 'bots'
   if (input.chatOpen) return 'chat'
   if (input.explorerOpen) return 'explorer'
   if (input.panelOpen) return 'right'
@@ -107,7 +101,7 @@ export function pickFillPane(input: RightPaneOpenState): RightPanelSide | null {
 
 /**
  * When the center container is hidden, identify the leftmost open right-side panel (DOM order:
- * Commit details -> Files -> Chat -> Bots) so its duplicate left border seam against LeftPanel/LeftRail
+ * Commit details -> Files -> Chat) so its duplicate left border seam against LeftPanel/LeftRail
  * can be suppressed.
  */
 export function pickFirstRightPane(input: RightPaneOpenState): RightPanelSide | null {
@@ -115,7 +109,6 @@ export function pickFirstRightPane(input: RightPaneOpenState): RightPanelSide | 
   if (input.panelOpen) return 'right'
   if (input.explorerOpen) return 'explorer'
   if (input.chatOpen) return 'chat'
-  if (input.botsOpen) return 'bots'
   return null
 }
 
@@ -158,7 +151,6 @@ export interface ResizePanelWidthsInput {
   panelOpen: boolean
   explorerOpen: boolean
   chatOpen: boolean
-  botsOpen: boolean
   centerHidden: boolean
   fillPane: RightPanelSide | null
 }
@@ -178,7 +170,6 @@ export function computeResizedPanelWidths(input: ResizePanelWidthsInput): Record
     panelOpen,
     explorerOpen,
     chatOpen,
-    botsOpen,
     centerHidden,
     fillPane,
   } = input
@@ -198,9 +189,8 @@ export function computeResizedPanelWidths(input: ResizePanelWidthsInput): Record
     const reservedRight = reserveRightPane('right', panelOpen)
     const reservedExplorer = reserveRightPane('explorer', explorerOpen)
     const reservedChat = reserveRightPane('chat', chatOpen)
-    const reservedBots = reserveRightPane('bots', botsOpen)
     const reservedCenter = centerHidden ? 0 : MIN_CENTER_WIDTH
-    const available = containerWidth - reservedLeft - reservedRight - reservedExplorer - reservedChat - reservedBots - reservedCenter
+    const available = containerWidth - reservedLeft - reservedRight - reservedExplorer - reservedChat - reservedCenter
     max = Math.min(PANEL_WIDTH_BOUNDS[side].max, available)
   }
 

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE, defaultBotSettings } from '../src/shared/bots'
 import { openBotsDb } from '../src/main/botsDb'
-import { configureAi, launchApp, type LaunchedApp } from './harness'
+import { configureAi, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -249,10 +249,10 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     await page.getByTestId('welcome-view').waitFor()
     await configureAi(page, ai.url, 'stand-in')
 
-    await page.getByTestId('welcome-bots').click()
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-virtual-1200"]').click()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-virtual-1200"]').click()
 
-    const transcript = page.getByTestId('bot-transcript')
+    const transcript = botsPage.getByTestId('bot-transcript')
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
 
     // 1. Bounded rendered DOM on initial page (100 loaded, tool #1195 hidden -> 99 visible).
@@ -271,7 +271,7 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       )
     }, firstInitialId)
 
-    await page.getByTestId('bot-load-older-btn').click()
+    await botsPage.getByTestId('bot-load-older-btn').click()
     await expect.poll(async () => Number(await transcript.getAttribute('data-loaded-count'))).toBeGreaterThanOrEqual(198)
 
     const afterPrepend1 = await transcript.evaluate((el, anchorId) => {
@@ -291,7 +291,7 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       await transcript.evaluate((el) => {
         el.scrollTop = 0
       })
-      await page.getByTestId('bot-load-older-btn').click()
+      await botsPage.getByTestId('bot-load-older-btn').click()
       await expect
         .poll(async () => Number(await transcript.getAttribute('data-loaded-count')))
         .toBeGreaterThanOrEqual(expectedMin)
@@ -302,7 +302,7 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     expect(await transcript.locator('[data-message-id]').count()).toBeLessThan(50)
 
     // Scroll back to bottom -> latest tall message #1200 mounts, measures, and lands at true bottom (distanceFromBottom <= 4)!
-    await page.getByTestId('bot-scroll-bottom').click()
+    await botsPage.getByTestId('bot-scroll-bottom').click()
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
     await expect
       .poll(() =>
@@ -313,9 +313,9 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
 
     // 3. Search jump to a LOADED-BUT-UNMOUNTED message (#950) inside the 400-item virtualized list!
     expect(await transcript.locator(`[data-message-id="${loadedUnmountedSearchId}"]`).count()).toBe(0)
-    await page.getByTestId('bot-search-toggle').click()
-    await page.getByTestId('bot-search-input').fill('VIRT_SEARCH_LOADED_950')
-    await page.getByTestId('bot-search-result').first().click()
+    await botsPage.getByTestId('bot-search-toggle').click()
+    await botsPage.getByTestId('bot-search-input').fill('VIRT_SEARCH_LOADED_950')
+    await botsPage.getByTestId('bot-search-result').first().click()
     const jumpedLoaded = transcript.locator(`[data-message-id="${loadedUnmountedSearchId}"]`)
     await jumpedLoaded.waitFor({ state: 'visible' })
     await expect
@@ -323,17 +323,17 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       .toBe(true)
 
     // Return to bottom and toggle "Show thinking & tool calls" -> hidden tool #1195 appears and expands cleanly.
-    await page.getByTestId('bot-scroll-bottom').click()
+    await botsPage.getByTestId('bot-scroll-bottom').click()
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
-    await page.getByTestId('bot-toggle-traces').click()
+    await botsPage.getByTestId('bot-toggle-traces').click()
     const toolRow = transcript.getByTestId('bot-tool').first()
     await toolRow.waitFor({ state: 'visible' })
     await toolRow.locator('.og-chat__tool-head').click()
     await toolRow.getByTestId('bot-tool-output').waitFor({ state: 'visible' })
-    await page.getByTestId('bot-toggle-traces').click()
+    await botsPage.getByTestId('bot-toggle-traces').click()
 
     // 4. Streaming: send prompt, pause mid-stream, tag existing bubble #1200, queue a follow-up, scroll up, release stream!
-    await page.getByTestId('bot-scroll-bottom').click().catch(() => undefined)
+    await botsPage.getByTestId('bot-scroll-bottom').click().catch(() => undefined)
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
     await transcript.evaluate((el, id) => {
       ;(window as unknown as { __existingBubble?: Element | null }).__existingBubble = el.querySelector(
@@ -341,8 +341,8 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       )
     }, latestInitialId)
 
-    await page.getByTestId('bot-input').fill('Start controlled stream')
-    await page.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-input').fill('Start controlled stream')
+    await botsPage.getByTestId('bot-send').click()
     await ai.waitForFirstStreamChunk()
 
     // Mid-stream: cheap streaming text is visible, existing bubble #1200 was NOT remounted!
@@ -354,10 +354,10 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     expect(sameDuringStream).toBe(true)
 
     // Queue a follow-up while streaming -> queued dock & composer remain intact!
-    await page.getByTestId('bot-input').fill('Queued while streaming')
-    await page.getByTestId('bot-send').click()
-    await page.getByTestId('bot-queued').waitFor({ state: 'visible' })
-    expect(await page.getByTestId('bot-queued-item').count()).toBe(1)
+    await botsPage.getByTestId('bot-input').fill('Queued while streaming')
+    await botsPage.getByTestId('bot-send').click()
+    await botsPage.getByTestId('bot-queued').waitFor({ state: 'visible' })
+    expect(await botsPage.getByTestId('bot-queued-item').count()).toBe(1)
 
     // Scroll up mid-stream to read older messages -> streaming completion must NOT yank scrollTop back to bottom!
     const scrolledUpTop = await transcript.evaluate((el) => {
@@ -365,12 +365,12 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       el.scrollTop = target
       return el.scrollTop
     })
-    await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
+    await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
 
     ai.releaseStreamRest()
 
     // Wait for both the streamed turn and queued follow-up to finish (queued dock clears).
-    await expect.poll(() => page.getByTestId('bot-queued').count()).toBe(0)
+    await expect.poll(() => botsPage.getByTestId('bot-queued').count()).toBe(0)
 
     // User was NOT yanked to bottom!
     const scrollAfterStream = await transcript.evaluate((el) => ({
@@ -381,7 +381,7 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     expect(scrollAfterStream.distanceFromBottom).toBeGreaterThan(400)
 
     // Now click scroll-to-bottom and verify exact settled Markdown output (heading, bold, code block + copy button)!
-    await page.getByTestId('bot-scroll-bottom').click()
+    await botsPage.getByTestId('bot-scroll-bottom').click()
     const settledStreamBubble = transcript
       .getByTestId('bot-message-assistant')
       .filter({ hasText: 'STREAM_FINAL_SENTINEL' })
@@ -392,17 +392,17 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     expect(await transcript.getByText('Queued follow-up handled cleanly.').count()).toBeGreaterThanOrEqual(1)
 
     // 5. Search & pin jump to UNLOADED far-older messages (#15 and #25) across 1,200-message DB.
-    await page.getByTestId('bot-search-toggle').click()
-    await page.getByTestId('bot-search-input').fill('VIRT_SEARCH_OLD_15')
-    await page.getByTestId('bot-search-result').first().click()
+    await botsPage.getByTestId('bot-search-toggle').click()
+    await botsPage.getByTestId('bot-search-input').fill('VIRT_SEARCH_OLD_15')
+    await botsPage.getByTestId('bot-search-result').first().click()
     const jumpedOldSearch = transcript.locator(`[data-message-id="${oldSearchId}"]`)
     await jumpedOldSearch.waitFor({ state: 'visible' })
     await expect
       .poll(() => jumpedOldSearch.evaluate((el) => el.classList.contains('og-bots__row--highlight')))
       .toBe(true)
 
-    await page.getByTestId('bot-pinned-bar').click()
-    await page.getByTestId('bot-pinned-item-jump').first().click()
+    await botsPage.getByTestId('bot-pinned-bar').click()
+    await botsPage.getByTestId('bot-pinned-item-jump').first().click()
     const jumpedOldPin = transcript.locator(`[data-message-id="${oldPinId}"]`)
     await jumpedOldPin.waitFor({ state: 'visible' })
     await expect
@@ -497,14 +497,14 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     app = await launchApp({ userDataDir })
     const { page } = app
     await page.getByTestId('welcome-view').waitFor()
-    await page.getByTestId('welcome-bots').click()
-    await page.locator('[data-testid="bot-row"][data-bot-id="bot-virtual-scroll"]').click()
+    const botsPage = await openBotsWindow(app)
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-virtual-scroll"]').click()
 
-    const transcript = page.getByTestId('bot-transcript')
+    const transcript = botsPage.getByTestId('bot-transcript')
     await transcript.locator(`[data-message-id="${latestId}"]`).waitFor({ state: 'visible' })
 
     // Verify Desktop stacking isolation, paint clipping, scoped spacer vars, and async tool overflow tooltip.
-    const layoutChecks = await page.evaluate(() => {
+    const layoutChecks = await botsPage.evaluate(() => {
       const controls = document.querySelector<HTMLElement>('.og-chat__controls')
       const body = document.querySelector<HTMLElement>('.og-chat__body')
       const wrap = document.querySelector<HTMLElement>('.og-chat__transcript-wrap')

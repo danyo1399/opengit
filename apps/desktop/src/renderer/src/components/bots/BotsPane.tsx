@@ -12,6 +12,7 @@ import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import {
   AlertTriangle,
@@ -57,6 +58,18 @@ import {
   X,
 } from 'lucide-react'
 import {
+  applySidebarWidthPropertyForVar,
+  BOTS_SIDEBAR_DEFAULT_WIDTH,
+  clampSidebarWidth,
+  computeKeyboardSidebarWidth,
+  DESKTOP_BOTS_SIDEBAR_CSS_VAR,
+  DESKTOP_BOTS_SIDEBAR_STORAGE_KEY,
+  getSidebarWidthBounds,
+  readStoredSidebarWidthForKey,
+  writeStoredSidebarWidthForKey,
+} from '@shared/botsSidebarWidth'
+import { deriveBotsWorkspaceLayout, type BotSubView } from '@shared/botsWindow'
+import {
   formatSessionRelativeTime,
   type AgentModelInfo,
   type AgentTranscriptItem,
@@ -98,10 +111,15 @@ import {
   validReasoningEffort,
 } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
-import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { useWorkflows } from '@renderer/state/workflowsStore'
 import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
+import {
+  BOTS_CLOSE_OVERLAY_EVENT,
+  navigateToActivity,
+  navigateToBotsDashboard,
+  navigateToPreferences,
+} from '@renderer/util/windowNavigation'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { Banner, EmptyState } from '@renderer/ui/Misc'
@@ -194,7 +212,13 @@ type ActiveBotDrag =
   | { kind: 'bot'; botId: string; pinned: boolean; currentGroupId: string | null }
   | { kind: 'group'; groupId: string }
 
-export function BotListView({ onClose }: { onClose: () => void }) {
+export function BotListView({
+  activeBotId = null,
+  skillLibraryOpen = false,
+}: {
+  activeBotId?: string | null
+  skillLibraryOpen?: boolean
+} = {}) {
   const bots = useBots((state) => state.bots)
   const groups = useBots((state) => state.groups)
   const builtinGroupCollapsed = useBots((state) => state.builtinGroupCollapsed)
@@ -211,8 +235,6 @@ export function BotListView({ onClose }: { onClose: () => void }) {
     setGroupCollapsed,
     setBotGroup,
   } = useBots.getState()
-  const showPreferences = useApp((state) => state.showPreferences)
-  const showActivity = useApp((state) => state.showActivity)
 
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -592,17 +614,20 @@ export function BotListView({ onClose }: { onClose: () => void }) {
     const hasChannelUnseen = !isSubBot && channelLatestSeq > Math.max(2, channelLastViewedSeq)
     const hasChannelActivity = !isSubBot && (activeSubBotCount > 0 || hasChannelUnseen)
     const showChannelPill = !isSubBot && (subBotCount > 0 || hasChannelActivity)
+    const isActiveRow = !skillLibraryOpen && activeBotId === bot.id
     return (
       <li
         key={bot.id}
         className={cx(
           'og-bots__list-item',
           bot.pinned && 'og-bots__list-item--pinned',
+          isActiveRow && 'og-bots__list-item--active',
           depth > 0 && 'og-bots__list-item--sub-bot',
           depth > 1 && 'og-bots__list-item--sub-bot-deep',
         )}
         data-testid="bot-row"
         data-bot-id={bot.id}
+        data-active={isActiveRow ? 'true' : 'false'}
         data-bot-backend={bot.backend ?? 'pi'}
         data-cli-harness={bot.cliHarnessId ?? ''}
         data-parent-bot-id={bot.parentBotId ?? ''}
@@ -621,7 +646,12 @@ export function BotListView({ onClose }: { onClose: () => void }) {
       >
         <button
           type="button"
-          className={cx('og-bots__row-btn', bot.unread > 0 && 'og-bots__row-btn--unread')}
+          className={cx(
+            'og-bots__row-btn',
+            bot.unread > 0 && 'og-bots__row-btn--unread',
+            isActiveRow && 'og-bots__row-btn--active',
+          )}
+          aria-current={isActiveRow ? 'true' : undefined}
           onClick={() => void openBot(bot.id)}
         >
           <BotAvatar bot={bot} size="md" />
@@ -792,7 +822,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
   const customSections = viewModel.sections.filter((section) => section.kind === 'custom')
 
   return (
-    <div className="og-side og-side--right og-bots" data-testid="bots-pane">
+    <div className="og-side og-bots og-bots__list-shell" data-testid="bot-list-view">
       <header className="og-bots__header">
         <span className="og-bots__title">
           <BotMessageSquare className="og-btn__icon" aria-hidden />
@@ -804,6 +834,8 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             label="Skill Library"
             tip="Skill Library"
             size="sm"
+            active={skillLibraryOpen}
+            aria-pressed={skillLibraryOpen}
             onClick={() => useBots.getState().openSkillLibrary(null)}
             data-testid="bots-open-skill-library"
           />
@@ -812,7 +844,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             label="Bots Dashboard"
             tip="Bots Dashboard"
             size="sm"
-            onClick={() => useApp.getState().showBotsDashboard()}
+            onClick={() => navigateToBotsDashboard()}
             data-testid="bots-open-dashboard"
           />
           <IconButton
@@ -839,10 +871,9 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             label="AI settings"
             tip="Configure AI providers and models"
             size="sm"
-            onClick={() => showPreferences('ai')}
+            onClick={() => navigateToPreferences('ai')}
             data-testid="bots-settings"
           />
-          <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
         </div>
       </header>
 
@@ -854,7 +885,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             testId="bots-degraded-banner"
             className="og-bots__degraded-banner"
             actions={
-              <Button size="sm" onClick={() => showActivity()} data-testid="bots-degraded-activity">
+              <Button size="sm" onClick={() => navigateToActivity()} data-testid="bots-degraded-activity">
                 View Activity log
               </Button>
             }
@@ -1105,7 +1136,15 @@ export function BotListView({ onClose }: { onClose: () => void }) {
   )
 }
 
-function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void }) {
+function BotChatView({
+  bot,
+  isWide,
+  onActiveSubViewChange,
+}: {
+  bot: BotSummary
+  isWide: boolean
+  onActiveSubViewChange?: (subView: BotSubView) => void
+}) {
   const allBots = useBots((state) => state.bots)
   const groups = useBots((state) => state.groups)
   const degraded = useBots((state) => state.degraded)
@@ -1157,11 +1196,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setMessagePinned,
     loadToolOutput,
   } = useBots.getState()
-  const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightState, setHighlightState] = useState<{ id: string; seq: number } | null>(null)
   const highlightedId = highlightState?.id ?? null
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
+  const [activeSubView, setActiveSubView] = useState<BotSubView>('chat')
   const channelLastViewedSeq = useBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const pendingSubView = useBots((state) => state.pendingSubView)
   const { consumePendingSubView } = useBots.getState()
@@ -1197,8 +1235,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     scrollHeightBefore: number
     scrollTopBefore: number
   } | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
+  const activeSubViewRef = useRef<BotSubView>('chat')
   activeSubViewRef.current = activeSubView
+  useEffect(() => {
+    onActiveSubViewChange?.(activeSubView)
+  }, [activeSubView, onActiveSubViewChange])
   const prevSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
@@ -2138,23 +2179,44 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     }
   }
 
+  // Close active pins popover or chat search bar before closing the Bots window on Cmd/Ctrl+W.
+  useEffect(() => {
+    if (!pinsPopoverOpen && !searchOpen) return
+    const onCloseOverlay = (event: Event) => {
+      if (event.defaultPrevented) return
+      if (pinsPopoverOpen) {
+        event.preventDefault()
+        setPinsPopoverOpen(false)
+        return
+      }
+      if (searchOpen) {
+        event.preventDefault()
+        closeChatSearch()
+      }
+    }
+    window.addEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay)
+    return () => window.removeEventListener(BOTS_CLOSE_OVERLAY_EVENT, onCloseOverlay)
+  }, [pinsPopoverOpen, searchOpen, closeChatSearch])
+
   return (
     <div
       ref={paneRef}
-      className="og-side og-side--right og-bots"
-      data-testid="bots-pane"
+      className="og-side og-bots og-bots__chat-shell"
+      data-testid="bot-chat-view"
       tabIndex={-1}
       onKeyDown={handlePaneKeyDown}
     >
       <header className="og-bots__header">
-        <IconButton
-          icon={ArrowLeft}
-          label={isSubBot && parentBot ? `Back to ${parentBot.name} channel` : 'Back to bots'}
-          tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s channel` : 'Back to bots list'}
-          size="sm"
-          onClick={handleBackNavigation}
-          data-testid="bot-back"
-        />
+        {(isSubBot || !isWide) && (
+          <IconButton
+            icon={ArrowLeft}
+            label={isSubBot && parentBot ? `Back to ${parentBot.name} channel` : 'Back to bots'}
+            tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s channel` : 'Back to bots list'}
+            size="sm"
+            onClick={handleBackNavigation}
+            data-testid="bot-back"
+          />
+        )}
         <BotAvatar bot={bot} size="sm" />
         <span className="og-bots__title" data-testid="bot-chat-title">
           {bot.name}
@@ -2192,7 +2254,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             onClick={() => void confirmDeleteBot(bot)}
             data-testid="bot-delete"
           />
-          <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
         </div>
       </header>
       <div className="og-bots__subnav" role="toolbar" aria-label="Bot views and tools">
@@ -2784,7 +2845,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               <EmptyState
                 title="No AI model configured"
                 actions={
-                  <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="bots-configure-ai">
+                  <Button variant="primary" size="sm" onClick={() => navigateToPreferences('ai')} data-testid="bots-configure-ai">
                     Configure AI…
                   </Button>
                 }
@@ -3305,37 +3366,205 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   )
 }
 
-/** Right-side Bots pane, showing either the bot list, the profile Skill Library, or the active bot's chat conversation. */
-export function BotsPane({ onClose }: { onClose: () => void }) {
+/**
+ * Full-window responsive Bots workspace.
+ * - At >= 768 px (`wide`), renders a resizable bot-list sidebar beside the
+ *   active bot chat/sub-view, Skill Library, or empty detail placeholder.
+ * - Below 768 px (`narrow`), collapses to a single-column list <-> detail flow.
+ */
+export function BotsPane({
+  onActiveSubViewChange,
+}: {
+  onActiveSubViewChange?: (subView: BotSubView) => void
+} = {}) {
   const bots = useBots((state) => state.bots)
   const activeBotId = useBots((state) => state.activeBotId)
   const skillLibraryOpen = useBots((state) => state.skillLibraryOpen)
   const loaded = useBots((state) => state.loaded)
   const [libraryImagePreview, setLibraryImagePreview] = useState<ImagePreviewItem | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 960,
+  )
+  const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>(() =>
+    readStoredSidebarWidthForKey(DESKTOP_BOTS_SIDEBAR_STORAGE_KEY),
+  )
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false)
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number } | null>(null)
 
   useEffect(() => {
     if (!loaded) void useBots.getState().hydrate()
   }, [loaded])
 
+  // Respond strictly to the Bots window's own dimensions.
+  useLayoutEffect(() => {
+    const readWidth = () => {
+      const measured = rootRef.current?.clientWidth || window.innerWidth
+      if (measured > 0) setViewportWidth((prev) => (prev === measured ? prev : measured))
+    }
+    readWidth()
+    window.addEventListener('resize', readWidth)
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined' && rootRef.current) {
+      observer = new ResizeObserver(readWidth)
+      observer.observe(rootRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', readWidth)
+      observer?.disconnect()
+    }
+  }, [])
+
   const activeBot = activeBotId ? bots.find((bot) => bot.id === activeBotId) ?? null : null
-  if (skillLibraryOpen) {
-    return (
-      <div className="og-side og-side--right og-bots" data-testid="bots-pane">
-        <SkillLibraryView
-          onBack={() => useBots.getState().closeSkillLibrary()}
-          onPreviewImage={(item) => setLibraryImagePreview(item)}
-        />
-        {libraryImagePreview && (
-          <ImagePreviewModal
-            items={[libraryImagePreview]}
-            activeIndex={0}
-            onSelect={() => {}}
-            onClose={() => setLibraryImagePreview(null)}
-          />
-        )}
+  const layout = deriveBotsWorkspaceLayout({
+    viewportWidth,
+    activeBotId: activeBot?.id ?? null,
+    skillLibraryOpen,
+  })
+  const isWide = layout.mode === 'wide'
+  const sidebarBounds = useMemo(() => getSidebarWidthBounds(viewportWidth), [viewportWidth])
+  const renderedSidebarWidth = clampSidebarWidth(preferredSidebarWidth, viewportWidth)
+
+  useLayoutEffect(() => {
+    if (!isWide) return
+    applySidebarWidthPropertyForVar(DESKTOP_BOTS_SIDEBAR_CSS_VAR, rootRef.current, renderedSidebarWidth)
+  }, [isWide, renderedSidebarWidth])
+
+  const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isWide || event.button !== 0) return
+    event.preventDefault()
+    const currentWidth = sidebarRef.current?.getBoundingClientRect().width || renderedSidebarWidth
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: currentWidth,
+      currentWidth: clampSidebarWidth(currentWidth, viewportWidth),
+    }
+    setIsResizingSidebar(true)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // Ignore synthetic events without active pointer capture.
+    }
+  }
+
+  const handleSidebarResizeMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const nextWidth = clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX), viewportWidth)
+    drag.currentWidth = nextWidth
+    applySidebarWidthPropertyForVar(DESKTOP_BOTS_SIDEBAR_CSS_VAR, rootRef.current, nextWidth)
+    setPreferredSidebarWidth(nextWidth)
+  }
+
+  const finishSidebarResize = (event: ReactPointerEvent<HTMLDivElement>, persist: boolean) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    dragRef.current = null
+    setIsResizingSidebar(false)
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      // Ignore release failures.
+    }
+    if (persist) {
+      const saved = writeStoredSidebarWidthForKey(DESKTOP_BOTS_SIDEBAR_STORAGE_KEY, drag.currentWidth)
+      setPreferredSidebarWidth(saved)
+    }
+  }
+
+  const resetSidebarWidth = () => {
+    const saved = writeStoredSidebarWidthForKey(DESKTOP_BOTS_SIDEBAR_STORAGE_KEY, BOTS_SIDEBAR_DEFAULT_WIDTH)
+    setPreferredSidebarWidth(saved)
+  }
+
+  const handleSidebarResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const next = computeKeyboardSidebarWidth(event.key, {
+      currentWidth: renderedSidebarWidth,
+      viewportWidth,
+      shiftKey: event.shiftKey,
+    })
+    if (next === null) return
+    event.preventDefault()
+    const saved = writeStoredSidebarWidthForKey(DESKTOP_BOTS_SIDEBAR_STORAGE_KEY, next)
+    setPreferredSidebarWidth(saved)
+  }
+
+  const detailContent =
+    layout.detailKind === 'skill-library' ? (
+      <SkillLibraryView
+        onBack={() => useBots.getState().closeSkillLibrary()}
+        backLabel={isWide ? 'Close' : 'Back to Bots'}
+        onPreviewImage={(item) => setLibraryImagePreview(item)}
+      />
+    ) : layout.detailKind === 'bot' && activeBot ? (
+      <BotChatView
+        bot={activeBot}
+        isWide={isWide}
+        onActiveSubViewChange={onActiveSubViewChange}
+      />
+    ) : (
+      <div className="og-bots-window__placeholder" data-testid="bots-empty-detail">
+        <BotMessageSquare className="og-bots-window__placeholder-icon" aria-hidden />
+        <h2>Select a bot</h2>
+        <p>Pick a bot from the list or create a new one to start chatting.</p>
       </div>
     )
-  }
-  if (activeBot) return <BotChatView bot={activeBot} onClose={onClose} />
-  return <BotListView onClose={onClose} />
+
+  return (
+    <div
+      ref={rootRef}
+      className={cx(
+        'og-bots-window',
+        isWide ? 'og-bots-window--wide' : 'og-bots-window--narrow',
+        layout.detailKind !== 'empty' ? 'og-bots-window--detail-open' : 'og-bots-window--list-open',
+        isResizingSidebar && 'og-bots-window--resizing',
+      )}
+      data-testid="bots-pane"
+      data-layout={layout.mode}
+    >
+      {layout.showSidebar && (
+        <aside className="og-bots-window__sidebar" ref={sidebarRef} data-testid="bots-sidebar">
+          <BotListView activeBotId={activeBot?.id ?? null} skillLibraryOpen={skillLibraryOpen} />
+        </aside>
+      )}
+      {isWide && (
+        <div
+          className={cx('og-bots-window__resizer', isResizingSidebar && 'og-bots-window__resizer--dragging')}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize bot list"
+          aria-valuemin={sidebarBounds.min}
+          aria-valuemax={sidebarBounds.max}
+          aria-valuenow={renderedSidebarWidth}
+          title="Drag to resize bot list (double-click to reset)"
+          data-testid="bots-sidebar-resizer"
+          tabIndex={0}
+          onPointerDown={handleSidebarResizeStart}
+          onPointerMove={handleSidebarResizeMove}
+          onPointerUp={(event) => finishSidebarResize(event, true)}
+          onPointerCancel={(event) => finishSidebarResize(event, false)}
+          onLostPointerCapture={(event) => finishSidebarResize(event, true)}
+          onDoubleClick={resetSidebarWidth}
+          onKeyDown={handleSidebarResizeKeyDown}
+        />
+      )}
+      {layout.showDetail && (
+        <main className="og-bots-window__main" data-testid="bots-main">
+          {detailContent}
+        </main>
+      )}
+      {libraryImagePreview && (
+        <ImagePreviewModal
+          items={[libraryImagePreview]}
+          activeIndex={0}
+          onSelect={() => {}}
+          onClose={() => setLibraryImagePreview(null)}
+        />
+      )}
+    </div>
+  )
 }

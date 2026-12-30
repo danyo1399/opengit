@@ -7,12 +7,15 @@ import './styles/shell.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import BotsWindowApp from './BotsWindowApp'
 import { ErrorBoundary } from './ui/ErrorBoundary'
 import { installErrorLogging, log } from './util/log'
 import { installEditableContextMenu } from './util/editableContextMenu'
+import { currentWindowRole } from './util/windowNavigation'
 
+const windowRole = currentWindowRole()
 installErrorLogging()
-log.info('page', 'renderer started', { url: location.href, userAgent: navigator.userAgent })
+log.info('page', 'renderer started', { url: location.href, windowRole, userAgent: navigator.userAgent })
 
 // opengit draws its own context menus, letting editable text inputs pass through for spellcheck.
 installEditableContextMenu()
@@ -20,7 +23,7 @@ installEditableContextMenu()
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <App />
+      {windowRole === 'bots' ? <BotsWindowApp /> : <App />}
     </ErrorBoundary>
   </StrictMode>,
 )
