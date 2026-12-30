@@ -796,13 +796,21 @@ describe('Remote Web iOS Safari / WebKit bottom-anchor auto-scroll E2E (issue #2
       seed.close()
     }
 
-    let releaseTurn3!: () => void
-    const turn3Gate = new Promise<void>((resolve) => {
-      releaseTurn3 = resolve
+    let releaseTurn3Mid!: () => void
+    const turn3MidGate = new Promise<void>((resolve) => {
+      releaseTurn3Mid = resolve
+    })
+    let releaseTurn3Final!: () => void
+    const turn3FinalGate = new Promise<void>((resolve) => {
+      releaseTurn3Final = resolve
     })
     let turn3StartedResolve!: () => void
     const turn3Started = new Promise<void>((resolve) => {
       turn3StartedResolve = resolve
+    })
+    let turn3MidEmittedResolve!: () => void
+    const turn3MidEmitted = new Promise<void>((resolve) => {
+      turn3MidEmittedResolve = resolve
     })
 
     const scripted = createScriptedStreamBackend([
@@ -830,7 +838,14 @@ describe('Remote Web iOS Safari / WebKit bottom-anchor auto-scroll E2E (issue #2
         async run(emit) {
           emit({ type: 'text', delta: 'UNPIN_STREAM_PART_1\n' })
           turn3StartedResolve()
-          await turn3Gate
+          await turn3MidGate
+          for (let i = 1; i <= 8; i++) {
+            emit({ type: 'text', delta: `Unpin mid-stream chunk ${i} arriving while user is scrolled up\n` })
+            await new Promise((r) => setTimeout(r, 10))
+          }
+          emit({ type: 'text', delta: 'UNPIN_STREAM_MID_MARKER\n' })
+          turn3MidEmittedResolve()
+          await turn3FinalGate
           emit({
             type: 'text',
             delta: Array.from({ length: 12 }, (_, i) => `Unpin stream extra line ${i + 1}`).join('\n') + '\nUNPIN_STREAM_DONE',
@@ -935,16 +950,24 @@ describe('Remote Web iOS Safari / WebKit bottom-anchor auto-scroll E2E (issue #2
     })
     await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
 
-    // Verify staying unpinned while scrolled up before clicking Scroll to latest mid-stream.
-    await waitFrames(page, 3)
+    // Emit live streaming chunks while scrolled up and assert the viewport is NOT yanked back!
+    const heightBeforeMidChunks = (await readTranscriptScrollMetrics(page)).scrollHeight
+    releaseTurn3Mid()
+    await turn3MidEmitted
+    await expect
+      .poll(async () => (await readTranscriptScrollMetrics(page)).scrollHeight)
+      .toBeGreaterThan(heightBeforeMidChunks + 80)
+    await waitFrames(page, 4)
+
     const midStreamUnpinned = await readTranscriptScrollMetrics(page)
     expect(midStreamUnpinned.scrollBottomBtnVisible).toBe(true)
     expect(midStreamUnpinned.pinnedAttr).toBe('false')
     expect(Math.abs(midStreamUnpinned.scrollTop - scrolledUpTop)).toBeLessThan(150)
+    expect(midStreamUnpinned.distanceFromBottom).toBeGreaterThan(300)
 
     // Click "Scroll to latest" WHILE streaming is still active, then release remaining chunks!
     await page.getByTestId('bot-scroll-bottom').click()
-    releaseTurn3()
+    releaseTurn3Final()
     await transcript.getByTestId('bot-message-assistant').filter({ hasText: 'UNPIN_STREAM_DONE' }).waitFor({ state: 'visible' })
     await expect.poll(() => transcript.getByTestId('markdown-streaming').count()).toBe(0)
     await expect.poll(async () => (await readTranscriptScrollMetrics(page)).distanceFromBottom).toBeLessThanOrEqual(6)

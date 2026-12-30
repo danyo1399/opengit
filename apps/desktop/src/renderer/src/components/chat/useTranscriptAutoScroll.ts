@@ -744,6 +744,103 @@ export function createAutoScrollController(options: {
   }
 }
 
+export interface AutoScrollEventTargetLike {
+  addEventListener: (
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) => void
+  removeEventListener: (
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ) => void
+}
+
+/**
+ * Attach passive user-scroll-intent listeners (directional touch, primary-button
+ * non-touch pointer with blur/contextmenu reset, and keyboard) to a transcript
+ * scroller element and its window. Returns a cleanup function that removes all
+ * registered listeners.
+ */
+export function bindAutoScrollElementListeners(
+  el: AutoScrollEventTargetLike,
+  win: AutoScrollEventTargetLike | null,
+  controller: Pick<
+    AutoScrollController,
+    | 'handleTouchStart'
+    | 'handleTouchMove'
+    | 'handleTouchEnd'
+    | 'handlePointerDown'
+    | 'handlePointerUp'
+    | 'handleKeyDown'
+  >,
+): () => void {
+  const onTouchStart = (event: Event) => {
+    const touch = (event as TouchEvent).touches?.[0]
+    if (touch) controller.handleTouchStart(touch.clientY)
+  }
+  const onTouchMove = (event: Event) => {
+    const touch = (event as TouchEvent).touches?.[0]
+    if (touch) controller.handleTouchMove(touch.clientY)
+  }
+  const onTouchEnd = () => {
+    controller.handleTouchEnd()
+  }
+  const onPointerDown = (event: Event) => {
+    const pointerEvent = event as PointerEvent
+    // Touch input is tracked with explicit direction via touchstart/touchmove/touchend
+    // so downward bottom rubber-band drags are never misclassified as upward scroll intent.
+    // Ignore non-primary mouse buttons (e.g. right-click context menu) so they cannot
+    // latch `pointerActive` without a matching `pointerup`.
+    if (pointerEvent.pointerType === 'touch') return
+    if (typeof pointerEvent.button === 'number' && pointerEvent.button !== 0) return
+    controller.handlePointerDown()
+  }
+  const onPointerUp = (event: Event) => {
+    const pointerEvent = event as PointerEvent
+    if (pointerEvent.pointerType === 'touch') return
+    controller.handlePointerUp()
+  }
+  const onPointerReset = () => {
+    controller.handlePointerUp()
+  }
+  const onKeyDown = (event: Event) => {
+    const keyEvent = event as KeyboardEvent
+    controller.handleKeyDown(keyEvent.key, keyEvent.shiftKey)
+  }
+
+  el.addEventListener('touchstart', onTouchStart, { passive: true })
+  el.addEventListener('touchmove', onTouchMove, { passive: true })
+  el.addEventListener('touchend', onTouchEnd, { passive: true })
+  el.addEventListener('touchcancel', onTouchEnd, { passive: true })
+  el.addEventListener('pointerdown', onPointerDown, { passive: true })
+  el.addEventListener('contextmenu', onPointerReset, { passive: true })
+  el.addEventListener('keydown', onKeyDown, { passive: true })
+  if (win) {
+    win.addEventListener('pointerup', onPointerUp, { passive: true })
+    win.addEventListener('pointercancel', onPointerUp, { passive: true })
+    win.addEventListener('blur', onPointerReset, { passive: true })
+    win.addEventListener('contextmenu', onPointerReset, { passive: true })
+  }
+
+  return () => {
+    el.removeEventListener('touchstart', onTouchStart)
+    el.removeEventListener('touchmove', onTouchMove)
+    el.removeEventListener('touchend', onTouchEnd)
+    el.removeEventListener('touchcancel', onTouchEnd)
+    el.removeEventListener('pointerdown', onPointerDown)
+    el.removeEventListener('contextmenu', onPointerReset)
+    el.removeEventListener('keydown', onKeyDown)
+    if (win) {
+      win.removeEventListener('pointerup', onPointerUp)
+      win.removeEventListener('pointercancel', onPointerUp)
+      win.removeEventListener('blur', onPointerReset)
+      win.removeEventListener('contextmenu', onPointerReset)
+    }
+  }
+}
+
 /** React hook wrapping `createAutoScrollController` for a transcript scroller ref. */
 export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | null>) {
   const [pinned, setPinnedState] = useState(true)
@@ -769,42 +866,11 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     if (!el) return
 
     let lastObservedClientHeight = el.clientHeight
-
-    const onTouchStart = (event: TouchEvent) => {
-      const touch = event.touches[0]
-      if (touch) controller.handleTouchStart(touch.clientY)
-    }
-    const onTouchMove = (event: TouchEvent) => {
-      const touch = event.touches[0]
-      if (touch) controller.handleTouchMove(touch.clientY)
-    }
-    const onTouchEnd = () => {
-      controller.handleTouchEnd()
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      // Touch input is tracked with explicit direction via touchstart/touchmove/touchend
-      // so downward bottom rubber-band drags are never misclassified as upward scroll intent.
-      if (event.pointerType === 'touch') return
-      controller.handlePointerDown()
-    }
-    const onPointerUp = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') return
-      controller.handlePointerUp()
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      controller.handleKeyDown(event.key, event.shiftKey)
-    }
-
-    el.addEventListener('touchstart', onTouchStart, { passive: true })
-    el.addEventListener('touchmove', onTouchMove, { passive: true })
-    el.addEventListener('touchend', onTouchEnd, { passive: true })
-    el.addEventListener('touchcancel', onTouchEnd, { passive: true })
-    el.addEventListener('pointerdown', onPointerDown, { passive: true })
-    el.addEventListener('keydown', onKeyDown, { passive: true })
-    if (typeof window !== 'undefined') {
-      window.addEventListener('pointerup', onPointerUp, { passive: true })
-      window.addEventListener('pointercancel', onPointerUp, { passive: true })
-    }
+    const unbindDomListeners = bindAutoScrollElementListeners(
+      el,
+      typeof window !== 'undefined' ? window : null,
+      controller,
+    )
 
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
@@ -819,16 +885,7 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     }
 
     detachListenersRef.current = () => {
-      el.removeEventListener('touchstart', onTouchStart)
-      el.removeEventListener('touchmove', onTouchMove)
-      el.removeEventListener('touchend', onTouchEnd)
-      el.removeEventListener('touchcancel', onTouchEnd)
-      el.removeEventListener('pointerdown', onPointerDown)
-      el.removeEventListener('keydown', onKeyDown)
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('pointerup', onPointerUp)
-        window.removeEventListener('pointercancel', onPointerUp)
-      }
+      unbindDomListeners()
       ro?.disconnect()
     }
   }, [scrollerRef, controller])

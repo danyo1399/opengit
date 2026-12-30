@@ -1651,7 +1651,7 @@ function BotChatView({
     if (pendingPrependAnchorRef.current) return
     if (transcriptPagination?.hasNewer) return
     if (!isPinned()) return
-    notifyLayoutChange()
+    notifyLayoutChange({ mayHaveClamped: true })
     scheduleScroll()
   }, [transcript, transcriptPagination?.hasNewer, isPinned, notifyLayoutChange, scheduleScroll])
 

@@ -16,7 +16,9 @@ import {
 import { defaultBotSettings, type BotDetail, type BotSummary } from '@shared/bots'
 import { createStreamEventBatcher, type StreamFrameScheduler } from '@renderer/components/chat/streamEventBatcher'
 import {
+  bindAutoScrollElementListeners,
   createAutoScrollController,
+  type AutoScrollEventTargetLike,
   type AutoScrollScheduler,
   type ScrollableElementLike,
 } from '@renderer/components/chat/useTranscriptAutoScroll'
@@ -921,6 +923,145 @@ describe('createAutoScrollController', () => {
     controller.notifyViewportResize()
     expect(scroller.ops).toEqual([])
     expect(baseScheduler.pendingCount()).toBe(0)
+  })
+
+  it('ignores non-primary pointerdown buttons, clears pointerActive on blur/contextmenu, and removes all listeners on detach (issue #220)', () => {
+    const makeMockEventTarget = (): AutoScrollEventTargetLike & {
+      dispatch: (type: string, event?: Record<string, unknown>) => void
+      listenerCount: (type?: string) => number
+    } => {
+      const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>()
+      return {
+        addEventListener(type, listener) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type, listener) {
+          listeners.get(type)?.delete(listener)
+        },
+        dispatch(type, event = {}) {
+          for (const listener of [...(listeners.get(type) ?? [])]) {
+            if (typeof listener === 'function') {
+              listener(event as unknown as Event)
+            } else {
+              listener.handleEvent(event as unknown as Event)
+            }
+          }
+        },
+        listenerCount(type) {
+          if (type !== undefined) return listeners.get(type)?.size ?? 0
+          let total = 0
+          for (const set of listeners.values()) total += set.size
+          return total
+        },
+      }
+    }
+
+    let clock = 5000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1900, scrollHeight: 2500, clientHeight: 600 })
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: () => undefined,
+      scheduler,
+      followUpSettleFrames: 1,
+    })
+
+    const elTarget = makeMockEventTarget()
+    const winTarget = makeMockEventTarget()
+    const unbind = bindAutoScrollElementListeners(elTarget, winTarget, controller)
+
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+
+    // 1. Right-click (button === 2) and middle-click (button === 1) must NOT latch pointerActive:
+    //    subsequent layout-clamp scroll events and settleFlush must still keep transcript pinned.
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 2 })
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 1 })
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1400, scrollTop: 800 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2600, scrollTop: 800 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(2000)
+
+    // Follow-up settle frame must still execute (not aborted by a latched pointerActive).
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2700 })
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(2100)
+    expect(controller.isPinned()).toBe(true)
+
+    // 2. Primary button pointerdown followed by window blur (without pointerup) must clear pointerActive.
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 0 })
+    winTarget.dispatch('blur')
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1500, scrollTop: 900 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2400, scrollTop: 900 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1800)
+
+    // 3. Primary button pointerdown followed by contextmenu (without pointerup) must clear pointerActive.
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 0 })
+    elTarget.dispatch('contextmenu')
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1600, scrollTop: 1000 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2500, scrollTop: 1000 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1900)
+
+    // Same when contextmenu fires on window.
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 0 })
+    winTarget.dispatch('contextmenu')
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1500, scrollTop: 900 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 2400, scrollTop: 900 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    baseScheduler.runNextFrame()
+    expect(scroller.rawScrollTop).toBe(1800)
+
+    // 4. Primary button pointerdown still unpins immediately while genuinely held during scroll.
+    elTarget.dispatch('pointerdown', { pointerType: 'mouse', button: 0 })
+    clock += 16
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    scroller.setDimensions({ scrollTop: 1400, scrollHeight: 2400 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    winTarget.dispatch('pointerup', { pointerType: 'mouse' })
+
+    // 5. Detaching removes every registered listener from both element and window.
+    expect(elTarget.listenerCount()).toBeGreaterThan(0)
+    expect(winTarget.listenerCount()).toBeGreaterThan(0)
+    unbind()
+    expect(elTarget.listenerCount()).toBe(0)
+    expect(winTarget.listenerCount()).toBe(0)
   })
 })
 
