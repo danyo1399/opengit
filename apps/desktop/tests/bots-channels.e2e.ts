@@ -305,7 +305,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     cleanups.push(() => endpoint.close())
 
     app = await launchApp({ openPath: fixture.dir, userDataDir })
-    const { page } = app
+    const { page, electron } = app
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
@@ -412,9 +412,11 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await botsPage.getByTestId('bot-channel-view').waitFor()
     expect(await botsPage.getByTestId('bot-channel-readonly-badge').textContent()).toContain('Read-only')
 
-    // Participant roster lists Owner + Analyst + Scribe.
+    // Participant roster lists Owner + Analyst + Scribe; Show deleted bots toggle is absent when no deleted bots exist.
     const roster = botsPage.getByTestId('bot-channel-participants')
     await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(3)
+    expect(await roster.textContent()).toContain('Participants (3)')
+    expect(await roster.getByTestId('bot-channel-show-deleted-toggle').count()).toBe(0)
     expect(await roster.textContent()).toContain('Channel Owner')
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
@@ -495,7 +497,8 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await drawer.getByTestId('bot-channel-drawer-close').click()
     await expect.poll(() => botsPage.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
 
-    // 6. Deleting an individual sub-bot (Analyst) asks confirmation, removes its home, appends bot.left, and retains channel history.
+    // 6. Deleting an individual sub-bot (Analyst) asks confirmation, removes its home, appends bot.left,
+    // hides Analyst from the roster by default behind the local "Show deleted bots" toggle, and retains channel history.
     await analystParticipant.getByTestId('channel-subbot-delete').click()
     const subDeleteDialog = botsPage.getByRole('dialog')
     await subDeleteDialog.waitFor()
@@ -505,9 +508,108 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
 
     await expect.poll(() => existsSync(createdAnalyst.value.homeDir)).toBe(false)
     await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
-    // Historical message & mention snapshot remain readable, and Analyst shows as left.
+    // Deleted sub-bot is hidden by default; Participants count stays live-only; toggle appears OFF with deleted count.
+    await expect.poll(() => analystParticipant.count()).toBe(0)
+    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(2)
+    expect(await roster.textContent()).toContain('Participants (2)')
+    const showDeletedToggle = roster.getByTestId('bot-channel-show-deleted-toggle')
+    await showDeletedToggle.waitFor()
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await showDeletedToggle.textContent()).toBe('Show deleted bots (1)')
+    const desktopListId = await showDeletedToggle.getAttribute('aria-controls')
+    expect(desktopListId).toBeTruthy()
+    expect(await roster.locator(`ul[id="${desktopListId}"]`).count()).toBe(1)
+
+    // Historical message, deleted mention indicator, and bot.left remain readable while toggle is OFF.
     expect(await stream.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
+    expect(
+      await multiMentionEvent
+        .locator(`[data-testid="bot-channel-mention"][data-bot-id="${analystId}"]`)
+        .getAttribute('data-deleted'),
+    ).toBe('true')
+
+    // Toggling ON reveals Analyst appended after live participants as a disabled Left row without sub-bot actions.
+    await showDeletedToggle.click()
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await showDeletedToggle.textContent()).toBe('Show deleted bots (1)')
+    expect(await roster.textContent()).toContain('Participants (2)')
+    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(3)
+    await analystParticipant.waitFor()
     expect(await analystParticipant.getAttribute('data-status')).toBe('left')
+    expect(await analystParticipant.locator('button.og-bots__channel-participant-btn').isDisabled()).toBe(true)
+    expect(await analystParticipant.getByTestId('channel-subbot-open').count()).toBe(0)
+    expect(await analystParticipant.getByTestId('channel-subbot-delete').count()).toBe(0)
+    expect(await roster.getByTestId('bot-channel-participant').last().getAttribute('data-bot-id')).toBe(analystId)
+
+    // Keyboard activation (Space / Enter) toggles cleanly.
+    await showDeletedToggle.focus()
+    await botsPage.keyboard.press('Space')
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    await expect.poll(() => analystParticipant.count()).toBe(0)
+    await botsPage.keyboard.press('Enter')
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
+    await analystParticipant.waitFor()
+
+    // Switching directly to a second root bot's Channel (and back, A -> B -> A) resets the toggle OFF without unmounting.
+    const secondChannelSetup = (await page.evaluate(async () => {
+      const owner2 = (await window.opengit.invoke('bots.create', [
+        { name: 'Second Owner', about: 'Second channel.' },
+      ])) as { ok: boolean; value: { id: string } }
+      const ghostSub = (await window.opengit.invoke('bots.create', [
+        { name: 'Ghost Sub', about: 'Temporary sub.', parentBotId: owner2.value.id },
+      ])) as { ok: boolean; value: { id: string } }
+      await window.opengit.invoke('bots.delete', [ghostSub.value.id])
+      return { owner2Id: owner2.value.id, ghostSubId: ghostSub.value.id }
+    })) as { owner2Id: string; ghostSubId: string }
+
+    const owner2Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${secondChannelSetup.owner2Id}"]`)
+    await owner2Row.waitFor()
+    // Warm cache for Channel B first, then switch back to A, turn toggle ON, and test cached A -> B -> A.
+    await owner2Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    await expect
+      .poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id'))
+      .toBe(secondChannelSetup.owner2Id)
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(
+      await botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${secondChannelSetup.ghostSubId}"]`).count(),
+    ).toBe(0)
+
+    const owner1Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
+    await owner1Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(ownerId)
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    await showDeletedToggle.click()
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
+    await analystParticipant.waitFor()
+
+    // Direct switch Channel A (ON) -> cached Channel B -> Channel A: both B and A start OFF.
+    await owner2Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    await expect
+      .poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id'))
+      .toBe(secondChannelSetup.owner2Id)
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(
+      await botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${secondChannelSetup.ghostSubId}"]`).count(),
+    ).toBe(0)
+
+    await owner1Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(ownerId)
+    expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await analystParticipant.count()).toBe(0)
+
+    // Clean up helper root bot before verifying final root deletion.
+    await page.evaluate((id: string) => window.opengit.invoke('bots.delete', [id]), secondChannelSetup.owner2Id)
+
+    // Verify narrow dedicated Bots window (~390px) wraps roster header cleanly with zero horizontal overflow.
+    const botsBw = await electron.browserWindow(botsPage)
+    const prevBounds = await botsBw.evaluate((w) => w.getBounds())
+    await botsBw.evaluate((w) => w.setSize(390, 720))
+    await expect.poll(() => botsPage.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(420)
+    await showDeletedToggle.click()
+    await analystParticipant.waitFor()
+    const narrowOverflow = await botsPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(narrowOverflow).toBeLessThanOrEqual(1)
+    await botsBw.evaluate((w, b) => w.setSize(b.width, b.height), prevBounds)
 
     // 7. Deleting the root owner asks confirmation explicitly stating how many sub-bots (1 remaining: Scribe) will be deleted, and cascades deletion.
     await botsPage.getByTestId('bot-delete').click()
@@ -554,6 +656,9 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     const owner = await botsMgr.api.create({ name: 'Remote Owner', about: 'Top-level.' })
     const sub1 = await botsMgr.api.create({ name: 'Hidden Worker 1', about: 'Sub 1.', parentBotId: owner.id })
     const sub2 = await botsMgr.api.create({ name: 'Hidden Worker 2', about: 'Sub 2.', parentBotId: owner.id })
+    const owner2 = await botsMgr.api.create({ name: 'Remote Owner 2', about: 'Second top-level.' })
+    const owner2Sub = await botsMgr.api.create({ name: 'Other Deleted Sub', about: 'Temp.', parentBotId: owner2.id })
+    await botsMgr.api.delete(owner2Sub.id)
 
     const server = createRemoteWebServer({
       bots: botsMgr.api,
@@ -577,16 +682,26 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     browser = await chromium.launch({ headless: true })
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
     const page = await context.newPage()
+    const cspViolations: string[] = []
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+        cspViolations.push(msg.text())
+      }
+    })
     await page.goto(baseUrl)
     await page.getByTestId('remote-login-key').fill(apiKey)
     await page.getByTestId('remote-login-submit').click()
     await page.getByTestId('bots-list').waitFor()
 
-    // Only top-level Remote Owner renders in the Remote Web Bots list; both sub-bots are hidden.
-    await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
+    // Only top-level owners render in the Remote Web Bots list; all sub-bots are hidden.
+    await expect.poll(() => page.getByTestId('bot-row').count()).toBe(2)
     expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`).count()).toBe(1)
+    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${owner2.id}"]`).count()).toBe(1)
     expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${sub1.id}"]`).count()).toBe(0)
     expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${sub2.id}"]`).count()).toBe(0)
+    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${owner2Sub.id}"]`).count()).toBe(0)
 
     // Root bot delete confirmation in Remote Web explicitly states that 2 sub-bots will be deleted.
     const row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`)
@@ -698,6 +813,98 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await rwLive.waitFor({ timeout: 10_000 })
     expect(await rwLive.getByTestId('bot-channel-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
     expect(await rwLive.getByTestId('bot-channel-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
+
+    // Show deleted bots toggle is absent before any sub-bot is deleted on Remote Owner.
+    const rwRoster = page.getByTestId('bot-channel-participants')
+    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
+    expect(await rwRoster.textContent()).toContain('Participants (3)')
+    expect(await rwRoster.getByTestId('bot-channel-show-deleted-toggle').count()).toBe(0)
+
+    // Delete sub1 via UI delete button in Remote Web roster.
+    const rwSub1Row = rwRoster.locator(`[data-testid="bot-channel-participant"][data-bot-id="${sub1.id}"]`)
+    await rwSub1Row.getByTestId('channel-subbot-delete').click()
+    const rwDelDialog = page.getByTestId('confirm-dialog')
+    await rwDelDialog.waitFor()
+    await rwDelDialog.getByTestId('confirm-ok').click()
+
+    await rwStream.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor({ timeout: 10_000 })
+    // Deleted sub1 is hidden by default, live count is 2, toggle appears OFF with (1).
+    await expect.poll(() => rwSub1Row.count()).toBe(0)
+    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(2)
+    expect(await rwRoster.textContent()).toContain('Participants (2)')
+    const rwToggle = rwRoster.getByTestId('bot-channel-show-deleted-toggle')
+    await rwToggle.waitFor()
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await rwToggle.textContent()).toBe('Show deleted bots (1)')
+    // Historical messages, sanitized previews, and deleted mention chips remain visible while toggle is OFF.
+    expect(await rwStream.textContent()).toContain('REMOTE_REPLY_BODY')
+    expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
+    expect(
+      await rwMulti.locator(`[data-testid="bot-channel-mention"][data-bot-id="${sub1.id}"]`).getAttribute('data-deleted'),
+    ).toBe('true')
+
+    // Toggle ON reveals sub1 as a disabled Left row without action buttons.
+    await rwToggle.click()
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await rwRoster.textContent()).toContain('Participants (2)')
+    await rwSub1Row.waitFor()
+    expect(await rwSub1Row.getAttribute('data-status')).toBe('left')
+    expect(await rwSub1Row.locator('button.rw-channel__participant-btn').isDisabled()).toBe(true)
+    expect(await rwSub1Row.getByTestId('channel-subbot-open').count()).toBe(0)
+    expect(await rwSub1Row.getByTestId('channel-subbot-delete').count()).toBe(0)
+
+    // Concurrent server-side deletion of sub2 while toggle is ON keeps toggle ON, increments count to (2),
+    // and lists deleted sub-bots newest-left-first (sub2 before sub1) after live owner.
+    await botsMgr.api.delete(sub2.id)
+    await expect.poll(() => rwToggle.textContent(), { timeout: 10_000 }).toBe('Show deleted bots (2)')
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await rwRoster.textContent()).toContain('Participants (1)')
+    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
+    const revealedIds = await rwRoster
+      .getByTestId('bot-channel-participant')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id')))
+    expect(revealedIds).toEqual([owner.id, sub2.id, sub1.id])
+
+    // Toggling OFF hides both deleted rows immediately.
+    await rwToggle.click()
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
+    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(1)
+
+    // Toggling ON then switching channels (owner -> owner2 -> owner) resets toggle OFF on every switch.
+    await rwToggle.click()
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
+    const owner2Row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner2.id}"]`)
+    await owner2Row.getByTestId('bot-row-menu-btn').click()
+    await page.getByTestId('bot-row-context-menu').waitFor()
+    await page.getByTestId('bot-context-channel').click()
+    await expect.poll(() => page.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(owner2.id)
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(
+      await rwRoster.locator(`[data-testid="bot-channel-participant"][data-bot-id="${owner2Sub.id}"]`).count(),
+    ).toBe(0)
+
+    await row.getByTestId('bot-row-menu-btn').click()
+    await page.getByTestId('bot-row-context-menu').waitFor()
+    await page.getByTestId('bot-context-channel').click()
+    await expect.poll(() => page.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(owner.id)
+    expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await rwRoster.getByTestId('bot-channel-participant').count()).toBe(1)
+
+    // Mobile viewport (390x844): verify touch-friendly toggle target height and zero horizontal overflow (OFF and ON).
+    await page.setViewportSize({ width: 390, height: 844 })
+    await rwToggle.waitFor()
+    const toggleBox = await rwToggle.boundingBox()
+    expect(toggleBox).not.toBeNull()
+    expect(toggleBox!.height).toBeGreaterThanOrEqual(36)
+    const mobileOverflowOff = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(mobileOverflowOff).toBeLessThanOrEqual(1)
+    await rwToggle.click()
+    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
+    const mobileOverflowOn = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(mobileOverflowOn).toBeLessThanOrEqual(1)
+
+    expect(cspViolations).toEqual([])
+    expect(pageErrors).toEqual([])
   })
 
   test('renders shared Bot chat rows in read-only channel transcript drawer with live updates, pagination, Markdown, tool full output, attachments/preview, and zero mutating controls (#179)', async () => {

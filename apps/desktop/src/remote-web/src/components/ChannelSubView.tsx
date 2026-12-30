@@ -6,7 +6,7 @@
  * searchable, filterable read-only stream of channel events.
  * Zero inline styles (strict `style-src 'self'` CSP compliance).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -39,6 +39,7 @@ import {
   projectChannelMessageText,
   resolveChannelDisplayName,
   resolveChannelEventMentionsForDisplay,
+  selectChannelRosterParticipants,
   type BotAvatarColorId,
   type BotChannelEvent,
   type BotChannelEventFilter,
@@ -128,7 +129,9 @@ export function ChannelSubView({
   const [filter, setFilter] = useState<BotChannelEventFilter>('all')
   const [searchInput, setSearchInput] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [showDeletedChannelId, setShowDeletedChannelId] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const participantListId = useId()
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS)
@@ -167,6 +170,7 @@ export function ChannelSubView({
     setFilter('all')
     setSearchInput('')
     setDebouncedSearch('')
+    setShowDeletedChannelId(null)
   }, [bot.id])
 
   const botsById = useMemo(() => new Map(allBots.map((b) => [b.id, b])), [allBots])
@@ -185,6 +189,18 @@ export function ChannelSubView({
 
   const participants = detail?.participants ?? []
   const participantsById = useMemo(() => new Map(participants.map((p) => [p.botId, p])), [participants])
+  const showDeletedForChannel = showDeletedChannelId === bot.id
+  const roster = useMemo(
+    () => selectChannelRosterParticipants(participants, { showDeleted: showDeletedForChannel }),
+    [participants, showDeletedForChannel],
+  )
+  const showDeleted = showDeletedForChannel && roster.hasDeleted
+
+  useEffect(() => {
+    if (detail && !roster.hasDeleted && showDeletedChannelId === bot.id) {
+      setShowDeletedChannelId(null)
+    }
+  }, [bot.id, detail, roster.hasDeleted, showDeletedChannelId])
 
   const handleLoadOlder = useCallback(async () => {
     if (!detail || !detail.hasMore || detail.oldestSeq === null || loadingOlder) return
@@ -461,7 +477,6 @@ export function ChannelSubView({
   }
 
   const events = detail?.events ?? []
-  const liveParticipantCount = participants.filter((p) => p.status !== 'left').length
 
   return (
     <div className="rw-subview rw-channel" data-testid="bot-channel-view" data-channel-id={bot.id}>
@@ -497,11 +512,28 @@ export function ChannelSubView({
         data-testid="bot-channel-participants"
       >
         <div className="rw-channel__roster-head">
-          <span>Participants ({liveParticipantCount})</span>
-          <span className="rw-channel__roster-hint">Tap a sub-bot to open</span>
+          <span>Participants ({roster.liveCount})</span>
+          <div className="rw-channel__roster-meta">
+            <span className="rw-channel__roster-hint">Tap a sub-bot to open</span>
+            {roster.hasDeleted && (
+              <button
+                type="button"
+                className={cx(
+                  'rw-channel__roster-toggle',
+                  showDeleted && 'rw-channel__roster-toggle--active',
+                )}
+                aria-pressed={showDeleted}
+                aria-controls={participantListId}
+                data-testid="bot-channel-show-deleted-toggle"
+                onClick={() => setShowDeletedChannelId((cur) => (cur === bot.id ? null : bot.id))}
+              >
+                Show deleted bots ({roster.deletedCount})
+              </button>
+            )}
+          </div>
         </div>
-        <ul className="rw-channel__participant-list">
-          {participants.map((p) => {
+        <ul id={participantListId} className="rw-channel__participant-list">
+          {roster.visibleParticipants.map((p) => {
             const isLeft = p.status === 'left'
             const isSubBotParticipant = p.role === 'sub-bot'
             const summary = botsById.get(p.botId)

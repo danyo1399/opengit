@@ -319,6 +319,52 @@ export interface BotChannelDetail {
   totalEvents: number
 }
 
+/** Partitioned participant roster view model for Desktop and Remote Web Channel views. */
+export interface ChannelRosterParticipantsResult<
+  T extends Pick<BotChannelParticipant, 'status'> = BotChannelParticipant,
+> {
+  visibleParticipants: T[]
+  liveParticipants: T[]
+  deletedParticipants: T[]
+  liveCount: number
+  deletedCount: number
+  hasDeleted: boolean
+}
+
+/**
+ * Partition channel participants into live (`status !== 'left'`) and deleted/left
+ * (`status === 'left'`) entries without mutating the input array, preserving relative
+ * order within each partition. Hides left participants by default and appends them
+ * after live participants when `options?.showDeleted` is true.
+ */
+export function selectChannelRosterParticipants<
+  T extends Pick<BotChannelParticipant, 'status'>,
+>(
+  participants: readonly T[],
+  options?: { showDeleted?: boolean },
+): ChannelRosterParticipantsResult<T> {
+  const liveParticipants: T[] = []
+  const deletedParticipants: T[] = []
+  for (const participant of participants) {
+    if (participant.status === 'left') {
+      deletedParticipants.push(participant)
+    } else {
+      liveParticipants.push(participant)
+    }
+  }
+  const visibleParticipants = options?.showDeleted
+    ? [...liveParticipants, ...deletedParticipants]
+    : [...liveParticipants]
+  return {
+    visibleParticipants,
+    liveParticipants,
+    deletedParticipants,
+    liveCount: liveParticipants.length,
+    deletedCount: deletedParticipants.length,
+    hasDeleted: deletedParticipants.length > 0,
+  }
+}
+
 /** Live broadcast payload for `bots:channel` / `bot.channel`. */
 export interface BotChannelLiveEventPayload {
   channelId: string

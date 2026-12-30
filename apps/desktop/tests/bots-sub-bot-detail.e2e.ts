@@ -350,9 +350,18 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await delDialog.getByRole('button', { name: 'Delete sub-bot' }).click()
 
       // Deleting an open sub-bot returns cleanly to parent's Channel view with `bot.left` retained
+      // and the deleted sub-bot hidden from the participant roster by default behind the toggle (#221).
       await botsPage.getByTestId('bot-channel-view').waitFor()
       await expect.poll(() => existsSync(setup.subHomeDir)).toBe(false)
       await botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
+      await expect
+        .poll(() => botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`).count())
+        .toBe(0)
+      expect(await botsPage.getByTestId('bot-channel-participants').textContent()).toContain('Participants (1)')
+      const desktopToggle = botsPage.getByTestId('bot-channel-show-deleted-toggle')
+      await desktopToggle.waitFor()
+      expect(await desktopToggle.getAttribute('aria-pressed')).toBe('false')
+      expect(await desktopToggle.textContent()).toBe('Show deleted bots (1)')
     },
   )
 
@@ -773,9 +782,17 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         .click()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Beta Live').waitFor()
       await botsMgr.api.delete(subB.id)
-      // Automatically recovers to parent Channel view with a notice
+      // Automatically recovers to parent Channel view with a notice; deleted subB is hidden by default (#221)
       await page.getByTestId('bot-channel-view').waitFor({ timeout: 10_000 })
       expect(page.url()).toContain(`/b/${owner.id}`)
+      await expect
+        .poll(() => page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subB.id}"]`).count())
+        .toBe(0)
+      expect(await page.getByTestId('bot-channel-participants').textContent()).toContain('Participants (2)')
+      const rwSubToggle = page.getByTestId('bot-channel-show-deleted-toggle')
+      await rwSubToggle.waitFor()
+      expect(await rwSubToggle.getAttribute('aria-pressed')).toBe('false')
+      expect(await rwSubToggle.textContent()).toBe('Show deleted bots (1)')
 
       // Mobile viewport (390x844): verify zero horizontal overflow in Channel & sub-bot detail
       await page.setViewportSize({ width: 390, height: 844 })
@@ -787,7 +804,7 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
       expect(overflowPx).toBeLessThanOrEqual(1)
 
-      // Delete subA from Remote Web menu -> returns cleanly to parent Channel
+      // Delete subA from Remote Web menu -> returns cleanly to parent Channel with both deleted sub-bots hidden by default
       await page.getByTestId('bot-menu').click()
       await page.getByTestId('bot-delete').click()
       const delConfirm = page.getByTestId('confirm-dialog')
@@ -795,6 +812,14 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       expect(await delConfirm.textContent()).toContain('Delete sub-bot "RW Sub Alpha Renamed"?')
       await delConfirm.getByTestId('confirm-ok').click()
       await page.getByTestId('bot-channel-view').waitFor()
+      await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(1)
+      expect(await page.getByTestId('bot-channel-participants').textContent()).toContain('Participants (1)')
+      await expect.poll(() => rwSubToggle.textContent()).toBe('Show deleted bots (2)')
+      expect(await rwSubToggle.getAttribute('aria-pressed')).toBe('false')
+      await rwSubToggle.click()
+      await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(3)
+      const mobileChannelOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+      expect(mobileChannelOverflow).toBeLessThanOrEqual(1)
 
       expect(cspViolations).toEqual([])
       expect(pageErrors).toEqual([])

@@ -22,7 +22,9 @@ import {
   projectChannelMessageText,
   resolveChannelMentionFromText,
   resolveExplicitChannelMention,
+  selectChannelRosterParticipants,
   type BotChannelLiveEventPayload,
+  type BotChannelParticipant,
   type BotSummary,
 } from '../src/shared/bots'
 import type {
@@ -1247,5 +1249,124 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(secondDetails.previousHighWaterMark).toBe(settleEvent!.seq)
     expect(secondDetails.highWaterMark).toBe(nextEv.seq)
     expect(secondDetails.events.map((e) => e.seq)).toEqual([nextEv.seq])
+  })
+
+  it('selectChannelRosterParticipants hides left participants by default, reveals them on toggle, preserves partition order, separates counts, and does not mutate input (#221)', () => {
+    const makeParticipant = (
+      botId: string,
+      role: BotChannelParticipant['role'],
+      status: BotChannelParticipant['status'],
+    ): BotChannelParticipant => ({
+      botId,
+      name: botId,
+      role,
+      status,
+      busy: status === 'active',
+      compacting: false,
+      waitingApproval: status === 'waiting',
+      queuedCount: 0,
+      avatarKind: 'emoji',
+      avatarColor: 'blue',
+      avatarEmoji: '🤖',
+      avatarImageVersion: null,
+      highWaterMark: status === 'left' ? null : 1,
+      leftAt: status === 'left' ? 1_700_000_000_000 : null,
+    })
+
+    // 1. Empty array
+    const emptyHidden = selectChannelRosterParticipants<BotChannelParticipant>([])
+    expect(emptyHidden).toEqual({
+      visibleParticipants: [],
+      liveParticipants: [],
+      deletedParticipants: [],
+      liveCount: 0,
+      deletedCount: 0,
+      hasDeleted: false,
+    })
+    const emptyShown = selectChannelRosterParticipants<BotChannelParticipant>([], { showDeleted: true })
+    expect(emptyShown).toEqual(emptyHidden)
+
+    // 2. Live-only participants
+    const liveOnly = Object.freeze([
+      makeParticipant('owner', 'owner', 'idle'),
+      makeParticipant('sub-active', 'sub-bot', 'active'),
+      makeParticipant('sub-waiting', 'sub-bot', 'waiting'),
+      makeParticipant('sub-idle', 'sub-bot', 'idle'),
+    ])
+    const liveOnlyResult = selectChannelRosterParticipants(liveOnly)
+    expect(liveOnlyResult.liveCount).toBe(4)
+    expect(liveOnlyResult.deletedCount).toBe(0)
+    expect(liveOnlyResult.hasDeleted).toBe(false)
+    expect(liveOnlyResult.visibleParticipants.map((p) => p.botId)).toEqual([
+      'owner',
+      'sub-active',
+      'sub-waiting',
+      'sub-idle',
+    ])
+    expect(liveOnlyResult.visibleParticipants).not.toBe(liveOnly)
+    expect(liveOnlyResult.visibleParticipants).not.toBe(liveOnlyResult.liveParticipants)
+
+    // 3. Live + multiple left participants (newest-left-first order preserved)
+    const mixed = Object.freeze([
+      makeParticipant('owner', 'owner', 'idle'),
+      makeParticipant('sub-1', 'sub-bot', 'active'),
+      makeParticipant('sub-2', 'sub-bot', 'waiting'),
+      makeParticipant('left-newest', 'sub-bot', 'left'),
+      makeParticipant('left-older', 'sub-bot', 'left'),
+    ])
+    const hiddenRes = selectChannelRosterParticipants(mixed)
+    expect(hiddenRes.liveCount).toBe(3)
+    expect(hiddenRes.deletedCount).toBe(2)
+    expect(hiddenRes.hasDeleted).toBe(true)
+    expect(hiddenRes.visibleParticipants.map((p) => p.botId)).toEqual(['owner', 'sub-1', 'sub-2'])
+    expect(hiddenRes.deletedParticipants.map((p) => p.botId)).toEqual(['left-newest', 'left-older'])
+
+    const shownRes = selectChannelRosterParticipants(mixed, { showDeleted: true })
+    expect(shownRes.liveCount).toBe(3)
+    expect(shownRes.deletedCount).toBe(2)
+    expect(shownRes.hasDeleted).toBe(true)
+    expect(shownRes.visibleParticipants.map((p) => p.botId)).toEqual([
+      'owner',
+      'sub-1',
+      'sub-2',
+      'left-newest',
+      'left-older',
+    ])
+
+    // 4. Interleaved input normalizes live-first then left while preserving relative order in each partition
+    const interleaved = Object.freeze([
+      makeParticipant('left-a', 'sub-bot', 'left'),
+      makeParticipant('owner', 'owner', 'idle'),
+      makeParticipant('left-b', 'sub-bot', 'left'),
+      makeParticipant('sub-live', 'sub-bot', 'idle'),
+    ])
+    const interleavedHidden = selectChannelRosterParticipants(interleaved, { showDeleted: false })
+    expect(interleavedHidden.liveCount).toBe(2)
+    expect(interleavedHidden.deletedCount).toBe(2)
+    expect(interleavedHidden.visibleParticipants.map((p) => p.botId)).toEqual(['owner', 'sub-live'])
+    const interleavedShown = selectChannelRosterParticipants(interleaved, { showDeleted: true })
+    expect(interleavedShown.visibleParticipants.map((p) => p.botId)).toEqual([
+      'owner',
+      'sub-live',
+      'left-a',
+      'left-b',
+    ])
+    // Original input array untouched
+    expect(interleaved.map((p) => p.botId)).toEqual(['left-a', 'owner', 'left-b', 'sub-live'])
+
+    // 5. Left-only defensive case
+    const leftOnly = Object.freeze([
+      makeParticipant('left-1', 'sub-bot', 'left'),
+      makeParticipant('left-2', 'sub-bot', 'left'),
+    ])
+    const leftOnlyHidden = selectChannelRosterParticipants(leftOnly)
+    expect(leftOnlyHidden.liveCount).toBe(0)
+    expect(leftOnlyHidden.deletedCount).toBe(2)
+    expect(leftOnlyHidden.hasDeleted).toBe(true)
+    expect(leftOnlyHidden.visibleParticipants).toEqual([])
+    const leftOnlyShown = selectChannelRosterParticipants(leftOnly, { showDeleted: true })
+    expect(leftOnlyShown.liveCount).toBe(0)
+    expect(leftOnlyShown.deletedCount).toBe(2)
+    expect(leftOnlyShown.visibleParticipants.map((p) => p.botId)).toEqual(['left-1', 'left-2'])
   })
 })

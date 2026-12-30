@@ -15,6 +15,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -61,6 +62,7 @@ import {
   resolveChannelDisplayName,
   resolveChannelEventMentionsForDisplay,
   resolveQuoteAuthorLabel,
+  selectChannelRosterParticipants,
   type BotAvatarColorId,
   type BotChannelEvent,
   type BotChannelEventFilter,
@@ -754,7 +756,9 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
   const [searchInput, setSearchInput] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [drawerBotId, setDrawerBotId] = useState<string | null>(null)
+  const [showDeletedChannelId, setShowDeletedChannelId] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const participantListId = useId()
   const streamRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -802,12 +806,13 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     }
   }, [bot.id, detail?.latestSeq, markChannelViewed])
 
-  // Reset drawer when switching bots.
+  // Reset drawer and view-local controls when switching bots.
   useEffect(() => {
     setDrawerBotId(null)
     setFilter('all')
     setSearchInput('')
     setDebouncedSearch('')
+    setShowDeletedChannelId(null)
   }, [bot.id])
 
   const botsById = useMemo(() => new Map(allBots.map((b) => [b.id, b])), [allBots])
@@ -826,6 +831,19 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
 
   const participants = detail?.participants ?? []
   const participantsById = useMemo(() => new Map(participants.map((p) => [p.botId, p])), [participants])
+  const showDeletedForChannel = showDeletedChannelId === bot.id
+  const roster = useMemo(
+    () => selectChannelRosterParticipants(participants, { showDeleted: showDeletedForChannel }),
+    [participants, showDeletedForChannel],
+  )
+  const showDeleted = showDeletedForChannel && roster.hasDeleted
+
+  useEffect(() => {
+    if (detail && !roster.hasDeleted && showDeletedChannelId === bot.id) {
+      setShowDeletedChannelId(null)
+    }
+  }, [bot.id, detail, roster.hasDeleted, showDeletedChannelId])
+
   const drawerParticipant = drawerBotId
     ? (participants.find((p) => p.botId === drawerBotId && p.status !== 'left') ?? null)
     : null
@@ -1182,11 +1200,28 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
       {/* Participant roster */}
       <section className="og-bots__channel-roster" aria-label="Channel participants" data-testid="bot-channel-participants">
         <div className="og-bots__channel-roster-head">
-          <span>Participants ({participants.filter((p) => p.status !== 'left').length})</span>
-          <span className="og-bots__channel-roster-hint">Select to preview · Open for full sub-bot view</span>
+          <span>Participants ({roster.liveCount})</span>
+          <div className="og-bots__channel-roster-meta">
+            <span className="og-bots__channel-roster-hint">Select to preview · Open for full sub-bot view</span>
+            {roster.hasDeleted && (
+              <button
+                type="button"
+                className={cx(
+                  'og-bots__channel-roster-toggle',
+                  showDeleted && 'og-bots__channel-roster-toggle--active',
+                )}
+                aria-pressed={showDeleted}
+                aria-controls={participantListId}
+                data-testid="bot-channel-show-deleted-toggle"
+                onClick={() => setShowDeletedChannelId((cur) => (cur === bot.id ? null : bot.id))}
+              >
+                Show deleted bots ({roster.deletedCount})
+              </button>
+            )}
+          </div>
         </div>
-        <ul className="og-bots__channel-participant-list">
-          {participants.map((p) => {
+        <ul id={participantListId} className="og-bots__channel-participant-list">
+          {roster.visibleParticipants.map((p) => {
             const isLeft = p.status === 'left'
             const isSelected = drawerBotId === p.botId
             const summary = botsById.get(p.botId)
