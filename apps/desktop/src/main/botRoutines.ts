@@ -141,6 +141,10 @@ interface InFlightRunState {
 }
 
 export interface RoutineService {
+  isJobsDegraded(): boolean
+  scheduleBootstrappedRoutines(botId: string, routines: readonly BotRoutineRecord[]): void
+  cancelBootstrappedRoutines(routines: readonly BotRoutineRecord[]): void
+  broadcastRoutinesForBot(botId: string): void
   registerTools(catalog: ToolCatalog): void
   reconcileOnStartup(): void
   onTimezoneChanged(nextTimezone?: string): void
@@ -2027,7 +2031,46 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     catalog.registerAll(buildTools(), { replace: true })
   }
 
+  const isJobsDegraded = (): boolean => {
+    return typeof options.jobs.isDegraded === 'function' ? options.jobs.isDegraded() : false
+  }
+
+  const scheduleBootstrappedRoutines = (_botId: string, routines: readonly BotRoutineRecord[]): void => {
+    const scheduledIds: string[] = []
+    try {
+      for (const routine of routines) {
+        if (!routine.enabled || routine.nextRunAt === null) continue
+        upsertFireJob(routine, {
+          runAt: routine.nextRunAt,
+          scheduledFor: routine.nextRunAt,
+          attempt: 1,
+          triggerKind: 'scheduled',
+        })
+        scheduledIds.push(routine.id)
+      }
+    } catch (error) {
+      for (const id of scheduledIds) {
+        cancelFireJob(id)
+      }
+      throw error
+    }
+  }
+
+  const cancelBootstrappedRoutines = (routines: readonly BotRoutineRecord[]): void => {
+    for (const routine of routines) {
+      cancelFireJob(routine.id)
+    }
+  }
+
+  const broadcastRoutinesForBot = (botId: string): void => {
+    broadcastBotRoutines(options.getDb(), botId)
+  }
+
   return {
+    isJobsDegraded,
+    scheduleBootstrappedRoutines,
+    cancelBootstrappedRoutines,
+    broadcastRoutinesForBot,
     registerTools,
     reconcileOnStartup,
     onTimezoneChanged,

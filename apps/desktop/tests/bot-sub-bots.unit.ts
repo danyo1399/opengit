@@ -285,7 +285,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
@@ -920,19 +920,21 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const toolResults: Record<string, FakeToolResult> = {}
     let childId = ''
 
+    let workerTemplateId = ''
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (message.includes('CREATE_CHILD')) {
           const res = await callTool('create_bot', {
+            template: workerTemplateId,
             name: 'Child Worker',
             about: 'Run focused tasks.',
-            model: 'standin/alt-model',
           })
           toolResults[message] = res
           const bot = (res.details as { bot?: { id: string } } | undefined)?.bot
           if (bot?.id) childId = bot.id
         } else if (message.includes('CREATE_GRANDCHILD')) {
           toolResults[message] = await callTool('create_bot', {
+            template: workerTemplateId,
             name: 'Grandchild Worker',
             about: 'Should be blocked in flat channels.',
           })
@@ -961,6 +963,14 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     closeables.push(() => manager.shutdown())
 
     const root = await manager.api.create({ name: 'Root Lead', about: 'Delegate work.' })
+    const workerTpl = await manager.botTemplates.api.create({
+      name: 'Alt Worker Template',
+      about: 'Focused worker sub-bot',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'alt-model' },
+    })
+    workerTemplateId = workerTpl.id
+    await manager.botTemplates.api.setBotOverrides(root.id, [{ templateId: workerTpl.id, mode: 'include' }])
 
     // 1. In full access mode, create_bot runs without prompting and creates DB row, home folder, AGENTS.md, and activity audit.
     const allowWait = waitSettled()
@@ -1333,11 +1343,16 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.soloPeers.details).toEqual({ scope: 'peers', count: 0, bots: [] })
   })
 
-  it('exposes about parameter in create_bot schema, validates type, and ignores legacy profile key', async () => {
-    const received: Array<{ callerBotId: string; name: string; about: string }> = []
+  it('exposes template and about parameters in create_bot schema, validates types, and rejects unknown/override keys', async () => {
+    const received: Array<{ callerBotId: string; template: string; name: string; about: string }> = []
     const tools = createSubBotTools({
       createSubBot: async (input) => {
-        received.push({ callerBotId: input.callerBotId, name: input.name, about: input.about })
+        received.push({
+          callerBotId: input.callerBotId,
+          template: input.template,
+          name: input.name,
+          about: input.about,
+        })
         return {
           ok: true,
           bot: {
@@ -1346,7 +1361,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
             parentBotId: input.callerBotId,
             depth: 1,
             homeDir: '/tmp/bots/bot-0011223344',
-            model: input.model ?? null,
+            model: null,
           },
         }
       },
@@ -1356,24 +1371,46 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     const createTool = tools.find((tool) => tool.name === 'create_bot')!
     const schema = createTool.parameters as { properties: Record<string, unknown>; required: string[] }
+    expect(schema.properties).toHaveProperty('template')
     expect(schema.properties).toHaveProperty('about')
     expect(schema.properties).not.toHaveProperty('profile')
-    expect(schema.required).toEqual(['name', 'about'])
+    expect(schema.properties).not.toHaveProperty('model')
+    expect(schema.required).toEqual(['template', 'name', 'about'])
+    expect(createTool.scope).toBe('bot')
+    expect(createTool.workflowEligible).toBe(false)
 
     const ctx = {
       botId: 'root-bot',
       profileIdentity: defaultBotProfileIdentity(),
       emit: () => undefined,
     }
-    const okRes = await createTool.handler(ctx, { name: 'Helper', about: 'Focused helper.' })
+    const okRes = await createTool.handler(ctx, { template: 'bot-tpl-1', name: 'Helper', about: 'Focused helper.' })
     expect(okRes.isError).toBeFalsy()
-    expect(received[0]).toEqual({ callerBotId: 'root-bot', name: 'Helper', about: 'Focused helper.' })
+    expect(received[0]).toEqual({
+      callerBotId: 'root-bot',
+      template: 'bot-tpl-1',
+      name: 'Helper',
+      about: 'Focused helper.',
+    })
 
-    const legacyRes = await createTool.handler(ctx, { name: 'LegacyCaller', profile: 'Should be ignored' })
-    expect(legacyRes.isError).toBeFalsy()
-    expect(received[1]).toEqual({ callerBotId: 'root-bot', name: 'LegacyCaller', about: '' })
+    const legacyRes = await createTool.handler(ctx, {
+      template: 'bot-tpl-1',
+      name: 'LegacyCaller',
+      about: 'Role',
+      profile: 'Should be rejected',
+    })
+    expect(legacyRes.isError).toBe(true)
 
-    const invalidTypeRes = await createTool.handler(ctx, { name: 'BadAbout', about: 42 })
+    const overrideRes = await createTool.handler(ctx, {
+      template: 'bot-tpl-1',
+      name: 'OverrideCaller',
+      about: 'Role',
+      model: 'standin/foo',
+    })
+    expect(overrideRes.isError).toBe(true)
+    expect((overrideRes.details as { code?: string })?.code).toBe('invalid_input')
+
+    const invalidTypeRes = await createTool.handler(ctx, { template: 'bot-tpl-1', name: 'BadAbout', about: 42 })
     expect(invalidTypeRes.isError).toBe(true)
     expect(invalidTypeRes.text).toMatch(/about/i)
   })

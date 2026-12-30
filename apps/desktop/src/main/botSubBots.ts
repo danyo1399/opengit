@@ -15,7 +15,6 @@ import {
   areBotsInSameChannel,
   BOT_AVATAR_COLOR_IDS,
   BOT_AVATAR_KINDS,
-  BOT_BACKEND_KINDS,
   BOT_UNGROUPED_SECTION_NAME,
   botNameError,
   computeBotHandleMetadata,
@@ -29,9 +28,7 @@ import {
   resolveBotChannelId,
   resolveBotTarget,
   resolveEffectiveBotSection,
-  SUPPORTED_CLI_BOT_HARNESSES,
   validateBotAvatarEmoji,
-  validateBotBackendCreateConfig,
   validateCliBotModel,
   validateCliBotReasoningEffort,
   type BotAvatarColorId,
@@ -49,12 +46,17 @@ export { BOT_UNGROUPED_SECTION_NAME, resolveEffectiveBotSection, type BotKind, t
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import {
-  BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS,
-} from '../shared/cliAgentTemplates'
+  BOT_CREATE_FORBIDDEN_OVERRIDE_KEYS,
+  BOT_UPDATE_FORBIDDEN_TEMPLATE_KEYS,
+  validateBotInstructions,
+  type BotAssignedBotTemplateSummary,
+  type BotTemplateProvenance,
+} from '../shared/botTemplates'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
 import { redact } from './logFile'
 
 export const BOT_SUB_BOT_TOOL_NAMES: readonly string[] = [
+  'list_bot_templates',
   'create_bot',
   'update_bot',
   'bot_status',
@@ -1173,6 +1175,17 @@ export interface SubBotStatusSnapshot {
   model: AiModelRef | null
 }
 
+export type ListBotTemplatesForToolResult =
+  | {
+      ok: true
+      templates: BotAssignedBotTemplateSummary[]
+    }
+  | {
+      ok: false
+      code: 'not_found' | 'degraded' | 'error'
+      reason: string
+    }
+
 export type CreateSubBotResult =
   | {
       ok: true
@@ -1187,12 +1200,25 @@ export type CreateSubBotResult =
         cliModel?: string | null
         cliReasoningEffort?: string | null
         model: AiModelRef | null
+        templateProvenance?: BotTemplateProvenance | null
       }
     }
   | {
       ok: false
-      code: 'invalid_args' | 'not_found' | 'depth_cap' | 'aborted' | 'error'
+      code:
+        | 'invalid_input'
+        | 'invalid_args'
+        | 'not_found'
+        | 'depth_cap'
+        | 'no_templates_assigned'
+        | 'template_not_found'
+        | 'template_ambiguous'
+        | 'preflight_failed'
+        | 'degraded'
+        | 'aborted'
+        | 'error'
       reason: string
+      candidates?: Array<{ id: string; name: string }>
     }
 
 export interface BotProfileSnapshot {
@@ -1268,6 +1294,7 @@ export type StopSubBotResult =
 export interface UpdateBotFromToolPatch {
   name?: string
   about?: string
+  instructions?: string | null
   avatarEmoji?: string
   avatarColor?: BotAvatarColorId
   avatarKind?: BotAvatarKind
@@ -1298,6 +1325,7 @@ export type UpdateBotFromToolResult =
         id: string
         name: string
         about: string
+        instructions?: string | null
         parentBotId: string | null
         backend: BotBackendKind
         cliHarnessId: BotCliHarnessId | null
@@ -1321,16 +1349,12 @@ export type UpdateBotFromToolResult =
 
 export interface CreateSubBotToolsOptions {
   maxDepth?: number
+  listBotTemplates?: (input: { callerBotId: string }) => Promise<ListBotTemplatesForToolResult>
   createSubBot: (input: {
     callerBotId: string
+    template: string
     name: string
     about: string
-    backend?: BotBackendKind
-    harnessId?: BotCliHarnessId | null
-    cliModel?: string | null
-    cliReasoningEffort?: string | null
-    model?: AiModelRef | null
-    reasoningEffort?: AiReasoningEffort | null
     signal?: AbortSignal
   }) => Promise<CreateSubBotResult>
   updateBot?: (input: UpdateBotFromToolInput) => Promise<UpdateBotFromToolResult>
@@ -1349,6 +1373,7 @@ const UPDATE_BOT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'botId',
   'name',
   'about',
+  'instructions',
   'avatarEmoji',
   'avatarColor',
   'avatarKind',
@@ -1360,6 +1385,8 @@ const UPDATE_BOT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'cliReasoningEffort',
   'mcpServers',
 ])
+
+const CREATE_BOT_ALLOWED_KEYS: ReadonlySet<string> = new Set(['template', 'name', 'about'])
 
 const UPDATE_BOT_IMMUTABLE_BACKEND_KEYS: ReadonlySet<string> = new Set([
   'backend',
@@ -1380,157 +1407,204 @@ function formatModelLabel(model: AiModelRef | null): string {
   return model ? `${model.provider}/${model.id}` : 'app default'
 }
 
-/** Build the six `agent-management` sub-bot, discovery, and monitoring tools. */
+/** Build the seven `agent-management` sub-bot, template discovery, and monitoring tools. */
 export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] {
+
+  const listBotTemplatesTool: BotTool = {
+    name: 'list_bot_templates',
+    label: 'List bot templates',
+    category: 'agent-management',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'List Bot Templates currently assigned to this bot for creating direct sub-bots via create_bot',
+    description:
+      'List the profile-scoped Bot Templates currently effectively assigned to this bot (read-only). Use this before calling create_bot to inspect available template IDs, names, selection guidance (about), backend/model/effort, and capability counts, then pass the chosen template ID (preferred) or unique name as `template` in create_bot. Only top-level bots may call create_bot; templates are creation presets and never lock post-creation configuration.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    summarize() {
+      return 'assigned'
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { aborted: true }, isError: true }
+      }
+      if (args !== undefined && args !== null) {
+        if (typeof args !== 'object' || Array.isArray(args)) {
+          return {
+            text: 'Invalid arguments: list_bot_templates takes no parameters.',
+            details: { code: 'invalid_input' },
+            isError: true,
+          }
+        }
+        const extraKeys = Object.keys(args as Record<string, unknown>)
+        if (extraKeys.length > 0) {
+          return {
+            text: `Unknown parameter "${extraKeys[0]}" in list_bot_templates arguments. This tool takes no parameters.`,
+            details: { code: 'invalid_input', field: extraKeys[0] },
+            isError: true,
+          }
+        }
+      }
+      if (!options.listBotTemplates) {
+        return {
+          text: 'No Bot Templates are assigned to this bot. Ask the owner to create a template in Preferences › Bot Templates and assign it in Edit bot (or enable "Assign to all bots").',
+          details: { count: 0, templates: [] },
+        }
+      }
+      const res = await options.listBotTemplates({ callerBotId: ctx.botId })
+      if (!res.ok) {
+        return {
+          text: res.reason,
+          details: { code: res.code, reason: res.reason },
+          isError: true,
+        }
+      }
+      if (res.templates.length === 0) {
+        return {
+          text: 'No Bot Templates are currently assigned to this bot. Ask the owner to create a template in Preferences › Bot Templates and assign it in Edit bot (or enable "Assign to all bots").',
+          details: { count: 0, templates: [] },
+        }
+      }
+      const lines = res.templates.map((t) => {
+        const modelDesc =
+          t.backend === 'cli-agent'
+            ? `cli-agent/${t.cliHarnessId ?? 'antigravity'} (${t.cliModel ?? 'default'}${t.cliReasoningEffort ? `, effort: ${t.cliReasoningEffort}` : ''})`
+            : `pi (${t.model ? `${t.model.provider}/${t.model.id}` : 'default'}${t.reasoningEffort ? `, effort: ${t.reasoningEffort}` : ''})`
+        const caps: string[] = []
+        if (t.hasInstructions) caps.push('instructions')
+        if (t.ruleCount > 0) caps.push(`${t.ruleCount} ${t.ruleCount === 1 ? 'rule' : 'rules'}`)
+        if (t.localSkillCount > 0) caps.push(`${t.localSkillCount} local ${t.localSkillCount === 1 ? 'skill' : 'skills'}`)
+        if (t.librarySkillCount > 0) caps.push(`${t.librarySkillCount} library ${t.librarySkillCount === 1 ? 'skill' : 'skills'}`)
+        if (t.routineCount > 0) caps.push(`${t.routineCount} ${t.routineCount === 1 ? 'routine' : 'routines'}`)
+        if (t.mcpServerCount > 0) caps.push(`${t.mcpServerCount} MCP`)
+        const capsSuffix = caps.length > 0 ? ` [${caps.join(', ')}]` : ''
+        const aboutInline = sanitizeInlineListText(t.about)
+        const aboutSuffix = aboutInline ? ` — ${aboutInline}` : ''
+        return `- ${t.name} (id: ${t.id}) · ${modelDesc}${capsSuffix}${aboutSuffix}`
+      })
+      return {
+        text: `Assigned Bot Templates (${res.templates.length}):\n${lines.join('\n')}`,
+        details: { count: res.templates.length, templates: res.templates },
+      }
+    },
+  }
 
   const createBotTool: BotTool = {
     name: 'create_bot',
     label: 'Create sub-bot',
     category: 'agent-management',
+    scope: 'bot',
+    approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Create a direct sub-bot in this top-level bot’s flat channel (owner-only; sub-bots cannot create sub-bots)',
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Create a direct sub-bot from an assigned Bot Template (call list_bot_templates first; owner-only, sub-bots cannot create sub-bots)',
     description:
-      'Create a new direct sub-bot in this top-level bot’s flat channel, provisioning its home folder, generated AGENTS.md, channel membership, and database row. Defaults to the Pi SDK backend (`backend: "pi"`). Pass `backend: "cli-agent"` with `harnessId: "antigravity"` (plus optional CLI `model` and `reasoningEffort`) to create an Antigravity CLI-backed sub-bot with native multimodal/browser capabilities. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side.',
+      'Create a new direct sub-bot in this top-level bot’s flat channel from one of this bot’s currently assigned Bot Templates. Call `list_bot_templates` first, then pass the chosen template ID (preferred) or unique name as `template`, along with the sub-bot’s instance-specific `name` and task-specific `about`. Raw backend, model, harness, effort, MCP, instructions, skills, rules, or routines overrides are prohibited and rejected. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side. Once created, the sub-bot’s configuration is ordinary bot state editable via normal ownership paths.',
     parameters: {
       type: 'object',
       properties: {
+        template: {
+          type: 'string',
+          description: 'Required Bot Template selector: exact template ID (preferred) or unique assigned template name from list_bot_templates.',
+        },
         name: {
           type: 'string',
           description: 'Display name for the new child bot (1–80 characters).',
         },
         about: {
           type: 'string',
-          description: 'About description of the new child bot’s role, expertise, and behavior (Markdown).',
-        },
-        backend: {
-          type: 'string',
-          enum: [...BOT_BACKEND_KINDS],
-          description: 'Implementation backend: "pi" (default) or "cli-agent".',
-        },
-        harnessId: {
-          type: 'string',
-          enum: [...SUPPORTED_CLI_BOT_HARNESSES],
-          description: 'Required when backend is "cli-agent". Supported v1 harness: "antigravity".',
-        },
-        model: {
-          description:
-            'Optional model override. For Pi bots: { provider, id } or "provider/id" / "id". For CLI-agent bots: CLI model string passed via --model (e.g. "gemini-2.5-pro").',
-          oneOf: [
-            { type: 'string' },
-            {
-              type: 'object',
-              properties: {
-                provider: { type: 'string' },
-                id: { type: 'string' },
-              },
-              required: ['provider', 'id'],
-              additionalProperties: false,
-            },
-          ],
-        },
-        reasoningEffort: {
-          type: 'string',
-          description: `Optional reasoning/thinking effort. For Antigravity CLI bots: ${ANTIGRAVITY_CLI_REASONING_EFFORTS.join(' | ')}.`,
+          description: 'Task-specific About description of the new child bot’s role and expertise (Markdown).',
         },
       },
-      required: ['name', 'about'],
+      required: ['template', 'name', 'about'],
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.name === 'string' ? params.name.trim() : ''
+      return toolSummary('create_bot', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
         return { text: 'Aborted.', details: { created: false, aborted: true }, isError: true }
       }
-      const params = asRecord(args)
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return {
+          text: 'Invalid arguments: create_bot requires { template, name, about }.',
+          details: { created: false, code: 'invalid_input' },
+          isError: true,
+        }
+      }
+      const params = args as Record<string, unknown>
       for (const key of Object.keys(params)) {
-        if (BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS.has(key)) {
+        if (BOT_CREATE_FORBIDDEN_OVERRIDE_KEYS.has(key)) {
           return {
-            text: `Field "${key}" is owner-only and cannot be set via create_bot. CLI Agent Template assignments are managed by the owner in Preferences › CLI Agent Templates and Edit bot.`,
-            details: { created: false, code: 'invalid_args', field: key },
+            text: `Parameter "${key}" is not allowed on create_bot. Direct raw backend, model, effort, MCP, instructions, skill, rule, routine, template-assignment, and provenance overrides are rejected. Call list_bot_templates and pass only { template, name, about }.`,
+            details: { created: false, code: 'invalid_input', field: key },
             isError: true,
           }
+        }
+        if (!CREATE_BOT_ALLOWED_KEYS.has(key)) {
+          return {
+            text: `Unknown parameter "${key}" in create_bot arguments. Only { template, name, about } are accepted.`,
+            details: { created: false, code: 'invalid_input', field: key },
+            isError: true,
+          }
+        }
+      }
+
+      const template = typeof params.template === 'string' ? params.template.trim() : ''
+      if (!template) {
+        return {
+          text: 'A non-empty "template" selector (template ID or unique assigned template name) is required. Call list_bot_templates to see your assigned templates.',
+          details: { created: false, code: 'invalid_input', field: 'template' },
+          isError: true,
         }
       }
       const name = typeof params.name === 'string' ? params.name.trim() : ''
       const nameErr = botNameError(name)
       if (nameErr) {
-        return { text: nameErr, details: { created: false, code: 'invalid_args' }, isError: true }
+        return { text: nameErr, details: { created: false, code: 'invalid_input', field: 'name' }, isError: true }
       }
-      if (params.about !== undefined && typeof params.about !== 'string') {
-        return { text: 'Invalid "about" argument: expected a string.', details: { created: false, code: 'invalid_args' }, isError: true }
-      }
-      const about = typeof params.about === 'string' ? params.about : ''
-
-      const rawBackend = params.backend === undefined || params.backend === null || params.backend === '' ? 'pi' : params.backend
-      const isCli = rawBackend === 'cli-agent'
-
-      if (isCli && params.model !== undefined && params.model !== null && typeof params.model !== 'string') {
+      if (typeof params.about !== 'string') {
         return {
-          text: 'For CLI-backed bots, "model" must be a CLI model string (e.g. "gemini-2.5-pro"), not a { provider, id } object.',
-          details: { created: false, code: 'invalid_args' },
+          text: 'Invalid "about" argument: expected a string describing the new sub-bot’s role.',
+          details: { created: false, code: 'invalid_input', field: 'about' },
           isError: true,
         }
       }
-
-      const backendCheck = validateBotBackendCreateConfig({
-        backend: rawBackend,
-        harnessId: params.harnessId,
-        cliModel: isCli ? params.model : undefined,
-        cliReasoningEffort: isCli ? params.reasoningEffort : undefined,
-      })
-      if (!backendCheck.ok) {
+      if (params.about.includes('\0')) {
         return {
-          text: backendCheck.error,
-          details: { created: false, code: 'invalid_args' },
+          text: 'Invalid "about" argument: must not contain NUL bytes.',
+          details: { created: false, code: 'invalid_input', field: 'about' },
           isError: true,
         }
       }
-
-      let piModel: AiModelRef | null = null
-      let piReasoningEffort: AiReasoningEffort | null = null
-      if (backendCheck.backend === 'pi') {
-        const parsedModel = parseCreateBotModelArg(params.model)
-        if (!parsedModel.ok) {
-          return { text: parsedModel.reason, details: { created: false, code: 'invalid_args' }, isError: true }
-        }
-        piModel = parsedModel.model
-        if (params.reasoningEffort !== undefined && params.reasoningEffort !== null && params.reasoningEffort !== '') {
-          const valid = validReasoningEffort(params.reasoningEffort)
-          if (!valid) {
-            return {
-              text: `Invalid reasoningEffort "${String(params.reasoningEffort)}" for Pi bot.`,
-              details: { created: false, code: 'invalid_args' },
-              isError: true,
-            }
-          }
-          piReasoningEffort = valid
-        }
-      }
+      const about = params.about
 
       const result = await options.createSubBot({
         callerBotId: ctx.botId,
+        template,
         name,
         about,
-        backend: backendCheck.backend,
-        harnessId: backendCheck.cliHarnessId,
-        cliModel: backendCheck.cliModel,
-        cliReasoningEffort: backendCheck.cliReasoningEffort,
-        model: piModel,
-        reasoningEffort: piReasoningEffort,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
       if (!result.ok) {
         return {
-          text: result.reason,
+          text: redact(result.reason),
           details: {
             created: false,
             ...(result.code === 'aborted' ? { aborted: true } : {}),
             code: result.code,
-            reason: result.reason,
+            reason: redact(result.reason),
+            ...(result.candidates ? { candidates: result.candidates } : {}),
           },
           isError: true,
         }
@@ -1539,10 +1613,15 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const backendNote =
         result.bot.backend === 'cli-agent'
           ? `, backend: cli-agent (${result.bot.cliHarnessId}${result.bot.cliModel ? `, model: ${result.bot.cliModel}` : ''}${result.bot.cliReasoningEffort ? `, effort: ${result.bot.cliReasoningEffort}` : ''})`
-          : ''
+          : result.bot.model
+            ? `, backend: pi (${result.bot.model.provider}/${result.bot.model.id})`
+            : ''
+      const templateNote = result.bot.templateProvenance
+        ? `, template: "${result.bot.templateProvenance.templateName}" (${result.bot.templateProvenance.templateId}, rev ${result.bot.templateProvenance.templateRevision})`
+        : ''
 
       return {
-        text: `Created child sub-bot "${result.bot.name}" (id: ${result.bot.id}, parent: ${result.bot.parentBotId}, depth: ${result.bot.depth}${backendNote}, home: ${result.bot.homeDir}).`,
+        text: `Created child sub-bot "${result.bot.name}" (id: ${result.bot.id}, parent: ${result.bot.parentBotId}, depth: ${result.bot.depth}${templateNote}${backendNote}).`,
         activityDetail: `${result.bot.name} (${result.bot.id})`,
         details: { created: true, bot: result.bot },
       }
@@ -1638,7 +1717,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'List or search channel members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
     description:
-      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between owner and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner; empty for sub-bots), "peers" (other top-level bots for top-level callers; channel owner and all top-level peer bots for sub-bot callers — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-channel members plus external top-level peers; foreign sub-bots are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between owner and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner; empty for sub-bots), "peers" (other top-level bots for top-level callers; channel owner and all top-level peer bots for sub-bot callers — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-channel members plus external top-level peers; foreign sub-bots are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. To create a new direct sub-bot (top-level bots only), call list_bot_templates first and then create_bot with an assigned template. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
@@ -2007,9 +2086,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     workflowEligible: false,
     botEligible: true,
     promptSnippet:
-      'Update this bot or one of its owned direct sub-bots (name, about, avatar emoji/color/image, model/CLI config, or MCP servers)',
+      'Update this bot or one of its owned direct sub-bots (name, about, instructions, avatar emoji/color/image, model/CLI config, or MCP servers)',
     description:
-      'Partially update the profile, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). `botId` accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Supports name, about, avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, and top-level-only fields (pin/section) cannot be changed.',
+      'Partially update the profile, behavior instructions, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). `botId` accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Supports name, about, instructions (editable seeded behavior instructions rendered under ## Instructions in AGENTS.md, UTF-8 max 32 KiB, null/"" clears), avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, template assignments, template provenance, and top-level-only fields (pin/section) cannot be changed.',
     parameters: {
       type: 'object',
       properties: {
@@ -2025,6 +2104,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         about: {
           type: 'string',
           description: 'Updated About description (Markdown).',
+        },
+        instructions: {
+          oneOf: [{ type: 'string' }, { type: 'null' }],
+          description: 'Updated behavior instructions rendered under ## Instructions in AGENTS.md (UTF-8 max 32 KiB; null/"" clears).',
         },
         avatarEmoji: {
           type: 'string',
@@ -2104,9 +2187,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const params = args as Record<string, unknown>
 
       for (const key of Object.keys(params)) {
-        if (BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS.has(key)) {
+        if (BOT_UPDATE_FORBIDDEN_TEMPLATE_KEYS.has(key)) {
           return {
-            text: `Field "${key}" is owner-only and cannot be modified via update_bot. CLI Agent Template assignments are managed by the owner in Preferences › CLI Agent Templates and Edit bot.`,
+            text: `Field "${key}" is owner-only/immutable and cannot be modified via update_bot. Template assignments and provenance are managed by the owner in Preferences and Edit bot.`,
             details: { updated: false, code: 'invalid_args', field: key },
             isError: true,
           }
@@ -2174,6 +2257,15 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           return { text: 'Invalid "about": expected a string.', details: { updated: false, code: 'invalid_args' }, isError: true }
         }
         patch.about = params.about
+        mutableFieldCount++
+      }
+
+      if (params.instructions !== undefined) {
+        const instrCheck = validateBotInstructions(params.instructions)
+        if (!instrCheck.ok) {
+          return { text: instrCheck.error, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.instructions = instrCheck.value
         mutableFieldCount++
       }
 
@@ -2343,7 +2435,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
 
       if (mutableFieldCount === 0) {
         return {
-          text: 'Provide at least one mutable field to update (name, about, avatarEmoji, avatarColor, avatarKind, avatarImagePath, removeAvatarImage: true, model, reasoningEffort, cliModel, cliReasoningEffort, or mcpServers).',
+          text: 'Provide at least one mutable field to update (name, about, instructions, avatarEmoji, avatarColor, avatarKind, avatarImagePath, removeAvatarImage: true, model, reasoningEffort, cliModel, cliReasoningEffort, or mcpServers).',
           details: { updated: false, code: 'invalid_args' },
           isError: true,
         }
@@ -2412,10 +2504,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     },
   }
 
-  return [createBotTool, updateBotTool, botStatusTool, listBotsTool, getBotTool, stopBotTool]
+  return [listBotTemplatesTool, createBotTool, updateBotTool, botStatusTool, listBotsTool, getBotTool, stopBotTool]
 }
 
-/** Register the six `agent-management` sub-bot, discovery, and monitoring tools into `registry`. */
+/** Register the seven `agent-management` sub-bot, template discovery, and monitoring tools into `registry`. */
 export function registerSubBotTools(registry: BotToolRegistry, options: CreateSubBotToolsOptions): void {
   registry.registerAll(createSubBotTools(options))
 }

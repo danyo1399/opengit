@@ -152,7 +152,12 @@ import { parseBotQueuedLineage, type BotQueuedLineage } from '../shared/botMetri
 import { isValidSkillSourceKind, type SkillSourceKind } from '../shared/skillLibrary'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
+import {
+  type BotTemplateLocalSkill,
+  type BotTemplateProvenance,
+} from '../shared/botTemplates'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
+import { createBotTemplatesDb, type BotTemplatesDb } from './botTemplatesDb'
 import { createSkillLibraryDb, type SkillLibraryDb } from './skillLibraryDb'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
 import {
@@ -184,6 +189,8 @@ export interface BotRecord {
   createdAt: number
   updatedAt: number
   about: string
+  instructions: string | null
+  templateProvenance: BotTemplateProvenance | null
   backend: BotBackendKind
   cliHarnessId: BotCliHarnessId | null
   cliModel: string | null
@@ -414,7 +421,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 31
+export const BOTS_SCHEMA_VERSION = 32
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -640,6 +647,19 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     },
     id,
   )
+  const instructions =
+    typeof row.instructions === 'string' && row.instructions.trim() ? row.instructions : null
+  const templateId =
+    typeof row.template_id === 'string' && row.template_id.trim() ? row.template_id.trim() : null
+  const templateProvenance: BotTemplateProvenance | null = templateId
+    ? {
+        templateId,
+        templateName: typeof row.template_name === 'string' ? row.template_name : templateId,
+        templateRevision: Math.max(1, Number(row.template_revision ?? 1)),
+        templateInstantiatedAt: Number(row.template_instantiated_at ?? row.created_at ?? 0),
+        snapshotDigest: typeof row.template_snapshot_digest === 'string' ? row.template_snapshot_digest : '',
+      }
+    : null
   return {
     id,
     name: String(row.name),
@@ -648,6 +668,8 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     about: String(row.about ?? ''),
+    instructions,
+    templateProvenance,
     backend,
     cliHarnessId,
     cliModel,
@@ -1281,10 +1303,32 @@ export interface ClearBotConversationDbResult {
   previousCliSessionId: string | null
 }
 
+export interface InsertBotBootstrapRoutine {
+  id: string
+  name: string
+  instructions: string
+  cronExpression: string
+  enabled: boolean
+  nextRunAt: number | null
+}
+
+export interface InsertBotBootstrap {
+  rules?: readonly string[]
+  localSkills?: readonly BotTemplateLocalSkill[]
+  librarySkillIds?: readonly number[]
+  routines?: readonly InsertBotBootstrapRoutine[]
+}
+
+export interface InsertBotResult {
+  joinedEvent: BotChannelEvent | null
+  routines: BotRoutineRecord[]
+}
+
 export interface BotsDb {
   readonly filePath: string
   readonly metrics: BotMetricsStore
   readonly skillLibrary: SkillLibraryDb
+  readonly botTemplates: BotTemplatesDb
   getJournalMode(): string
   getSchemaVersion(): number
   listBots(): BotRecord[]
@@ -1308,6 +1352,8 @@ export interface BotsDb {
       | 'cliSessionId'
       | 'cliLaunchConfig'
       | 'idleCompactionAnchorAt'
+      | 'instructions'
+      | 'templateProvenance'
     > & {
       parentBotId?: string | null
       groupId?: string | null
@@ -1324,13 +1370,21 @@ export interface BotsDb {
       cliSessionId?: string | null
       cliLaunchConfig?: CliBotLaunchConfigSnapshot | null
       idleCompactionAnchorAt?: number | null
+      instructions?: string | null
+      templateProvenance?: BotTemplateProvenance | null
     },
+    bootstrap?: InsertBotBootstrap,
+  ): InsertBotResult
+  rollbackInsertedBot(
+    id: string,
+    options?: { channelId?: string | null; joinedEventSeq?: number | null },
   ): void
   updateBot(
     id: string,
     patch: {
       name?: string
       about?: string
+      instructions?: string | null
       cliModel?: string | null
       cliReasoningEffort?: string | null
       cliSessionId?: string | null
@@ -3369,6 +3423,100 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 32,
+    description:
+      'Add editable bot instructions, read-only template provenance columns, and profile-scoped bot_templates / bot_template_revisions / bot_template_assignments tables',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'instructions')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN instructions TEXT;`)
+      }
+      if (!hasColumn(db, 'bots', 'template_id')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN template_id TEXT;`)
+      }
+      if (!hasColumn(db, 'bots', 'template_name')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN template_name TEXT;`)
+      }
+      if (!hasColumn(db, 'bots', 'template_revision')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN template_revision INTEGER;`)
+      }
+      if (!hasColumn(db, 'bots', 'template_instantiated_at')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN template_instantiated_at INTEGER;`)
+      }
+      if (!hasColumn(db, 'bots', 'template_snapshot_digest')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN template_snapshot_digest TEXT;`)
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_templates (
+          id                   TEXT PRIMARY KEY,
+          name                 TEXT NOT NULL,
+          normalized_name      TEXT NOT NULL,
+          about                TEXT NOT NULL DEFAULT '',
+          backend              TEXT NOT NULL CHECK (backend IN ('pi', 'cli-agent')),
+          cli_harness_id       TEXT,
+          cli_model            TEXT,
+          cli_reasoning_effort TEXT,
+          model                TEXT,
+          reasoning_effort     TEXT,
+          instructions         TEXT,
+          mcp_servers          TEXT NOT NULL DEFAULT '[]',
+          library_skill_ids    TEXT NOT NULL DEFAULT '[]',
+          local_skills_json    TEXT NOT NULL DEFAULT '[]',
+          rules_json           TEXT NOT NULL DEFAULT '[]',
+          routines_json        TEXT NOT NULL DEFAULT '[]',
+          assign_to_all_bots   INTEGER NOT NULL DEFAULT 0 CHECK (assign_to_all_bots IN (0, 1)),
+          current_revision     INTEGER NOT NULL DEFAULT 1,
+          created_at           INTEGER NOT NULL,
+          updated_at           INTEGER NOT NULL,
+          deleted_at           INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_templates_active_name
+          ON bot_templates(normalized_name)
+          WHERE deleted_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_bot_templates_active
+          ON bot_templates(deleted_at, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_template_revisions (
+          id                     TEXT PRIMARY KEY,
+          template_id            TEXT NOT NULL,
+          revision               INTEGER NOT NULL,
+          name                   TEXT NOT NULL,
+          about                  TEXT NOT NULL DEFAULT '',
+          backend                TEXT NOT NULL CHECK (backend IN ('pi', 'cli-agent')),
+          cli_harness_id         TEXT,
+          cli_model              TEXT,
+          cli_reasoning_effort   TEXT,
+          model                  TEXT,
+          reasoning_effort       TEXT,
+          instructions           TEXT,
+          mcp_servers            TEXT NOT NULL DEFAULT '[]',
+          library_skill_ids      TEXT NOT NULL DEFAULT '[]',
+          local_skills_json      TEXT NOT NULL DEFAULT '[]',
+          rules_json             TEXT NOT NULL DEFAULT '[]',
+          routines_json          TEXT NOT NULL DEFAULT '[]',
+          snapshot_digest        TEXT NOT NULL,
+          created_at             INTEGER NOT NULL,
+          UNIQUE(template_id, revision)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_template_revisions_template
+          ON bot_template_revisions(template_id, revision DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_template_assignments (
+          bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          template_id TEXT NOT NULL REFERENCES bot_templates(id) ON DELETE CASCADE,
+          mode        TEXT NOT NULL CHECK (mode IN ('include', 'exclude')),
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, template_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_template_assignments_template
+          ON bot_template_assignments(template_id, mode);
+        CREATE INDEX IF NOT EXISTS idx_bot_template_assignments_bot
+          ON bot_template_assignments(bot_id, mode);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3441,6 +3589,7 @@ export interface OpenBotsDbOptions {
 export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb {
   const metrics = createBotMetricsStore(db)
   const skillLibrary = createSkillLibraryDb(db)
+  const botTemplates = createBotTemplatesDb(db)
 
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
@@ -3461,6 +3610,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     WHERE channel_id = ? AND seq = ?
   `)
   const stmtDeleteChannelEventsForChannel = db.prepare('DELETE FROM bot_channel_events WHERE channel_id = ?')
+  const stmtDeleteChannelEventBySeq = db.prepare('DELETE FROM bot_channel_events WHERE channel_id = ? AND seq = ?')
   const stmtListChannelMessagesAfterByActor = db.prepare(`
     SELECT channel_id, seq, type, actor_bot_id, payload, at
     FROM bot_channel_events
@@ -3603,18 +3753,20 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, parent_bot_id, group_id, created_at, updated_at, about,
+      id, name, parent_bot_id, group_id, created_at, updated_at, about, instructions,
+      template_id, template_name, template_revision, template_instantiated_at, template_snapshot_digest,
       backend, cli_harness_id, cli_model, cli_reasoning_effort, cli_session_id, cli_launch_config,
       model, reasoning_effort,
       settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, idle_compaction_anchor_at, unread, pinned,
       avatar_kind, avatar_color, avatar_emoji, avatar_image_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
       name = ?,
       updated_at = ?,
       about = ?,
+      instructions = ?,
       cli_model = ?,
       cli_reasoning_effort = ?,
       cli_session_id = ?,
@@ -3634,6 +3786,22 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       avatar_emoji = ?,
       avatar_image_version = ?
     WHERE id = ?
+  `)
+  const stmtInsertBootstrapLibraryInclusion = db.prepare(`
+    INSERT INTO bot_skill_inclusions (bot_id, skill_source, skill_ref_id, mode, included_at, updated_at, last_used_at)
+    VALUES (?, 'library', ?, 'include', ?, ?, NULL)
+    ON CONFLICT(bot_id, skill_source, skill_ref_id) DO UPDATE SET
+      mode = 'include',
+      included_at = excluded.included_at,
+      updated_at = excluded.updated_at
+  `)
+  const stmtInsertBootstrapRoutine = db.prepare(`
+    INSERT INTO bot_routines (
+      id, bot_id, name, instructions, schedule_kind, run_at, cron_expression,
+      enabled, next_run_at, completed_at, failed_at,
+      last_run_at, last_run_status, last_run_error, last_run_summary,
+      schedule_revision, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'cron', NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, ?, ?)
   `)
   const stmtSetIdleCompactionAnchor = db.prepare('UPDATE bots SET idle_compaction_anchor_at = ? WHERE id = ?')
   const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
@@ -4824,6 +4992,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     filePath,
     metrics,
     skillLibrary,
+    botTemplates,
     getJournalMode() {
       const row = db.prepare('PRAGMA journal_mode').get()
       return String(row?.journal_mode ?? '').toLowerCase()
@@ -4842,7 +5011,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const row = stmtGetBot.get(id)
       return row ? rowToBotRecord(row) : null
     },
-    insertBot(bot) {
+    insertBot(bot, bootstrap) {
       const parentBotId = bot.parentBotId ?? null
       const groupId = parentBotId === null ? (bot.groupId ?? null) : null
       const backend: BotBackendKind = bot.backend === 'cli-agent' ? 'cli-agent' : 'pi'
@@ -4852,6 +5021,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const cliReasoningEffort = backend === 'cli-agent' ? (bot.cliReasoningEffort?.trim() || null) : null
       const cliSessionId = backend === 'cli-agent' ? (bot.cliSessionId?.trim() || null) : null
       const cliLaunchConfig = backend === 'cli-agent' ? (bot.cliLaunchConfig ?? null) : null
+      const instructions =
+        typeof bot.instructions === 'string' && bot.instructions.trim() ? bot.instructions : null
+      const provenance = bot.templateProvenance ?? null
       const avatar = normalizeBotAvatarFields(
         {
           avatarKind: bot.avatarKind,
@@ -4861,7 +5033,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         },
         bot.id,
       )
-      withTransaction(
+      return withTransaction(
         db,
         () => {
           if (parentBotId !== null) {
@@ -4883,6 +5055,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             bot.createdAt,
             bot.updatedAt,
             bot.about,
+            instructions,
+            provenance ? provenance.templateId : null,
+            provenance ? provenance.templateName : null,
+            provenance ? provenance.templateRevision : null,
+            provenance ? provenance.templateInstantiatedAt : null,
+            provenance ? provenance.snapshotDigest : null,
             backend,
             cliHarnessId,
             cliModel,
@@ -4905,6 +5083,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             avatar.avatarEmoji,
             avatar.avatarImageVersion,
           )
+          let joinedEvent: BotChannelEvent | null = null
           if (parentBotId === null) {
             appendChannelEventInTx({
               channelId: bot.id,
@@ -4921,6 +5100,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               at: bot.createdAt,
             })
             stmtUpsertChannelCursorMonotonic.run(bot.id, bot.id, joined.seq, bot.createdAt)
+            joinedEvent = joined
           } else {
             const joined = appendChannelEventInTx({
               channelId: parentBotId,
@@ -4930,7 +5110,104 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               at: bot.createdAt,
             })
             stmtUpsertChannelCursorMonotonic.run(parentBotId, bot.id, joined.seq, bot.createdAt)
+            joinedEvent = joined
           }
+
+          // Atomically copy template-bootstrapped rules, local skills, Skill Library inclusions, and cron routines.
+          if (bootstrap?.rules && bootstrap.rules.length > 0) {
+            // Descending timestamps so `ORDER BY updated_at DESC, id DESC` preserves template rule order [0..n-1].
+            for (let i = 0; i < bootstrap.rules.length; i++) {
+              const content = bootstrap.rules[i]!.trim()
+              if (!content) continue
+              const ts = bot.createdAt - i
+              const res = stmtInsertKnowledge.run(bot.id, 'rule', null, null, content, null, ts, ts, ts)
+              const rowId = Number(res.lastInsertRowid)
+              stmtFtsInsertKnowledge.run(rowId, content, null, null)
+            }
+          }
+
+          if (bootstrap?.localSkills && bootstrap.localSkills.length > 0) {
+            for (let i = 0; i < bootstrap.localSkills.length; i++) {
+              const skill = bootstrap.localSkills[i]!
+              const ts = bot.createdAt - i
+              const res = stmtInsertKnowledge.run(
+                bot.id,
+                'skill',
+                skill.name.trim(),
+                skill.description.trim(),
+                skill.content.trim(),
+                null,
+                ts,
+                ts,
+                ts,
+              )
+              const rowId = Number(res.lastInsertRowid)
+              stmtFtsInsertKnowledge.run(rowId, skill.content.trim(), skill.name.trim(), skill.description.trim())
+            }
+          }
+
+          if (bootstrap?.librarySkillIds && bootstrap.librarySkillIds.length > 0) {
+            for (const skillId of bootstrap.librarySkillIds) {
+              stmtInsertBootstrapLibraryInclusion.run(bot.id, String(skillId), bot.createdAt, bot.createdAt)
+            }
+          }
+
+          const insertedRoutines: BotRoutineRecord[] = []
+          if (bootstrap?.routines && bootstrap.routines.length > 0) {
+            for (const routine of bootstrap.routines) {
+              const nextRunAt = routine.enabled ? routine.nextRunAt : null
+              stmtInsertBootstrapRoutine.run(
+                routine.id,
+                bot.id,
+                routine.name,
+                routine.instructions,
+                routine.cronExpression,
+                routine.enabled ? 1 : 0,
+                nextRunAt,
+                bot.createdAt,
+                bot.createdAt,
+              )
+              const row = stmtGetRoutine.get(routine.id)
+              if (row) insertedRoutines.push(rowToRoutineRecord(row))
+            }
+          }
+
+          return { joinedEvent, routines: insertedRoutines }
+        },
+        'IMMEDIATE',
+      )
+    },
+    rollbackInsertedBot(id, options) {
+      withTransaction(
+        db,
+        () => {
+          const msgRows = stmtListMessagesForDelete.all(id)
+          for (const row of msgRows) {
+            stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
+          }
+          const knowledgeRows = stmtListKnowledgeForDelete.all(id)
+          for (const row of knowledgeRows) {
+            stmtFtsDeleteKnowledge.run(
+              Number(row.id),
+              String(row.content ?? ''),
+              row.name === null || row.name === undefined ? null : String(row.name),
+              row.description === null || row.description === undefined ? null : String(row.description),
+            )
+          }
+          const attRows = stmtListAttachmentsForDelete.all(id)
+          for (const row of attRows) {
+            stmtFtsDeleteAttachment.run(
+              Number(row.seq),
+              String(row.original_name ?? ''),
+              String(row.extracted_text ?? ''),
+              String(row.image_description ?? ''),
+            )
+          }
+          if (options?.channelId && typeof options.joinedEventSeq === 'number') {
+            stmtDeleteChannelEventBySeq.run(options.channelId, options.joinedEventSeq)
+          }
+          stmtDeleteChannelEventsForChannel.run(id)
+          stmtDeleteBot.run(id)
         },
         'IMMEDIATE',
       )
@@ -4949,10 +5226,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         },
         id,
       )
+      const nextInstructions =
+        patch.instructions !== undefined
+          ? typeof patch.instructions === 'string' && patch.instructions.trim()
+            ? patch.instructions
+            : null
+          : current.instructions
       const next: BotRecord = {
         ...current,
         ...(patch.name !== undefined ? { name: patch.name } : {}),
         ...(patch.about !== undefined ? { about: patch.about } : {}),
+        instructions: nextInstructions,
         ...(patch.cliModel !== undefined ? { cliModel: current.backend === 'cli-agent' ? (patch.cliModel?.trim() || null) : null } : {}),
         ...(patch.cliReasoningEffort !== undefined
           ? { cliReasoningEffort: current.backend === 'cli-agent' ? (patch.cliReasoningEffort?.trim() || null) : null }
@@ -4989,6 +5273,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         next.name,
         next.updatedAt,
         next.about,
+        next.instructions,
         next.cliModel,
         next.cliReasoningEffort,
         next.cliSessionId,

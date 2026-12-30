@@ -238,6 +238,8 @@ export interface CreateJobsServiceOptions {
 }
 
 export interface JobsService {
+  /** Whether the backing `opengit.sqlite` database is currently in degraded mode (writes unavailable). */
+  isDegraded(): boolean
   /** Register a handler for `kind` before `start()`. */
   register<TPayload = unknown, TResult = unknown>(
     kind: string,
@@ -1936,6 +1938,9 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
   }
 
   const service: JobsService = {
+    isDegraded(): boolean {
+      return Boolean(options.sharedDb?.getDegraded())
+    },
     register<TPayload = unknown, TResult = unknown>(
       kind: string,
       definition: JobKindDefinition<TPayload, TResult>,

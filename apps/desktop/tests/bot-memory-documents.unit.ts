@@ -274,8 +274,8 @@ describe('v29 -> v30 migration, memory store, tag integrity, and rename rewritin
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
 
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
-    expect(db.getSchemaVersion()).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(db.getSchemaVersion()).toBe(32)
 
     const rules = db.listKnowledge('bot-a', { kind: 'rule' })
     const skills = db.listKnowledge('bot-a', { kind: 'skill' })

@@ -1321,3 +1321,109 @@ export function detectStaleLoadedSkillsForBot(db: BotsDb, botId: string): Pendin
     return a.handle.localeCompare(b.handle)
   })
 }
+
+export interface TemplateSkillCollisionCheckResult {
+  ok: true
+}
+export interface TemplateSkillCollisionError {
+  ok: false
+  code: 'missing_library_skill' | 'skill_name_collision'
+  reason: string
+}
+
+/**
+ * Preflight check for creating a new bot from a template (FR-5, TR-5):
+ * verifies every selected managed Skill Library skill exists and that there are
+ * zero normalized skill-name collisions across:
+ * - template-authored local skills,
+ * - selected managed Skill Library skills,
+ * - profile `includeInAllBots` managed Skill Library skills, and
+ * - profile `includeInAllBots` valid external skills from enabled sources.
+ */
+export function checkTemplateEffectiveSkillCollisions(
+  db: BotsDb,
+  localSkills: ReadonlyArray<{ name: string }>,
+  librarySkillIds: ReadonlyArray<number>,
+): TemplateSkillCollisionCheckResult | TemplateSkillCollisionError {
+  const occupied = new Map<string, { source: SkillSourceKind; name: string; id: string }>()
+
+  // 1. Validate selected managed Skill Library skills exist and do not collide.
+  const selectedIds = new Set<number>()
+  for (const skillId of librarySkillIds) {
+    const lib = db.skillLibrary.getProfileSkill(skillId)
+    if (!lib) {
+      return {
+        ok: false,
+        code: 'missing_library_skill',
+        reason: `Template references Skill Library skill #${skillId}, which no longer exists. Ask the owner to update the template in Preferences › Bot Templates.`,
+      }
+    }
+    selectedIds.add(lib.id)
+    const key = lib.nameKey || normalizeSkillNameKey(lib.name)
+    const existing = occupied.get(key)
+    if (existing) {
+      return {
+        ok: false,
+        code: 'skill_name_collision',
+        reason: `Skill name collision: Skill Library skill "${lib.name}" collides with "${existing.name}".`,
+      }
+    }
+    occupied.set(key, { source: 'library', name: lib.name, id: `library:${lib.id}` })
+  }
+
+  // 2. Include all profile `includeInAllBots` managed Skill Library skills (deduped against selectedIds).
+  for (const lib of db.skillLibrary.listProfileSkills()) {
+    if (!lib.includeInAllBots || selectedIds.has(lib.id)) continue
+    const key = lib.nameKey || normalizeSkillNameKey(lib.name)
+    if (!key) continue
+    const existing = occupied.get(key)
+    if (existing) {
+      return {
+        ok: false,
+        code: 'skill_name_collision',
+        reason: `Skill name collision: profile "Include in all bots" library skill "${lib.name}" collides with selected skill "${existing.name}".`,
+      }
+    }
+    occupied.set(key, { source: 'library', name: lib.name, id: `library:${lib.id}` })
+  }
+
+  // 3. Include all enabled, valid `includeInAllBots` external skills.
+  const sources = db.skillLibrary.listSources()
+  const enabledSourceIds = new Set(sources.filter((s) => s.enabled).map((s) => s.id))
+  for (const ext of db.skillLibrary.listExternalSkills()) {
+    if (!ext.includeInAllBots || !enabledSourceIds.has(ext.sourceId)) continue
+    if (ext.status !== 'valid' || !ext.name || !ext.nameKey) continue
+    const existing = occupied.get(ext.nameKey)
+    if (existing) {
+      return {
+        ok: false,
+        code: 'skill_name_collision',
+        reason: `Skill name collision: profile "Include in all bots" external skill "${ext.name}" collides with ${existing.source === 'library' ? 'Skill Library' : 'external'} skill "${existing.name}".`,
+      }
+    }
+    occupied.set(ext.nameKey, { source: 'external', name: ext.name, id: `external:${ext.id}` })
+  }
+
+  // 4. Validate template-authored local skills against each other and all effective shared skills.
+  for (const local of localSkills) {
+    const trimmed = local.name.trim()
+    const key = normalizeSkillNameKey(trimmed)
+    const existing = occupied.get(key)
+    if (existing) {
+      const sourceLabel =
+        existing.source === 'local'
+          ? 'another template-local skill'
+          : existing.source === 'library'
+            ? 'profile Skill Library skill'
+            : 'profile external skill'
+      return {
+        ok: false,
+        code: 'skill_name_collision',
+        reason: `Skill name collision: template-local skill "${trimmed}" collides with ${sourceLabel} "${existing.name}".`,
+      }
+    }
+    occupied.set(key, { source: 'local', name: trimmed, id: `local:${key}` })
+  }
+
+  return { ok: true }
+}

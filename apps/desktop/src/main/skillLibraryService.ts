@@ -93,6 +93,8 @@ export interface CreateSkillLibraryServiceDeps {
   onBotAttachmentAdded?: (botId: string, record: BotAttachmentRecord) => void
   /** Optional lookup for active CLI Agent Templates referencing a managed library skill (for delete-impact warnings). */
   getCliAgentTemplateSkillImpact?: (skillId: number) => Array<{ id: string; name: string }>
+  /** Optional lookup for active Bot Templates referencing a managed library skill (for delete-impact warnings). */
+  getBotTemplateSkillImpact?: (skillId: number) => Array<{ id: string; name: string }>
 }
 
 export interface SkillLibraryService {
@@ -986,6 +988,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       )
       const attachments = store.skillLibrary.listProfileAttachments(skill.id)
       const referencingTemplates = deps.getCliAgentTemplateSkillImpact?.(skill.id) ?? []
+      const referencingBotTemplates = deps.getBotTemplateSkillImpact?.(skill.id) ?? []
       return {
         skillId: skill.id,
         skillName: skill.name,
@@ -994,6 +997,8 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         attachmentCount: attachments.length,
         cliAgentTemplateCount: referencingTemplates.length,
         cliAgentTemplateNames: referencingTemplates.map((t) => t.name),
+        botTemplateCount: referencingBotTemplates.length,
+        botTemplateNames: referencingBotTemplates.map((t) => t.name),
       }
     },
 

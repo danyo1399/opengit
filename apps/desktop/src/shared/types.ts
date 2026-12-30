@@ -6,6 +6,7 @@ import type { GitProgress } from '@opengit/core'
 import type { AgentStatus } from './agentStatus'
 import type { CliAgentLaunchEvent, EventBatch, WorktreeRemovedEvent } from './cliAgents'
 import type { CliAgentTemplatesChangedEvent } from './cliAgentTemplates'
+import type { BotTemplatesChangedEvent } from './botTemplates'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
@@ -1257,6 +1258,8 @@ export interface AppEvents {
   'cli_agent:launched': CliAgentLaunchEvent
   /** Profile-scoped CLI Agent Templates or per-bot template overrides changed. */
   'cli_agent_templates:changed': CliAgentTemplatesChangedEvent
+  /** Profile-scoped Bot Templates or per-bot bot-template overrides changed. */
+  'bot_templates:changed': BotTemplatesChangedEvent
   /** Main-process saved/paused CLI agent sessions list changed. */
   'agent:savedSessions': { sessions: SavedAgentSession[] }
   /** Main-process runtime removed a linked worktree; open windows should settle tabs and refresh. */

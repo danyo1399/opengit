@@ -426,7 +426,7 @@ describe('bots.sqlite v17 -> v18 migration and appearance persistence', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
 
     const b1 = db.getBot('bot-first')!
     const b2 = db.getBot('bot-second')!
@@ -1000,6 +1000,7 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
       turnDoneResolve = resolve
     })
 
+    let workerTemplateId = ''
     const backend = createConcurrentToolBackend({
       onListModels: async () => {
         if (locks.getDiagnostics({ namespace: 'bots.create' }).keys.some((k) => k.label === 'external-hold')) {
@@ -1013,10 +1014,10 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
         // while all 4 concurrent create_bot calls enter creation and serialize cleanly.
         const externalHold = await locks.acquire(lockKey('bots.create'), { label: 'external-hold' })
         const pending = Promise.all([
-          callTool('create_bot', { name: 'Sub Alpha', about: 'First sub-bot', model: 'standin/stand-in' }),
-          callTool('create_bot', { name: 'Sub Beta', about: 'Second sub-bot', model: 'standin/stand-in' }),
-          callTool('create_bot', { name: 'Sub Gamma', about: 'Third sub-bot', model: 'standin/stand-in' }),
-          callTool('create_bot', { name: 'Sub Delta', about: 'Fourth sub-bot', model: 'standin/stand-in' }),
+          callTool('create_bot', { template: workerTemplateId, name: 'Sub Alpha', about: 'First sub-bot' }),
+          callTool('create_bot', { template: workerTemplateId, name: 'Sub Beta', about: 'Second sub-bot' }),
+          callTool('create_bot', { template: workerTemplateId, name: 'Sub Gamma', about: 'Third sub-bot' }),
+          callTool('create_bot', { template: workerTemplateId, name: 'Sub Delta', about: 'Fourth sub-bot' }),
         ])
         await new Promise((resolve) => setTimeout(resolve, 40))
         externalHold.release()
@@ -1036,6 +1037,15 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
     })
     cleanups.push(() => service.shutdown())
     await service.ready
+
+    const tpl = await service.botTemplates.api.create({
+      name: 'Worker Preset',
+      about: 'Parallel worker sub-bot',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      assignToAllBots: true,
+    })
+    workerTemplateId = tpl.id
 
     const parent = await service.api.create({ name: 'Parent Lead', about: 'Coordinates workers' })
     await service.api.prompt(parent.id, 'Create four sub-bots in parallel')
@@ -1086,13 +1096,14 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
       toolDoneResolve = resolve
     })
 
+    let mixedTemplateId = ''
     const backend = createConcurrentToolBackend({
       onPrompt: async ({ callTool, emit }) => {
         toolStartedResolve()
         await toolGate
         const results = await Promise.all([
-          callTool('create_bot', { name: 'Tool Sub 1', about: 'Tool child 1' }),
-          callTool('create_bot', { name: 'Tool Sub 2', about: 'Tool child 2' }),
+          callTool('create_bot', { template: mixedTemplateId, name: 'Tool Sub 1', about: 'Tool child 1' }),
+          callTool('create_bot', { template: mixedTemplateId, name: 'Tool Sub 2', about: 'Tool child 2' }),
         ])
         expect(results.every((r) => !r.isError)).toBe(true)
         emit({ type: 'text', delta: 'Done.' })
@@ -1110,6 +1121,15 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
     })
     cleanups.push(() => service.shutdown())
     await service.ready
+
+    const mixedTpl = await service.botTemplates.api.create({
+      name: 'Mixed Worker',
+      about: 'Worker preset',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      assignToAllBots: true,
+    })
+    mixedTemplateId = mixedTpl.id
 
     const parent = await service.api.create({ name: 'Root', about: 'Root bot' })
     const sendPromise = service.api.prompt(parent.id, 'Spawn two tool sub-bots')
@@ -1195,6 +1215,7 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
       abortTurnDone = resolve
     })
 
+    let abortTemplateId = ''
     const backend = createConcurrentToolBackend({
       onPrompt: async ({ callTool, emit }) => {
         const controller = new AbortController()
@@ -1202,7 +1223,7 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
         const hold = await locks.acquire(lockKey('bots.create'), { label: 'hold-for-abort' })
         const pending = callTool(
           'create_bot',
-          { name: 'Aborted Sub', about: 'Should abort before insert' },
+          { template: abortTemplateId, name: 'Aborted Sub', about: 'Should abort before insert' },
           { signal: controller.signal },
         )
         // Wait a microtask so create_bot reaches the lock wait queue.
@@ -1225,6 +1246,15 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
     })
     cleanups.push(() => service.shutdown())
     await service.ready
+
+    const abortTpl = await service.botTemplates.api.create({
+      name: 'Abort Worker',
+      about: 'Worker template',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      assignToAllBots: true,
+    })
+    abortTemplateId = abortTpl.id
 
     // Bot #1 succeeds -> (color[0], emoji[0]).
     const first = await service.api.create({ name: 'First Bot', about: 'Baseline' })

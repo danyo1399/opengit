@@ -20,6 +20,12 @@ import {
   type BotCliAgentTemplateAssignmentItem,
   type CliAgentTemplateBotAssignmentState,
 } from '@shared/cliAgentTemplates'
+import {
+  validateBotInstructions,
+  type BotTemplateAssignmentItem,
+  type BotTemplateBotAssignmentState,
+  type BotTemplateSummary,
+} from '@shared/botTemplates'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
@@ -30,6 +36,11 @@ import { prompt } from '@renderer/ui/prompt'
 import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
 import { BotBackendSection } from './BotBackendSection'
 import { BotCliAgentTemplatesSection } from './BotCliAgentTemplatesSection'
+import {
+  BotTemplatePrefillPicker,
+  BotTemplateProvenanceCard,
+  BotTemplatesAssignmentSection,
+} from './BotTemplatesSection'
 import { BotIdField } from './BotIdField'
 
 function buildModelOptions(
@@ -78,13 +89,23 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   const defaultSelected = mcpServersList
     .filter((server) => server.enabled && server.defaultForNewBots)
     .map((server) => server.name)
-  const templateItems: BotCliAgentTemplateAssignmentItem[] =
-    (await api.cliAgentTemplates?.listBotAssignments?.(null).catch(() => [])) ?? []
+  const [templateItems, botTemplatesList, botTemplateItems] = await Promise.all([
+    api.cliAgentTemplates?.listBotAssignments?.(null).catch(() => [] as BotCliAgentTemplateAssignmentItem[]) ??
+      Promise.resolve([] as BotCliAgentTemplateAssignmentItem[]),
+    api.botTemplates?.list?.().catch(() => [] as BotTemplateSummary[]) ?? Promise.resolve([] as BotTemplateSummary[]),
+    api.botTemplates?.listBotAssignments?.(null).catch(() => [] as BotTemplateAssignmentItem[]) ??
+      Promise.resolve([] as BotTemplateAssignmentItem[]),
+  ])
   const templateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
   for (const item of templateItems) {
     templateOverrides[item.templateId] = 'inherit'
   }
+  const botTemplateOverrides: Record<string, BotTemplateBotAssignmentState> = {}
+  for (const item of botTemplateItems) {
+    botTemplateOverrides[item.templateId] = 'inherit'
+  }
   let templateRev = 0
+  let selectedPrefillTemplateId = ''
 
   const suggested = pickNextBotAvatarDefaults(bots)
   let appearanceDraft: BotAppearanceDraft = {
@@ -106,18 +127,48 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
     icon: BotMessageSquare,
     width: 'md',
     body: (form) => {
-      // Read revision value so DialogForm re-renders when appearance state updates.
+      // Read revision values so DialogForm re-renders when appearance or prefill state updates.
       void form.values._appearanceRev
-      return createElement(BotAppearancePicker, {
-        botId: 'new-bot-preview',
-        botName: String(form.values.name ?? ''),
-        draft: appearanceDraft,
-        onChange: (next) => {
-          appearanceDraft = next
-          appearanceRev++
-          form.setValue('_appearanceRev', String(appearanceRev))
-        },
-      })
+      void form.values._templateRev
+      return createElement(
+        'div',
+        { className: 'og-bot-dialog-sections' },
+        createElement(BotTemplatePrefillPicker, {
+          templates: botTemplatesList,
+          selectedTemplateId: selectedPrefillTemplateId,
+          onSelect: (tplId) => {
+            selectedPrefillTemplateId = tplId
+            const tpl = botTemplatesList.find((t) => t.id === tplId) ?? null
+            if (tpl) {
+              form.setValue('backend', tpl.backend)
+              if (tpl.backend === 'cli-agent') {
+                form.setValue('cliModel', tpl.cliModel ?? '')
+                form.setValue('cliReasoningEffort', tpl.cliReasoningEffort ?? '')
+                form.setValue('model', '')
+                form.setValue('mcpServers', JSON.stringify([]))
+              } else {
+                form.setValue('model', tpl.model ? modelRefKey(tpl.model) : '')
+                form.setValue('cliModel', '')
+                form.setValue('cliReasoningEffort', '')
+                form.setValue('mcpServers', JSON.stringify(tpl.mcpServers))
+              }
+              form.setValue('instructions', tpl.instructions ?? '')
+            }
+            templateRev++
+            form.setValue('_templateRev', String(templateRev))
+          },
+        }),
+        createElement(BotAppearancePicker, {
+          botId: 'new-bot-preview',
+          botName: String(form.values.name ?? ''),
+          draft: appearanceDraft,
+          onChange: (next) => {
+            appearanceDraft = next
+            appearanceRev++
+            form.setValue('_appearanceRev', String(appearanceRev))
+          },
+        }),
+      )
     },
     fields: [
       {
@@ -132,9 +183,21 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         name: 'about',
         type: 'textarea',
         label: 'About',
-        rows: 5,
+        rows: 4,
         placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
         hint: 'About is saved in SQLite and written to the bot’s generated AGENTS.md file.',
+      },
+      {
+        name: 'instructions',
+        type: 'textarea',
+        label: 'Instructions (optional)',
+        rows: 4,
+        placeholder: 'Behavior instructions rendered under ## Instructions in AGENTS.md…',
+        hint: 'Editable behavior instructions kept separate from About (UTF-8, max 32 KiB).',
+        validate: (val) => {
+          const check = validateBotInstructions(val)
+          return check.ok ? undefined : check.error
+        },
       },
     ],
     after: (form) => {
@@ -161,6 +224,15 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
           onPiModelChange: (next) => form.setValue('model', next),
           onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
         }),
+        createElement(BotTemplatesAssignmentSection, {
+          items: botTemplateItems,
+          overrides: botTemplateOverrides,
+          onChange: (templateId, mode) => {
+            botTemplateOverrides[templateId] = mode
+            templateRev++
+            form.setValue('_templateRev', String(templateRev))
+          },
+        }),
         createElement(BotCliAgentTemplatesSection, {
           items: templateItems,
           overrides: templateOverrides,
@@ -175,6 +247,8 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
     validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
       if (appearanceDraft.imageError) return appearanceDraft.imageError
+      const instrCheck = validateBotInstructions(String(values.instructions ?? ''))
+      if (!instrCheck.ok) return instrCheck.error
       if (values.backend === 'cli-agent') {
         const modelCheck = validateCliBotModel(String(values.cliModel ?? ''))
         if (!modelCheck.ok) return modelCheck.error
@@ -188,9 +262,16 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
       const backend: BotBackendKind = values.backend === 'cli-agent' ? 'cli-agent' : 'pi'
       const modelValue = String(values.model ?? '')
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, defaultSelected)
+      const prefillTpl = selectedPrefillTemplateId
+        ? (botTemplatesList.find((t) => t.id === selectedPrefillTemplateId) ?? null)
+        : null
+      const instrCheck = validateBotInstructions(String(values.instructions ?? ''))
+      const instructions = instrCheck.ok ? instrCheck.value : null
+
       const created = await createBot({
         name: String(values.name ?? '').trim(),
         about: String(values.about ?? ''),
+        ...(instructions !== null ? { instructions } : {}),
         backend,
         ...(backend === 'cli-agent'
           ? {
@@ -200,8 +281,31 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
             }
           : {
               model: modelValue ? parseModelRefKey(modelValue) : null,
+              ...(prefillTpl && prefillTpl.backend === 'pi' && prefillTpl.reasoningEffort
+                ? { reasoningEffort: prefillTpl.reasoningEffort }
+                : {}),
               mcpServers: selectedMcp,
             }),
+        ...(prefillTpl
+          ? {
+              librarySkillIds: [...prefillTpl.librarySkillIds],
+              localSkills: prefillTpl.localSkills.map((s) => ({ ...s })),
+              rules: [...prefillTpl.rules],
+              routines: prefillTpl.routines.map((r) => ({
+                name: r.name,
+                instructions: r.instructions,
+                schedule: { kind: 'cron' as const, expression: r.schedule.expression },
+                enabled: r.enabled,
+              })),
+              templateProvenance: {
+                templateId: prefillTpl.id,
+                templateName: prefillTpl.name,
+                templateRevision: prefillTpl.currentRevision,
+                templateInstantiatedAt: Date.now(),
+                snapshotDigest: '',
+              },
+            }
+          : {}),
         avatarColor: appearanceDraft.avatarColor,
         avatarEmoji: appearanceDraft.avatarEmoji,
       })
@@ -213,7 +317,18 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         try {
           await api.cliAgentTemplates.setBotOverrides(created.id, nonInheritOverrides)
         } catch (cause) {
-          toast('error', 'Template assignments could not be saved', errorMessage(cause))
+          toast('error', 'CLI template assignments could not be saved', errorMessage(cause))
+        }
+      }
+
+      const nonInheritBotOverrides = Object.entries(botTemplateOverrides)
+        .filter(([, mode]) => mode !== 'inherit')
+        .map(([templateId, mode]) => ({ templateId, mode }))
+      if (nonInheritBotOverrides.length > 0 && api.botTemplates?.setBotOverrides) {
+        try {
+          await api.botTemplates.setBotOverrides(created.id, nonInheritBotOverrides)
+        } catch (cause) {
+          toast('error', 'Bot template assignments could not be saved', errorMessage(cause))
         }
       }
 
@@ -253,13 +368,23 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const initialSelected = [...(bot.mcpServers ?? [])]
-  const templateItems: BotCliAgentTemplateAssignmentItem[] =
-    (await api.cliAgentTemplates?.listBotAssignments?.(bot.id).catch(() => [])) ?? []
+  const [templateItems, botTemplateItems] = await Promise.all([
+    api.cliAgentTemplates?.listBotAssignments?.(bot.id).catch(() => [] as BotCliAgentTemplateAssignmentItem[]) ??
+      Promise.resolve([] as BotCliAgentTemplateAssignmentItem[]),
+    api.botTemplates?.listBotAssignments?.(bot.id).catch(() => [] as BotTemplateAssignmentItem[]) ??
+      Promise.resolve([] as BotTemplateAssignmentItem[]),
+  ])
   const initialTemplateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
   const templateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
   for (const item of templateItems) {
     initialTemplateOverrides[item.templateId] = item.mode
     templateOverrides[item.templateId] = item.mode
+  }
+  const initialBotTemplateOverrides: Record<string, BotTemplateBotAssignmentState> = {}
+  const botTemplateOverrides: Record<string, BotTemplateBotAssignmentState> = {}
+  for (const item of botTemplateItems) {
+    initialBotTemplateOverrides[item.templateId] = item.mode
+    botTemplateOverrides[item.templateId] = item.mode
   }
   let templateRev = 0
   const isCli = bot.backend === 'cli-agent'
@@ -288,18 +413,25 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
     width: 'md',
     body: (form) => {
       void form.values._appearanceRev
-      return createElement(BotAppearancePicker, {
-        botId: bot.id,
-        botName: String(form.values.name ?? bot.name),
-        busy: bot.busy,
-        waitingApproval: bot.waitingApproval,
-        draft: appearanceDraft,
-        onChange: (next) => {
-          appearanceDraft = next
-          appearanceRev++
-          form.setValue('_appearanceRev', String(appearanceRev))
-        },
-      })
+      return createElement(
+        'div',
+        { className: 'og-bot-dialog-sections' },
+        bot.templateProvenance
+          ? createElement(BotTemplateProvenanceCard, { provenance: bot.templateProvenance })
+          : null,
+        createElement(BotAppearancePicker, {
+          botId: bot.id,
+          botName: String(form.values.name ?? bot.name),
+          busy: bot.busy,
+          waitingApproval: bot.waitingApproval,
+          draft: appearanceDraft,
+          onChange: (next) => {
+            appearanceDraft = next
+            appearanceRev++
+            form.setValue('_appearanceRev', String(appearanceRev))
+          },
+        }),
+      )
     },
     fields: [
       {
@@ -317,8 +449,21 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         type: 'textarea',
         label: 'About',
         value: bot.about,
-        rows: 6,
+        rows: 5,
         placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
+      },
+      {
+        name: 'instructions',
+        type: 'textarea',
+        label: 'Instructions',
+        value: bot.instructions ?? '',
+        rows: 4,
+        placeholder: 'Optional behavior instructions rendered under ## Instructions in AGENTS.md…',
+        hint: 'Editable behavior instructions (UTF-8, max 32 KiB). Changes refresh AGENTS.md without affecting any template.',
+        validate: (val) => {
+          const check = validateBotInstructions(val)
+          return check.ok ? undefined : check.error
+        },
       },
     ],
     after: (form) => {
@@ -349,6 +494,15 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
           onPiModelChange: (next) => form.setValue('model', next),
           onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
         }),
+        createElement(BotTemplatesAssignmentSection, {
+          items: botTemplateItems,
+          overrides: botTemplateOverrides,
+          onChange: (templateId, mode) => {
+            botTemplateOverrides[templateId] = mode
+            templateRev++
+            form.setValue('_templateRev', String(templateRev))
+          },
+        }),
         createElement(BotCliAgentTemplatesSection, {
           items: templateItems,
           overrides: templateOverrides,
@@ -363,6 +517,8 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
     validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
       if (appearanceDraft.imageError) return appearanceDraft.imageError
+      const instrCheck = validateBotInstructions(String(values.instructions ?? ''))
+      if (!instrCheck.ok) return instrCheck.error
       if (isCli) {
         const cliModelVal = values.cliModel !== undefined ? String(values.cliModel) : initialCliModel
         const cliEffortVal =
@@ -381,9 +537,12 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
       const cliEffortVal =
         values.cliReasoningEffort !== undefined ? String(values.cliReasoningEffort) : initialCliEffort
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, initialSelected)
+      const instrCheck = validateBotInstructions(String(values.instructions ?? ''))
+      const nextInstructions = instrCheck.ok ? instrCheck.value : null
       let saved = await updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         about: String(values.about ?? ''),
+        instructions: nextInstructions,
         ...(isCli
           ? {
               cliModel: cliModelVal.trim() || null,
@@ -402,6 +561,13 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         .map(([templateId, mode]) => ({ templateId, mode }))
       if (changedOverrides.length > 0 && api.cliAgentTemplates?.setBotOverrides) {
         await api.cliAgentTemplates.setBotOverrides(bot.id, changedOverrides)
+      }
+
+      const changedBotOverrides = Object.entries(botTemplateOverrides)
+        .filter(([templateId, mode]) => initialBotTemplateOverrides[templateId] !== mode)
+        .map(([templateId, mode]) => ({ templateId, mode }))
+      if (changedBotOverrides.length > 0 && api.botTemplates?.setBotOverrides) {
+        await api.botTemplates.setBotOverrides(bot.id, changedBotOverrides)
       }
 
       const shouldUploadImage = appearanceDraft.mode === 'image' && Boolean(appearanceDraft.pendingImageFile)

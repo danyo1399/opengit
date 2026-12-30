@@ -796,10 +796,19 @@ export function SkillLibraryView({
         ? ` (${impact.effectiveBots.map((b) => b.name).join(', ')})`
         : ''
     const templateNames = impact?.cliAgentTemplateNames ?? []
-    const templateWarning =
-      templateNames.length > 0
-        ? ` Warning: Referenced by ${templateNames.length} CLI Agent ${templateNames.length === 1 ? 'Template' : 'Templates'} (${templateNames.join(', ')}), which will fail launch/resume preflight until updated.`
-        : ''
+    const botTemplateNames = impact?.botTemplateNames ?? []
+    const templateWarnings: string[] = []
+    if (templateNames.length > 0) {
+      templateWarnings.push(
+        `Referenced by ${templateNames.length} CLI Agent ${templateNames.length === 1 ? 'Template' : 'Templates'} (${templateNames.join(', ')}), which will fail launch/resume preflight until updated.`,
+      )
+    }
+    if (botTemplateNames.length > 0) {
+      templateWarnings.push(
+        `Referenced by ${botTemplateNames.length} Bot ${botTemplateNames.length === 1 ? 'Template' : 'Templates'} (${botTemplateNames.join(', ')}), which will fail creation preflight until updated.`,
+      )
+    }
+    const templateWarning = templateWarnings.length > 0 ? ` Warning: ${templateWarnings.join(' ')}` : ''
     const baseDescription =
       count > 0
         ? `This skill is currently included in ${count} ${count === 1 ? 'bot' : 'bots'}${botListStr}. Deleting it will permanently remove the library skill and its profile attachments, detach it from all included bots, and refresh their AGENTS.md. Existing bot-local copies will not be affected.`

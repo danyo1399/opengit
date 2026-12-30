@@ -576,7 +576,7 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     const aiEndpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
-        const idMatch = /id:\s*(bot-[a-z0-9]+)/i.exec(last.text)
+        const idMatch = /\(id:\s*([a-z0-9-]+)/i.exec(last.text)
         if (idMatch && !subBotId) {
           subBotId = idMatch[1]
           return {
@@ -598,12 +598,9 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
           id: `tc-${++callSeq}`,
           name: 'create_bot',
           args: {
+            template: 'Antigravity Video Helper Preset',
             name: 'Antigravity Video Helper',
             about: 'Inspects videos natively.',
-            backend: 'cli-agent',
-            harnessId: 'antigravity',
-            model: 'gemini-2.5-pro',
-            reasoningEffort: 'medium',
           },
         }
       }
@@ -634,6 +631,18 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     await configureAi(page, aiEndpoint.url, 'stand-in', 'openai', AI_KEY)
 
     const parentId = await page.evaluate(async () => {
+      const tplRes = (await window.opengit.invoke('botTemplates.create', [
+        {
+          name: 'Antigravity Video Helper Preset',
+          about: 'CLI-backed video analysis template.',
+          backend: 'cli-agent',
+          cliHarnessId: 'antigravity',
+          cliModel: 'gemini-2.5-pro',
+          cliReasoningEffort: 'medium',
+          assignToAllBots: true,
+        },
+      ])) as { ok: boolean; error?: string }
+      if (!tplRes.ok) throw new Error(`botTemplates.create failed: ${tplRes.error}`)
       const created = (await window.opengit.invoke('bots.create', [
         { name: 'Video Coordinator', about: 'Delegates video tasks.' },
       ])) as { ok: boolean; value: { id: string } }

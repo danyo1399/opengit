@@ -1717,8 +1717,13 @@ export function toolSummary(tool: string, args: unknown): string {
       const base = combined.length > 100 ? `${combined.slice(0, 99).trimEnd()}…` : combined
       return input.push === false && base ? `${base} (quiet)` : base
     }
-    case 'create_bot':
-      return text('name')
+    case 'list_bot_templates':
+      return 'assigned'
+    case 'create_bot': {
+      const name = text('name').trim()
+      const tpl = text('template').trim()
+      return tpl ? (name ? `${name} (${tpl})` : tpl) : name
+    }
     case 'update_bot': {
       // Never include avatarImagePath, raw bytes, or base64 in summaries (FR-4).
       const fields: string[] = []
@@ -1727,6 +1732,7 @@ export function toolSummary(tool: string, args: unknown): string {
         fields.push(nameVal ? `name="${nameVal}"` : 'name')
       }
       if (input.about !== undefined) fields.push('about')
+      if (input.instructions !== undefined) fields.push('instructions')
       if (input.avatarEmoji !== undefined) {
         const emojiVal = text('avatarEmoji').trim()
         fields.push(emojiVal ? `avatarEmoji=${emojiVal}` : 'avatarEmoji')
@@ -2247,9 +2253,12 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     }
     case 'create_bot': {
       const name = text('name').trim()
+      const tpl = text('template').trim()
       const about = (text('about') || text('profile') || text('instructions')).trim()
-      if (!about) return undefined
-      return capToolText(name ? `${name}\n\n${about}` : about, MAX_TOOL_INPUT_CHARS)
+      const head = [name, tpl ? `Template: ${tpl}` : ''].filter(Boolean).join('\n')
+      const full = [head, about].filter(Boolean).join('\n\n')
+      if (!full) return undefined
+      return capToolText(full, MAX_TOOL_INPUT_CHARS)
     }
     case 'update_bot': {
       // Never include avatarImagePath, raw image bytes, or base64 in persisted tool inputs (FR-4).
@@ -2257,6 +2266,10 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const target = text('botId').trim()
       if (target) lines.push(`Target: ${target}`)
       if (input.name !== undefined) lines.push(`Name: ${text('name').trim()}`)
+      if (input.instructions !== undefined) {
+        const instr = typeof input.instructions === 'string' ? input.instructions.trim() : ''
+        lines.push(instr ? `Instructions: (${instr.length} chars)` : 'Instructions: (cleared)')
+      }
       if (input.avatarEmoji !== undefined) lines.push(`Avatar emoji: ${text('avatarEmoji').trim()}`)
       if (input.avatarColor !== undefined) lines.push(`Avatar color: ${text('avatarColor').trim()}`)
       if (input.avatarKind !== undefined) lines.push(`Avatar kind: ${text('avatarKind').trim()}`)

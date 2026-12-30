@@ -156,7 +156,6 @@ import {
   type BotAttachmentRecord,
   type BotAvatarColorId,
   type BotAvatarKind,
-  type BotBackendKind,
   type BotChannelAttachmentMeta,
   type BotChannelDetail,
   type BotChannelEvent,
@@ -165,7 +164,6 @@ import {
   type BotChannelParticipant,
   type BotChannelQueryOptions,
   type BotChannelSummary,
-  type BotCliHarnessId,
   type BotCliHarnessInfo,
   type BotDetail,
   type BotGroup,
@@ -247,7 +245,35 @@ import {
   verifyBotsFtsIntegrity,
   type BotRecord,
   type BotsDb,
+  type InsertBotBootstrap,
+  type InsertBotBootstrapRoutine,
 } from './botsDb'
+import {
+  createBotTemplatesService,
+  toBotAssignedSummary,
+  type BotTemplatesService,
+} from './botTemplates'
+import {
+  BOT_RULE_MAX_PER_BOT,
+  isSupportedCliBotHarness,
+  skillContentError,
+  skillNameError,
+  validateSkillDescription,
+} from '../shared/bots'
+import {
+  resolveBotCreationTemplateSelector,
+  validateBotInstructions,
+  type BotTemplateLocalSkill,
+  type BotTemplateProvenance,
+  type BotTemplateRoutine,
+} from '../shared/botTemplates'
+import {
+  MAX_ROUTINES_PER_BOT,
+  normalizeRoutineInstructions,
+  normalizeRoutineName,
+  safeRoutineTimezone,
+} from '../shared/routines'
+import { computeNextCronOccurrence, validateCronExpression } from './routineSchedule'
 import { recordDatabaseAlert } from './db/alerts'
 import {
   openManagedDatabase,
@@ -303,6 +329,7 @@ import {
   type CreateSubBotResult,
   type GetBotResult,
   type GetSubBotStatusResult,
+  type ListBotTemplatesForToolResult,
   type ListBotsScope,
   type ListSubBotsResult,
   type StopSubBotResult,
@@ -324,6 +351,7 @@ import {
 import { registerRetrievalBotTools } from './botTools'
 import {
   checkBotLocalSkillNameCollision,
+  checkTemplateEffectiveSkillCollisions,
   detectStaleLoadedSkillsForBot,
   listEffectiveSkillsForAgentsMd,
   resolveEffectiveSkillsForBot,
@@ -841,6 +869,8 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
 
 export function createBotsApi(options: CreateBotsApiOptions): {
   api: BotsApi
+  /** Owner-managed, profile-scoped Bot Templates service backed by `bots.sqlite`. */
+  botTemplates: BotTemplatesService
   /** Resolves once the initial startup `AGENTS.md` refresh sweep completes. */
   ready: Promise<void>
   /** Re-render and content-diff `AGENTS.md` for all stored bots on demand. */
@@ -2055,6 +2085,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     overrides?: {
       name?: string
       about?: string
+      instructions?: string | null
       model?: AiModelRef | null
       cliModel?: string | null
       cliReasoningEffort?: string | null
@@ -2069,6 +2100,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       name: overrides?.name ?? record.name,
       createdAt: record.createdAt,
       about: overrides?.about ?? record.about,
+      instructions: overrides && 'instructions' in overrides ? overrides.instructions : record.instructions,
       homeDir: botHomeDir(record.id),
       parentBotId: record.parentBotId,
       ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
@@ -2466,12 +2498,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const activeTasks = activeTasksSummaryForBot(record.id)
     const templatesSvc = options.getCliAgentTemplatesService?.()
     const cliAgentTemplates = templatesSvc ? templatesSvc.listEffectiveTemplatesForBotSync(record.id) : undefined
+    let botTemplates: ReturnType<BotTemplatesService['listEffectiveTemplatesForBotSync']> | undefined
+    try {
+      botTemplates = botTemplatesService.listEffectiveTemplatesForBotSync(record.id)
+    } catch {
+      botTemplates = undefined
+    }
     return {
       id: record.id,
       name: record.name,
       parentBotId: record.parentBotId,
       groupId: record.parentBotId === null ? record.groupId : null,
       about: record.about,
+      instructions: record.instructions,
+      templateProvenance: record.templateProvenance,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       backend: record.backend,
@@ -2520,6 +2560,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(channel ? { channel } : {}),
       ...(activeTasks.activeCount > 0 ? { activeTasks } : {}),
       ...(cliAgentTemplates !== undefined ? { cliAgentTemplates } : {}),
+      ...(botTemplates !== undefined ? { botTemplates } : {}),
     }
   }
 
@@ -7758,9 +7799,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   async function createBotRecord(
     input: CreateBotInput,
-    internalOptions?: { signal?: AbortSignal; lockLabel?: string },
+    internalOptions?: {
+      signal?: AbortSignal
+      lockLabel?: string
+      fromTemplate?: boolean
+      verifyTemplateAssignment?: { callerBotId: string; templateId: string }
+    },
   ): Promise<BotSummary> {
-    ensureDb()
+    const preflightStore = ensureDb()
     const signal = internalOptions?.signal
     if (signal?.aborted) {
       throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
@@ -7768,6 +7814,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const nameError = botNameError(input.name)
     if (nameError) throw new Error(nameError)
+
+    const instrCheck = validateBotInstructions(input.instructions)
+    if (!instrCheck.ok) throw new Error(instrCheck.error)
+    const validatedInstructions = instrCheck.value
 
     const backendCheck = validateBotBackendCreateConfig({
       backend: input.backend,
@@ -7801,22 +7851,144 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       explicitAvatarEmoji = emojiCheck.emoji
     }
 
+    // Validate optional template/prefill bootstrap artifacts before acquiring the lock.
+    const bootstrapRules: string[] = []
+    if (input.rules && input.rules.length > 0) {
+      if (input.rules.length > BOT_RULE_MAX_PER_BOT) {
+        throw new Error(`A bot can have at most ${BOT_RULE_MAX_PER_BOT} rules.`)
+      }
+      for (const rawRule of input.rules) {
+        if (typeof rawRule !== 'string' || rawRule.includes('\0') || !rawRule.trim()) {
+          throw new Error('All template rules must be non-empty strings without NUL bytes.')
+        }
+        bootstrapRules.push(rawRule.replace(/\r\n/g, '\n').trim())
+      }
+    }
+
+    const bootstrapLocalSkills: BotTemplateLocalSkill[] = []
+    if (input.localSkills && input.localSkills.length > 0) {
+      for (const rawSkill of input.localSkills) {
+        const sNameErr = skillNameError(rawSkill.name ?? '')
+        if (sNameErr) throw new Error(`Local skill "${rawSkill.name ?? ''}": ${sNameErr}`)
+        const sDescCheck = validateSkillDescription(rawSkill.description ?? '')
+        if (!sDescCheck.ok) throw new Error(`Local skill "${rawSkill.name}": ${sDescCheck.error}`)
+        const sContentErr = skillContentError(rawSkill.content ?? '')
+        if (sContentErr) throw new Error(`Local skill "${rawSkill.name}": ${sContentErr}`)
+        if ((rawSkill.content ?? '').includes('\0')) {
+          throw new Error(`Local skill "${rawSkill.name}": instructions must not contain NUL bytes.`)
+        }
+        bootstrapLocalSkills.push({
+          name: rawSkill.name.trim(),
+          description: sDescCheck.description,
+          content: rawSkill.content.replace(/\r\n/g, '\n').trim(),
+        })
+      }
+    }
+
+    const bootstrapLibrarySkillIds: number[] = []
+    if (input.librarySkillIds && input.librarySkillIds.length > 0) {
+      const seenLib = new Set<number>()
+      for (const rawId of input.librarySkillIds) {
+        if (!Number.isInteger(rawId) || rawId <= 0) {
+          throw new Error('Every selected Skill Library skill ID must be a positive integer.')
+        }
+        if (!seenLib.has(rawId)) {
+          seenLib.add(rawId)
+          bootstrapLibrarySkillIds.push(rawId)
+        }
+      }
+    }
+
+    const timezone = safeRoutineTimezone(userContext.timezone)
+    const preflightNow = now()
+    const bootstrapRoutinesSpec: BotTemplateRoutine[] = []
+    if (input.routines && input.routines.length > 0) {
+      if (input.routines.length > MAX_ROUTINES_PER_BOT) {
+        throw new Error(`A bot can have at most ${MAX_ROUTINES_PER_BOT} routines.`)
+      }
+      for (const rawRoutine of input.routines) {
+        const nRes = normalizeRoutineName(rawRoutine.name)
+        if (!nRes.ok) throw new Error(nRes.error)
+        const iRes = normalizeRoutineInstructions(rawRoutine.instructions)
+        if (!iRes.ok) throw new Error(iRes.error)
+        if (!rawRoutine.schedule || rawRoutine.schedule.kind !== 'cron') {
+          throw new Error(`Routine "${nRes.value}": only recurring "cron" schedules are supported when bootstrapping a bot.`)
+        }
+        const cRes = validateCronExpression(rawRoutine.schedule.expression, timezone, preflightNow)
+        if (!cRes.ok) throw new Error(`Routine "${nRes.value}": ${cRes.error}`)
+        bootstrapRoutinesSpec.push({
+          name: nRes.value,
+          instructions: iRes.value,
+          schedule: { kind: 'cron', expression: cRes.normalized },
+          enabled: rawRoutine.enabled !== false,
+        })
+      }
+    }
+
+    const routineSvc = options.getRoutineService?.() ?? null
+    const hasEnabledBootstrapRoutines = bootstrapRoutinesSpec.some((r) => r.enabled)
+    if (hasEnabledBootstrapRoutines && routineSvc?.isJobsDegraded()) {
+      throw new Error('Background jobs database (opengit.sqlite) is unavailable in degraded mode; cannot instantiate a template with enabled routines.')
+    }
+
+    if (bootstrapLocalSkills.length > 0 || bootstrapLibrarySkillIds.length > 0) {
+      const collisionCheck = checkTemplateEffectiveSkillCollisions(
+        preflightStore,
+        bootstrapLocalSkills,
+        bootstrapLibrarySkillIds,
+      )
+      if (!collisionCheck.ok) {
+        throw new Error(collisionCheck.reason)
+      }
+    }
+
     const parentBotId =
       typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
 
     // Resolve optional global MCP defaults before acquiring the creation lock so
     // the critical section stays bounded to local DB/file operations.
+    // Template creations NEVER inherit parent MCP servers or defaultForNewBots (FR-4).
     const defaultMcpServers =
-      backendCheck.backend === 'cli-agent' || input.mcpServers !== undefined || parentBotId !== null
+      internalOptions?.fromTemplate ||
+      backendCheck.backend === 'cli-agent' ||
+      input.mcpServers !== undefined ||
+      parentBotId !== null
         ? null
         : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
 
-    const { record, joinedEvent } = await locks.withLock(
+    const { record, joinedEvent, insertedRoutines } = await locks.withLock(
       BOTS_CREATE_LOCK_KEY,
       async () => {
         const lockedStore = ensureDb()
         if (signal?.aborted) {
           throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+        }
+
+        if (internalOptions?.verifyTemplateAssignment) {
+          const { callerBotId, templateId } = internalOptions.verifyTemplateAssignment
+          const liveAssigned = botTemplatesService.listEffectiveTemplateRecordsForBot(callerBotId)
+          if (!liveAssigned.some((t) => t.id === templateId)) {
+            throw new Error(
+              `Bot template "${templateId}" is no longer assigned to this bot. Call list_bot_templates to inspect your assigned templates.`,
+            )
+          }
+        }
+
+        if (bootstrapLocalSkills.length > 0 || bootstrapLibrarySkillIds.length > 0) {
+          const collisionCheck = checkTemplateEffectiveSkillCollisions(
+            lockedStore,
+            bootstrapLocalSkills,
+            bootstrapLibrarySkillIds,
+          )
+          if (!collisionCheck.ok) {
+            throw new Error(collisionCheck.reason)
+          }
+        }
+
+        if (hasEnabledBootstrapRoutines && routineSvc?.isJobsDegraded()) {
+          throw new Error(
+            'Background jobs database (opengit.sqlite) is unavailable in degraded mode; cannot instantiate a template with enabled routines.',
+          )
         }
 
         const existingBots = lockedStore.listBots()
@@ -7839,15 +8011,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const mcpServers =
           backendCheck.backend === 'cli-agent'
             ? []
-            : input.mcpServers !== undefined
-              ? normalizeBotMcpServerNames(input.mcpServers)
-              : parentRecord
-                ? [...parentRecord.mcpServers]
-                : (defaultMcpServers ?? [])
+            : internalOptions?.fromTemplate
+              ? normalizeBotMcpServerNames(input.mcpServers ?? [])
+              : input.mcpServers !== undefined
+                ? normalizeBotMcpServerNames(input.mcpServers)
+                : parentRecord
+                  ? [...parentRecord.mcpServers]
+                  : (defaultMcpServers ?? [])
 
         const timestamp = now()
         const id = mintBotId(lockedStore)
         const homeDir = botHomeDir(id)
+        const templateProvenance: BotTemplateProvenance | null = input.templateProvenance
+          ? {
+              templateId: input.templateProvenance.templateId,
+              templateName: input.templateProvenance.templateName,
+              templateRevision: input.templateProvenance.templateRevision,
+              templateInstantiatedAt: input.templateProvenance.templateInstantiatedAt || timestamp,
+              snapshotDigest: input.templateProvenance.snapshotDigest,
+            }
+          : null
+
         const nextRecord: BotRecord = {
           id,
           name: input.name.trim(),
@@ -7856,6 +8040,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           createdAt: timestamp,
           updatedAt: timestamp,
           about: input.about ?? '',
+          instructions: validatedInstructions,
+          templateProvenance,
           backend: backendCheck.backend,
           cliHarnessId: backendCheck.cliHarnessId,
           cliModel: backendCheck.cliModel,
@@ -7880,35 +8066,81 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           avatarImageVersion: null,
         }
 
-        const agentsMd = renderAgentsMdForRecord(nextRecord, lockedStore)
+        const bootstrapRoutines: InsertBotBootstrapRoutine[] = bootstrapRoutinesSpec.map((r) => ({
+          id: `rtn-${randomUUID()}`,
+          name: r.name,
+          instructions: r.instructions,
+          cronExpression: r.schedule.expression,
+          enabled: r.enabled,
+          nextRunAt: r.enabled ? computeNextCronOccurrence(r.schedule.expression, timezone, timestamp) : null,
+        }))
+
+        const bootstrap: InsertBotBootstrap | undefined =
+          bootstrapRules.length > 0 ||
+          bootstrapLocalSkills.length > 0 ||
+          bootstrapLibrarySkillIds.length > 0 ||
+          bootstrapRoutines.length > 0
+            ? {
+                rules: bootstrapRules,
+                localSkills: bootstrapLocalSkills,
+                librarySkillIds: bootstrapLibrarySkillIds,
+                routines: bootstrapRoutines,
+              }
+            : undefined
+
+        let insertedJoinedEvent: ReturnType<BotsDb['insertBot']>['joinedEvent'] = null
+        let committedRoutines: ReturnType<BotsDb['insertBot']>['routines'] = []
 
         await withAgentsMdLock(nextRecord.id, async () => {
+          if (signal?.aborted) {
+            throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+          }
+          // Single BEGIN IMMEDIATE transaction inserting bot, channel join, rules, local skills, library inclusions, and routines.
+          const inserted = lockedStore.insertBot(nextRecord, bootstrap)
+          insertedJoinedEvent = inserted.joinedEvent
+          committedRoutines = inserted.routines
+
           try {
             if (signal?.aborted) {
               throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
             }
+            // Render AGENTS.md from the complete committed post-template effective state (## About, ## Instructions, ## Rules, ## Skills).
+            const agentsMd = renderAgentsMdForRecord(nextRecord, lockedStore)
             await fs.mkdir(homeDir, { recursive: true })
             await writeCanonicalAgentsMd(nextRecord.id, agentsMd)
             if (signal?.aborted) {
               throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
             }
-            lockedStore.insertBot(nextRecord)
+            if (committedRoutines.length > 0 && routineSvc) {
+              routineSvc.scheduleBootstrappedRoutines(nextRecord.id, committedRoutines)
+            }
           } catch (error) {
+            // Full rollback: cancel scheduled jobs, delete DB rows + channel event, remove homeDir.
+            if (committedRoutines.length > 0 && routineSvc) {
+              try {
+                routineSvc.cancelBootstrappedRoutines(committedRoutines)
+              } catch {
+                // Best-effort job cancellation during rollback.
+              }
+            }
+            try {
+              lockedStore.rollbackInsertedBot(nextRecord.id, {
+                channelId: parentBotId,
+                joinedEventSeq: insertedJoinedEvent?.seq ?? null,
+              })
+            } catch (rbError) {
+              log.warn('failed to roll back created bot DB state', { botId: nextRecord.id, error: rbError })
+            }
             await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
             throw error
           }
         })
 
-        let nextJoinedEvent: ReturnType<BotsDb['listChannelEventsPage']>['events'][number] | null = null
-        if (parentBotId) {
-          const latestPage = lockedStore.listChannelEventsPage(parentBotId, { limit: 1 })
-          const candidate = latestPage.events[latestPage.events.length - 1]
-          if (candidate && candidate.type === 'bot.joined' && candidate.payload.botId === nextRecord.id) {
-            nextJoinedEvent = candidate
-          }
+        return {
+          record: nextRecord,
+          joinedEvent: parentBotId ? insertedJoinedEvent : null,
+          insertedRoutines: committedRoutines,
         }
-
-        return { record: nextRecord, joinedEvent: nextJoinedEvent }
       },
       {
         label: internalOptions?.lockLabel ?? 'bots.create',
@@ -7924,61 +8156,280 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const summary = summaryOfRecord(record, models, defaultModel, undefined, undefined, cliHarnesses)
     broadcastList()
     broadcastSkillLibrary({ reason: 'bot-created', at: now(), affectedBotIds: [record.id] })
+    if (bootstrapRules.length > 0 || bootstrapLocalSkills.length > 0 || bootstrapLibrarySkillIds.length > 0) {
+      broadcastKnowledge(record.id)
+    }
+    if (insertedRoutines.length > 0) {
+      routineSvc?.broadcastRoutinesForBot(record.id)
+    }
     return summary
+  }
+
+  async function listBotTemplatesFromTool(input: {
+    callerBotId: string
+  }): Promise<ListBotTemplatesForToolResult> {
+    if (degradedState) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: 'Bots database is unavailable (degraded mode).',
+      }
+    }
+    let store: BotsDb
+    try {
+      store = ensureDb()
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: error instanceof Error ? error.message : 'Bots database is unavailable.',
+      }
+    }
+    const caller = store.getBot(input.callerBotId)
+    if (!caller) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Caller bot "${input.callerBotId}" does not exist.`,
+      }
+    }
+    try {
+      const templates = botTemplatesService.listEffectiveTemplatesForBotSync(input.callerBotId)
+      return { ok: true, templates }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: error instanceof Error ? error.message : 'Failed to load assigned Bot Templates.',
+      }
+    }
   }
 
   async function createSubBotFromTool(input: {
     callerBotId: string
+    template: string
     name: string
     about: string
-    backend?: BotBackendKind
-    harnessId?: BotCliHarnessId | null
-    cliModel?: string | null
-    cliReasoningEffort?: string | null
-    model?: AiModelRef | null
-    reasoningEffort?: AiReasoningEffort | null
     signal?: AbortSignal
   }): Promise<CreateSubBotResult> {
     if (input.signal?.aborted) {
       return { ok: false, code: 'aborted', reason: 'Aborted.' }
     }
-    const store = ensureDb()
+    if (degradedState) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: 'Bots database is unavailable (degraded mode, writes disabled).',
+      }
+    }
+    let store: BotsDb
+    try {
+      store = ensureDb()
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: error instanceof Error ? error.message : 'Bots database is unavailable.',
+      }
+    }
+
     const check = canCreateSubBot(input.callerBotId, store.listBots(), maxSubBotDepth)
     if (!check.allowed) {
       return { ok: false, code: check.code, reason: check.reason }
     }
-    const isCli = input.backend === 'cli-agent'
+
+    let assignedRecords: ReturnType<BotTemplatesService['listEffectiveTemplateRecordsForBot']>
+    try {
+      assignedRecords = botTemplatesService.listEffectiveTemplateRecordsForBot(input.callerBotId)
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: error instanceof Error ? error.message : 'Bots database is unavailable.',
+      }
+    }
+
+    const assignedSummaries = assignedRecords.map(toBotAssignedSummary)
+    const selected = resolveBotCreationTemplateSelector(input.template, assignedSummaries)
+    if (!selected.ok) {
+      return {
+        ok: false,
+        code: selected.code,
+        reason: selected.message,
+        ...(selected.candidates ? { candidates: selected.candidates } : {}),
+      }
+    }
+
+    const tpl = assignedRecords.find((r) => r.id === selected.template.id)
+    if (!tpl) {
+      return {
+        ok: false,
+        code: 'template_not_found',
+        reason: `Template "${input.template}" is no longer available.`,
+      }
+    }
+
+    const revision =
+      store.botTemplates.getTemplateRevision(tpl.id, tpl.currentRevision) ??
+      store.botTemplates.getLatestRevision(tpl.id)
+
+    // Preflight backend, model/harness availability, MCP servers, skills, rules, routines, and jobs DB health.
+    const routineSvc = options.getRoutineService?.() ?? null
+    if (tpl.routines.some((r) => r.enabled) && routineSvc?.isJobsDegraded()) {
+      return {
+        ok: false,
+        code: 'degraded',
+        reason: 'Background jobs database (opengit.sqlite) is unavailable in degraded mode; cannot create sub-bot with enabled routines.',
+      }
+    }
+
     let resolvedPiModel: AiModelRef | null = null
-    if (!isCli) {
-      const modelCheck = await resolveOptionalSubBotModel(input.model)
+    if (tpl.backend === 'pi') {
+      if (!tpl.model || !tpl.model.provider.trim() || !tpl.model.id.trim()) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" is missing a valid Pi model configuration.`,
+        }
+      }
+      const modelCheck = await resolveOptionalSubBotModel(tpl.model)
       if (!modelCheck.ok) {
-        return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" cannot be instantiated: ${modelCheck.reason}`,
+        }
       }
       resolvedPiModel = modelCheck.model
+
+      if (tpl.mcpServers.length > 0) {
+        if (!options.mcp) {
+          return {
+            ok: false,
+            code: 'preflight_failed',
+            reason: `Bot template "${tpl.name}" requires MCP server(s) (${tpl.mcpServers.join(', ')}), but profile MCP service is unavailable.`,
+          }
+        }
+        const mcpList = await options.mcp.list({ probe: false })
+        const byName = new Map(mcpList.servers.map((s) => [s.name, s]))
+        for (const serverName of tpl.mcpServers) {
+          const srv = byName.get(serverName)
+          if (!srv) {
+            return {
+              ok: false,
+              code: 'preflight_failed',
+              reason: `Bot template "${tpl.name}" references missing MCP server "${serverName}". Ask the owner to update Preferences › Bot Templates or Preferences › MCP.`,
+            }
+          }
+          if (srv.enabled === false) {
+            return {
+              ok: false,
+              code: 'preflight_failed',
+              reason: `Bot template "${tpl.name}" references disabled MCP server "${serverName}". Ask the owner to enable it or update the template.`,
+            }
+          }
+        }
+      }
+    } else {
+      if (!tpl.cliHarnessId || !isSupportedCliBotHarness(tpl.cliHarnessId)) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" has an unsupported CLI harness "${String(tpl.cliHarnessId)}".`,
+        }
+      }
+      if (tpl.mcpServers.length > 0) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" has unsupported MCP servers for a CLI-backed bot.`,
+        }
+      }
+      const cliModelCheck = validateCliBotModel(tpl.cliModel)
+      if (!cliModelCheck.ok || !cliModelCheck.value) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" is missing a valid CLI model.`,
+        }
+      }
+      const cliEffortCheck = validateCliBotReasoningEffort(tpl.cliReasoningEffort, tpl.cliHarnessId)
+      if (!cliEffortCheck.ok) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" has an invalid CLI reasoning effort: ${cliEffortCheck.error}`,
+        }
+      }
+      const { cliHarnesses } = await currentModels()
+      const harnessInfo = cliHarnesses.find((h) => h.id === tpl.cliHarnessId)
+      if (!harnessInfo || !harnessInfo.available) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" cannot be instantiated because ${cliBotHarnessDisplayName(tpl.cliHarnessId)} is not installed or unavailable${harnessInfo?.reason ? `: ${harnessInfo.reason}` : '.'}`,
+        }
+      }
     }
+
+    if (tpl.localSkills.length > 0 || tpl.librarySkillIds.length > 0) {
+      const collisionCheck = checkTemplateEffectiveSkillCollisions(store, tpl.localSkills, tpl.librarySkillIds)
+      if (!collisionCheck.ok) {
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" preflight failed: ${collisionCheck.reason}`,
+        }
+      }
+    }
+
     if (input.signal?.aborted) {
       return { ok: false, code: 'aborted', reason: 'Aborted.' }
     }
+
+    const instantiatedAt = now()
+    const provenance: BotTemplateProvenance = {
+      templateId: tpl.id,
+      templateName: tpl.name,
+      templateRevision: tpl.currentRevision,
+      templateInstantiatedAt: instantiatedAt,
+      snapshotDigest: revision?.snapshotDigest ?? '',
+    }
+
     try {
       const created = await createBotRecord(
         {
           name: input.name,
           about: input.about,
+          instructions: tpl.instructions,
           parentBotId: input.callerBotId,
-          backend: isCli ? 'cli-agent' : 'pi',
-          ...(isCli
+          backend: tpl.backend,
+          ...(tpl.backend === 'cli-agent'
             ? {
-                harnessId: input.harnessId ?? null,
-                cliModel: input.cliModel ?? null,
-                cliReasoningEffort: input.cliReasoningEffort ?? null,
+                harnessId: tpl.cliHarnessId,
+                cliModel: tpl.cliModel,
+                cliReasoningEffort: tpl.cliReasoningEffort,
               }
             : {
                 model: resolvedPiModel,
-                ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+                reasoningEffort: tpl.reasoningEffort,
+                mcpServers: [...tpl.mcpServers],
               }),
+          librarySkillIds: [...tpl.librarySkillIds],
+          localSkills: tpl.localSkills.map((s) => ({ ...s })),
+          rules: [...tpl.rules],
+          routines: tpl.routines.map((r) => ({
+            name: r.name,
+            instructions: r.instructions,
+            schedule: { kind: 'cron', expression: r.schedule.expression },
+            enabled: r.enabled,
+          })),
+          templateProvenance: provenance,
         },
         {
           lockLabel: 'tool.create_bot',
+          fromTemplate: true,
+          verifyTemplateAssignment: { callerBotId: input.callerBotId, templateId: tpl.id },
           ...(input.signal ? { signal: input.signal } : {}),
         },
       )
@@ -7995,6 +8446,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           cliModel: created.cliModel,
           cliReasoningEffort: created.cliReasoningEffort,
           model: created.model,
+          templateProvenance: created.templateProvenance ?? provenance,
         },
       }
     } catch (error) {
@@ -8372,6 +8824,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const updateInput: UpdateBotInput = {
       ...(patch.name !== undefined ? { name: patch.name } : {}),
       ...(patch.about !== undefined ? { about: patch.about } : {}),
+      ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
       ...(patch.avatarEmoji !== undefined ? { avatarEmoji: patch.avatarEmoji } : {}),
       ...(patch.avatarColor !== undefined ? { avatarColor: patch.avatarColor } : {}),
       ...(patch.avatarKind !== undefined ? { avatarKind: patch.avatarKind } : {}),
@@ -8398,6 +8851,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           id: updated.id,
           name: updated.name,
           about: updated.about,
+          instructions: updated.instructions,
           parentBotId: updated.parentBotId,
           backend: updated.backend,
           cliHarnessId: updated.cliHarnessId,
@@ -10144,6 +10598,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       registerSubBotTools(registry, {
         maxDepth: maxSubBotDepth,
+        listBotTemplates: listBotTemplatesFromTool,
         createSubBot: createSubBotFromTool,
         updateBot: updateBotFromTool,
         getBot: getBotFromTool,
@@ -11152,9 +11607,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    let nextInstructionsPatch: string | null | undefined = undefined
+    if (patch.instructions !== undefined) {
+      const instrCheck = validateBotInstructions(patch.instructions)
+      if (!instrCheck.ok) {
+        throw new Error(instrCheck.error)
+      }
+      nextInstructionsPatch = instrCheck.value
+    }
+
     const needsAgentsMdRewrite =
       patch.name !== undefined ||
       patch.about !== undefined ||
+      patch.instructions !== undefined ||
       patch.model !== undefined ||
       nextCliModelPatch !== undefined ||
       nextCliEffortPatch !== undefined
@@ -11177,6 +11642,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (nameError) throw new Error(nameError)
 
           const nextAbout = patch.about !== undefined ? patch.about : fresh.about
+          const nextInstructions = nextInstructionsPatch !== undefined ? nextInstructionsPatch : fresh.instructions
           const nextModel =
             fresh.backend === 'cli-agent'
               ? null
@@ -11200,6 +11666,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           const agentsMd = renderAgentsMdForRecord(fresh, store, {
             name: nextName,
             about: nextAbout,
+            instructions: nextInstructions,
             model: nextModel,
             cliModel: nextCliModel,
             cliReasoningEffort: nextCliEffort,
@@ -11210,6 +11677,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           const saved = store.updateBot(botId, {
             name: nextName,
             about: nextAbout,
+            ...(nextInstructionsPatch !== undefined ? { instructions: nextInstructions } : {}),
             ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
             ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
             model: nextModel,
@@ -11266,6 +11734,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const changedFields: string[] = []
     if (updated.name !== previous.name) changedFields.push('name')
     if (updated.about !== previous.about) changedFields.push('about')
+    if (updated.instructions !== previous.instructions) changedFields.push('instructions')
     if (updated.avatarEmoji !== previous.avatarEmoji) changedFields.push('avatarEmoji')
     if (updated.avatarColor !== previous.avatarColor) changedFields.push('avatarColor')
     if (updated.avatarKind !== previous.avatarKind) changedFields.push('avatarKind')
@@ -14112,6 +14581,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     registerSubBotTools(sharedCatalog, {
       maxDepth: maxSubBotDepth,
+      listBotTemplates: listBotTemplatesFromTool,
       createSubBot: createSubBotFromTool,
       updateBot: updateBotFromTool,
       getBot: getBotFromTool,
@@ -14120,6 +14590,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       stopSubBot: stopSubBotFromTool,
     })
   }
+
+  const botTemplatesService = createBotTemplatesService({
+    getDb: () => tryEnsureDb(),
+    isDegraded: () => Boolean(degradedState),
+    listMcpServers: options.mcp ? () => options.mcp!.list({ probe: false }) : undefined,
+    getTimezone: () => safeRoutineTimezone(userContext.timezone),
+    eventBus: options.eventBus,
+    onBotAssignmentsChanged: () => broadcastList(),
+    now,
+  })
 
   inboxConsumer = inboxQueues.consume<BotInboxItem>(
     BOT_INBOX_QUEUE_NAME,
@@ -14179,6 +14659,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
     getCliAgentTemplateSkillImpact: (skillId) =>
       options.getCliAgentTemplatesService?.()?.findTemplatesUsingLibrarySkill(skillId) ?? [],
+    getBotTemplateSkillImpact: (skillId) => botTemplatesService.findTemplatesUsingLibrarySkill(skillId),
   })
 
   const startupRefresh = skillLibraryService
@@ -14193,6 +14674,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   return {
     api,
+    botTemplates: botTemplatesService,
     ready: startupRefresh,
     refreshAgentsMd: () => startupRefresh.then(() => refreshAllAgentsMd()),
     reloadMcpForBots,

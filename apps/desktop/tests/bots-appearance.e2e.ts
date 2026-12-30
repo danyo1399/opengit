@@ -260,7 +260,11 @@ describe('Bots customizable appearance E2E (desktop)', () => {
                             type: 'function',
                             function: {
                               name: 'create_bot',
-                              arguments: JSON.stringify({ name: worker.name, about: worker.about }),
+                              arguments: JSON.stringify({
+                                template: 'Specialist Worker Preset',
+                                name: worker.name,
+                                about: worker.about,
+                              }),
                             },
                           },
                         ],
@@ -311,6 +315,19 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     const { page } = app
     await page.getByTestId('welcome-view').waitFor()
     await configureAi(page, `http://127.0.0.1:${port}/v1`, 'stand-in', 'openai', AI_KEY)
+
+    const tplRes = (await page.evaluate(() =>
+      window.opengit.invoke('botTemplates.create', [
+        {
+          name: 'Specialist Worker Preset',
+          about: 'Parallel specialist worker template.',
+          backend: 'pi',
+          model: { provider: 'standin', id: 'stand-in' },
+          assignToAllBots: true,
+        },
+      ]),
+    )) as { ok: boolean }
+    expect(tplRes.ok).toBe(true)
 
     // Create top-level parent bot and open it in the Bots pane.
     const leadRes = (await page.evaluate(() =>

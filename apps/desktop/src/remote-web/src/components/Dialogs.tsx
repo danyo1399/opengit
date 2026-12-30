@@ -30,6 +30,7 @@ import {
   type UpdateBotInput,
 } from '@shared/bots'
 import type { RemoteWebBotSummary, RemoteWebMcpServerSummary } from '@shared/remoteWeb'
+import { validateBotInstructions } from '@shared/botTemplates'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { cx } from '@renderer/util/cx'
 import { remoteErrorMessage } from '../api'
@@ -103,6 +104,7 @@ export function BotFormDialog({
 
   const [name, setName] = useState(bot?.name ?? '')
   const [about, setAbout] = useState(bot?.about ?? '')
+  const [instructions, setInstructions] = useState(bot?.instructions ?? '')
   const [backend, setBackend] = useState<BotBackendKind>(bot?.backend ?? 'pi')
   const [cliModel, setCliModel] = useState(bot?.cliModel ?? '')
   const [cliReasoningEffort, setCliReasoningEffort] = useState(bot?.cliReasoningEffort ?? '')
@@ -290,6 +292,11 @@ export function BotFormDialog({
         return
       }
     }
+    const instrCheck = validateBotInstructions(instructions)
+    if (!instrCheck.ok) {
+      setError(instrCheck.error)
+      return
+    }
     setSaving(true)
     setError(null)
     try {
@@ -297,6 +304,7 @@ export function BotFormDialog({
         const created = await onCreate({
           name: name.trim(),
           about,
+          ...(instrCheck.value !== null ? { instructions: instrCheck.value } : {}),
           backend,
           ...(isCli
             ? {
@@ -323,6 +331,7 @@ export function BotFormDialog({
         await onUpdate(bot.id, {
           name: name.trim(),
           about,
+          instructions: instrCheck.value,
           ...(isCli
             ? {
                 cliModel: cliModel.trim() || null,
@@ -598,6 +607,20 @@ export function BotFormDialog({
             />
           </label>
 
+          <label className="rw-field">
+            <span className="rw-field__label">Instructions (optional)</span>
+            <textarea
+              className="rw-textarea"
+              data-testid="bot-dialog-instructions"
+              rows={4}
+              value={instructions}
+              onChange={(e) => setInstructions(e.target.value)}
+              placeholder="Behavior instructions rendered under ## Instructions in AGENTS.md…"
+              disabled={saving}
+            />
+            <span className="rw-field__hint">Editable behavior instructions (UTF-8, max 32 KiB).</span>
+          </label>
+
           {!bot ? (
             <label className="rw-field">
               <span className="rw-field__label">Implementation backend</span>
@@ -752,6 +775,50 @@ export function BotFormDialog({
                 </div>
               )}
             </>
+          )}
+
+          {bot?.templateProvenance && (
+            <div className="rw-field" data-testid="remote-bot-template-provenance">
+              <span className="rw-field__label">Created from Bot Template (read-only)</span>
+              <div className="rw-readonly-templates">
+                <div className="rw-readonly-template-row">
+                  <span className="rw-readonly-template-row__name">{bot.templateProvenance.templateName}</span>
+                  <span className="rw-readonly-template-row__meta">
+                    {bot.templateProvenance.templateId} · rev {bot.templateProvenance.templateRevision}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {bot && (
+            <div className="rw-field" data-testid="remote-bot-templates">
+              <span className="rw-field__label">Assigned Bot Templates (read-only)</span>
+              {bot.botTemplates && bot.botTemplates.length > 0 ? (
+                <div className="rw-readonly-templates">
+                  {bot.botTemplates.map((tpl) => (
+                    <div
+                      key={tpl.id}
+                      className="rw-readonly-template-row"
+                      data-testid={`remote-bot-creation-template-${tpl.id}`}
+                    >
+                      <span className="rw-readonly-template-row__name">{tpl.name}</span>
+                      <span className="rw-readonly-template-row__meta">
+                        {tpl.backend === 'cli-agent'
+                          ? `CLI · ${tpl.cliModel ?? 'default'}${tpl.cliReasoningEffort ? ` · ${tpl.cliReasoningEffort}` : ''}`
+                          : `${tpl.model ? `${tpl.model.provider}/${tpl.model.id}` : 'Pi'}${tpl.reasoningEffort ? ` · ${tpl.reasoningEffort}` : ''}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rw-field__hint">No Bot Templates assigned to this bot.</div>
+              )}
+              <div className="rw-field__hint">
+                Bot Templates and bot assignments are managed in Desktop OpenGit (Preferences › Bot Templates and Edit
+                bot).
+              </div>
+            </div>
           )}
 
           {bot && (

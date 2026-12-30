@@ -5753,3 +5753,33 @@
   flex-shrink: 0;
   min-width: 190px;
 }
+
+.og-bot-templates-prefill {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-bot-provenance-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle, var(--bg));
+}
+
+.og-bot-provenance-card__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.og-bot-provenance-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}

@@ -194,7 +194,7 @@ describe('Desktop openEditBotDialog / openCreateBotDialog (#213)', () => {
     expect(saved?.id).toBe('bot-17cc4f4571')
     expect(capturedDialog).not.toBeNull()
     expect(capturedDialog!.title).toBe('Edit bot')
-    expect(capturedDialog!.fields?.map((f) => f.name)).toEqual(['name', 'about'])
+    expect(capturedDialog!.fields?.map((f) => f.name)).toEqual(['name', 'about', 'instructions'])
 
     const nameField = capturedDialog!.fields![0]
     expect(nameField.type).toBe('text')
@@ -239,7 +239,7 @@ describe('Desktop openEditBotDialog / openCreateBotDialog (#213)', () => {
     const saved = await openEditBotDialog(sub)
     expect(saved?.id).toBe('mottled-crab')
     expect(capturedDialog!.title).toBe('Edit sub-bot')
-    expect(capturedDialog!.fields?.map((f) => f.name)).toEqual(['name', 'about'])
+    expect(capturedDialog!.fields?.map((f) => f.name)).toEqual(['name', 'about', 'instructions'])
 
     const nameField = capturedDialog!.fields![0]
     expect(nameField.type).toBe('text')

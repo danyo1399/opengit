@@ -197,6 +197,15 @@ import type {
   StoredEvent,
 } from './cliAgents'
 import type {
+  BotTemplateAssignmentItem,
+  BotTemplateOverrideInput,
+  BotTemplateReferenceInfo,
+  BotTemplateSummary,
+  DeleteBotTemplateOptions,
+  DeleteBotTemplateResult,
+  SaveBotTemplateInput,
+} from './botTemplates'
+import type {
   BotCliAgentTemplateAssignmentItem,
   BotCliAgentTemplateOverrideInput,
   CliAgentTemplateProvenance,
@@ -1450,6 +1459,42 @@ export interface CliAgentTemplatesApi {
   getSkillImpact(skillId: number): Promise<CliAgentTemplateReferenceInfo[]>
 }
 
+export type BotTemplateCronPreviewResult =
+  | {
+      ok: true
+      humanSchedule: string
+      timezone: string
+      nextRuns: number[]
+    }
+  | {
+      ok: false
+      error: string
+    }
+
+/** Owner-only profile-scoped Bot Template management and per-bot assignment IPC API. */
+export interface BotTemplatesApi {
+  /** List all active profile bot templates with effective bot counts and summaries. */
+  list(): Promise<BotTemplateSummary[]>
+  /** Fetch one active profile bot template by ID. */
+  get(id: string): Promise<BotTemplateSummary | null>
+  /** Create a new profile Bot Template and initial immutable revision. */
+  create(input: SaveBotTemplateInput): Promise<BotTemplateSummary>
+  /** Update an existing profile Bot Template (creates a new immutable revision for future creations). */
+  update(id: string, input: SaveBotTemplateInput): Promise<BotTemplateSummary>
+  /** Delete a template (blocked if effectively assigned unless `unassignFirst: true` is explicitly confirmed). */
+  delete(id: string, options?: DeleteBotTemplateOptions): Promise<DeleteBotTemplateResult>
+  /** List all active templates with tri-state override and effective assignment status for `botId` (or default inherit state when null/omitted). */
+  listBotAssignments(botId?: string | null): Promise<BotTemplateAssignmentItem[]>
+  /** Update explicit per-bot tri-state template overrides (`inherit` | `include` | `exclude`) for `botId`. */
+  setBotOverrides(botId: string, overrides: BotTemplateOverrideInput[]): Promise<BotTemplateAssignmentItem[]>
+  /** Return active bot templates referencing a profile MCP server name (for delete/disable/update warnings). */
+  getMcpServerImpact(serverName: string): Promise<BotTemplateReferenceInfo[]>
+  /** Return active bot templates referencing a managed Skill Library ID (for delete-impact warnings). */
+  getSkillImpact(skillId: number): Promise<BotTemplateReferenceInfo[]>
+  /** Validate and preview upcoming runs for a 5-field cron expression in the profile timezone. */
+  previewCron(expression: string): Promise<BotTemplateCronPreviewResult>
+}
+
 /** Database querying and maintenance workbench (SQLite first, extensible to other engines). */
 export interface DatabaseApi {
   listDrivers(): Promise<DatabaseDriverInfo[]>
@@ -1545,6 +1590,7 @@ export interface OpenGitApi {
   events: EventStreamApi
   cliAgents: CliAgentsApi
   cliAgentTemplates: CliAgentTemplatesApi
+  botTemplates: BotTemplatesApi
   database: DatabaseApi
   queues: QueuesApi
   jobs: JobsApi

@@ -1524,6 +1524,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'cliAgent.events': 'events:batch',
   'cliAgent.launched': 'cli_agent:launched',
   'cliAgentTemplates.changed': 'cli_agent_templates:changed',
+  'botTemplates.changed': 'bot_templates:changed',
   'savedAgentSessions.changed': 'agent:savedSessions',
   'worktree.removed': 'worktree:removed',
   'ai.catalog': 'ai:catalog',

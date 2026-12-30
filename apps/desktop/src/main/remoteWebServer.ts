@@ -22,6 +22,7 @@ import path from 'node:path'
 import type { TLSSocket } from 'node:tls'
 import type { AgentApproval, AgentAttachment, MessageQuote } from '../shared/agentChat'
 import type { BotsApi, McpApi, RemoteWebApi } from '../shared/api'
+import { validateBotInstructions } from '../shared/botTemplates'
 import {
   BOT_ATTACHMENTS_DIR_NAME,
   BOT_AVATAR_MAX_BYTES,
@@ -1499,6 +1500,15 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           ...(body.cliReasoningEffort !== undefined
             ? { cliReasoningEffort: body.cliReasoningEffort === null ? null : String(body.cliReasoningEffort) }
             : {}),
+          ...(body.instructions !== undefined
+            ? {
+                instructions: (() => {
+                  const check = validateBotInstructions(body.instructions)
+                  if (!check.ok) throw new HttpError(400, check.error)
+                  return check.value
+                })(),
+              }
+            : {}),
           ...(body.model !== undefined ? { model: parseModelRefInput(body.model) } : {}),
           ...(body.reasoningEffort !== undefined
             ? {
@@ -2154,6 +2164,11 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               throw new HttpError(400, 'Invalid CLI reasoning effort.')
             }
             patch.cliReasoningEffort = body.cliReasoningEffort
+          }
+          if (body.instructions !== undefined) {
+            const check = validateBotInstructions(body.instructions)
+            if (!check.ok) throw new HttpError(400, check.error)
+            patch.instructions = check.value
           }
           if (body.model !== undefined) {
             patch.model = parseModelRefInput(body.model)

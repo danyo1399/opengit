@@ -626,6 +626,8 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     channel,
     activeTasks,
     cliAgentTemplates,
+    botTemplates,
+    templateProvenance,
     ...rest
   } = bot
   const safeChannel = channel
@@ -650,11 +652,41 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
         mcpServerCount: Number(t.mcpServerCount ?? 0),
       }))
     : undefined
+  const safeBotTemplates = Array.isArray(botTemplates)
+    ? botTemplates.map((t) => ({
+        id: t.id,
+        name: t.name,
+        about: stripLocalPathsFromText(t.about),
+        backend: t.backend,
+        cliHarnessId: t.cliHarnessId ?? null,
+        model: t.model ? { provider: t.model.provider, id: t.model.id } : null,
+        cliModel: t.cliModel ?? null,
+        reasoningEffort: t.reasoningEffort ?? null,
+        cliReasoningEffort: t.cliReasoningEffort ?? null,
+        hasInstructions: Boolean(t.hasInstructions),
+        librarySkillCount: Number(t.librarySkillCount ?? 0),
+        localSkillCount: Number(t.localSkillCount ?? 0),
+        ruleCount: Number(t.ruleCount ?? 0),
+        routineCount: Number(t.routineCount ?? 0),
+        mcpServerCount: Number(t.mcpServerCount ?? 0),
+      }))
+    : undefined
+  const safeTemplateProvenance = templateProvenance
+    ? {
+        templateId: templateProvenance.templateId,
+        templateName: templateProvenance.templateName,
+        templateRevision: templateProvenance.templateRevision,
+        templateInstantiatedAt: templateProvenance.templateInstantiatedAt,
+        snapshotDigest: templateProvenance.snapshotDigest,
+      }
+    : templateProvenance
   return {
     ...rest,
     ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
     ...(safeActiveTasks !== undefined ? { activeTasks: safeActiveTasks } : {}),
     ...(safeCliAgentTemplates !== undefined ? { cliAgentTemplates: safeCliAgentTemplates } : {}),
+    ...(safeBotTemplates !== undefined ? { botTemplates: safeBotTemplates } : {}),
+    ...(safeTemplateProvenance !== undefined ? { templateProvenance: safeTemplateProvenance } : {}),
     ...(cliHarnessUnavailableReason !== undefined
       ? {
           cliHarnessUnavailableReason: cliHarnessUnavailableReason

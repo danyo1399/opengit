@@ -285,8 +285,8 @@ describe('botsDb schema v28: durable bot_wait_tasks migration, idempotency, rete
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
-    expect(db.getSchemaVersion()).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(db.getSchemaVersion()).toBe(32)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     // Atomic create + inbox idempotency

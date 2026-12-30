@@ -1825,3 +1825,72 @@
   border: 1px solid var(--border);
   border-radius: 6px;
 }
+
+.og-tpl-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.og-tpl-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.og-tpl-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.og-tpl-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.og-tpl-subcard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle, var(--bg));
+}
+
+.og-tpl-subcard__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-tpl-subcard__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-tpl-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-tpl-rule-row > :first-child {
+  flex: 1;
+}
+
+.og-tpl-rule-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

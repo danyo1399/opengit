@@ -267,7 +267,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       const db = openBotsDb(dbPath)
       closeables.push(() => db.close())
       expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(31)
+      expect(BOTS_SCHEMA_VERSION).toBe(32)
       expect(BOTS_MIGRATIONS.find((m) => m.version === 25)?.destructive).toBeUndefined()
 
       // Legacy bot remains Pi-backed with null CLI columns.
@@ -1004,18 +1004,16 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       let parentReceivedReply = ''
       let parentTurnCount = 0
 
+      let cliTemplateId = ''
       const pi = createFakePiBackend({
         async onPrompt(_botId, message, emit, tools) {
           parentTurnCount += 1
           if (parentTurnCount === 1) {
-            // Create Antigravity CLI-backed sub-bot via create_bot tool.
+            // Create Antigravity CLI-backed sub-bot via create_bot tool from assigned template.
             const created = (await tools.execute('create_bot', {
+              template: cliTemplateId,
               name: 'Video Sub-Bot',
               about: 'Native video analysis sub-bot.',
-              backend: 'cli-agent',
-              harnessId: 'antigravity',
-              model: 'gemini-2.5-pro',
-              reasoningEffort: 'medium',
             })) as { details?: { bot?: { id?: string; backend?: string; cliHarnessId?: string } } }
             createdSubBotId = created.details?.bot?.id ?? ''
             expect(createdSubBotId).toBeTruthy()
@@ -1073,6 +1071,17 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           },
         ],
       })
+
+      const cliTpl = await svc.botTemplates.api.create({
+        name: 'Antigravity Video Analyst',
+        about: 'CLI-backed video analyst template.',
+        backend: 'cli-agent',
+        cliHarnessId: 'antigravity',
+        cliModel: 'gemini-2.5-pro',
+        cliReasoningEffort: 'medium',
+        assignToAllBots: true,
+      })
+      cliTemplateId = cliTpl.id
 
       const parent = await svc.api.create({ name: 'Parent Coordinator', about: 'Coordinates sub-bots.' })
       await svc.api.prompt(parent.id, 'Delegate demo-recording.mp4 to an Antigravity sub-bot.')
@@ -1474,13 +1483,13 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       let symlinkSubId = ''
       let subSymlinkPath = ''
       let parentDone = false
+      let symTemplateId = ''
       const symlinkPi = createFakePiBackend({
         async onPrompt(_botId, _msg, emit, tools) {
           const created = (await tools.execute('create_bot', {
+            template: symTemplateId,
             name: 'Symlink Target CLI Bot',
             about: 'Tests symlink staging.',
-            backend: 'cli-agent',
-            harnessId: 'antigravity',
           })) as { details?: { bot?: { id?: string; homeDir?: string } } }
           symlinkSubId = created.details?.bot?.id ?? ''
           const subHome = created.details?.bot?.homeDir ?? ''
@@ -1506,6 +1515,15 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         emitEvent: () => undefined,
       })
       closeables.push(() => svcSymlink.shutdown())
+      const symTpl = await svcSymlink.botTemplates.api.create({
+        name: 'Symlink CLI Preset',
+        about: 'CLI template for symlink test.',
+        backend: 'cli-agent',
+        cliHarnessId: 'antigravity',
+        cliModel: 'gemini-2.5-pro',
+        assignToAllBots: true,
+      })
+      symTemplateId = symTpl.id
       const symParent = await svcSymlink.api.create({ name: 'Symlink Parent', about: '' })
       await svcSymlink.api.prompt(symParent.id, 'Send escaping symlink')
       await vi.waitFor(async () => {

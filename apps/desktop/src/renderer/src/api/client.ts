@@ -63,6 +63,7 @@ function createClient(bridge: OpenGitBridge): OpenGitApi {
     events: domain('events'),
     cliAgents: domain('cliAgents'),
     cliAgentTemplates: domain('cliAgentTemplates'),
+    botTemplates: domain('botTemplates'),
     database: domain('database'),
     queues: domain('queues'),
     jobs: domain('jobs'),

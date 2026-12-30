@@ -28,6 +28,12 @@ import { recordTranscriptItemsChange } from './transcriptProjection'
 import type { BotChannelSummary } from './botChannels'
 import type { BotActiveTasksSummary } from './botTasks'
 import type { BotAssignedCliAgentTemplateSummary } from './cliAgentTemplates'
+import type {
+  BotAssignedBotTemplateSummary,
+  BotTemplateLocalSkill,
+  BotTemplateProvenance,
+  BotTemplateRoutine,
+} from './botTemplates'
 
 export {
   activeTasksSummaryEqual,
@@ -1824,6 +1830,10 @@ export interface BotSummary {
   /** Assigned custom section ID for top-level bots, or `null` when Ungrouped (always `null` for sub-bots). */
   groupId: string | null
   about: string
+  /** Optional editable seeded behavior instructions rendered under `## Instructions` in `AGENTS.md`. */
+  instructions?: string | null
+  /** Read-only provenance recorded when created from a profile Bot Template. */
+  templateProvenance?: BotTemplateProvenance | null
   createdAt: number
   updatedAt: number
   /** Implementation backend (`'pi'` default or `'cli-agent'`). */
@@ -1887,6 +1897,8 @@ export interface BotSummary {
   activeTasks?: BotActiveTasksSummary | null
   /** Read-only summaries of CLI Agent Templates effectively assigned to this bot (sanitized, safe for UI/Remote Web). */
   cliAgentTemplates?: BotAssignedCliAgentTemplateSummary[]
+  /** Read-only summaries of Bot Templates effectively assigned to this bot (sanitized, safe for UI/Remote Web). */
+  botTemplates?: BotAssignedBotTemplateSummary[]
 }
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60
@@ -2953,6 +2965,8 @@ export interface BotDetail {
 export interface CreateBotInput {
   name: string
   about: string
+  /** Optional editable behavior instructions rendered under `## Instructions` in `AGENTS.md`. */
+  instructions?: string | null
   parentBotId?: string | null
   /** Implementation backend (`'pi'` default or `'cli-agent'`). */
   backend?: BotBackendKind
@@ -2967,6 +2981,16 @@ export interface CreateBotInput {
   settings?: BotSettingsPatch
   /** Optional explicit MCP server assignment; when omitted on a top-level bot, defaults from servers with `defaultForNewBots`. */
   mcpServers?: string[]
+  /** Optional initial managed Skill Library skill IDs to include on creation (e.g. from owner template prefill). */
+  librarySkillIds?: number[]
+  /** Optional initial bot-local skills to seed on creation (text-only). */
+  localSkills?: BotTemplateLocalSkill[]
+  /** Optional initial ordered rules to seed on creation. */
+  rules?: string[]
+  /** Optional initial recurring cron routines to seed on creation. */
+  routines?: BotTemplateRoutine[]
+  /** Optional read-only template provenance recorded when created from a template. */
+  templateProvenance?: BotTemplateProvenance | null
   /** Optional explicit palette color ID; omitted values auto-assign the least-used color in the profile. */
   avatarColor?: BotAvatarColorId
   /** Optional explicit single-grapheme emoji; omitted values auto-assign the least-used curated emoji. */
@@ -2976,6 +3000,8 @@ export interface CreateBotInput {
 export interface UpdateBotInput {
   name?: string
   about?: string
+  /** Optional editable behavior instructions (`null`/empty clears). */
+  instructions?: string | null
   /** Fixed at creation in v1; passing a different backend is rejected. */
   backend?: BotBackendKind
   /** Fixed at creation in v1; passing a different harness is rejected. */
@@ -3074,6 +3100,7 @@ export interface BotAgentsMdData {
   name: string
   createdAt: number
   about: string
+  instructions?: string | null
   homeDir?: string
   parentBotId?: string | null
   parentBotName?: string | null
@@ -3138,6 +3165,11 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     const normalizedAbout = aboutBody.endsWith('\n') ? aboutBody.slice(0, -1) : aboutBody
     sections.push(`## About\n\n${normalizedAbout}`)
   }
+  const instructionsRaw = typeof bot.instructions === 'string' ? bot.instructions.replace(/\r\n/g, '\n') : ''
+  if (instructionsRaw.trim()) {
+    const normalizedInstructions = instructionsRaw.endsWith('\n') ? instructionsRaw.slice(0, -1) : instructionsRaw
+    sections.push(`## Instructions\n\n${normalizedInstructions}`)
+  }
   const userContext = normalizeUserContextSettings(bot.userContext)
   const aboutUserLines = ['## About the user', '']
   if (userContext.name) {
@@ -3192,7 +3224,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, direct sub-bots/top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
+          '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
           '- Channels: `post_channel_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_channel_message` (or `{ noResponse: true }`), `read_channel`/`get_channel_event`/`search_channel`.',
         ].join('\n'),
   )
@@ -3201,7 +3233,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     '',
     parentId
       ? '- Flat channels (no nested sub-bots); discover channel members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Channel turns record `bot.turn.settled` without auto-publishing.'
-      : '- Flat channels (no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Channel turns record `bot.turn.settled` without auto-publishing.',
+      : '- Flat channels (no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Create sub-bots via `list_bot_templates` + `create_bot` with an assigned `template` (no raw overrides). Channel turns record `bot.turn.settled` without auto-publishing.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()

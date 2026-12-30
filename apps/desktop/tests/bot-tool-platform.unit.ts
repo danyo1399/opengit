@@ -925,7 +925,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }
@@ -934,8 +934,8 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     try {
       const botCols = verifyCols.prepare('PRAGMA table_info(bots)').all().map((c) => c.name)
       expect(botCols).not.toContain('access_mode')
-      expect(botCols).not.toContain('instructions')
       expect(botCols).toContain('about')
+      expect(botCols).toContain('instructions')
       expect(botCols).not.toContain('profile')
     } finally {
       verifyCols.close()

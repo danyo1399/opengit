@@ -917,6 +917,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       listLive: async () => cliAgentRuntime.listLive(),
     },
     cliAgentTemplates: cliAgentTemplates.api,
+    botTemplates: bots.botTemplates.api,
     database: databaseService.api,
     queues: queues.api,
     jobs: jobs.api,

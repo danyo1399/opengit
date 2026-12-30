@@ -368,7 +368,7 @@ async function createBotsEnv(options?: {
 
 describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
   it('upgrades a real v28 database to v29 with PK, FK cascade, nullable notified_hash, and zero backfill', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
     const dir = await makeTempDir('opengit-v28-v29-')
     const dbPath = path.join(dir, 'bots.sqlite')
 
@@ -404,7 +404,7 @@ describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
     // Re-open with openBotsDb -> upgrades v28 -> v29 cleanly.
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(31)
+    expect(db.getSchemaVersion()).toBe(32)
 
     // No backfill: existing bots start with 0 load records.
     expect(db.listLoadedSkillsForBot('bot-owner')).toEqual([])
@@ -877,11 +877,23 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
     const owner = await env.bots.create({ name: 'Owner', about: 'Top-level owner' })
     const db = env.openDb()
 
+    const workerTpl = await env.svc.botTemplates.api.create({
+      name: 'Worker Template',
+      about: 'Pi worker preset',
+      backend: 'pi',
+      model: { provider: 'openai', id: 'gpt-4o' },
+      assignToAllBots: true,
+    })
+
     // Hydrate owner live session and create a direct sub-bot via `create_bot`.
     await env.bots.prompt(owner.id, 'Init owner')
     await waitFor(() => fakePi.turns.length === 1)
     const ownerExec = fakePi.sessionToolExecutors.get(owner.id)!
-    const createdChildRes = await ownerExec('create_bot', { name: 'Worker', about: 'Direct sub-bot' })
+    const createdChildRes = await ownerExec('create_bot', {
+      template: workerTpl.id,
+      name: 'Worker',
+      about: 'Direct sub-bot',
+    })
     expect(createdChildRes.isError).not.toBe(true)
     const childId = (createdChildRes.details as { bot: { id: string } }).bot.id
 

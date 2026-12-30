@@ -182,6 +182,7 @@ describe('Bots: sub-bots and monitoring', () => {
           id: `call-create-${toolCalls}`,
           name: 'create_bot',
           args: {
+            template: 'Docs Worker Template',
             name: 'Docs Worker',
             about: 'Write concise release summaries.',
           },
@@ -195,6 +196,19 @@ describe('Bots: sub-bots and monitoring', () => {
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    const tplRes = (await page.evaluate(() =>
+      window.opengit.invoke('botTemplates.create', [
+        {
+          name: 'Docs Worker Template',
+          about: 'Pi worker template for release summaries.',
+          backend: 'pi',
+          model: { provider: 'standin', id: 'stand-in' },
+          assignToAllBots: true,
+        },
+      ]),
+    )) as { ok: boolean }
+    expect(tplRes.ok).toBe(true)
 
     const botsPage = await openBotsWindow(app)
     await botsPage.getByTestId('bots-new').click()

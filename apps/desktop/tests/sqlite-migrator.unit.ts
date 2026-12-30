@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v31 matching BOTS_SCHEMA_VERSION = 31 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(31)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31])
+  it('exports BOTS_MIGRATIONS v1..v32 matching BOTS_SCHEMA_VERSION = 32 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -696,7 +696,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(31)
+    expect(db.getSchemaVersion()).toBe(32)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -728,6 +728,7 @@ describe('bots.sqlite integration with migration framework', () => {
       '28->29',
       '29->30',
       '30->31',
+      '31->32',
     ])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.backend).toBe('pi')
@@ -741,7 +742,8 @@ describe('bots.sqlite integration with migration framework', () => {
     const check = openSqliteConnection(dbPath)
     try {
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
-      expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
+      // v32 introduces the new nullable editable `instructions` column (legacy v1 instructions migrated into `about`).
+      expect(hasColumn(check, 'bots', 'instructions')).toBe(true)
       expect(hasColumn(check, 'bots', 'profile')).toBe(false)
       expect(hasColumn(check, 'bots', 'about')).toBe(true)
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)

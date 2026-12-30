@@ -420,6 +420,9 @@ export interface LibrarySkillDeleteImpact {
   /** Active CLI Agent Templates referencing this managed library skill (fail preflight if deleted). */
   cliAgentTemplateCount?: number
   cliAgentTemplateNames?: string[]
+  /** Active Bot Templates referencing this managed library skill (fail preflight if deleted). */
+  botTemplateCount?: number
+  botTemplateNames?: string[]
 }
 
 export interface DeleteLibrarySkillResult {
