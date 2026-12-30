@@ -522,18 +522,19 @@ export class WindowManager {
     sendToWindow(win, 'primary:navigate', target)
   }
 
-  /** Send an event strictly to the primary window (if open). */
+  /** Send an event strictly to the primary window (only when open and renderer-ready). */
   sendToPrimary<K extends keyof AppEvents>(event: K, payload: AppEvents[K]): boolean {
+    if (!this.primaryReady) return false
     return sendToWindow(this.getPrimaryWindow(), event, payload)
   }
 
   /** Deliver an `opengit://` link to the primary window, recreating it if closed. Returns true only when delivered immediately. */
   deliverLinkToPrimary(link: RepoLink, primaryListening: boolean): boolean {
-    if (isLive(this.primaryWindow) && this.primaryReady && primaryListening) {
+    if (isLive(this.primaryWindow) && primaryListening) {
       this.focusWindow(this.primaryWindow, 'primary')
       return sendToWindow(this.primaryWindow, 'app:link', { link })
     }
-    // Primary is closed or not ready yet: recreate it so its bootstrap calls `takeLinks()`.
+    // Primary is closed or has not started listening yet: ensure it exists so its bootstrap drains via `takeLinks()`.
     void this.ensurePrimaryWindow({ focus: true }).catch((error: unknown) => {
       log.warn('failed to recreate primary window for opengit:// link', { error })
     })

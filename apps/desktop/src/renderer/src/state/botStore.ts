@@ -1409,7 +1409,6 @@ export const useBots = create<BotStoreState>()((set, get) => {
           [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
         },
         botModels: { ...state.botModels, [created.id]: created.resolvedModel },
-        paneOpen: true,
         activeBotId: created.id,
         error: null,
       }))

@@ -770,7 +770,7 @@ describe('renderer folder draft lifecycle, routing, and notifications (FR-2, FR-
       },
     }))
     vi.doMock('@renderer/state/botStore', () => ({
-      useBots: { getState: () => ({ paneOpen: false, activeBotId: null, bots: [] }) },
+      useBots: { getState: () => ({ activeBotId: null, bots: [] }) },
     }))
 
     const { useRunningChats } = await import('@renderer/state/runningAgentsStore')

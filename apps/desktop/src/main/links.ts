@@ -47,6 +47,11 @@ function flush(): void {
   waiting = remaining
 }
 
+/** Flush any queued links now that the primary window is ready. */
+export function flushLinks(): void {
+  flush()
+}
+
 /** A link the system handed over, now or before the interface was ready. */
 export function takeLink(text: string): void {
   waiting.push(text)

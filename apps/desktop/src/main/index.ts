@@ -5,7 +5,7 @@ import type { NotificationSource } from '../shared/notifications'
 import { startApi, type ApiHandle } from './api'
 import { installMenu, setMenuActionHandler } from './menu'
 import { activeProfile, baseDataDir, locateProfiles, markRunning, setRetitleWindowsHandler } from './profiles'
-import { hasLinkInArgv, resetLinkListener, setLinkDispatcher, watchLinks } from './links'
+import { flushLinks, hasLinkInArgv, resetLinkListener, setLinkDispatcher, watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
@@ -115,6 +115,7 @@ const windowManager = new WindowManager({
   },
   onPrimaryReady: () => {
     handle?.onPrimaryReady()
+    flushLinks()
   },
   onBotsPresenceChanged: (presence, update) => {
     handle?.onBotsPresenceChanged(presence, update)
@@ -143,7 +144,6 @@ async function main(): Promise<void> {
   }
   markRunning()
   setRetitleWindowsHandler(() => windowManager.retitleAllWindows())
-  setLinkDispatcher((link, primaryListening) => windowManager.deliverLinkToPrimary(link, primaryListening))
   setMenuActionHandler((action, browserWindow) => windowManager.dispatchMenuAction(action, browserWindow))
   setNotificationClickHandler(async (id, source) => {
     if (source?.kind === 'bot') {
@@ -199,6 +199,9 @@ async function main(): Promise<void> {
   )
   installMenu()
   await windowManager.createPrimaryWindow({ initialStartup: true })
+  // Register role-aware link dispatch only after initial primary startup completes so cold-start
+  // links stay queued in links.ts (drained by bootstrapApp's takeLinks()) and never bypass startup guards.
+  setLinkDispatcher((link, primaryListening) => windowManager.deliverLinkToPrimary(link, primaryListening))
   log.info('started', { startupMs: Math.round(performance.now()) })
   app.on('activate', () => {
     windowManager.handleActivation()

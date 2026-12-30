@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   BOTS_WIDE_BREAKPOINT,
   BOTS_WINDOW_DEFAULT_HEIGHT,
@@ -395,6 +395,202 @@ describe('Main-process bot notification suppression and primary-closed dispatch'
       }
     } finally {
       setMenuActionHandler(null)
+    }
+  })
+})
+
+describe('WindowManager primary readiness gate and link delivery', () => {
+  it('gates sendToPrimary on primaryReady so bot notifications queue until onPrimaryReady flushes them, and delivers links immediately once primaryListening is true', async () => {
+    vi.resetModules()
+    const sentEvents: Array<{ event: string; payload: unknown }> = []
+    let nextId = 1
+
+    class FakeBrowserWindow {
+      readonly id = nextId++
+      private destroyed = false
+      private listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+      readonly webContents = {
+        isDestroyed: () => this.destroyed,
+        send: (_channel: string, event: string, payload: unknown) => {
+          sentEvents.push({ event, payload })
+        },
+        on: () => {},
+        setWindowOpenHandler: () => {},
+      }
+      isDestroyed() {
+        return this.destroyed
+      }
+      isMinimized() {
+        return false
+      }
+      isMaximized() {
+        return false
+      }
+      restore() {}
+      show() {}
+      focus() {}
+      close() {
+        this.destroyed = true
+      }
+      setTitle() {}
+      loadFile() {
+        return Promise.resolve()
+      }
+      loadURL() {
+        return Promise.resolve()
+      }
+      on(event: string, listener: (...args: unknown[]) => void) {
+        const list = this.listeners.get(event) ?? []
+        list.push(listener)
+        this.listeners.set(event, list)
+        return this
+      }
+      static getFocusedWindow() {
+        return null
+      }
+      static getAllWindows() {
+        return []
+      }
+    }
+
+    vi.doMock('electron', () => ({
+      app: { focus: () => {}, on: () => {} },
+      BrowserWindow: FakeBrowserWindow,
+      screen: {
+        getAllDisplays: () => [{ workArea: PRIMARY_DISPLAY }],
+        getPrimaryDisplay: () => ({ workArea: PRIMARY_DISPLAY }),
+      },
+    }))
+    vi.doMock('../src/main/contextMenu', () => ({ attachEditableContextMenu: () => {} }))
+    vi.doMock('../src/main/externalLinks', () => ({ openExternalUrl: async () => {} }))
+    vi.doMock('../src/main/profiles', () => ({
+      activeProfileDataDir: () => '/tmp/opengit-test-profile',
+      currentBotsWindowTitle: () => 'Bots — opengit',
+      currentWindowTitle: () => 'opengit',
+    }))
+    vi.doMock('../src/main/settings', () => ({
+      applyZoom: () => {},
+      loadSettings: async () => ({ theme: 'dark', zoom: 100 }),
+    }))
+    vi.doMock('../src/main/log', () => ({
+      logger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
+    }))
+
+    try {
+      const { WindowManager } = await import('../src/main/windowManager')
+      let startupGuardAttached = 0
+      let primaryReadyCount = 0
+      let botNotifs: ReturnType<typeof createBotNotificationService> | null = null
+
+      const wm = new WindowManager({
+        attachPrimaryStartupGuard: () => {
+          startupGuardAttached++
+        },
+        onPrimaryReady: () => {
+          primaryReadyCount++
+          botNotifs?.flushPendingToPrimary()
+        },
+      })
+
+      botNotifs = createBotNotificationService({
+        getBotsPresence: () => wm.getBotsPresence(),
+        resolveBotName: () => 'Alpha',
+        isSystemNotificationsEnabled: async () => false,
+        showSystemNotification: async () => {},
+        deliverToPrimaryBell: (notification) => wm.sendToPrimary('notification:bot', notification),
+      })
+
+      await wm.createPrimaryWindow({ initialStartup: true })
+      expect(startupGuardAttached).toBe(1)
+
+      // Primary window is live, but renderer has NOT called markWindowReady('primary') yet.
+      // sendToPrimary must return false so bot notifications queue instead of dropping.
+      botNotifs.handleBotEvent('bot-a', {
+        type: 'notification',
+        notificationId: 'n-early',
+        botId: 'bot-a',
+        botName: 'Alpha',
+        title: 'Early alert',
+        message: 'Queued during startup',
+      })
+      expect(sentEvents.filter((m) => m.event === 'notification:bot')).toHaveLength(0)
+
+      // Meanwhile, if primary has started listening (`takeLinks()` ran before `markWindowReady('primary')`),
+      // deliverLinkToPrimary must deliver immediately instead of stranding the link in the queue.
+      const delivered = wm.deliverLinkToPrimary(
+        { url: 'https://github.com/octocat/demo.git', commit: 'abc1234' },
+        true,
+      )
+      expect(delivered).toBe(true)
+      expect(sentEvents.filter((m) => m.event === 'app:link')).toHaveLength(1)
+
+      // Once markWindowReady('primary') fires, onPrimaryReady flushes the queued Notification Bell entry.
+      wm.markWindowReady('primary')
+      expect(primaryReadyCount).toBe(1)
+      const bellMessages = sentEvents.filter((m) => m.event === 'notification:bot')
+      expect(bellMessages).toHaveLength(1)
+      expect((bellMessages[0].payload as AppNotification).title).toBe('Early alert')
+
+      // Subsequent notifications deliver directly now that primaryReady is true.
+      botNotifs.handleBotEvent('bot-a', {
+        type: 'notification',
+        notificationId: 'n-ready',
+        botId: 'bot-a',
+        botName: 'Alpha',
+        title: 'Ready alert',
+        message: 'Delivered immediately',
+      })
+      expect(sentEvents.filter((m) => m.event === 'notification:bot')).toHaveLength(2)
+    } finally {
+      vi.doUnmock('electron')
+      vi.doUnmock('../src/main/contextMenu')
+      vi.doUnmock('../src/main/externalLinks')
+      vi.doUnmock('../src/main/profiles')
+      vi.doUnmock('../src/main/settings')
+      vi.doUnmock('../src/main/log')
+      vi.resetModules()
+    }
+  })
+
+  it('queues cold-start links before dispatcher registration and flushes deferred links via flushLinks()', async () => {
+    vi.resetModules()
+    vi.doMock('electron', () => ({ app: { on: () => {} } }))
+    vi.doMock('../src/main/rpc', () => ({ broadcast: () => {} }))
+
+    try {
+      const links = await import('../src/main/links')
+      links.setLinkDispatcher(null)
+      links.resetLinkListener()
+
+      // Cold-start link taken before dispatcher registration stays queued for listenForLinks().
+      const coldLink = 'opengit://repo?url=https%3A%2F%2Fgithub.com%2Foctocat%2Fdemo.git&commit=1111111'
+      links.takeLink(coldLink)
+      expect(links.listenForLinks()).toEqual([coldLink])
+
+      // If dispatcher temporarily refuses delivery while listening, flushLinks() delivers once it succeeds.
+      const deliveredUrls: string[] = []
+      let accept = false
+      links.setLinkDispatcher((link, primaryListening) => {
+        if (!primaryListening || !accept) return false
+        deliveredUrls.push(link.url)
+        return true
+      })
+
+      const gapLink = 'opengit://repo?url=https%3A%2F%2Fgithub.com%2Foctocat%2Fsecond.git&branch=main'
+      links.takeLink(gapLink)
+      expect(deliveredUrls).toEqual([])
+
+      accept = true
+      links.flushLinks()
+      expect(deliveredUrls).toEqual(['https://github.com/octocat/second.git'])
+
+      // Calling flushLinks() again does not duplicate already-delivered links.
+      links.flushLinks()
+      expect(deliveredUrls).toEqual(['https://github.com/octocat/second.git'])
+    } finally {
+      vi.doUnmock('electron')
+      vi.doUnmock('../src/main/rpc')
+      vi.resetModules()
     }
   })
 })
