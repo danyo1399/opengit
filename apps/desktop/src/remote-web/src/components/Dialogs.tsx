@@ -5,8 +5,8 @@
  * - Confirm destructive action (delete bot, attachment, knowledge)
  * - Full-screen Image Preview lightbox with download link
  */
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { AlertTriangle, Check, ChevronLeft, ChevronRight, Download, Image as ImageIcon, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
@@ -62,6 +62,7 @@ export function BotFormDialog({
   onUploadAvatarImage,
   onRemoveAvatarImage,
   onCreateImageUploadError,
+  onToast,
 }: {
   bot: RemoteWebBotSummary | null
   existingBots: readonly RemoteWebBotSummary[]
@@ -76,6 +77,7 @@ export function BotFormDialog({
   onUploadAvatarImage: (botId: string, file: File) => Promise<RemoteWebBotSummary>
   onRemoveAvatarImage: (botId: string) => Promise<RemoteWebBotSummary>
   onCreateImageUploadError?: (botName: string, message: string) => void
+  onToast?: (tone: 'info' | 'error', title: string, detail?: string) => void
 }) {
   useEscapeClose(onClose)
 
@@ -125,7 +127,45 @@ export function BotFormDialog({
 
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [copiedBotId, setCopiedBotId] = useState(false)
+  const botIdLabelId = useId()
+  const mountedRef = useRef(true)
+  const copyTimerRef = useRef<number | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const handleCopyBotId = async () => {
+    if (!bot) return
+    try {
+      if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+        throw new Error('Clipboard access is unavailable in this browser context.')
+      }
+      await navigator.clipboard.writeText(bot.id)
+      if (!mountedRef.current) return
+      setCopiedBotId(true)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return
+        setCopiedBotId(false)
+        copyTimerRef.current = null
+      }, 2000)
+      onToast?.('info', 'Bot ID copied')
+    } catch (cause) {
+      if (!mountedRef.current) return
+      setCopiedBotId(false)
+      onToast?.('error', 'Could not copy bot ID', remoteErrorMessage(cause))
+    }
+  }
 
   const replacePreviewUrl = (nextFile: File | null) => {
     if (previewUrlRef.current) {
@@ -515,6 +555,35 @@ export function BotFormDialog({
               disabled={saving}
             />
           </label>
+
+          {bot && (
+            <div className="rw-field" data-testid="bot-edit-id-row">
+              <span className="rw-field__label" id={botIdLabelId}>
+                Bot ID
+              </span>
+              <div className="rw-bot-id-row">
+                <code
+                  className="rw-bot-id-row__value"
+                  aria-labelledby={botIdLabelId}
+                  data-testid="bot-edit-id-value"
+                >
+                  {bot.id}
+                </code>
+                <button
+                  type="button"
+                  className={cx('rw-btn rw-btn--sm rw-bot-id-row__copy', copiedBotId && 'rw-btn--active')}
+                  aria-label={copiedBotId ? 'Copied bot ID' : 'Copy bot ID'}
+                  data-testid="bot-edit-id-copy"
+                  disabled={saving}
+                  onClick={() => void handleCopyBotId()}
+                >
+                  {copiedBotId ? <Check className="rw-icon" aria-hidden /> : <Copy className="rw-icon" aria-hidden />}
+                  <span>{copiedBotId ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <span className="rw-field__hint">Stable canonical identifier; renaming the bot does not change it.</span>
+            </div>
+          )}
 
           <label className="rw-field">
             <span className="rw-field__label">About</span>

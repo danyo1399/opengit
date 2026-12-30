@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { TriangleAlert, type LucideIcon } from 'lucide-react'
 import { errorMessage } from '@renderer/api/client'
 import { useUi, type OpenDialog } from '@renderer/state/uiStore'
@@ -213,7 +213,10 @@ function DialogForm({ dialog, titleId }: { dialog: OpenDialog; titleId: string }
           {dialog.fields
             ?.filter((field) => !('shown' in field) || !field.shown || field.shown(values))
             .map((field) => (
-              <Field key={field.name} field={field} value={values[field.name] ?? ''} error={errors[field.name]} onChange={setValue} />
+              <Fragment key={field.name}>
+                <Field field={field} value={values[field.name] ?? ''} error={errors[field.name]} onChange={setValue} />
+                {'after' in field ? field.after : null}
+              </Fragment>
             ))}
           {after}
         </div>

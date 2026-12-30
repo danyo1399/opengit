@@ -21,6 +21,8 @@ export type FieldDef =
       /** Rewrites the value as it is typed, e.g. to turn a space into a dash. */
       transform?: (value: string) => string
       validate?: (value: string) => string | undefined
+      /** Optional read-only supplementary content rendered immediately beneath this field. */
+      after?: ReactNode
     }
   | {
       name: string

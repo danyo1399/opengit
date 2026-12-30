@@ -5520,6 +5520,32 @@ body,
   gap: 8px;
 }
 
+.rw-bot-id-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+  min-width: 0;
+}
+
+.rw-bot-id-row__value {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  color: var(--text-strong);
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.rw-bot-id-row__copy {
+  flex: none;
+}
+
 .rw-channel {
   display: flex;
   flex: 1;

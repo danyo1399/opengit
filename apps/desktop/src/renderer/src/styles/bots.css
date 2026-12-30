@@ -5030,6 +5030,36 @@
   color: var(--text-muted);
 }
 
+.og-bots__id-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  min-width: 0;
+}
+
+.og-bots__id-value {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  color: var(--text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.og-bots__id-copy {
+  flex: none;
+}
+
+.og-bots__id-copy--done {
+  color: var(--success, var(--accent));
+  border-color: color-mix(in srgb, var(--success, var(--accent)) 45%, var(--border-soft));
+}
+
 .og-bots__cli-fields {
   display: flex;
   flex-direction: column;

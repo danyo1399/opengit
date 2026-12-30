@@ -146,7 +146,7 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       })
       cleanups.push(() => endpoint.close())
 
-      app = await launchApp({ openPath: fixture.dir, userDataDir })
+      app = await launchApp({ openPath: fixture.dir, userDataDir, mockClipboard: true })
       const { page } = app
       await page.getByTestId('repo-view').waitFor()
       await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
@@ -277,19 +277,33 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         .toContain('Sub Owned Workflow')
       await page.getByTestId('bot-workflows-back').click()
 
-      // Edit sub-bot dialog: shows read-only parent, inherited section, fixed backend; saves rename
+      // Edit sub-bot dialog: shows read-only canonical Bot ID + Copy, parent, inherited section, fixed backend; saves rename
       await page.getByTestId('bot-edit').click()
-      const editDialog = page.getByRole('dialog')
+      const editDialog = page.getByRole('dialog', { name: 'Edit sub-bot' })
       await editDialog.waitFor()
+      const subIdRow = editDialog.getByTestId('bot-edit-id-row')
+      await subIdRow.waitFor()
+      expect(await subIdRow.locator('input, textarea').count()).toBe(0)
+      expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(setup.subId)
+      const subCopyBtn = editDialog.getByTestId('bot-edit-id-copy')
+      await subCopyBtn.click()
+      await expect.poll(() => subCopyBtn.innerText()).toBe('Copied')
+      await page.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
+      expect(await editDialog.isVisible()).toBe(true)
+      const subCopiedResult = await page.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
+      expect(subCopiedResult).toEqual({ ok: true, value: setup.subId })
+
       expect(await editDialog.getByTestId('bot-edit-parent-readonly').textContent()).toContain('Channel Lead')
       expect(await editDialog.getByTestId('bot-edit-section-readonly').textContent()).toContain('Platform')
       expect(await editDialog.getByTestId('bot-backend-fixed').textContent()).toContain('Pi')
       await editDialog.getByLabel('Name').fill('Worker Sub Renamed')
+      expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(setup.subId)
       await editDialog.getByRole('button', { name: 'Save changes' }).click()
       await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
-      // New conversation clears sub-bot transcript cleanly
+      // New conversation clears sub-bot transcript cleanly (and ⋮ menu has no Copy bot ID item)
       await page.getByTestId('bot-menu').click()
+      expect(await page.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
       await page.getByRole('menuitem', { name: 'New conversation…' }).click()
       const clearDialog = page.getByRole('dialog')
       await clearDialog.waitFor()

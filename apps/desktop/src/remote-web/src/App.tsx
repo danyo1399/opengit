@@ -4136,6 +4136,7 @@ export function App() {
               `${message} "${botName}" was created with its emoji avatar instead.`,
             )
           }
+          onToast={pushToast}
         />
       )}
 

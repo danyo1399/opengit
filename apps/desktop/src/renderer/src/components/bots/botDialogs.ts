@@ -25,6 +25,7 @@ import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
 import { BotBackendSection } from './BotBackendSection'
+import { BotIdField } from './BotIdField'
 
 function buildModelOptions(
   models: readonly AgentModelInfo[],
@@ -263,6 +264,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         autoFocus: true,
         selectOnFocus: true,
         validate: botNameError,
+        after: createElement(BotIdField, { botId: bot.id }),
       },
       {
         name: 'about',

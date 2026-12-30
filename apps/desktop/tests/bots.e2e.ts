@@ -220,7 +220,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     })
     cleanups.push(() => endpoint.close())
 
-    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    app = await launchApp({ openPath: fixture.dir, userDataDir, mockClipboard: true })
     let { page } = app
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
@@ -248,6 +248,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bots-new').click()
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
+    expect(await createDialog.getByTestId('bot-edit-id-row').count()).toBe(0)
     await createDialog.getByLabel('Name').fill('SQLite Expert')
     await createDialog.getByLabel('About').fill('Be concise and focus on SQLite internals.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
@@ -319,12 +320,30 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(endpoint.requests[1].lastUser).toContain('> Here is a **markdown** tip')
     expect(endpoint.requests[1].lastUser).toContain('Explain WAL')
 
-    // 4. Update bot -> rewrites AGENTS.md and updates UI title.
+    // 4. Update bot -> verify read-only canonical Bot ID + Copy action, no Copy bot ID menu item, then save rename.
+    await page.getByTestId('bot-menu').click()
+    expect(await page.getByRole('menuitem', { name: /copy bot id/i }).count()).toBe(0)
+    await page.keyboard.press('Escape')
+
     await page.getByTestId('bot-edit').click()
     const editDialog = page.getByRole('dialog', { name: 'Edit bot' })
     await editDialog.waitFor()
+    const idRow = editDialog.getByTestId('bot-edit-id-row')
+    await idRow.waitFor()
+    expect(await idRow.locator('input, textarea').count()).toBe(0)
+    expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(botId)
+
+    const copyBtn = editDialog.getByTestId('bot-edit-id-copy')
+    await copyBtn.click()
+    await expect.poll(() => copyBtn.innerText()).toBe('Copied')
+    await page.locator('.og-toast', { hasText: 'Bot ID copied' }).waitFor()
+    expect(await editDialog.isVisible()).toBe(true)
+    const copiedResult = await page.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
+    expect(copiedResult).toEqual({ ok: true, value: botId })
+
     await editDialog.getByLabel('Name').fill('DB Guide')
     await editDialog.getByLabel('About').fill('Updated SQLite about.')
+    expect((await editDialog.getByTestId('bot-edit-id-value').textContent())?.trim()).toBe(botId)
     await editDialog.getByRole('button', { name: 'Save changes' }).click()
     await page.getByTestId('bot-chat-title').getByText('DB Guide').waitFor()
     const updatedAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
