@@ -699,7 +699,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       'You are "Release Helper", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
     )
     expect(groupedSub).toContain(
-      'You are a sub-bot of "Release Bot" (id: bot-rel001). Direct-message only your parent (`message_bot`/`respond_to_message`); use `post_channel_message`/`read_channel` for channel communication.',
+      'You are a sub-bot of "Release Bot" (id: bot-rel001). Direct-message your channel owner or top-level peers (`message_bot`/`respond_to_message`); use `post_channel_message`/`read_channel` for channel communication.',
     )
     expect(parseBotAgentsMd(groupedSub)).toEqual({
       id: 'bot-sub222',

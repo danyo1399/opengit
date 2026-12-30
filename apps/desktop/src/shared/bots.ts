@@ -86,13 +86,16 @@ export {
   formatBotHandle,
   formatBotHandleDisplay,
   formatBotNameHandle,
+  listHandleScopeCandidates,
   listVisibleBotsForCaller,
   matchBotCandidatesByRef,
   parseBotTargetInput,
   resolveBotTarget,
   type BotHandleAliasKind,
   type BotHandleMetadata,
+  type BotHandleMetadataScope,
   type BotHandleNode,
+  type BotHandleScopeCandidates,
   type BotTargetCandidate,
   type BotTargetScope,
   type ParsedBotTargetInput,
@@ -3177,22 +3180,22 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, direct parent only, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (inline `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
+          '- Direct requests (`message_bot`, channel owner or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
+          '- Channels: `post_channel_message` (channel-local `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (inline `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
+          '- Channels: `post_channel_message` (channel-local `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
         ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
     parentId
-      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section, inspect via `get_bot`; `update_bot` is self-only. Channel turns record lifecycle `bot.turn.settled` without auto-publishing text.'
-      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect via `get_bot`; manage via `update_bot`/`botId`. Channel turns record lifecycle `bot.turn.settled` without auto-publishing text.',
+      ? '- Flat channels (no nested sub-bots); discover channel members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Channel turns record `bot.turn.settled` without auto-publishing text.'
+      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous); manage via `update_bot`/`botId`. Channel turns record `bot.turn.settled` without auto-publishing text.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -3205,8 +3208,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     subBotLines.push(
       '',
       parentName
-        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`
-        : `You are a sub-bot (parent id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`,
+        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message your channel owner or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`
+        : `You are a sub-bot (parent id: ${parentId}). Direct-message your channel owner or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`,
     )
   }
   sections.push(subBotLines.join('\n'))
@@ -3622,7 +3625,7 @@ export function renderBotTurnInstructions(
         '## Active turn: direct reply from a bot',
         'No acknowledgement or `respond_to_message` call is required. If this reply answers your request and no further bot action is needed, finish normally with plain assistant text (do not send courtesy acknowledgements such as "thanks" or "got it").',
         `Only call \`respond_to_message\`${quoteHint} if you need to answer, clarify, or optionally continue this exchange; that sends another optional reply without creating a wait task.`,
-        'If you need a guaranteed reply to a new request or follow-up task, use `message_bot` instead.',
+        'If you need a guaranteed reply to a new request or follow-up task, use `message_bot` to a permitted bot instead.',
       ]
       sections.push(lines.join('\n'))
     } else {

@@ -121,7 +121,7 @@ import {
   isValidBotGroupId,
   isValidBotId,
   listChannelMembers,
-  listVisibleBotsForCaller,
+  listHandleScopeCandidates,
   makeChannelReplyPreview,
   makeQuoteExcerpt,
   matchBotCandidatesByRef,
@@ -282,7 +282,7 @@ import {
   type SearchChannelToolResult,
 } from './botCommunication'
 import {
-  canBotMessagePeer,
+  canBotRespondToDirectSender,
   canCreateSubBot,
   formatBotAboutPreview,
   formatChannelSettleWakeText,
@@ -294,6 +294,7 @@ import {
   resolveEffectiveBotSection,
   resolveOwnedTargetBot,
   type BotKind,
+  type BotProfileRelationship,
   type CreateSubBotResult,
   type GetBotResult,
   type GetSubBotStatusResult,
@@ -3807,6 +3808,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     metadata: {
       botKind: BotKind
       parentBotName: string | null
+      relationship?: BotProfileRelationship
       section: string
       sectionId: string | null
       about: string
@@ -3832,6 +3834,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botKind: metadata.botKind,
       parentBotId: record.parentBotId,
       parentBotName: metadata.parentBotName,
+      ...(metadata.relationship ? { relationship: metadata.relationship } : {}),
       depth,
       section: metadata.section,
       sectionId: metadata.sectionId,
@@ -5962,7 +5965,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   /**
    * Direct bot-to-bot messaging (`message_bot`):
    * - Top-level bots may message their direct sub-bots or other top-level peer bots.
-   * - Sub-bots may message ONLY their direct parent bot (rejects siblings, other sub-bots, and unrelated bots).
+   * - Sub-bots may message their channel owner or any external top-level peer bot
+   *   (rejects sibling sub-bots with a channel hint and foreign sub-bots as not_found).
    * - Never emits channel `message.posted` events.
    */
   async function dispatchBotMessage(input: {
@@ -6124,7 +6128,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const access = canBotMessagePeer(input.responderBotId, target.id, allBots)
+    const access = canBotRespondToDirectSender(input.responderBotId, target.id, allBots, {
+      activeInboundDirect: true,
+    })
     if (!access.allowed) {
       return {
         ok: false,
@@ -7996,8 +8002,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const resolvedSection = resolveEffectiveBotSection(target, botsById, groupsById)
     const parentMeta = resolveBotParentMetadata(target, botsById)
     const aboutPreview = formatBotAboutPreview(target.about)
-    const visibleBots = listVisibleBotsForCaller(input.callerBotId, allBots)
-    const handleMeta = computeBotHandleMetadata(target, visibleBots)
+    const handleScope = listHandleScopeCandidates(input.callerBotId, allBots, 'inspect_channel')
+    const handleMeta = computeBotHandleMetadata(target, handleScope.candidates, {
+      extraShadowIds: handleScope.extraShadowIds,
+    })
     return {
       ok: true,
       status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots), {
@@ -8110,10 +8118,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(queried.search ? { search: queried.search } : {}),
       ...(queried.section ? { section: queried.section } : {}),
       callerIsSubBot: queried.callerIsSubBot,
+      callerParentBotId: queried.callerParentBotId,
       bots: queried.bots.map((match) =>
         statusSnapshotOfRecord(match, match.depth, {
           botKind: match.botKind,
           parentBotName: match.parentBotName,
+          relationship: match.relationship,
           section: match.section,
           sectionId: match.sectionId,
           about: match.aboutPreview,
@@ -10262,6 +10272,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               }
             }
             if (!isNoResponse && obligation && !obligation.satisfied) {
+              const store = tryEnsureDb()
+              if (store) {
+                const allBots = store.listBots()
+                if (allBots.some((b) => b.id === obligation.senderBotId)) {
+                  const access = canBotRespondToDirectSender(session!.botId, obligation.senderBotId, allBots, {
+                    activeInboundDirect: true,
+                  })
+                  if (!access.allowed) {
+                    return { reason: access.reason }
+                  }
+                }
+              }
               const text = typeof args.text === 'string' ? args.text : ''
               const check = communicationGuard.evaluate({
                 senderBotId: session!.botId,

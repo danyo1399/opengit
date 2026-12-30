@@ -301,9 +301,9 @@ describe('Outgoing direct bot messages (Issue #180)', () => {
         }
 
         if (ctx.sessionId === subBotId) {
-          // Sub-bot first attempts invalid sibling/self send (must fail and create NO outgoing row),
+          // Sub-bot first attempts invalid self send (must fail and create NO outgoing row),
           // then replies to parent via respond_to_message (must create outgoing row with targetRole='parent').
-          await ctx.callTool('message_bot', { botId: peerBotId, text: 'Forbidden peer message from sub-bot' })
+          await ctx.callTool('message_bot', { botId: subBotId, text: 'Forbidden self message from sub-bot' })
           await ctx.callTool('respond_to_message', {
             text: '**Acknowledged**, parent! Standing constraint saved.',
           })

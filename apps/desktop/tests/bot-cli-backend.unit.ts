@@ -3057,5 +3057,211 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         svc.shutdown()
       }
     })
+
+    it('enforces CLI MCP bridge parity for channel-scoped sub-bot handles, sub-bot -> external top-level peer message_bot, and top-level -> foreign sub-bot respond_to_message reply-back (#216)', async () => {
+      // Part 1: CLI-backed sub-bot (Team A Principal Developer) discovers external top-level peers,
+      // receives routing hints for channel/status, and sends message_bot('@principal-developer')
+      // to a same-named external top-level Pi peer (non-self-first!) who replies via respond_to_message.
+      {
+        const dir = await makeTempDir('opengit-216-cli-sub-')
+        const binDir = await makeTempDir('opengit-216-cli-sub-bin-')
+        const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+        let teamBOwnerId = ''
+        let peerReplied = false
+
+        const piBackend = createFakePiBackend({
+          onPrompt: async (botId, message, emit, tools) => {
+            if (botId === teamBOwnerId && message.includes('CLI_SUB_TO_EXTERNAL_PEER_216')) {
+              const replyRes = (await tools.execute('respond_to_message', {
+                text: 'PI_PEER_REPLY_BACK_216',
+              })) as { isError?: boolean }
+              expect(replyRes.isError).toBeFalsy()
+              peerReplied = true
+            }
+            emit({ type: 'text', delta: 'Pi peer handled turn.' })
+            emit({ type: 'message_end' })
+            emit({ type: 'settled', aborted: false })
+          },
+        })
+
+        const svc = createBotsApi({
+          backend: piBackend.backend,
+          dataDir: () => dir,
+          toolCatalog: new BotToolRegistry(),
+          antigravityCliBin: fakeCli.binPath,
+          cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+          emitEvent: () => undefined,
+        })
+        closeables.push(() => svc.shutdown())
+
+        const teamAOwner = await svc.api.create({ name: 'Team A Lead', about: 'Owner A.' })
+        const teamAPd = await svc.api.create({
+          name: 'Principal Developer',
+          about: 'CLI sub-bot PD.',
+          parentBotId: teamAOwner.id,
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        })
+        const teamBOwner = await svc.api.create({ name: 'Principal Developer', about: 'Pi top-level PD.' })
+        const teamBSub = await svc.api.create({
+          name: 'Team B Secret Sub',
+          about: 'Hidden sub-bot.',
+          parentBotId: teamBOwner.id,
+        })
+        teamBOwnerId = teamBOwner.id
+
+        await fakeCli.setScript({
+          conversationId: 'agy-216-cli-sub',
+          turns: [
+            {
+              mcpCalls: [
+                { name: 'list_bots', args: { scope: 'peers' } },
+                { name: 'get_bot', args: { botId: teamBSub.id } },
+                { name: 'bot_status', args: { botId: `@${teamBOwner.id}` } },
+                { name: 'post_channel_message', args: { text: `Ping @${teamBOwner.id} in channel` } },
+                { name: 'message_bot', args: { botId: '@principal-developer', text: 'CLI_SUB_TO_EXTERNAL_PEER_216' } },
+              ],
+              response: 'CLI sub-bot finished checks and messaged external peer.',
+            },
+            {
+              response: 'CLI sub-bot received reply and settled silently.',
+            },
+          ],
+        })
+
+        await svc.api.prompt(teamAPd.id, 'START_CLI_216')
+
+        await vi.waitFor(
+          async () => {
+            expect(peerReplied).toBe(true)
+            const subDetail = await svc.api.open(teamAPd.id)
+            expect(subDetail.bot.busy).toBe(false)
+            expect(
+              subDetail.transcript.items.some(
+                (i) => i.kind === 'assistant' && i.text.includes('CLI sub-bot received reply and settled silently.'),
+              ),
+            ).toBe(true)
+          },
+          { timeout: 15_000 },
+        )
+
+        const subDetailFinal = await svc.api.open(teamAPd.id)
+        const subToolsByName = new Map<string, { status: string; text: string }>()
+        for (const item of subDetailFinal.transcript.items) {
+          if (item.kind === 'tool') {
+            subToolsByName.set(item.name, { status: item.status, text: item.output ?? '' })
+          }
+        }
+        expect(subToolsByName.get('list_bots')?.status).toBe('done')
+        expect(subToolsByName.get('list_bots')?.text).toContain('top-level, channel owner')
+        expect(subToolsByName.get('list_bots')?.text).toContain('top-level, peer')
+        expect(subToolsByName.get('get_bot')?.status).toBe('error')
+        expect(subToolsByName.get('get_bot')?.text).toMatch(/not found or is not visible/i)
+        expect(subToolsByName.get('get_bot')?.text).not.toContain('Team B Secret Sub')
+        expect(subToolsByName.get('bot_status')?.status).toBe('error')
+        expect(subToolsByName.get('bot_status')?.text).toContain('get_bot')
+        expect(subToolsByName.get('post_channel_message')?.status).toBe('error')
+        expect(subToolsByName.get('post_channel_message')?.text).toContain('message_bot')
+        expect(
+          subDetailFinal.transcript.items.some(
+            (i) => i.kind === 'outgoing_bot_message' && i.targetBotId === teamBOwner.id && i.targetRole === 'peer',
+          ),
+        ).toBe(true)
+      }
+
+      // Part 2: CLI-backed external top-level peer receives a direct request from a foreign Pi sub-bot,
+      // fails unsolicited get_bot / message_bot to that foreign sub-bot with generic not_found,
+      // and succeeds replying back via MCP respond_to_message!
+      {
+        const dir = await makeTempDir('opengit-216-cli-peer-')
+        const binDir = await makeTempDir('opengit-216-cli-peer-bin-')
+        const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+        let teamAPdId = ''
+        let subReceivedCliReply = false
+
+        const piBackend = createFakePiBackend({
+          onPrompt: async (botId, message, emit, tools) => {
+            if (botId === teamAPdId && message === 'SEND_TO_CLI_PEER') {
+              const res = (await tools.execute('message_bot', {
+                botId: '@principal-developer',
+                text: 'PI_SUB_REQUEST_TO_CLI_PEER_216',
+              })) as { isError?: boolean }
+              expect(res.isError).toBeFalsy()
+            } else if (botId === teamAPdId && message.includes('CLI_PEER_REPLY_BACK_216')) {
+              subReceivedCliReply = true
+            }
+            emit({ type: 'text', delta: 'Pi sub handled turn.' })
+            emit({ type: 'message_end' })
+            emit({ type: 'settled', aborted: false })
+          },
+        })
+
+        const svc = createBotsApi({
+          backend: piBackend.backend,
+          dataDir: () => dir,
+          toolCatalog: new BotToolRegistry(),
+          antigravityCliBin: fakeCli.binPath,
+          cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+          emitEvent: () => undefined,
+        })
+        closeables.push(() => svc.shutdown())
+
+        const teamAOwner = await svc.api.create({ name: 'Team A Lead', about: 'Owner A.' })
+        const teamAPd = await svc.api.create({
+          name: 'Principal Developer',
+          about: 'Pi sub-bot PD.',
+          parentBotId: teamAOwner.id,
+        })
+        const teamBOwner = await svc.api.create({
+          name: 'Principal Developer',
+          about: 'CLI top-level PD.',
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        })
+        teamAPdId = teamAPd.id
+
+        await fakeCli.setScript({
+          conversationId: 'agy-216-cli-peer',
+          turns: [
+            {
+              mcpCalls: [
+                { name: 'get_bot', args: { botId: teamAPd.id } },
+                { name: 'message_bot', args: { botId: teamAPd.id, text: 'Unsolicited DM from CLI peer' } },
+                { name: 'respond_to_message', args: { text: 'CLI_PEER_REPLY_BACK_216' } },
+              ],
+              response: 'CLI peer replied via respond_to_message.',
+            },
+          ],
+        })
+
+        await svc.api.prompt(teamAPd.id, 'SEND_TO_CLI_PEER')
+
+        await vi.waitFor(
+          async () => {
+            expect(subReceivedCliReply).toBe(true)
+            const peerDetail = await svc.api.open(teamBOwner.id)
+            expect(peerDetail.bot.busy).toBe(false)
+          },
+          { timeout: 15_000 },
+        )
+
+        const peerDetailFinal = await svc.api.open(teamBOwner.id)
+        const peerToolsByName = new Map<string, { status: string; text: string }>()
+        for (const item of peerDetailFinal.transcript.items) {
+          if (item.kind === 'tool') {
+            peerToolsByName.set(item.name, { status: item.status, text: item.output ?? '' })
+          }
+        }
+        expect(peerToolsByName.get('get_bot')?.status).toBe('error')
+        expect(peerToolsByName.get('get_bot')?.text).toMatch(/not found or is not visible/i)
+        expect(peerToolsByName.get('message_bot')?.status).toBe('error')
+        expect(peerToolsByName.get('message_bot')?.text).toMatch(/not found or is not visible/i)
+        expect(
+          peerDetailFinal.transcript.items.some(
+            (i) => i.kind === 'outgoing_bot_message' && i.targetBotId === teamAPd.id && i.targetRole === 'peer',
+          ),
+        ).toBe(true)
+      }
+    })
   })
 })

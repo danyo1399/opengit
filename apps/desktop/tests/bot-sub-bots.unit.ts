@@ -410,7 +410,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     })
     expect(childWithoutParentName).not.toContain('create_bot')
     expect(childWithoutParentName).toContain('bot.turn.settled')
-    expect(childWithoutParentName).toContain('direct parent only')
+    expect(childWithoutParentName).toContain('channel owner or top-level peers')
     expect(childWithoutParentName).toContain('respond_to_message')
     expect(childWithoutParentName).toContain('post_channel_message')
     expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
@@ -479,38 +479,41 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
   })
 
   it('allows symmetric messaging within the same flat channel while blocking cross-channel sub-bot access', () => {
-    // Top-level peers and same-channel members allowed symmetrically.
+    // Top-level peers, same-channel members, and sub-bot -> external top-level peers allowed.
     expect(canBotMessageTarget('root-a', 'root-b', tree)).toEqual({ allowed: true })
     expect(canBotMessageTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
     expect(canBotMessageTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
     expect(canBotMessageTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
+    expect(canBotMessageTarget('child-a1', 'root-b', tree)).toEqual({ allowed: true })
 
-    // Cross-channel sub-bot messaging denied.
+    // Foreign sub-bot messaging denied.
     expect(canBotMessageTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotMessageTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessageTarget('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Direct message_bot permissions (#169):
+    // Direct message_bot permissions (#216):
     // - Top-level -> top-level peer: allowed
     // - Top-level -> own direct sub-bot: allowed
     // - Top-level -> another channel's sub-bot: rejected
-    // - Sub-bot -> direct parent: allowed
-    // - Sub-bot -> sibling, other sub-bot, or unrelated top-level peer: rejected
+    // - Sub-bot -> channel owner: allowed
+    // - Sub-bot -> external top-level peer: allowed
+    // - Sub-bot -> sibling or foreign sub-bot: rejected
     expect(canBotMessagePeer('root-a', 'root-b', tree)).toEqual({ allowed: true })
     expect(canBotMessagePeer('root-a', 'child-a1', tree)).toEqual({ allowed: true })
     expect(canBotMessagePeer('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessagePeer('child-a1', 'root-a', tree)).toEqual({ allowed: true })
-    expect(canBotMessagePeer('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'root-b', tree)).toEqual({ allowed: true })
     expect(canBotMessagePeer('child-a1', 'child-a2', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessagePeer('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Channel-only post_channel_message permissions: same flat channel ONLY; cross-channel targets rejected.
+    // Channel-only post_channel_message permissions: same flat channel ONLY; external top-level peers get message_bot hint.
     expect(canBotPostToChannelTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
     expect(canBotPostToChannelTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
     expect(canBotPostToChannelTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
     expect(canBotPostToChannelTarget('root-a', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotPostToChannelTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotPostToChannelTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    const subPostToPeer = canBotPostToChannelTarget('child-a1', 'root-b', tree)
+    expect(subPostToPeer).toMatchObject({ allowed: false, code: 'access_denied' })
+    if (!subPostToPeer.allowed) expect(subPostToPeer.reason).toContain('Use message_bot')
   })
 
   it('applies depth cap, cycle detection, sender budget, target token budget, and system-inbound budgets to system-origin messages', () => {
@@ -617,7 +620,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     })
     expect(childAgentsMd).toContain('## Sub-bots and monitoring')
     expect(childAgentsMd).toContain('bot.turn.settled')
-    expect(childAgentsMd).toContain('direct parent only')
+    expect(childAgentsMd).toContain('channel owner or top-level peers')
     expect(childAgentsMd).toContain('respond_to_message')
     expect(childAgentsMd).toContain('post_channel_message')
     expect(childAgentsMd).not.toContain('create_bot')
@@ -672,13 +675,15 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     const rootAll = listBotsByScope('root-a', flatTree, 'all')
     expect(rootAll.ok && rootAll.bots.map((b) => b.id)).toEqual(['root-b', 'child-a1', 'child-a2'])
 
-    // Sub-bots are strictly scoped to their own channel (no cross-channel discovery).
+    // Sub-bots see all top-level bots in `peers` (channel owner + external top-level peers),
+    // and same-channel members + external top-level peers in `all` (never foreign sub-bots).
     const subPeers = listBotsByScope('child-a1', flatTree, 'peers')
     expect(subPeers.ok && subPeers.callerIsSubBot).toBe(true)
-    expect(subPeers.ok && subPeers.bots.map((b) => b.id)).toEqual(['root-a', 'child-a2'])
+    expect(subPeers.ok && subPeers.callerParentBotId).toBe('root-a')
+    expect(subPeers.ok && subPeers.bots.map((b) => b.id)).toEqual(['root-a', 'root-b'])
 
     const subAll = listBotsByScope('child-a1', flatTree, 'all')
-    expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['root-a', 'child-a2'])
+    expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['root-a', 'root-b', 'child-a2'])
 
     expect(toolSummary('list_bots', {})).toBe('channel')
     expect(toolSummary('list_bots', { scope: 'channel' })).toBe('channel')
@@ -832,7 +837,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
       expect(allInSupport.bots.map((b) => b.id)).toEqual(['bot-support'])
     }
 
-    // Sub-bot calling peers/all with Support section gets zero cross-channel results.
+    // Sub-bot calling peers with Support section sees external top-level Support bot, NEVER foreign sub-bot!
     const subCrossChannel = queryBotsForList({
       callerBotId: 'bot-sub',
       bots,
@@ -842,7 +847,8 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     })
     expect(subCrossChannel.ok).toBe(true)
     if (subCrossChannel.ok) {
-      expect(subCrossChannel.bots).toEqual([])
+      expect(subCrossChannel.bots.map((b) => b.id)).toEqual(['bot-support'])
+      expect(subCrossChannel.bots[0].relationship).toBe('peer')
     }
 
     // Deleted/unknown group matches Ungrouped and preserves original list order.
@@ -1304,17 +1310,21 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.invalid.isError).toBe(true)
     expect(results.invalid.text).toMatch(/Invalid scope/i)
 
-    // Sub-bot scopes: strictly scoped to same channel (owner + fellow sub-bots, zero cross-channel discovery).
+    // Sub-bot scopes: `peers` lists all top-level bots (channel owner + external top-level peers);
+    // `all` lists all other visible bots (same-channel members + external top-level peers); never foreign sub-bots!
     expect(results.subPeers.isError).toBe(false)
+    expect(results.subPeers.text).toContain('Found 2 peer bots:')
     expect(results.subPeers.text).toContain('Alpha Lead')
-    expect(results.subPeers.text).toContain('Alpha Sibling')
-    expect(results.subPeers.text).not.toContain('Beta Peer')
+    expect(results.subPeers.text).toContain('top-level, channel owner')
+    expect(results.subPeers.text).toContain('Beta Peer')
+    expect(results.subPeers.text).toContain('top-level, peer')
+    expect(results.subPeers.text).not.toContain('Alpha Sibling')
     expect(results.subPeers.text).not.toContain('Beta Child')
 
     expect(results.subAll.isError).toBe(false)
     expect(results.subAll.text).toContain('Alpha Lead')
     expect(results.subAll.text).toContain('Alpha Sibling')
-    expect(results.subAll.text).not.toContain('Beta Peer')
+    expect(results.subAll.text).toContain('Beta Peer')
     expect(results.subAll.text).not.toContain('Beta Child')
 
     // Solo top-level bot calling peers returns explanatory empty result.
@@ -1693,9 +1703,17 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect((results.subChannelInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
       subChannelBots.map((b) => b.id),
     )
-    expect((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
-      subChannelBots.map((b) => b.id),
+    expect(
+      new Set((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)),
+    ).toEqual(new Set([leadId, supportBotId, billingBotId, pinnedSupportBotId]))
+    expect((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).not.toContain(
+      foreignSubBotId,
     )
+    expect((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).not.toContain(
+      leadSiblingId,
+    )
+    expect(results.subPeersInSupport.text).toContain('top-level, channel owner')
+    expect(results.subPeersInSupport.text).toContain('top-level, peer')
     expect(results.subChildrenFiltered.text).toContain('scope: "children"')
     expect(results.subChildrenFiltered.text).toContain('search: "anything"')
 
@@ -1830,7 +1848,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
     expect(isBotVisibleToCaller('bot-child-1', 'bot-child-1', bots)).toBe(true)
     expect(isBotVisibleToCaller('bot-child-1', 'bot-lead', bots)).toBe(true)
     expect(isBotVisibleToCaller('bot-child-1', 'bot-child-2', bots)).toBe(true)
-    expect(isBotVisibleToCaller('bot-child-1', 'bot-peer', bots)).toBe(false)
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-peer', bots)).toBe(true)
     expect(isBotVisibleToCaller('bot-child-1', 'bot-foreign-sub', bots)).toBe(false)
 
     // Top-level -> self, sub-bot, peer (with full untruncated >500 char multiline about), deleted-group -> Ungrouped.
@@ -2428,12 +2446,23 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
       sectionId: supportGroupId,
     })
 
-    for (const deniedKey of ['subOtherPeer', 'subForeignSub', 'subMissing'] as const) {
+    // Sub-bot can inspect external top-level peer (relationship: 'peer'), while foreign sub-bot and nonexistent return identical not_found!
+    expect(results.subOtherPeer.isError).toBe(false)
+    expect((results.subOtherPeer.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: supportBotId,
+      relationship: 'peer',
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+
+    for (const deniedKey of ['subForeignSub', 'subMissing'] as const) {
       expect(results[deniedKey].isError).toBe(true)
       expect((results[deniedKey].details as { code?: string })?.code).toBe('not_found')
       expect(results[deniedKey].text).toMatch(/was not found or is not visible to this bot\.$/)
     }
-    expect(JSON.stringify(results.subOtherPeer)).not.toContain('Support Desk')
     expect(JSON.stringify(results.subForeignSub)).not.toContain('Hidden Support Worker')
 
     // Reading fellow channel-member via get_bot did NOT grant direct message_bot permission!

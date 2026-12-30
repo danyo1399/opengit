@@ -320,10 +320,11 @@ describe('Shared owner-target authorization matrix (TR-1, FR-2, FR-8)', () => {
     const subToSibling = resolveOwnedTargetBot('bot-sub-1', 'bot-sub-2', bots)
     expect(subToSibling).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Sub-bot -> unrelated peer / foreign sub rejected with generic not_found (scope-before-resolution security)
+    // Sub-bot -> visible external top-level peer rejected with access_denied (self-only management);
+    // invisible foreign sub-bot rejected with generic not_found (zero leakage).
     const subToPeer = resolveOwnedTargetBot('bot-sub-1', 'bot-peer', bots)
-    expect(subToPeer).toMatchObject({ allowed: false, code: 'not_found' })
-    if (!subToPeer.allowed) expect(subToPeer.reason).not.toContain('Peer')
+    expect(subToPeer).toMatchObject({ allowed: false, code: 'access_denied' })
+    if (!subToPeer.allowed) expect(subToPeer.reason).toContain('can only manage itself')
     const subToForeignSub = resolveOwnedTargetBot('bot-sub-1', 'bot-peer-sub', bots)
     expect(subToForeignSub).toMatchObject({ allowed: false, code: 'not_found' })
     if (!subToForeignSub.allowed) expect(subToForeignSub.reason).not.toContain('Peer Sub')

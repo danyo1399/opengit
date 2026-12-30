@@ -581,19 +581,29 @@ export function resolveExplicitChannelMention(input: {
     }
   }
 
-  const candidateNodes: BotHandleNode[] = input.members.map((m) => ({
-    id: m.id,
-    name: m.name,
-    parentBotId: null,
-  }))
-  const matched = matchBotCandidatesByRef(parsed.value, candidateNodes, { allowDisplayName: true })
-
-  if (matched.status === 'none') {
+  const senderMember = input.members.find((m) => m.id === input.senderBotId)
+  if (senderMember && senderMember.id.toLowerCase() === parsed.value.normalizedLower) {
     return {
       ok: false,
-      code: 'unknown_mention',
-      reason: `Unknown channel member "@${unquoted}". Use list_bots (scope: "channel") to see current channel members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
-      unresolvedLabel: unquoted,
+      code: 'self_mention',
+      reason: `Self-mention is not allowed: "${senderMember.name || senderMember.id}" (${formatBotHandle(senderMember.id)}) cannot mention itself.`,
+    }
+  }
+
+  const nonSelfNodes: BotHandleNode[] = input.members
+    .filter((m) => m.id !== input.senderBotId)
+    .map((m) => ({
+      id: m.id,
+      name: m.name,
+      parentBotId: null,
+    }))
+  const matched = matchBotCandidatesByRef(parsed.value, nonSelfNodes, { allowDisplayName: true })
+
+  if (matched.status === 'matched') {
+    const target = matched.bot
+    return {
+      ok: true,
+      mention: { botId: target.id, nameAtSend: target.name || target.id },
     }
   }
 
@@ -613,18 +623,27 @@ export function resolveExplicitChannelMention(input: {
     }
   }
 
-  const target = matched.bot
-  if (target.id === input.senderBotId) {
-    return {
-      ok: false,
-      code: 'self_mention',
-      reason: `Self-mention is not allowed: "${target.name || target.id}" (${formatBotHandle(target.id)}) cannot mention itself.`,
+  if (senderMember) {
+    const selfNode: BotHandleNode = {
+      id: senderMember.id,
+      name: senderMember.name,
+      parentBotId: null,
+    }
+    const selfMatch = matchBotCandidatesByRef(parsed.value, [selfNode], { allowDisplayName: true })
+    if (selfMatch.status === 'matched') {
+      return {
+        ok: false,
+        code: 'self_mention',
+        reason: `Self-mention is not allowed: "${senderMember.name || senderMember.id}" (${formatBotHandle(senderMember.id)}) cannot mention itself.`,
+      }
     }
   }
 
   return {
-    ok: true,
-    mention: { botId: target.id, nameAtSend: target.name || target.id },
+    ok: false,
+    code: 'unknown_mention',
+    reason: `Unknown channel member "@${unquoted}". Use list_bots (scope: "channel") to see current channel members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
+    unresolvedLabel: unquoted,
   }
 }
 

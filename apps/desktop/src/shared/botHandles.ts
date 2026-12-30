@@ -54,6 +54,22 @@ export type BotTargetScope =
   | 'inspect_channel'
   | 'visible'
 
+export type BotHandleMetadataScope =
+  | 'channel'
+  | 'children'
+  | 'descendants'
+  | 'peers'
+  | 'all'
+  | 'inspect_channel'
+  | 'owner_manage'
+  | 'direct_message'
+  | 'visible'
+
+export interface BotHandleScopeCandidates<T extends BotHandleNode = BotHandleNode> {
+  candidates: T[]
+  extraShadowIds: string[]
+}
+
 export type ResolveBotTargetErrorCode =
   | 'invalid_args'
   | 'not_found'
@@ -203,9 +219,11 @@ function resolveChannelIdInternal(
 }
 
 /**
- * Return every bot visible to `callerBotId` (including self), preserving list order.
+ * Return every bot visible to `callerBotId` (including self), preserving list order:
+ * - Every bot sees itself and all top-level bots.
  * - Top-level caller: self + own direct sub-bots + other top-level peer bots (never foreign sub-bots).
- * - Sub-bot caller: self + direct parent/owner + fellow direct sub-bots in the same flat channel.
+ * - Sub-bot caller: same-channel members (owner + self + fellow direct sub-bots) + all other top-level bots
+ *   (deduplicated, preserving list order; never foreign sub-bots).
  */
 export function listVisibleBotsForCaller<T extends BotHandleNode>(
   callerBotId: string,
@@ -215,19 +233,74 @@ export function listVisibleBotsForCaller<T extends BotHandleNode>(
   if (!caller) return []
   const callerChannelId = resolveChannelIdInternal(caller.id, bots)
   if (caller.parentBotId !== null) {
-    if (!callerChannelId) return [caller]
-    return bots.filter((b) => b.id === callerChannelId || b.parentBotId === callerChannelId)
+    return bots.filter(
+      (b) =>
+        b.parentBotId === null ||
+        b.id === caller.id ||
+        (callerChannelId !== null && (b.id === callerChannelId || b.parentBotId === callerChannelId)),
+    )
   }
   return bots.filter((b) => b.parentBotId === null || b.parentBotId === caller.id)
 }
 
 /**
+ * Return the unfiltered handle-metadata candidate universe and any shadow-only canonical IDs
+ * for an operation scope, matching the paired tool's exact resolution behavior:
+ * - `'channel'` / `'inspect_channel'`: other channel members, with `caller.id` shadow-only.
+ * - `'children'` / `'descendants'` / `'owner_manage'`: caller + owned direct sub-bots (`selfAllowed: true`).
+ * - `'peers'` / `'direct_message'`: caller's non-self `direct_message` permitted set, with `caller.id` shadow-only.
+ * - `'all'` / `'visible'`: all visible bots (`listVisibleBotsForCaller`, including `caller`).
+ */
+export function listHandleScopeCandidates<T extends BotHandleNode>(
+  callerBotId: string,
+  bots: ReadonlyArray<T>,
+  scope: BotHandleMetadataScope,
+): BotHandleScopeCandidates<T> {
+  const caller = bots.find((b) => b.id === callerBotId)
+  if (!caller) {
+    return { candidates: [], extraShadowIds: [] }
+  }
+  const callerIsSubBot = caller.parentBotId !== null
+  const callerChannelId = resolveChannelIdInternal(caller.id, bots)
+
+  switch (scope) {
+    case 'channel':
+    case 'inspect_channel': {
+      const otherChannelMembers = callerChannelId
+        ? bots.filter(
+            (b) => b.id !== caller.id && (b.id === callerChannelId || b.parentBotId === callerChannelId),
+          )
+        : []
+      return { candidates: otherChannelMembers, extraShadowIds: [caller.id] }
+    }
+    case 'children':
+    case 'descendants':
+    case 'owner_manage': {
+      const owned = callerIsSubBot ? [caller] : bots.filter((b) => b.id === caller.id || b.parentBotId === caller.id)
+      return { candidates: owned, extraShadowIds: [] }
+    }
+    case 'peers':
+    case 'direct_message': {
+      const permittedNonSelf = callerIsSubBot
+        ? bots.filter((b) => b.parentBotId === null)
+        : bots.filter((b) => b.id !== caller.id && (b.parentBotId === null || b.parentBotId === caller.id))
+      return { candidates: permittedNonSelf, extraShadowIds: [caller.id] }
+    }
+    case 'all':
+    case 'visible': {
+      return { candidates: listVisibleBotsForCaller(caller.id, bots), extraShadowIds: [] }
+    }
+  }
+}
+
+/**
  * Compute additive handle presentation metadata (`handle`, `nameHandle`, `handles`,
- * `nameHandleShadowed`, `nameHandleAmbiguous`) for `target` strictly within `visibleBots`.
+ * `nameHandleShadowed`, `nameHandleAmbiguous`) for `target` strictly within `scopeCandidates`
+ * (plus optional `extraShadowIds` such as `caller.id` on non-self scopes).
  *
- * - Shadowed alias: `slug(target.name)` equals another visible bot's canonical ID ->
+ * - Shadowed alias: `slug(target.name)` equals another in-scope bot's canonical ID (or an `extraShadowId`) ->
  *   `nameHandle: null`, `nameHandleShadowed: true`, omitted from `handles`.
- * - Ambiguous alias: `slug(target.name)` collides with another visible bot's name slug ->
+ * - Ambiguous alias: `slug(target.name)` collides with another in-scope bot's name slug ->
  *   `nameHandle: null`, `nameHandleAmbiguous: true`, omitted from `handles`.
  * - Empty slug (e.g. emoji/CJK-only name) -> `nameHandle: null`, only `@<id>` in `handles`.
  * - Own-ID match (`slug(target.name) === target.id`) -> canonical ID wins unambiguously;
@@ -235,7 +308,8 @@ export function listVisibleBotsForCaller<T extends BotHandleNode>(
  */
 export function computeBotHandleMetadata(
   target: Pick<BotHandleNode, 'id' | 'name'>,
-  visibleBots: ReadonlyArray<Pick<BotHandleNode, 'id' | 'name'>>,
+  scopeCandidates: ReadonlyArray<Pick<BotHandleNode, 'id' | 'name'>>,
+  options?: { extraShadowIds?: ReadonlyArray<string> },
 ): BotHandleMetadata {
   const handle = formatBotHandle(target.id)
   const targetIdLower = target.id.toLowerCase()
@@ -263,15 +337,27 @@ export function computeBotHandleMetadata(
 
   let shadowed = false
   let ambiguous = false
-  for (const other of visibleBots) {
-    if (other.id === target.id) continue
-    if (other.id.toLowerCase() === rawSlug) {
-      shadowed = true
-      break
+  if (options?.extraShadowIds) {
+    for (const shadowId of options.extraShadowIds) {
+      const lower = shadowId.toLowerCase()
+      if (lower === targetIdLower) continue
+      if (lower === rawSlug) {
+        shadowed = true
+        break
+      }
     }
-    const otherSlug = deriveBotNameSlug(other.name)
-    if (otherSlug === rawSlug) {
-      ambiguous = true
+  }
+  if (!shadowed) {
+    for (const other of scopeCandidates) {
+      if (other.id === target.id) continue
+      if (other.id.toLowerCase() === rawSlug) {
+        shadowed = true
+        break
+      }
+      const otherSlug = deriveBotNameSlug(other.name)
+      if (otherSlug === rawSlug) {
+        ambiguous = true
+      }
     }
   }
 
@@ -469,78 +555,75 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
     ? input.bots.filter((b) => b.id === callerChannelId || b.parentBotId === callerChannelId)
     : [caller]
   const directSubBots = callerIsSubBot ? [] : input.bots.filter((b) => b.parentBotId === caller.id)
-  const topLevelPeers = callerIsSubBot
-    ? []
-    : input.bots.filter((b) => b.id !== caller.id && b.parentBotId === null)
+  const allTopLevelBots = input.bots.filter((b) => b.parentBotId === null)
+  const externalTopLevelPeers = input.bots.filter(
+    (b) => b.parentBotId === null && b.id !== caller.id && b.id !== callerChannelId,
+  )
   const otherChannelMembers = channelMembers.filter((b) => b.id !== caller.id)
-  const directParent =
-    callerIsSubBot && caller.parentBotId
-      ? input.bots.filter((b) => b.id === caller.parentBotId)
-      : []
   const siblingSubBots = callerIsSubBot
-    ? otherChannelMembers.filter((b) => b.id !== caller.parentBotId)
+    ? otherChannelMembers.filter((b) => b.parentBotId !== null)
     : []
 
   let selfAllowed: boolean
-  let primaryCandidates: T[]
+  let permittedTargets: T[]
   let otherVisible: T[]
   let visibleHintKind: ResolveBotTargetVisibleHintKind | undefined
 
   switch (input.scope) {
     case 'direct_message':
       selfAllowed = false
-      primaryCandidates = callerIsSubBot
-        ? [...directParent, caller]
-        : [...directSubBots, ...topLevelPeers, caller]
+      permittedTargets = callerIsSubBot
+        ? allTopLevelBots
+        : [...directSubBots, ...externalTopLevelPeers]
       otherVisible = callerIsSubBot ? siblingSubBots : []
       visibleHintKind = callerIsSubBot ? 'use_channel' : undefined
       break
     case 'channel_message':
       selfAllowed = false
-      primaryCandidates = channelMembers
-      otherVisible = callerIsSubBot ? [] : topLevelPeers
-      visibleHintKind = callerIsSubBot ? undefined : 'use_direct'
+      permittedTargets = otherChannelMembers
+      otherVisible = externalTopLevelPeers
+      visibleHintKind = 'use_direct'
       break
     case 'owner_manage':
       selfAllowed = true
-      primaryCandidates = callerIsSubBot ? [caller] : [caller, ...directSubBots]
-      otherVisible = callerIsSubBot ? otherChannelMembers : topLevelPeers
+      permittedTargets = callerIsSubBot ? [caller] : [caller, ...directSubBots]
+      otherVisible = callerIsSubBot ? [...otherChannelMembers, ...externalTopLevelPeers] : externalTopLevelPeers
       visibleHintKind = callerIsSubBot ? 'self_only' : 'owner_only'
       break
     case 'stop_sub_bot':
       selfAllowed = false
-      primaryCandidates = callerIsSubBot ? [caller] : [...directSubBots, caller]
-      otherVisible = callerIsSubBot ? otherChannelMembers : topLevelPeers
+      permittedTargets = callerIsSubBot ? [] : directSubBots
+      otherVisible = callerIsSubBot ? [...otherChannelMembers, ...externalTopLevelPeers] : externalTopLevelPeers
       visibleHintKind = 'owner_only'
       break
     case 'inspect_channel':
       selfAllowed = false
-      primaryCandidates = channelMembers
-      otherVisible = callerIsSubBot ? [] : topLevelPeers
-      visibleHintKind = callerIsSubBot ? undefined : 'use_get_bot'
+      permittedTargets = otherChannelMembers
+      otherVisible = externalTopLevelPeers
+      visibleHintKind = 'use_get_bot'
       break
     case 'visible':
       selfAllowed = true
-      primaryCandidates = callerIsSubBot
-        ? channelMembers
-        : [caller, ...directSubBots, ...topLevelPeers]
+      permittedTargets = listVisibleBotsForCaller(caller.id, input.bots)
       otherVisible = []
       break
   }
 
-  // Step 1: Resolve strictly inside the permitted set (+ self for clear self checks).
-  const primaryMatch = matchBotCandidatesByRef(parsed, primaryCandidates, {
+  // Step 1: On non-self scopes, exact canonical caller ID always resolves to self_target first.
+  if (!selfAllowed && caller.id.toLowerCase() === parsed.normalizedLower) {
+    return {
+      ok: false,
+      code: 'self_target',
+      reason: formatSelfTargetError(input.scope, caller),
+    }
+  }
+
+  // Step 2: Resolve strictly inside the permitted target set (non-self when selfAllowed is false).
+  const primaryMatch = matchBotCandidatesByRef(parsed, permittedTargets, {
     allowDisplayName: input.allowDisplayName,
   })
 
   if (primaryMatch.status === 'matched') {
-    if (primaryMatch.bot.id === caller.id && !selfAllowed) {
-      return {
-        ok: false,
-        code: 'self_target',
-        reason: formatSelfTargetError(input.scope, caller),
-      }
-    }
     return {
       ok: true,
       bot: primaryMatch.bot,
@@ -567,7 +650,21 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
     }
   }
 
-  // Step 2: Check only the caller's OTHER already-visible set for helpful cross-tool hints.
+  // Step 3: On non-self scopes, fall back to matching the caller's own name slug/display name.
+  if (!selfAllowed) {
+    const selfNameMatch = matchBotCandidatesByRef(parsed, [caller], {
+      allowDisplayName: input.allowDisplayName,
+    })
+    if (selfNameMatch.status === 'matched') {
+      return {
+        ok: false,
+        code: 'self_target',
+        reason: formatSelfTargetError(input.scope, caller),
+      }
+    }
+  }
+
+  // Step 4: Check only the caller's OTHER already-visible set for helpful cross-tool hints.
   if (otherVisible.length > 0) {
     const hintMatch = matchBotCandidatesByRef(parsed, otherVisible, {
       allowDisplayName: input.allowDisplayName,
@@ -580,12 +677,12 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
 
       switch (input.scope) {
         case 'direct_message': {
-          const parentHandle = caller.parentBotId ? formatBotHandle(caller.parentBotId) : 'its direct parent'
+          const parentHandle = caller.parentBotId ? formatBotHandle(caller.parentBotId) : 'its channel owner'
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: sub-bot "${caller.name || caller.id}" can only send direct messages via message_bot to its direct parent bot (${parentHandle}), not sibling sub-bot ${targetDesc}. Use post_channel_message for channel communication.`,
+            reason: `Access denied: sub-bot "${caller.name || caller.id}" can only send direct messages via message_bot to its channel owner (${parentHandle}) or top-level peer bots, not sibling sub-bot ${targetDesc}. Use post_channel_message for channel communication.`,
           }
         }
         case 'channel_message':

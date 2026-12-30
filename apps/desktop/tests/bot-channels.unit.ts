@@ -1010,7 +1010,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(ownerAgentsMd).toContain('post_channel_message')
     expect(ownerAgentsMd).toContain('Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events)')
     expect(ownerAgentsMd).toContain('respond_to_message')
-    expect(subAgentsMd).toContain('Direct requests (`message_bot`, direct parent only, no channel events)')
+    expect(subAgentsMd).toContain('Direct requests (`message_bot`, channel owner or top-level peers, no channel events)')
     expect(subAgentsMd).toContain('respond_to_message')
     expect(subAgentsMd).toContain('post_channel_message')
     expect(subAgentsMd).toContain('read_channel')
@@ -1064,22 +1064,21 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(subASession.toolSet?.activeTools).toContain('read_channel')
     expect(subASession.toolSet?.activeTools).toContain('notify_user')
 
-    // Sub-bot -> direct parent message_bot SUCCEEDS (no channel event); sibling is rejected with channel hint;
-    // out-of-scope cross-channel peer returns generic not_found (scope-before-resolution security, #204).
+    // Sub-bot -> channel owner and external top-level peer message_bot SUCCEED (no channel event);
+    // sibling is rejected with channel hint; foreign sub-bot returns generic not_found (zero leakage)!
     expect(toolResults.subMsgOwner.isError).toBe(false)
     expect(toolResults.subMsgSibling.isError).toBe(true)
-    expect(toolResults.subMsgSibling.text).toMatch(/direct parent/i)
+    expect(toolResults.subMsgSibling.text).toMatch(/channel owner/i)
+    expect(toolResults.subMsgSibling.text).toMatch(/top-level peer/i)
     expect(toolResults.subMsgSibling.text).toMatch(/post_channel_message/i)
-    expect(toolResults.subMsgPeer.isError).toBe(true)
-    expect(toolResults.subMsgPeer.text).toMatch(/not found|not visible/i)
-    expect(toolResults.subMsgPeer.text).not.toContain('Owner Two')
+    expect(toolResults.subMsgPeer.isError).toBe(false)
 
-    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting unrelated peer or owner targeting foreign sub-bot
+    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting foreign sub-bot or owner targeting foreign sub-bot
     // MUST fail server-side with generic not_found (zero discovery/leakage, zero delivery or wake)!
     const wokenBeforeBypass = wokenBots.length
     const directSubBypass = await sharedCatalog.executeCatalogTool(
       'message_bot',
-      { botId: otherOwner.id, text: 'Bypass attempt' },
+      { botId: otherSub.id, text: 'Bypass attempt to foreign sub-bot' },
       {
         botId: subA.id,
         botName: subA.name,
@@ -1089,7 +1088,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     )
     expect(directSubBypass.isError).toBe(true)
     expect(directSubBypass.text).toMatch(/not found|not visible/i)
-    expect(directSubBypass.text).not.toContain('Owner Two')
+    expect(directSubBypass.text).not.toContain('Foreign Sub')
     expect(directSubBypass.details).toMatchObject({ delivered: false, code: 'not_found' })
 
     const directOwnerForeignSubBypass = await sharedCatalog.executeCatalogTool(

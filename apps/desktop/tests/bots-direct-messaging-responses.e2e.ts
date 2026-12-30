@@ -222,7 +222,7 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
 
       if (req.system.includes('You are "Release Worker"')) {
         if (last?.role === 'tool') {
-          if (last.text.toLowerCase().includes('direct parent')) {
+          if (last.text.toLowerCase().includes('post_channel_message')) {
             siblingRejectionText = last.text
             return {
               type: 'tool_call',
@@ -301,7 +301,7 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
 
     await expect.poll(() => parentClosedFinalResult, { timeout: 25_000 }).toBe(true)
     expect(sawReminderOnSub).toBe(true)
-    expect(siblingRejectionText).toMatch(/direct parent/i)
+    expect(siblingRejectionText).toMatch(/channel owner|post_channel_message/i)
 
     // Verify SQLite state: zero automatic settle messages, zero channel message.posted/bot.turn.settled, valid quotes, clean transcripts.
     const sqlite = require('node:sqlite') as {

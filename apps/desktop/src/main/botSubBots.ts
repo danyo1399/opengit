@@ -24,6 +24,7 @@ import {
   formatBotHandleDisplay,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
+  listHandleScopeCandidates,
   listVisibleBotsForCaller,
   resolveBotChannelId,
   resolveBotTarget,
@@ -350,6 +351,7 @@ export type ListBotsQueryMatch<T extends ListBotsQueryNode> = T & {
   depth: number
   botKind: BotKind
   parentBotName: string | null
+  relationship: BotProfileRelationship
   section: string
   sectionId: string | null
   aboutPreview: string
@@ -365,6 +367,7 @@ export type QueryBotsForListResult<T extends ListBotsQueryNode> =
   | {
       ok: true
       callerIsSubBot: boolean
+      callerParentBotId: string | null
       scope: ListBotsScope
       search?: string
       section?: string
@@ -372,9 +375,24 @@ export type QueryBotsForListResult<T extends ListBotsQueryNode> =
     }
   | { ok: false; code: 'not_found' | 'invalid_args'; reason: string }
 
+function resolveBotRelationship(
+  caller: BotParentageNode,
+  target: BotParentageNode,
+  bots: ReadonlyArray<BotParentageNode>,
+): BotProfileRelationship {
+  if (target.id === caller.id) return 'self'
+  if (caller.parentBotId === null) {
+    return areBotsInSameChannel(caller.id, target.id, bots) ? 'sub-bot' : 'peer'
+  }
+  if (target.id === caller.parentBotId) return 'owner'
+  if (target.parentBotId === null) return 'peer'
+  return 'channel-member'
+}
+
 /**
  * Apply authorized scope resolution first, then resolve live effective section/parent metadata
  * and apply optional `section` and `search` filters (AND semantics) while preserving list order.
+ * Handle metadata is always computed against the unfiltered scope universe (never the post-filter subset).
  */
 export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   callerBotId: string
@@ -397,6 +415,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
 
   const botsById = new Map<string, T>()
   for (const bot of input.bots) botsById.set(bot.id, bot)
+  const caller = botsById.get(input.callerBotId)!
   const sectionNodesById = new Map<string, { id: string; parentBotId: string | null; groupId: string | null }>()
   for (const bot of input.bots) {
     sectionNodesById.set(bot.id, {
@@ -407,7 +426,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   }
   const groupsById = new Map<string, Pick<BotGroup, 'id' | 'name'>>()
   for (const group of input.groups) groupsById.set(group.id, group)
-  const visibleBots = listVisibleBotsForCaller(input.callerBotId, input.bots)
+  const handleScope = listHandleScopeCandidates(input.callerBotId, input.bots, input.scope)
 
   const matches: Array<ListBotsQueryMatch<T>> = []
   for (const bot of listed.bots) {
@@ -424,11 +443,14 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
     }
     const parentMeta = resolveBotParentMetadata(bot, botsById)
     const preview = formatBotAboutPreview(bot.about)
-    const handleMeta = computeBotHandleMetadata(bot, visibleBots)
+    const handleMeta = computeBotHandleMetadata(bot, handleScope.candidates, {
+      extraShadowIds: handleScope.extraShadowIds,
+    })
     matches.push({
       ...bot,
       botKind: parentMeta.botKind,
       parentBotName: parentMeta.parentBotName,
+      relationship: resolveBotRelationship(caller, bot, input.bots),
       section: resolvedSection.section,
       sectionId: resolvedSection.sectionId,
       aboutPreview: preview.about,
@@ -444,6 +466,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   return {
     ok: true,
     callerIsSubBot: listed.callerIsSubBot,
+    callerParentBotId: listed.callerParentBotId,
     scope: input.scope,
     ...(filters.search ? { search: filters.search } : {}),
     ...(filters.section ? { section: filters.section } : {}),
@@ -482,9 +505,11 @@ export type QueryBotForGetResult<T extends ListBotsQueryNode> =
 
 /**
  * Return true iff `targetBotId` is within `callerBotId`'s authorized visibility domain
- * (matching `list_bots` scopes plus self):
- * - Top-level caller: self, direct sub-bots, and top-level peer bots (never foreign sub-bots).
- * - Sub-bot caller: self, direct parent/owner, and fellow direct sub-bots in the same flat channel.
+ * (matching the asymmetric visibility matrix):
+ * - Every bot sees itself and all top-level bots.
+ * - Top-level caller: self, direct sub-bots, and other top-level peer bots (never foreign sub-bots).
+ * - Sub-bot caller: self, channel owner, fellow same-channel direct sub-bots, and all other top-level bots
+ *   (never foreign sub-bots).
  */
 export function isBotVisibleToCaller(
   callerBotId: string,
@@ -492,10 +517,7 @@ export function isBotVisibleToCaller(
   bots: ReadonlyArray<BotParentageNode>,
 ): boolean {
   if (!callerBotId || !targetBotId) return false
-  if (callerBotId === targetBotId) {
-    return bots.some((bot) => bot.id === callerBotId)
-  }
-  return canBotMessageTarget(callerBotId, targetBotId, bots).allowed
+  return listVisibleBotsForCaller(callerBotId, bots).some((bot) => bot.id === targetBotId)
 }
 
 /**
@@ -545,18 +567,7 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
     }
   }
   const target = resolved.bot
-
-  let relationship: BotProfileRelationship
-  if (target.id === caller.id) {
-    relationship = 'self'
-  } else if (caller.parentBotId === null) {
-    relationship = areBotsInSameChannel(caller.id, target.id, input.bots) ? 'sub-bot' : 'peer'
-  } else {
-    relationship =
-      target.id === caller.parentBotId || target.parentBotId === null
-        ? 'owner'
-        : 'channel-member'
-  }
+  const relationship = resolveBotRelationship(caller, target, input.bots)
 
   const sectionNodesById = new Map<string, { id: string; parentBotId: string | null; groupId: string | null }>()
   for (const bot of input.bots) {
@@ -575,8 +586,10 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
     groupsById,
   )
   const parentMeta = resolveBotParentMetadata(target, botsById)
-  const visibleBots = listVisibleBotsForCaller(caller.id, input.bots)
-  const handleMeta = computeBotHandleMetadata(target, visibleBots)
+  const handleScope = listHandleScopeCandidates(caller.id, input.bots, 'visible')
+  const handleMeta = computeBotHandleMetadata(target, handleScope.candidates, {
+    extraShadowIds: handleScope.extraShadowIds,
+  })
 
   return {
     ok: true,
@@ -619,14 +632,22 @@ export function resolveListBotsScope(args: {
 }
 
 export type ListBotsByScopeResult<T extends BotParentageNode> =
-  | { ok: true; callerIsSubBot: boolean; bots: Array<T & { depth: number }> }
+  | {
+      ok: true
+      callerIsSubBot: boolean
+      callerParentBotId: string | null
+      bots: Array<T & { depth: number }>
+    }
   | { ok: false; code: 'not_found'; reason: string }
 
 /**
- * List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order.
- *
- * Sub-bots are strictly scoped to their own flat channel (owner + fellow direct sub-bots)
- * with zero cross-channel discovery.
+ * List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order:
+ * - `channel`: other members of the caller's flat channel.
+ * - `children` / `descendants`: caller's own sub-bots (empty for sub-bots).
+ * - `peers`: for top-level callers, all other top-level bots; for sub-bot callers, all top-level bots
+ *   (channel owner + external top-level peers, matching `message_bot` permitted targets).
+ * - `all`: all other bots visible to the caller (same-channel members + external top-level bots,
+ *   deduplicated, zero foreign sub-bots).
  */
 export function listBotsByScope<T extends BotParentageNode>(
   callerBotId: string,
@@ -667,30 +688,23 @@ export function listBotsByScope<T extends BotParentageNode>(
       }
       break
     case 'peers':
-      if (callerIsSubBot) {
-        // Sub-bot peer discovery is strictly scoped to fellow members of the same channel.
-        for (const bot of bots) {
-          if (bot.id !== callerBotId && callerChannelId && resolveBotChannelId(bot.id, bots) === callerChannelId) {
-            result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
-          }
-        }
-      } else {
-        for (const bot of bots) {
-          if (bot.id !== callerBotId && bot.parentBotId === null) {
-            result.push({ ...bot, depth: 0 })
-          }
+      // Top-level callers see all other top-level bots; sub-bot callers see all top-level bots
+      // (both channel owner and external top-level peers, matching message_bot targets).
+      for (const bot of bots) {
+        if (bot.id !== callerBotId && bot.parentBotId === null) {
+          result.push({ ...bot, depth: 0 })
         }
       }
       break
     case 'all':
-      for (const bot of bots) {
-        if (bot.id !== callerBotId && canBotMessageTarget(callerBotId, bot.id, bots).allowed) {
+      for (const bot of listVisibleBotsForCaller(callerBotId, bots)) {
+        if (bot.id !== callerBotId) {
           result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
         }
       }
       break
   }
-  return { ok: true, callerIsSubBot, bots: result }
+  return { ok: true, callerIsSubBot, callerParentBotId: caller.parentBotId, bots: result }
 }
 
 /** List direct children (default) or all strict descendants of `ancestorId`, preserving list order. */
@@ -822,9 +836,9 @@ export function canBotManageDescendant(
 /**
  * Enforce direct bot-to-bot messaging permissions for `message_bot`:
  * - Top-level bots may send direct messages to their own direct sub-bots or other top-level peer bots
- *   (cannot direct-message another top-level bot's sub-bots).
- * - Sub-bots may send direct messages ONLY to their direct parent bot
- *   (rejects siblings, other sub-bots, unrelated bots, and top-level peers).
+ *   (cannot initiate direct messages to another top-level bot's sub-bots).
+ * - Sub-bots may send direct messages to their channel owner OR any other top-level peer bot
+ *   (rejects sibling sub-bots with a channel hint and foreign sub-bots).
  */
 export function canBotMessagePeer(
   senderBotId: string,
@@ -852,20 +866,20 @@ export function canBotMessagePeer(
     return { allowed: true }
   }
   if (sender.parentBotId !== null) {
-    if (target.id === sender.parentBotId) {
+    if (target.parentBotId === null) {
       return { allowed: true }
     }
     if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
       return {
         allowed: false,
         code: 'access_denied',
-        reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its direct parent bot (${sender.parentBotId}), not sibling sub-bot "${target.name || targetBotId}" (${targetBotId}). Use post_channel_message for channel communication.`,
+        reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its channel owner (${sender.parentBotId}) or top-level peer bots, not sibling sub-bot "${target.name || targetBotId}" (${targetBotId}). Use post_channel_message for channel communication.`,
       }
     }
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its direct parent bot (${sender.parentBotId}), not "${target.name || targetBotId}" (${targetBotId}).`,
+      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its channel owner (${sender.parentBotId}) or top-level peer bots, not "${target.name || targetBotId}" (${targetBotId}).`,
     }
   }
   if (target.parentBotId !== null && target.parentBotId !== senderBotId) {
@@ -882,9 +896,37 @@ export function canBotMessagePeer(
 export const canBotDirectMessageTarget = canBotMessagePeer
 
 /**
+ * Enforce direct reply permissions for `respond_to_message`:
+ * - Always allows whenever `canBotMessagePeer` allows.
+ * - Explicitly allows a top-level bot to reply back to an active inbound direct message
+ *   (`directKind: 'request'` or `'reply'`) sent by an existing foreign sub-bot, without
+ *   granting unsolicited `message_bot` or discovery access to that foreign sub-bot.
+ * - Continues to deny invalid sub-bot-to-sub-bot direct replies.
+ */
+export function canBotRespondToDirectSender(
+  responderBotId: string,
+  targetBotId: string,
+  bots: ReadonlyArray<BotParentageNode>,
+  options?: { activeInboundDirect?: boolean },
+): BotAccessCheckResult {
+  const direct = canBotMessagePeer(responderBotId, targetBotId, bots)
+  if (direct.allowed) return direct
+  if (options?.activeInboundDirect) {
+    const byId = buildNodeMap(bots)
+    const responder = byId.get(responderBotId)
+    const target = byId.get(targetBotId)
+    if (responder && target && responder.parentBotId === null && target.parentBotId !== null) {
+      return { allowed: true }
+    }
+  }
+  return direct
+}
+
+/**
  * Enforce strictly same-channel permissions for `post_channel_message`:
  * - Any channel member (owner or direct sub-bot) may message another member of the same flat channel.
- * - Cross-channel targets (other top-level peers or other channels' sub-bots) are rejected.
+ * - External top-level peers are rejected with a `Use message_bot` routing hint for both owners and sub-bots.
+ * - Foreign sub-bots are rejected without leaking existence across channels.
  */
 export function canBotPostToChannelTarget(
   senderBotId: string,
@@ -914,18 +956,18 @@ export function canBotPostToChannelTarget(
   if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
     return { allowed: true }
   }
-  if (sender.parentBotId !== null) {
-    return {
-      allowed: false,
-      code: 'access_denied',
-      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel via post_channel_message, not "${target.name || targetBotId}" (${targetBotId}).`,
-    }
-  }
   if (target.parentBotId === null) {
     return {
       allowed: false,
       code: 'access_denied',
       reason: `Access denied: "${target.name || targetBotId}" (${targetBotId}) is not a member of this channel. Use message_bot to message another top-level peer bot.`,
+    }
+  }
+  if (sender.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel via post_channel_message, not "${target.name || targetBotId}" (${targetBotId}).`,
     }
   }
   return {
@@ -936,10 +978,10 @@ export function canBotPostToChannelTarget(
 }
 
 /**
- * Enforce overall bot-to-bot reachability (used by `list_bots` scope `'all'`):
+ * Enforce overall bot-to-bot reachability:
  * - All members of the same channel (owner + direct sub-bots) can communicate via `post_channel_message`.
- * - Top-level bots may also message other top-level peer bots across channels via `message_bot`.
- * - Sub-bots cannot reach bots outside their own channel, and top-level bots cannot reach another channel's sub-bots.
+ * - Both top-level bots and sub-bots may initiate direct `message_bot` exchanges with external top-level peer bots.
+ * - Neither top-level bots nor sub-bots may initiate messages to another channel's sub-bots.
  */
 export function canBotMessageTarget(
   senderBotId: string,
@@ -970,23 +1012,16 @@ export function canBotMessageTarget(
   if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
     return { allowed: true }
   }
-  // Cross-channel: sub-bots cannot message outside their own channel.
-  if (sender.parentBotId !== null) {
-    return {
-      allowed: false,
-      code: 'access_denied',
-      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel, not "${target.name || targetBotId}" (${targetBotId}).`,
-    }
+  // Cross-channel: external top-level peer bots are reachable via message_bot from both owners and sub-bots.
+  if (target.parentBotId === null) {
+    return { allowed: true }
   }
-  // Cross-channel: top-level bots may message other top-level peers, not another channel's sub-bots.
-  if (target.parentBotId !== null) {
-    return {
-      allowed: false,
-      code: 'access_denied',
-      reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
-    }
+  // Cross-channel: foreign sub-bots are never directly reachable.
+  return {
+    allowed: false,
+    code: 'access_denied',
+    reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
   }
-  return { allowed: true }
 }
 
 /**
@@ -1114,6 +1149,7 @@ export interface SubBotStatusSnapshot {
   botKind: BotKind
   parentBotId: string | null
   parentBotName: string | null
+  relationship?: BotProfileRelationship
   depth: number
   section: string
   sectionId: string | null
@@ -1210,6 +1246,7 @@ export type ListSubBotsResult =
       ok: true
       bots: SubBotStatusSnapshot[]
       callerIsSubBot?: boolean
+      callerParentBotId?: string | null
       scope?: ListBotsScope
       search?: string
       section?: string
@@ -1509,7 +1546,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: false,
     promptSnippet: 'Check a same-channel member’s state (running/idle, last message, unread)',
     description:
-      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its handles, last message preview and timestamp, unread count, queued messages, role, and model. Accepts `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or a bare ID/slug. Scoped strictly to members of the caller’s channel (use get_bot for full public profile/about/section details on any visible bot including self and peers).',
+      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its channel-scoped handles, last message preview and timestamp, unread count, queued messages, role, and model. Accepts `@<id>` (stable), `@<name-slug>` (dynamic from current display name, resolved strictly against other channel members), or a bare ID/slug. Scoped strictly to members of the caller’s channel (use get_bot for full public profile/about/section details on any visible bot including self and external top-level peers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1589,7 +1626,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'List or search channel members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
     description:
-      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between parent and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed, else null), `handles` (unambiguous resolvable handles only — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between owner and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner; empty for sub-bots), "peers" (other top-level bots for top-level callers; channel owner and all top-level peer bots for sub-bot callers — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-channel members plus external top-level peers; foreign sub-bots are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
@@ -1597,7 +1634,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           type: 'string',
           enum: ['channel', 'children', 'descendants', 'peers', 'all'],
           description:
-            'Which bots to list: "channel" (default, same-channel roster), "children", "descendants", "peers" (other top-level bots for owners; same-channel members for sub-bots), or "all" (all messageable bots).',
+            'Which bots to list: "channel" (default, same-channel roster), "children", "descendants", "peers" (other top-level bots for owners; channel owner and external top-level peers for sub-bots), or "all" (all other visible bots).',
         },
         search: {
           type: 'string',
@@ -1665,9 +1702,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         scope === 'channel'
           ? 'channel member'
           : scope === 'peers'
-            ? result.callerIsSubBot
-              ? 'channel member'
-              : 'peer bot'
+            ? 'peer bot'
             : scope === 'all'
               ? 'bot'
               : 'sub-bot'
@@ -1675,9 +1710,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         scope === 'channel'
           ? 'channel members'
           : scope === 'peers'
-            ? result.callerIsSubBot
-              ? 'channel members'
-              : 'peer bots'
+            ? 'peer bots'
             : scope === 'all'
               ? 'bots'
               : 'sub-bots'
@@ -1698,12 +1731,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
             'Sub-bots cannot have child sub-bots in flat channels. Use list_bots (scope: "channel") to view channel members.'
         } else if (scope === 'channel') {
           emptyText = 'No other members in this channel.'
-        } else if (scope === 'peers' && result.callerIsSubBot) {
-          emptyText = 'No other members in this channel.'
         } else if (scope === 'peers') {
           emptyText = 'No peer bots found.'
         } else if (scope === 'all' && result.callerIsSubBot) {
-          emptyText = 'No other channel members found.'
+          emptyText = 'No other visible bots found.'
         } else if (scope === 'all') {
           emptyText = 'No peer or sub-bot members found.'
         } else if (scope === 'descendants') {
@@ -1724,9 +1755,14 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
         const last = b.lastMessage ? `last: "${sanitizeInlineListText(b.lastMessage)}"` : 'no messages yet'
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
+        const isCallerChannelOwner =
+          b.relationship === 'owner' ||
+          (b.relationship !== 'peer' &&
+            Boolean(result.callerIsSubBot) &&
+            (result.callerParentBotId !== undefined ? b.id === result.callerParentBotId : true))
         const relation =
           b.botKind === 'top-level'
-            ? result.callerIsSubBot
+            ? isCallerChannelOwner
               ? 'top-level, channel owner'
               : 'top-level, peer'
             : (() => {
@@ -1762,7 +1798,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'Get full public profile (handles, full about, section, bot kind/parent, relationship) and live status for a visible bot by @handle or botId',
     description:
-      'Retrieve the full public profile and live status snapshot for one visible bot by `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or bare ID/slug (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify handles (`handle`, `nameHandle`, `handles`), section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "owner", "sub-bot", or "channel-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level callers may inspect self, owned direct sub-bots, and top-level peers (never foreign sub-bots); sub-bot callers may inspect self, their direct parent/owner, and fellow same-channel members (never other channels or peers). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain owner-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike channel-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
+      'Retrieve the full public profile and live status snapshot for one visible bot by `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or bare ID/slug (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify handles (`handle`, `nameHandle`, `handles`), section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "owner", "sub-bot", or "channel-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level callers may inspect self, owned direct sub-bots, and top-level peers (never foreign sub-bots); sub-bot callers may inspect self, their channel owner, fellow same-channel members, and all external top-level peers (never foreign sub-bots). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain owner-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike channel-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
     parameters: {
       type: 'object',
       properties: {
