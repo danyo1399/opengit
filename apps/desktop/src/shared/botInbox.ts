@@ -101,6 +101,17 @@ export interface BotInboxBackgroundWakeItem {
   lineage?: BotQueuedLineage
 }
 
+/** Serializable snapshot of a sub-bot channel settle event coalesced into an owner wake prompt. */
+export interface BotInboxChannelSettleItem {
+  channelId: string
+  channelSeq: number
+  childId: string
+  childName: string
+  status: 'completed' | 'error'
+  responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
+  responseChannelSeq?: number | null
+}
+
 /**
  * Versioned, JSON-serializable payload persisted in `queue_messages.payload`
  * for `queue = 'bot.inbox'`.
@@ -122,6 +133,8 @@ export interface BotInboxItem {
   backgroundJobCompletions?: BotInboxBackgroundWakeItem[]
   /** Coalesced CLI agent watch wake events when `kind === 'cli-agent-watch'`. */
   cliAgentWatchEvents?: CliAgentWatchWakeItem[]
+  /** Coalesced informational sub-bot channel-settle wake entries when `origin.source === 'channel-settle'`. */
+  channelSettleEvents?: BotInboxChannelSettleItem[]
   /** Correlation/causation lineage preserved across durable inbox queuing and restarts (metrics metadata only). */
   lineage?: BotQueuedLineage
   /**

@@ -285,8 +285,8 @@ describe('botsDb schema v28: durable bot_wait_tasks migration, idempotency, rete
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
-    expect(db.getSchemaVersion()).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(db.getSchemaVersion()).toBe(31)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     // Atomic create + inbox idempotency
@@ -533,12 +533,12 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
       async onPrompt({ botId, message, callTool }) {
         if (botId === ownerId) {
           if (message.includes('POST_TWO')) {
-            const r1 = await callTool('post_channel_message', { mention: '@Worker', text: 'First channel task' })
-            const r2 = await callTool('post_channel_message', { mention: '@Worker', text: 'Second channel task' })
+            const r1 = await callTool('post_channel_message', { text: '@Worker First channel task' })
+            const r2 = await callTool('post_channel_message', { text: '@Worker Second channel task' })
             expect(r1.isError).toBeFalsy()
             expect(r2.isError).toBeFalsy()
           } else if (message.includes('POST_INVALID')) {
-            const bad = await callTool('post_channel_message', { mention: '@Nobody', text: 'Invalid' })
+            const bad = await callTool('post_channel_message', { text: '@Nobody Invalid' })
             expect(bad.isError).toBe(true)
           }
           return
@@ -548,6 +548,8 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
           if (subTurnCount === 1) {
             firstSubStartedResolve()
             await firstSubGate
+            const resp = await callTool('respond_to_channel_message', { noResponse: true })
+            expect(resp.isError).toBeFalsy()
             return
           }
           if (subTurnCount === 2) {
@@ -586,14 +588,14 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
     expect(waitsBefore[0].status).toBe('running')
     expect(waitsBefore[1].status).toBe('queued')
 
-    // Release first turn: first completes ('settled'), second runs and fails ('target_error')!
+    // Release first turn: first completes ('no_response'), second runs and fails ('target_error')!
     releaseFirstSubTurn()
     await waitFor(() => {
       const a = bots.getDb()!.getWaitTask(waitsBefore[0].id)
       const b = bots.getDb()!.getWaitTask(waitsBefore[1].id)
       return a?.status === 'completed' && b?.status === 'failed'
     })
-    expect(bots.getDb()!.getWaitTask(waitsBefore[0].id)?.outcome).toBe('settled')
+    expect(bots.getDb()!.getWaitTask(waitsBefore[0].id)?.outcome).toBe('no_response')
     expect(bots.getDb()!.getWaitTask(waitsBefore[1].id)?.failureReason).toContain('Second channel run failed')
   })
 

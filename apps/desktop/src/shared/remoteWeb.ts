@@ -663,6 +663,9 @@ export function sanitizeBotChannelEventForWeb(event: BotChannelEvent): BotChanne
       payload: {
         ...event.payload,
         text: stripLocalPathsFromText(event.payload.text),
+        ...(event.payload.replyToPreview
+          ? { replyToPreview: stripLocalPathsFromText(event.payload.replyToPreview) }
+          : {}),
       },
     }
   }

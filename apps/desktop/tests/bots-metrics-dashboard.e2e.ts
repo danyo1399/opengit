@@ -148,8 +148,7 @@ async function startMetricsStandInAi() {
                         function: {
                           name: 'post_channel_message',
                           arguments: JSON.stringify({
-                            botId: subBotId,
-                            text: 'SUB_WORK_E2E finish the child task.',
+                            text: `@${subBotId} SUB_WORK_E2E finish the child task.`,
                           }),
                         },
                       },
@@ -164,6 +163,45 @@ async function startMetricsStandInAi() {
               model: 'stand-in',
               choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
               usage: { prompt_tokens: 260, completion_tokens: 40, total_tokens: 300 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+        return
+      }
+
+      if (lastUserText.includes('SUB_WORK_E2E') && !hasToolResult) {
+        res.end(
+          [
+            `data: ${JSON.stringify({
+              id: `chatcmpl-metrics-${requestSeq}`,
+              model: 'stand-in',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_e2e_sub_noresp',
+                        type: 'function',
+                        function: {
+                          name: 'respond_to_channel_message',
+                          arguments: JSON.stringify({ noResponse: true }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: `chatcmpl-metrics-${requestSeq}`,
+              model: 'stand-in',
+              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 180, completion_tokens: 30, total_tokens: 210 },
             })}\n\n`,
             'data: [DONE]\n\n',
           ].join(''),

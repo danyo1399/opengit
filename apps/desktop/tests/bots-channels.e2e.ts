@@ -192,19 +192,30 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     let toolSeq = 0
     const analystOfferedToolSets: string[][] = []
     const ownerOfferedToolSets: string[][] = []
-    let ownerSawAnalystSummaryViaReadChannel = false
+    let ownerSawAnalystReplyViaReadChannel = false
+    let analystCalledRead = false
+    let analystResponded = false
+    const LONG_ANALYST_REPLY = `ANALYST_CHANNEL_REPLY_42: ${'checklist-item '.repeat(12)}all release gates verified.`
     const endpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (req.system.includes('You are "Channel Owner"')) {
         ownerOfferedToolSets.push([...req.tools])
-        if (last?.role === 'tool') {
-          if (last.text.includes('ANALYST_SETTLE_TOKEN_42')) {
-            ownerSawAnalystSummaryViaReadChannel = true
-            return 'Owner acknowledged Analyst completion.'
-          }
-          return 'Dispatched mention to Analyst.'
+        if (last?.role === 'tool' && last.text.includes('ANALYST_CHANNEL_REPLY_42')) {
+          ownerSawAnalystReplyViaReadChannel = true
         }
-        if (req.lastUser.includes('Call read_channel')) {
+        if (req.lastUser.includes('ANALYST_CHANNEL_REPLY_42')) {
+          if (last?.role === 'tool') {
+            if (last.text.includes('Closed channel message')) {
+              return 'Owner acknowledged Analyst completion.'
+            }
+            toolSeq++
+            return {
+              type: 'tool_call',
+              id: `call-owner-close-${toolSeq}`,
+              name: 'respond_to_channel_message',
+              args: { noResponse: true },
+            }
+          }
           toolSeq++
           return {
             type: 'tool_call',
@@ -213,6 +224,21 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
             args: {},
           }
         }
+        if (req.lastUser.includes('Call read_channel')) {
+          if (last?.role === 'tool') {
+            return 'Owner noted channel settle.'
+          }
+          toolSeq++
+          return {
+            type: 'tool_call',
+            id: `call-owner-settle-read-${toolSeq}`,
+            name: 'read_channel',
+            args: {},
+          }
+        }
+        if (last?.role === 'tool') {
+          return 'Dispatched multi-mention to Analyst and Scribe.'
+        }
         if (req.lastUser.includes('Ask Analyst')) {
           toolSeq++
           return {
@@ -220,26 +246,59 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
             id: `call-mention-${toolSeq}`,
             name: 'post_channel_message',
             args: {
-              mention: '@Analyst',
-              text: 'CHANNEL_TASK_TOKEN_77: review release checklist.',
+              text: '@Analyst @Scribe CHANNEL_TASK_TOKEN_77: review release checklist.',
+            },
+          }
+        }
+        if (req.lastUser.includes('Post announcement')) {
+          toolSeq++
+          return {
+            type: 'tool_call',
+            id: `call-announce-${toolSeq}`,
+            name: 'post_channel_message',
+            args: {
+              text: 'ZERO_MENTION_ANNOUNCEMENT: release window starts now.',
             },
           }
         }
       }
       if (req.system.includes('You are "Analyst"')) {
         analystOfferedToolSets.push([...req.tools])
-        if (last?.role === 'tool') {
-          return 'ANALYST_SETTLE_TOKEN_42: release checklist verified.'
-        }
         if (req.lastUser.includes('CHANNEL_TASK_TOKEN_77')) {
+          if (!analystCalledRead) {
+            analystCalledRead = true
+            toolSeq++
+            return {
+              type: 'tool_call',
+              id: `call-read-${toolSeq}`,
+              name: 'read_channel',
+              args: {},
+            }
+          }
+          if (!analystResponded) {
+            analystResponded = true
+            toolSeq++
+            return {
+              type: 'tool_call',
+              id: `call-resp-analyst-${toolSeq}`,
+              name: 'respond_to_channel_message',
+              args: { text: LONG_ANALYST_REPLY },
+            }
+          }
+          return 'PRIVATE_ANALYST_SCRATCHPAD_NEVER_LEAK'
+        }
+      }
+      if (req.system.includes('You are "Scribe"')) {
+        if (req.lastUser.includes('CHANNEL_TASK_TOKEN_77') && last?.role !== 'tool') {
           toolSeq++
           return {
             type: 'tool_call',
-            id: `call-read-${toolSeq}`,
-            name: 'read_channel',
-            args: {},
+            id: `call-resp-scribe-${toolSeq}`,
+            name: 'respond_to_channel_message',
+            args: { noResponse: true },
           }
         }
+        return 'PRIVATE_SCRIBE_SCRATCHPAD_NEVER_LEAK'
       }
       return 'Idle.'
     })
@@ -293,12 +352,15 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       timeout: 15_000,
     })
 
-    // Verify both owner and sub-bot have channel tools + direct messaging tools (#169),
-    // and channel communication flowed cleanly via post_channel_message / read_channel (with no direct sub-bot-settle summary).
-    expect(ownerSawAnalystSummaryViaReadChannel).toBe(true)
+    // Verify both owner and sub-bot have channel v2 tools + direct messaging tools,
+    // and channel communication flowed cleanly via post_channel_message / respond_to_channel_message / read_channel.
+    expect(ownerSawAnalystReplyViaReadChannel).toBe(true)
     expect(ownerOfferedToolSets.length).toBeGreaterThan(0)
     expect(ownerOfferedToolSets[0]).toContain('post_channel_message')
+    expect(ownerOfferedToolSets[0]).toContain('respond_to_channel_message')
     expect(ownerOfferedToolSets[0]).toContain('read_channel')
+    expect(ownerOfferedToolSets[0]).toContain('get_channel_event')
+    expect(ownerOfferedToolSets[0]).toContain('search_channel')
     expect(ownerOfferedToolSets[0]).toContain('message_bot')
     expect(ownerOfferedToolSets[0]).toContain('respond_to_message')
 
@@ -307,8 +369,20 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       expect(offered).toContain('message_bot')
       expect(offered).toContain('respond_to_message')
       expect(offered).toContain('post_channel_message')
+      expect(offered).toContain('respond_to_channel_message')
       expect(offered).toContain('read_channel')
+      expect(offered).toContain('get_channel_event')
+      expect(offered).toContain('search_channel')
     }
+
+    // Also post a zero-recipient announcement to verify 0-mention UI rendering!
+    await botsPage.getByTestId('bot-input').fill('Post announcement now')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Dispatched multi-mention to Analyst and Scribe.' })
+      .nth(1)
+      .waitFor({ timeout: 15_000 })
 
     const sqlite = require('node:sqlite') as {
       DatabaseSync: new (file: string) => {
@@ -320,9 +394,15 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     try {
       const ownerRows = checkDb.prepare('SELECT role, payload FROM bot_messages WHERE bot_id = ?').all(ownerId)
       expect(ownerRows.some((r) => String(r.payload).includes('sub-bot-settle'))).toBe(false)
-      const sysWake = ownerRows.find((r) => r.role === 'system' && String(r.payload).includes('channel-settle'))
-      expect(sysWake).toBeDefined()
-      expect(String(sysWake!.payload)).not.toContain('ANALYST_SETTLE_TOKEN_42')
+      // Private scratchpad text NEVER leaked into bot.turn.settled!
+      const settleRows = checkDb
+        .prepare("SELECT payload FROM bot_channel_events WHERE channel_id = ? AND type = 'bot.turn.settled'")
+        .all(ownerId)
+      expect(settleRows.length).toBeGreaterThanOrEqual(1)
+      for (const row of settleRows) {
+        expect(String(row.payload)).not.toContain('PRIVATE_ANALYST_SCRATCHPAD_NEVER_LEAK')
+        expect(String(row.payload)).not.toContain('PRIVATE_SCRIBE_SCRATCHPAD_NEVER_LEAK')
+      }
     } finally {
       checkDb.close()
     }
@@ -339,20 +419,41 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
 
-    // Chronological event stream contains lifecycle events, message.posted with @Analyst mention, and bot.turn.settled.
+    // Chronological event stream renders multi-mention post (@Analyst + @Scribe), reply context (#replyToSeq + preview),
+    // zero-mention announcement (0 mention chips), and lifecycle-only bot.turn.settled.
     const stream = botsPage.getByTestId('bot-channel-events')
-    await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').waitFor()
-    await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').waitFor()
-    expect(await stream.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
-    expect(await stream.textContent()).toContain('ANALYST_SETTLE_TOKEN_42')
-    expect(await stream.getByTestId('bot-channel-mention').first().textContent()).toBe('@Analyst')
+    await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').first().waitFor()
+    await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').first().waitFor()
+    const multiMentionEvent = stream
+      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'CHANNEL_TASK_TOKEN_77', hasNotText: 'ANALYST_CHANNEL_REPLY_42' })
+    await multiMentionEvent.waitFor()
+    expect(await multiMentionEvent.getByTestId('bot-channel-mention').allTextContents()).toEqual([
+      '@Analyst',
+      '@Scribe',
+    ])
+
+    const replyEvent = stream
+      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'ANALYST_CHANNEL_REPLY_42' })
+    await replyEvent.waitFor()
+    const replyCtx = replyEvent.getByTestId('bot-channel-reply-context')
+    await replyCtx.waitFor()
+    expect(await replyCtx.textContent()).toContain('Channel Owner')
+    expect(await replyCtx.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
+
+    const zeroMentionEvent = stream
+      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'ZERO_MENTION_ANNOUNCEMENT' })
+    await zeroMentionEvent.waitFor()
+    expect(await zeroMentionEvent.getByTestId('bot-channel-mention').count()).toBe(0)
 
     // 4. Filter messages vs lifecycle & search.
     await botsPage.getByTestId('bot-channel-filter-messages').click()
     await expect
       .poll(() => stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.joined"]').count())
       .toBe(0)
-    expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count()).toBe(1)
+    expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count()).toBe(3)
 
     await botsPage.getByTestId('bot-channel-filter-lifecycle').click()
     await expect
@@ -362,7 +463,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
 
     await botsPage.getByTestId('bot-channel-filter-all').click()
     await botsPage.getByTestId('bot-channel-search').fill('CHANNEL_TASK_TOKEN_77')
-    await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBe(1)
+    await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(1)
     await botsPage.getByTestId('bot-channel-search').fill('')
     await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(5)
 
@@ -373,7 +474,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await drawer.waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Analyst')
     expect(await drawer.getAttribute('aria-label')).toBe('Transcript for Analyst')
-    await drawer.getByTestId('bot-message-assistant').filter({ hasText: 'ANALYST_SETTLE_TOKEN_42' }).waitFor()
+    await drawer.getByTestId('bot-message-assistant').filter({ hasText: 'PRIVATE_ANALYST_SCRATCHPAD_NEVER_LEAK' }).waitFor()
     // Shared Bot chat row primitives render instead of legacy debug markup.
     expect(await drawer.getByTestId('bot-channel-drawer-item').count()).toBe(0)
     expect(await drawer.locator('[data-testid="bot-message-user"][data-origin="bot"]').count()).toBeGreaterThanOrEqual(1)
@@ -496,6 +597,107 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await dialog.waitFor()
     expect(await dialog.textContent()).toContain('2 sub-bots')
     await dialog.getByTestId('confirm-cancel').click()
+
+    // Seed 0-mention, multi-mention, and reply events (including local paths to verify Remote Web sanitization)
+    const remoteDb = botsMgr.getDb()!
+    const zeroEv = remoteDb.appendChannelEvent({
+      channelId: owner.id,
+      type: 'message.posted',
+      actorBotId: owner.id,
+      payload: {
+        senderBotId: owner.id,
+        senderNameAtSend: 'Remote Owner',
+        mentions: [],
+        text: 'REMOTE_ZERO_MENTION_NOTE',
+      },
+      at: Date.now() + 10,
+    })
+    const multiEv = remoteDb.appendChannelEvent({
+      channelId: owner.id,
+      type: 'message.posted',
+      actorBotId: owner.id,
+      payload: {
+        senderBotId: owner.id,
+        senderNameAtSend: 'Remote Owner',
+        mentions: [
+          { botId: sub1.id, nameAtSend: 'Hidden Worker 1' },
+          { botId: sub2.id, nameAtSend: 'Hidden Worker 2' },
+        ],
+        text: '@"Hidden Worker 1" @"Hidden Worker 2" check /Users/alice/private/build.log',
+      },
+      at: Date.now() + 20,
+    })
+    remoteDb.appendChannelEvent({
+      channelId: owner.id,
+      type: 'message.posted',
+      actorBotId: sub1.id,
+      payload: {
+        senderBotId: sub1.id,
+        senderNameAtSend: 'Hidden Worker 1',
+        mentions: [],
+        replyToSeq: multiEv.seq,
+        replyToAuthorBotId: owner.id,
+        replyToAuthorNameAtSend: 'Remote Owner',
+        replyToPreview: 'check /Users/alice/private/build.log',
+        text: 'REMOTE_REPLY_BODY inspected /Users/alice/private/build.log cleanly.',
+      },
+      at: Date.now() + 30,
+    })
+
+    // Open owner chat and switch to Channel sub-view in Remote Web.
+    await row.click()
+    await page.getByTestId('bot-channel-toggle').click()
+    await page.getByTestId('bot-channel-view').waitFor()
+    const rwStream = page.getByTestId('bot-channel-events')
+
+    const rwZero = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${zeroEv.seq}"]`)
+    await rwZero.waitFor()
+    expect(await rwZero.getByTestId('bot-channel-mention').count()).toBe(0)
+
+    const rwMulti = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${multiEv.seq}"]`)
+    await rwMulti.waitFor()
+    expect(await rwMulti.getByTestId('bot-channel-mention').allTextContents()).toEqual([
+      '@Hidden Worker 1',
+      '@Hidden Worker 2',
+    ])
+
+    const rwReply = rwStream
+      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'REMOTE_REPLY_BODY' })
+    await rwReply.waitFor()
+    const rwReplyCtx = rwReply.getByTestId('bot-channel-reply-context')
+    await rwReplyCtx.waitFor()
+    expect(await rwReplyCtx.textContent()).toContain(`#${multiEv.seq}`)
+    expect(await rwReplyCtx.textContent()).toContain('Remote Owner')
+    // Local filesystem paths must be stripped in both body and replyToPreview!
+    expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
+
+    // Live SSE channel event renders multi-mention + reply context without manual refresh!
+    const liveReplyEv = remoteDb.appendChannelEvent({
+      channelId: owner.id,
+      type: 'message.posted',
+      actorBotId: sub2.id,
+      payload: {
+        senderBotId: sub2.id,
+        senderNameAtSend: 'Hidden Worker 2',
+        mentions: [{ botId: sub1.id, nameAtSend: 'Hidden Worker 1' }],
+        replyToSeq: zeroEv.seq,
+        replyToAuthorBotId: owner.id,
+        replyToAuthorNameAtSend: 'Remote Owner',
+        replyToPreview: 'REMOTE_ZERO_MENTION_NOTE',
+        text: 'LIVE_SSE_REPLY_TOKEN @"Hidden Worker 1" confirmed.',
+      },
+      at: Date.now() + 40,
+    })
+    eventBus.publish('bot.channel', {
+      channelId: owner.id,
+      event: liveReplyEv,
+      latestSeq: liveReplyEv.seq,
+    })
+    const rwLive = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${liveReplyEv.seq}"]`)
+    await rwLive.waitFor({ timeout: 10_000 })
+    expect(await rwLive.getByTestId('bot-channel-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
+    expect(await rwLive.getByTestId('bot-channel-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
   })
 
   test('renders shared Bot chat rows in read-only channel transcript drawer with live updates, pagination, Markdown, tool full output, attachments/preview, and zero mutating controls (#179)', async () => {

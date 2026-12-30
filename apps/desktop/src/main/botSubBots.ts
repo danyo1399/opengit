@@ -990,9 +990,9 @@ export function canBotMessageTarget(
 }
 
 /**
- * Format a durable owner inbox wake prompt when a sub-bot settles a turn on the channel.
+ * Format a durable owner inbox wake prompt when one or more sub-bots settle turns on the channel.
  * Carries channel/event sequence metadata and instructs the owner to call `read_channel`
- * without duplicating the canonical settlement summary outside the channel stream.
+ * without duplicating private assistant text outside the channel stream.
  */
 export function formatChannelSettleWakeText(input: {
   channelId: string
@@ -1000,9 +1000,40 @@ export function formatChannelSettleWakeText(input: {
   childId: string
   childName: string
   status: 'completed' | 'error'
+  responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
+  responseChannelSeq?: number | null
+  coalesced?: ReadonlyArray<{
+    channelSeq: number
+    childId: string
+    childName: string
+    status: 'completed' | 'error'
+    responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
+    responseChannelSeq?: number | null
+  }>
 }): string {
-  const outcome = input.status === 'error' ? 'ended with an error' : 'finished its turn'
-  return `Channel update (channel ${input.channelId}, seq #${input.channelSeq}): sub-bot "${input.childName}" (${input.childId}) ${outcome}. Call read_channel to read the bot.turn.settled event and catch up on channel activity.`
+  const describeOutcome = (item: {
+    status: 'completed' | 'error'
+    responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
+    responseChannelSeq?: number | null
+  }): string => {
+    if (item.status === 'error' || item.responseOutcome === 'error') return 'ended with an error'
+    if (item.responseOutcome === 'no_reply') return 'ended without required channel response'
+    if (item.responseOutcome === 'no_response') return 'closed its channel turn with noResponse'
+    if (item.responseOutcome === 'replied' && typeof item.responseChannelSeq === 'number') {
+      return `responded in channel message #${item.responseChannelSeq}`
+    }
+    return 'finished its turn'
+  }
+
+  if (input.coalesced && input.coalesced.length > 1) {
+    const items = input.coalesced
+      .map((item) => `- seq #${item.channelSeq}: sub-bot "${item.childName}" (${item.childId}) ${describeOutcome(item)}`)
+      .join('\n')
+    return `Channel updates (channel ${input.channelId}, latest seq #${input.channelSeq}, ${input.coalesced.length} sub-bot turns settled):\n${items}\nCall read_channel to inspect the bot.turn.settled lifecycle events and catch up on channel activity (informational only; no respond_to_channel_message required).`
+  }
+
+  const outcome = describeOutcome(input)
+  return `Channel update (channel ${input.channelId}, seq #${input.channelSeq}): sub-bot "${input.childName}" (${input.childId}) ${outcome}. Call read_channel to read the bot.turn.settled event and catch up on channel activity (informational only; no respond_to_channel_message required).`
 }
 
 /** Format a bounded summary notification sent to a parent bot when a child finishes a run. */

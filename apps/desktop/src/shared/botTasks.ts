@@ -121,6 +121,7 @@ export interface BotWaitTaskRecord {
   targetBotName: string
   channelId: string | null
   channelSeq: number | null
+  responseChannelSeq: number | null
   sourceMessageId: string | null
   toolCallId: string | null
   targetInboxId: string | null
@@ -161,6 +162,7 @@ export interface BotTaskRefs {
   targetBotId?: string | null
   channelId?: string | null
   channelSeq?: number | null
+  responseChannelSeq?: number | null
   outgoingMessageId?: string | null
   cliAgentId?: string | null
   workflowId?: string | null

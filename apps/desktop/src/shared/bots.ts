@@ -104,26 +104,43 @@ import { formatBotHandle, formatBotNameHandle } from './botHandles'
 
 export {
   areBotsInSameChannel,
+  BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS,
+  BOT_CHANNEL_EVENT_MAX_CHARS,
   BOT_CHANNEL_EVENT_TYPES,
   BOT_CHANNEL_LIFECYCLE_EVENT_TYPES,
   BOT_CHANNEL_MESSAGE_EVENT_TYPES,
+  BOT_CHANNEL_READ_BATCH_MAX_CHARS,
   BOT_CHANNEL_READ_DEFAULT_LIMIT,
   BOT_CHANNEL_READ_MAX_LIMIT,
+  BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS,
+  BOT_CHANNEL_SEARCH_DEFAULT_LIMIT,
+  BOT_CHANNEL_SEARCH_MAX_LIMIT,
   BOT_CHANNEL_UI_DEFAULT_LIMIT,
   BOT_CHANNEL_UI_MAX_LIMIT,
+  clampChannelEventMaxChars,
   clampChannelReadLimit,
+  clampChannelSearchLimit,
   clampChannelUiLimit,
+  DEFAULT_BOT_CHANNEL_MAX_FANOUT,
+  extractChannelEventSearchText,
+  extractChannelMentionTokens,
+  formatChannelEventForReadTool,
   formatChannelEventSummary,
   isValidBotChannelEventType,
   listChannelMembers,
+  makeChannelReplyPreview,
   matchesChannelEventFilter,
   matchesChannelEventSearch,
   projectChannelMessageText,
   resolveBotChannelId,
   resolveChannelDisplayName,
+  resolveChannelEventMentionsForDisplay,
   resolveChannelMentionFromText,
+  resolveChannelMessageMentions,
   resolveChannelMessageTarget,
   resolveExplicitChannelMention,
+  validateChannelPostArgs,
+  validateRespondToChannelArgs,
   type BotChannelAttachmentMeta,
   type BotChannelCursor,
   type BotChannelDetail,
@@ -145,8 +162,14 @@ export {
   type BotTurnSettledPayload,
   type ChannelCreatedPayload,
   type ChannelMessagePostedPayload,
+  type ChannelTurnResponseOutcome,
+  type FormattedChannelEventForTool,
   type MentionCandidate,
   type ResolveChannelMentionResult,
+  type ResolveChannelMentionsErrorCode,
+  type ResolveChannelMentionsResult,
+  type ValidatedChannelPostArgs,
+  type ValidatedRespondToChannelArgs,
 } from './botChannels'
 
 export {
@@ -159,6 +182,7 @@ export {
   parseBotInboxPartitionKey,
   type BotInboxAttachmentRef,
   type BotInboxBackgroundWakeItem,
+  type BotInboxChannelSettleItem,
   type BotInboxItem,
   type BotInboxPromptKind,
   type BotInboxRoutineMeta,
@@ -3154,21 +3178,21 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, direct parent only, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels (`post_channel_message`/`read_channel`) are separate (no `respond_to_message`); address `@<name-slug>`/`@<id>`.',
+          '- Channels: `post_channel_message` (inline `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels (`post_channel_message`/`read_channel`) are separate (no `respond_to_message`); address `@<name-slug>`/`@<id>`.',
+          '- Channels: `post_channel_message` (inline `@<name-slug>`/`@<id>`, `replyToSeq`); channel turns require `respond_to_channel_message` (auto-replies or `{ noResponse: true }`); `read_channel`, `get_channel_event`, `search_channel`.',
         ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
     parentId
-      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section, inspect profile/section/parent/status via `get_bot` (private config owner-scoped); `update_bot` is self-only. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled`, waking owner to `read_channel`.'
-      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect profile/section/parent/status via `get_bot` (private config owner-scoped); manage via `update_bot`/`botId`. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled`, waking owner to `read_channel`.',
+      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section, inspect via `get_bot`; `update_bot` is self-only. Channel turns record lifecycle `bot.turn.settled` without auto-publishing text.'
+      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect via `get_bot`; manage via `update_bot`/`botId`. Channel turns record lifecycle `bot.turn.settled` without auto-publishing text.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -3445,6 +3469,25 @@ export function formatDirectResponseObligationReminder(input: {
   ].join(' ')
 }
 
+/** Format a bounded internal continuation reminder when a channel-triggered turn tries to settle without calling `respond_to_channel_message`. */
+export function formatChannelResponseObligationReminder(input: {
+  channelId: string
+  channelSeq: number
+  senderBotId: string
+  senderBotName?: string
+  attempt: number
+  maxAttempts: number
+}): string {
+  const senderLabel = input.senderBotName?.trim()
+    ? `"${input.senderBotName.trim()}" (${input.senderBotId})`
+    : input.senderBotId
+  return [
+    `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required channel response obligation for channel message #${input.channelSeq} from ${senderLabel}.`,
+    'Plain assistant text in your transcript is NEVER auto-published to the channel and does NOT satisfy the obligation.',
+    'Before this turn can settle, call `respond_to_channel_message` with either `{ text, attachments? }` (automatically replying to the triggering channel event) or `{ noResponse: true }` to close silently without posting.',
+  ].join(' ')
+}
+
 export type StaleSkillUnavailableReason = 'deleted' | 'excluded' | 'invalid' | 'missing' | 'conflicted'
 
 export interface BotStaleSkillNotice {
@@ -3542,6 +3585,7 @@ export function renderBotTurnInstructions(
       messageId?: string
       channelId?: string
       channelSeq?: number
+      replyToSeq?: number
       directKind?: DirectBotMessageKind
       replyTo?: DirectBotMessageReplyTo
     }
@@ -3560,10 +3604,14 @@ export function renderBotTurnInstructions(
   if (bot.activeBotOrigin) {
     const senderLabel = bot.activeBotOrigin.botName?.trim() || bot.activeBotOrigin.botId
     if (bot.activeBotOrigin.channelId) {
+      const seqLabel =
+        typeof bot.activeBotOrigin.channelSeq === 'number' ? `channel message #${bot.activeBotOrigin.channelSeq}` : 'this channel message'
       const lines = [
-        '## Active turn: replying to a bot-origin message',
-        'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.',
-        'Answer once directly in your response. Do NOT call `post_channel_message` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+        '## Active turn: channel message (response required)',
+        'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting (use `get_channel_event` or `search_channel` for full historical lookup without moving your cursor).',
+        'Plain assistant text in your transcript is NEVER auto-published to the channel and does NOT satisfy your obligation.',
+        `Before this turn can settle, you MUST call \`respond_to_channel_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@handle\` mentions) or \`{ noResponse: true }\` to close silently without posting.`,
+        'You may still use `post_channel_message` during the turn to coordinate with other channel members, but `post_channel_message` does not satisfy this turn’s `respond_to_channel_message` obligation.',
       ]
       sections.push(lines.join('\n'))
     } else if (bot.activeBotOrigin.directKind === 'reply') {
@@ -3615,8 +3663,9 @@ export function renderBotTurnInstructions(
     } else if (bot.activeSystemOrigin.source === 'channel-settle') {
       sections.push(
         [
-          '## Active turn: channel settle wake',
-          'Call `read_channel` to read the canonical `bot.turn.settled` event and catch up on unseen channel activity from your high-water mark before responding.',
+          '## Active turn: channel settle wake (informational)',
+          'This is an informational system notification with NO `respond_to_channel_message` obligation.',
+          'Call `read_channel` to read the canonical `bot.turn.settled` lifecycle event and catch up on unseen channel activity from your high-water mark before acting.',
           'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to sub-bots.',
         ].join('\n'),
       )
@@ -3787,6 +3836,7 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     label?: unknown
     channelId?: unknown
     channelSeq?: unknown
+    replyToSeq?: unknown
     directKind?: unknown
     replyTo?: unknown
   }
@@ -3794,6 +3844,10 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
   const channelSeq =
     typeof item.channelSeq === 'number' && Number.isSafeInteger(item.channelSeq) && item.channelSeq > 0
       ? item.channelSeq
+      : undefined
+  const replyToSeq =
+    typeof item.replyToSeq === 'number' && Number.isSafeInteger(item.replyToSeq) && item.replyToSeq > 0
+      ? item.replyToSeq
       : undefined
   if (item.kind === 'user') return { kind: 'user' }
   if (item.kind === 'bot') {
@@ -3809,6 +3863,7 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
       ...(botName ? { botName } : {}),
       ...(channelId ? { channelId } : {}),
       ...(channelSeq !== undefined ? { channelSeq } : {}),
+      ...(channelId && replyToSeq !== undefined ? { replyToSeq } : {}),
       ...(directKind ? { directKind } : {}),
       ...(replyTo ? { replyTo } : {}),
     }
@@ -3894,14 +3949,18 @@ export function formatOriginPrompt(
           : ''
     const messageInfo = rawMsgId ? `, message #${rawMsgId}` : ''
     const hopInfo = chain ? `, hop ${chain.hops}/${maxHops}` : ''
+    const replySeqInfo =
+      origin.channelId && typeof origin.replyToSeq === 'number'
+        ? `, replyToSeq: ${origin.replyToSeq}`
+        : ''
     const channelInfo =
       origin.channelId && typeof origin.channelSeq === 'number'
-        ? `, channel: ${origin.channelId}, seq: ${origin.channelSeq}`
+        ? `, channel: ${origin.channelId}, seq: ${origin.channelSeq}${replySeqInfo}`
         : origin.channelId
-          ? `, channel: ${origin.channelId}`
+          ? `, channel: ${origin.channelId}${replySeqInfo}`
           : ''
     const catchUpHint = origin.channelId
-      ? ' Call read_channel to catch up on channel activity before acting.'
+      ? ' Call read_channel to catch up on channel activity before acting, then call respond_to_channel_message.'
       : ''
     if (!origin.channelId && origin.directKind === 'reply') {
       const replyMessageId = parseSafeReplyMessageId(origin.replyTo?.messageId)

@@ -5834,6 +5834,51 @@ body,
   font-family: var(--font-mono, monospace);
 }
 
+.rw-channel__reply-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--bg-hover) 70%, transparent);
+  font-size: 12px;
+  color: var(--text-muted);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.rw-channel__reply-icon {
+  flex-shrink: 0;
+  align-self: center;
+  color: var(--accent);
+}
+
+.rw-channel__reply-ref {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rw-channel__reply-author {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.rw-channel__reply-author--deleted {
+  color: var(--text-muted);
+}
+
+.rw-channel__reply-preview {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
 .rw-channel__event-body {
   font-size: 13px;
   line-height: 1.45;

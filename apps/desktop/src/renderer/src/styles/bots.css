@@ -4701,6 +4701,52 @@
   font-family: var(--font-mono, monospace);
 }
 
+.og-bots__channel-reply-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--bg-hover) 70%, transparent);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.og-bots__channel-reply-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  align-self: center;
+  color: var(--accent);
+}
+
+.og-bots__channel-reply-ref {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.og-bots__channel-reply-author {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bots__channel-reply-author--deleted {
+  color: var(--text-muted);
+}
+
+.og-bots__channel-reply-preview {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
 .og-bots__channel-event-body {
   color: var(--text);
   line-height: 1.45;

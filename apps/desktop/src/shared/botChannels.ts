@@ -52,6 +52,17 @@ export const BOT_CHANNEL_READ_MAX_LIMIT = 100
 export const BOT_CHANNEL_UI_DEFAULT_LIMIT = 50
 export const BOT_CHANNEL_UI_MAX_LIMIT = 200
 
+/** Default maximum woken recipients per channel post (fan-out cap). */
+export const DEFAULT_BOT_CHANNEL_MAX_FANOUT = 10
+
+/** Bounded text budget defaults for `read_channel`, `get_channel_event`, and `search_channel`. */
+export const BOT_CHANNEL_READ_BATCH_MAX_CHARS = 32_768
+export const BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS = 16_384
+export const BOT_CHANNEL_EVENT_MAX_CHARS = 65_536
+export const BOT_CHANNEL_SEARCH_DEFAULT_LIMIT = 10
+export const BOT_CHANNEL_SEARCH_MAX_LIMIT = 50
+export const BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS = 200
+
 export function clampChannelReadLimit(limit?: number): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
     return BOT_CHANNEL_READ_DEFAULT_LIMIT
@@ -69,6 +80,26 @@ export function clampChannelUiLimit(limit?: number): number {
   const rounded = Math.floor(limit)
   if (rounded < 1) return 1
   if (rounded > BOT_CHANNEL_UI_MAX_LIMIT) return BOT_CHANNEL_UI_MAX_LIMIT
+  return rounded
+}
+
+export function clampChannelEventMaxChars(maxChars?: number): number {
+  if (typeof maxChars !== 'number' || !Number.isFinite(maxChars)) {
+    return BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS
+  }
+  const rounded = Math.floor(maxChars)
+  if (rounded < 1) return 1
+  if (rounded > BOT_CHANNEL_EVENT_MAX_CHARS) return BOT_CHANNEL_EVENT_MAX_CHARS
+  return rounded
+}
+
+export function clampChannelSearchLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return BOT_CHANNEL_SEARCH_DEFAULT_LIMIT
+  }
+  const rounded = Math.floor(limit)
+  if (rounded < 1) return 1
+  if (rounded > BOT_CHANNEL_SEARCH_MAX_LIMIT) return BOT_CHANNEL_SEARCH_MAX_LIMIT
   return rounded
 }
 
@@ -112,10 +143,20 @@ export interface BotRenamedPayload {
 export interface ChannelMessagePostedPayload {
   senderBotId: string
   senderNameAtSend: string
-  recipientBotId: string
-  /** V1: always one recipient mention (`[{ botId, nameAtSend }]`). */
+  /** Legacy v1 single-recipient field — omitted on new v2 posts, kept optional for historical reads. */
+  recipientBotId?: string | null
+  /** Zero, one, or more deduplicated body `@handle` mentions preserving first-appearance order. */
   mentions: BotChannelMention[]
+  /** Optional reply target referencing an existing `message.posted` event `seq` in the same channel. */
+  replyToSeq?: number
+  /** Immutable snapshot of the referenced event's author bot ID at send time. */
+  replyToAuthorBotId?: string
+  /** Immutable snapshot of the referenced event's author display name at send time. */
+  replyToAuthorNameAtSend?: string
+  /** Bounded preview excerpt of the referenced event at send time (pagination-safe). */
+  replyToPreview?: string
   text: string
+  /** Metadata-only attachments (`name`, `kind`; no recipient-specific `attachmentId` on new posts). */
   attachments?: BotChannelAttachmentMeta[]
   sourceMessageId?: number | string | null
   sourceTurnId?: string | null
@@ -123,13 +164,19 @@ export interface ChannelMessagePostedPayload {
   hops?: number | null
 }
 
+/** Structured lifecycle response outcome recorded on `bot.turn.settled` channel events. */
+export type ChannelTurnResponseOutcome = 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted'
+
 export interface BotTurnSettledPayload {
   botId: string
   botNameAtSend: string
   parentBotId: string
   status: 'completed' | 'error'
+  /** Concise lifecycle/status/error metadata only — never private final assistant text. */
   summary: string
   error?: string | null
+  responseOutcome?: ChannelTurnResponseOutcome | null
+  responseChannelSeq?: number | null
   sourceMessageId?: number | string | null
   sourceTurnId?: string | null
 }
@@ -545,7 +592,7 @@ export function resolveExplicitChannelMention(input: {
     return {
       ok: false,
       code: 'unknown_mention',
-      reason: `Unknown channel member "@${unquoted}". Use list_bots (scope: "channel") to see current channel members.`,
+      reason: `Unknown channel member "@${unquoted}". Use list_bots (scope: "channel") to see current channel members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
       unresolvedLabel: unquoted,
     }
   }
@@ -554,9 +601,10 @@ export function resolveExplicitChannelMention(input: {
     const candidates: MentionCandidate[] = matched.matches.map((m) => ({
       botId: m.id,
       name: m.name || m.id,
+      handle: formatBotHandle(m.id),
     }))
-    const formatted = candidates.map((c) => `"${c.name}" (${formatBotHandle(c.botId)})`).join(', ')
-    const exampleHandle = candidates[0] ? formatBotHandle(candidates[0].botId) : '@<id>'
+    const formatted = candidates.map((c) => `"${c.name}" (${c.handle})`).join(', ')
+    const exampleHandle = candidates[0]?.handle ?? '@<id>'
     return {
       ok: false,
       code: 'ambiguous_mention',
@@ -581,33 +629,22 @@ export function resolveExplicitChannelMention(input: {
 }
 
 /**
- * Extract and resolve `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` mentions
- * from message text against current channel members.
+ * Extract raw `@...` mention labels from message text against current channel members.
  *
- * - Skips Markdown inline code spans and fenced code blocks to avoid false positives.
+ * - Skips Markdown inline code spans and fenced code blocks.
  * - Skips email-like patterns and double-`@` prefixes.
- * - Matches known member IDs, name slugs, and display names longest-first at boundaries
- *   (treating `-` as a non-boundary character so `@qa-helper` never partially matches `QA`).
- * - Enforces v1 single-recipient, no-self-mention, unknown-member, and ambiguity rules.
+ * - Matches quoted `@"Name With Spaces"` and longest-first known member IDs, name slugs,
+ *   and display names at boundaries (treating `-` as a non-boundary character so `@qa-helper`
+ *   never partially matches `QA`), with single-token fallback for unknown mentions.
  */
-export function resolveChannelMentionFromText(input: {
-  text: string
-  senderBotId: string
-  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>
-}): ResolveChannelMentionResult {
-  const text = input.text
-  if (!text.trim()) {
-    return {
-      ok: false,
-      code: 'invalid_mention',
-      reason: 'Provide a target botId, mention, or @<handle> / @<name> in message text.',
-    }
-  }
+export function extractChannelMentionTokens(
+  text: string,
+  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>,
+): string[] {
+  if (!text.trim()) return []
 
-  // Known member IDs, name slugs, and display names sorted longest-first so longer tokens
-  // (e.g. "qa-helper" or "Docs Worker") always match before shorter prefixes (e.g. "qa" or "Docs").
   const candidateTokensMap = new Map<string, string>()
-  for (const m of input.members) {
+  for (const m of members) {
     const idTrimmed = m.id.trim()
     if (idTrimmed) {
       candidateTokensMap.set(idTrimmed.toLowerCase(), idTrimmed)
@@ -683,15 +720,372 @@ export function resolveChannelMentionFromText(input: {
     }
   }
 
+  return foundLabels
+}
+
+export type ResolveChannelMentionsErrorCode =
+  | 'not_found'
+  | 'invalid_args'
+  | 'self_message'
+  | 'access_denied'
+  | 'unknown_mention'
+  | 'ambiguous_mention'
+
+export type ResolveChannelMentionsResult<T extends BotChannelMemberRef = BotChannelMemberRef> =
+  | {
+      ok: true
+      channelId: string
+      mentions: BotChannelMention[]
+      targets: T[]
+    }
+  | {
+      ok: false
+      code: ResolveChannelMentionsErrorCode
+      reason: string
+      candidates?: MentionCandidate[]
+    }
+
+/**
+ * Shared multi-mention resolver for `post_channel_message` and `respond_to_channel_message`.
+ *
+ * - Extracts zero, one, or more body `@handle` mentions from `text`.
+ * - Resolves every mention strictly against current members of the caller's flat channel
+ *   (`@<canonical-id>` > `@<current-name-slug>` > normalized display name / `@"Name With Spaces"`).
+ * - Deduplicates resolved mentions by canonical `bot.id`, preserving first-appearance order.
+ * - Rejects self-mentions, unknown `@token`s (with backtick-escaping guidance and scope-first
+ *   `Use message_bot...` hints for visible external top-level peers, zero leakage for foreign bots),
+ *   and ambiguous mentions (with structured candidate `@<id>` handles), collecting all failures
+ *   into one clear error before any mutation occurs.
+ * - Allows zero-mention posts (`mentions: []`, `targets: []`).
+ */
+export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(input: {
+  senderBotId: string
+  text: string
+  allBots: ReadonlyArray<T>
+}): ResolveChannelMentionsResult<T> {
+  const sender = input.allBots.find((b) => b.id === input.senderBotId)
+  if (!sender) {
+    return {
+      ok: false,
+      code: 'not_found',
+      reason: `Sender bot "${input.senderBotId}" does not exist.`,
+    }
+  }
+  const channelId = resolveBotChannelId(input.senderBotId, input.allBots)
+  if (!channelId) {
+    return {
+      ok: false,
+      code: 'not_found',
+      reason: `Channel for bot "${input.senderBotId}" does not exist.`,
+    }
+  }
+  const channelMembers = listChannelMembers(channelId, input.allBots)
+  const membersById = new Map<string, T>(channelMembers.map((m) => [m.id, m]))
+  const foundLabels = extractChannelMentionTokens(input.text, channelMembers)
+  if (foundLabels.length === 0) {
+    return { ok: true, channelId, mentions: [], targets: [] }
+  }
+
+  const dedupedMentions: BotChannelMention[] = []
+  const dedupedTargets: T[] = []
+  const seenBotIds = new Set<string>()
+  const errors: Array<{ code: ResolveChannelMentionsErrorCode; reason: string; candidates?: MentionCandidate[] }> = []
+  const allCandidates: MentionCandidate[] = []
+  const seenCandidateIds = new Set<string>()
+
+  for (const label of foundLabels) {
+    const resolved = resolveExplicitChannelMention({
+      rawMention: label,
+      senderBotId: input.senderBotId,
+      members: channelMembers,
+    })
+    if (resolved.ok) {
+      if (!seenBotIds.has(resolved.mention.botId)) {
+        seenBotIds.add(resolved.mention.botId)
+        dedupedMentions.push(resolved.mention)
+        const target = membersById.get(resolved.mention.botId)
+        if (target) dedupedTargets.push(target)
+      }
+      continue
+    }
+
+    if (resolved.code === 'unknown_mention') {
+      const scoped = resolveBotTarget({
+        callerBotId: input.senderBotId,
+        ref: resolved.unresolvedLabel ?? label,
+        bots: input.allBots,
+        scope: 'channel_message',
+        allowDisplayName: true,
+      })
+      if (!scoped.ok && scoped.code === 'access_denied') {
+        errors.push({ code: 'access_denied', reason: scoped.reason })
+        continue
+      }
+      errors.push({ code: 'unknown_mention', reason: resolved.reason })
+      continue
+    }
+
+    const mappedCode: ResolveChannelMentionsErrorCode =
+      resolved.code === 'self_mention'
+        ? 'self_message'
+        : resolved.code === 'ambiguous_mention'
+          ? 'ambiguous_mention'
+          : 'invalid_args'
+    errors.push({
+      code: mappedCode,
+      reason: resolved.reason,
+      ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+    })
+    if (resolved.candidates) {
+      for (const c of resolved.candidates) {
+        if (!seenCandidateIds.has(c.botId)) {
+          seenCandidateIds.add(c.botId)
+          allCandidates.push(c)
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    const primaryCode = errors[0].code
+    const uniqueReasons = [...new Set(errors.map((e) => e.reason))]
+    return {
+      ok: false,
+      code: primaryCode,
+      reason: uniqueReasons.join(' '),
+      ...(allCandidates.length > 0 ? { candidates: allCandidates } : {}),
+    }
+  }
+
+  return {
+    ok: true,
+    channelId,
+    mentions: dedupedMentions,
+    targets: dedupedTargets,
+  }
+}
+
+export interface ValidatedChannelPostArgs {
+  text: string
+  attachments?: readonly unknown[]
+  replyToSeq?: number
+}
+
+/**
+ * Shared argument validator for `post_channel_message`, used identically by tool handlers
+ * and `beforeToolCall` policy pre-checks.
+ * Rejects removed v1 recipient properties (`botId`, `mention`, `recipientBotId`).
+ */
+export function validateChannelPostArgs(
+  rawArgs: unknown,
+  options?: { maxAttachments?: number },
+): { ok: true; value: ValidatedChannelPostArgs } | { ok: false; code: 'invalid_args'; reason: string } {
+  const params = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {}
+
+  const removedRecipientKeys = ['botId', 'mention', 'recipientBotId'].filter(
+    (key) => Object.prototype.hasOwnProperty.call(params, key) && params[key] !== undefined,
+  )
+  if (removedRecipientKeys.length > 0) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: `post_channel_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address channel members inline in text using @<handle> mentions and/or pass replyToSeq to reply to an existing channel message.`,
+    }
+  }
+
+  if (params.text !== undefined && typeof params.text !== 'string') {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Invalid text parameter: expected a string.',
+    }
+  }
+  const text = typeof params.text === 'string' ? params.text.trim() : ''
+
+  const hasAttachmentsParam = params.attachments !== undefined
+  if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Invalid attachments parameter: expected an array of attachment objects.',
+    }
+  }
+  const attachments = Array.isArray(params.attachments) ? params.attachments : undefined
+  if (hasAttachmentsParam && attachments && attachments.length === 0) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Provide at least one attachment when passing the attachments array, or omit it.',
+    }
+  }
+  if (options?.maxAttachments && attachments && attachments.length > options.maxAttachments) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: `Too many attachments (${attachments.length}); maximum is ${options.maxAttachments}.`,
+    }
+  }
+
+  let replyToSeq: number | undefined
+  if (params.replyToSeq !== undefined && params.replyToSeq !== null) {
+    if (
+      typeof params.replyToSeq !== 'number' ||
+      !Number.isSafeInteger(params.replyToSeq) ||
+      params.replyToSeq <= 0
+    ) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: 'Invalid replyToSeq: provide a positive integer channel event seq.',
+      }
+    }
+    replyToSeq = params.replyToSeq
+  }
+
+  if (!text && (!attachments || attachments.length === 0)) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Provide non-empty message text (or attachments).',
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      text,
+      ...(attachments?.length ? { attachments } : {}),
+      ...(replyToSeq !== undefined ? { replyToSeq } : {}),
+    },
+  }
+}
+
+export interface ValidatedRespondToChannelArgs {
+  noResponse: boolean
+  text?: string
+  attachments?: readonly unknown[]
+}
+
+/**
+ * Shared argument validator for `respond_to_channel_message`, used identically by tool handlers
+ * and `beforeToolCall` policy pre-checks.
+ * Rejects `replyToSeq`, `botId`, `mention`, and `recipientBotId` explicitly.
+ */
+export function validateRespondToChannelArgs(
+  rawArgs: unknown,
+  options?: { maxAttachments?: number },
+): { ok: true; value: ValidatedRespondToChannelArgs } | { ok: false; code: 'invalid_args'; reason: string } {
+  const params = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {}
+
+  const disallowedKeys = ['replyToSeq', 'botId', 'mention', 'recipientBotId'].filter(
+    (key) => Object.prototype.hasOwnProperty.call(params, key) && params[key] !== undefined,
+  )
+  if (disallowedKeys.length > 0) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: `respond_to_channel_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering channel event seq (and addresses any inline @<handle> mentions in text). To reply to a different channel event, use post_channel_message.`,
+    }
+  }
+
+  if (params.noResponse !== undefined && typeof params.noResponse !== 'boolean') {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Invalid noResponse parameter: expected a boolean.',
+    }
+  }
+  const noResponse = params.noResponse === true
+
+  if (params.text !== undefined && typeof params.text !== 'string') {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Invalid text parameter: expected a string.',
+    }
+  }
+  const text = typeof params.text === 'string' ? params.text.trim() : ''
+
+  const hasAttachmentsParam = params.attachments !== undefined
+  if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Invalid attachments parameter: expected an array of attachment objects.',
+    }
+  }
+  const attachments = Array.isArray(params.attachments) ? params.attachments : undefined
+  if (hasAttachmentsParam && attachments && attachments.length === 0) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Provide at least one attachment when passing the attachments array, or omit it.',
+    }
+  }
+  if (options?.maxAttachments && attachments && attachments.length > options.maxAttachments) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: `Too many attachments (${attachments.length}); maximum is ${options.maxAttachments}.`,
+    }
+  }
+
+  if (noResponse) {
+    if (text || (attachments && attachments.length > 0)) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: 'Provide either noResponse: true OR a response payload (text/attachments), not both.',
+      }
+    }
+    return { ok: true, value: { noResponse: true } }
+  }
+
+  if (!text && (!attachments || attachments.length === 0)) {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason: 'Provide non-empty response text (or attachments), or set noResponse: true to close without posting.',
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      noResponse: false,
+      ...(text ? { text } : {}),
+      ...(attachments?.length ? { attachments } : {}),
+    },
+  }
+}
+
+/**
+ * Legacy helper: extract and resolve mentions from message text.
+ * Now delegates to `extractChannelMentionTokens` and rejects multi-recipient mentions only when callers explicitly call it.
+ */
+export function resolveChannelMentionFromText(input: {
+  text: string
+  senderBotId: string
+  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>
+}): ResolveChannelMentionResult {
+  const text = input.text
+  if (!text.trim()) {
+    return {
+      ok: false,
+      code: 'invalid_mention',
+      reason: 'Provide a @<handle> or @<name> mention in message text.',
+    }
+  }
+
+  const foundLabels = extractChannelMentionTokens(text, input.members)
   if (foundLabels.length === 0) {
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: 'No @<handle> or @<name> mention found. Specify botId, mention, or include @<handle> in the message.',
+      reason: 'No @<handle> or @<name> mention found in message text.',
     }
   }
 
-  // Resolve each extracted label; reject if more than one distinct recipient is referenced.
   const distinctTargets = new Map<string, BotChannelMention>()
   for (const label of foundLabels) {
     const resolved = resolveExplicitChannelMention({
@@ -706,7 +1100,7 @@ export function resolveChannelMentionFromText(input: {
         ok: false,
         code: 'multiple_recipients',
         reason:
-          'Only one recipient is allowed per channel message in v1 (group/fan-out mentions are not supported).',
+          'Multiple distinct recipients detected in text; use resolveChannelMessageMentions for multi-mention delivery.',
       }
     }
   }
@@ -988,7 +1382,115 @@ export function projectChannelMessageText(
   return segments.map((s) => s.text).join('')
 }
 
-/** Return a single-line human summary for any channel event (for previews, search, and read_channel text). */
+/** Return the effective display mentions list for a `message.posted` event (backward-compatible with v1 `recipientBotId`). */
+export function resolveChannelEventMentionsForDisplay(
+  payload: Pick<ChannelMessagePostedPayload, 'mentions' | 'recipientBotId'>,
+): BotChannelMention[] {
+  if (Array.isArray(payload.mentions) && payload.mentions.length > 0) {
+    return payload.mentions
+  }
+  const legacyRecipient = typeof payload.recipientBotId === 'string' ? payload.recipientBotId.trim() : ''
+  if (legacyRecipient) {
+    return [{ botId: legacyRecipient, nameAtSend: legacyRecipient }]
+  }
+  return []
+}
+
+// eslint-disable-next-line no-control-regex
+const CHANNEL_PREVIEW_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+/** Build a bounded, sanitized single-line preview excerpt for `replyToPreview`. */
+export function makeChannelReplyPreview(
+  text: string,
+  attachments?: readonly BotChannelAttachmentMeta[],
+  maxChars = BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS,
+): string {
+  const cleaned = text
+    .replace(CHANNEL_PREVIEW_CONTROL_CHARS_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const base =
+    cleaned ||
+    (attachments && attachments.length > 0
+      ? attachments.length === 1
+        ? `[Attachment: ${attachments[0].name}]`
+        : `[${attachments.length} attachments: ${attachments.map((a) => a.name).join(', ')}]`
+      : '')
+  if (!base) return ''
+  const cap = Math.max(16, Math.floor(maxChars))
+  return base.length > cap ? `${base.slice(0, cap - 1).trimEnd()}…` : base
+}
+
+/** Extract plain searchable text from a channel event for persistent SQLite FTS5 indexing (`bot_channel_events_fts`). */
+export function extractChannelEventSearchText(event: BotChannelEvent): string {
+  const parts: string[] = [event.type, event.actorBotId]
+  const push = (val: string | null | undefined) => {
+    const trimmed = typeof val === 'string' ? val.trim() : ''
+    if (trimmed) parts.push(trimmed)
+  }
+  const pushIdentity = (botId?: string | null, name?: string | null) => {
+    push(botId)
+    push(name)
+    if (name) {
+      const nameSlug = deriveBotNameSlug(name)
+      if (nameSlug) push(nameSlug)
+    }
+  }
+
+  switch (event.type) {
+    case 'message.posted': {
+      pushIdentity(event.payload.senderBotId, event.payload.senderNameAtSend)
+      if (event.payload.recipientBotId) pushIdentity(event.payload.recipientBotId, undefined)
+      for (const m of event.payload.mentions) {
+        pushIdentity(m.botId, m.nameAtSend)
+      }
+      if (event.payload.replyToSeq !== undefined) {
+        parts.push(`#${event.payload.replyToSeq}`)
+      }
+      pushIdentity(event.payload.replyToAuthorBotId, event.payload.replyToAuthorNameAtSend)
+      push(event.payload.replyToPreview)
+      push(event.payload.text)
+      if (event.payload.attachments?.length) {
+        for (const att of event.payload.attachments) {
+          push(att.name)
+        }
+      }
+      break
+    }
+    case 'bot.turn.settled': {
+      pushIdentity(event.payload.botId, event.payload.botNameAtSend)
+      push(event.payload.status)
+      push(event.payload.responseOutcome)
+      if (event.payload.responseChannelSeq) parts.push(`#${event.payload.responseChannelSeq}`)
+      push(event.payload.summary)
+      push(event.payload.error)
+      break
+    }
+    case 'bot.renamed': {
+      pushIdentity(event.payload.botId, event.payload.previousName)
+      pushIdentity(event.payload.botId, event.payload.newName)
+      break
+    }
+    case 'bot.joined': {
+      pushIdentity(event.payload.botId, event.payload.botName)
+      push(event.payload.role)
+      break
+    }
+    case 'bot.left': {
+      pushIdentity(event.payload.botId, event.payload.botName)
+      push(event.payload.reason)
+      break
+    }
+    case 'channel.created': {
+      pushIdentity(event.payload.ownerBotId, event.payload.ownerName)
+      break
+    }
+  }
+
+  return parts.join('\n')
+}
+
+/** Return a single-line human summary for any channel event (for BotChannelSummary / bot-list UI previews). */
 export function formatChannelEventSummary(
   event: BotChannelEvent,
   currentNameById: ReadonlyMap<string, string> = new Map(),
@@ -1015,15 +1517,18 @@ export function formatChannelEventSummary(
         event.payload.senderNameAtSend,
         currentNameById,
       )
-      const firstMention = event.payload.mentions[0]
-      const recipient = firstMention
-        ? resolveChannelDisplayName(firstMention.botId, firstMention.nameAtSend, currentNameById)
-        : resolveChannelDisplayName(event.payload.recipientBotId, event.payload.recipientBotId, currentNameById)
+      const displayMentions = resolveChannelEventMentionsForDisplay(event.payload)
+      const mentionNames = displayMentions.map(
+        (m) => `@${resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById)}`,
+      )
+      const replyPrefix =
+        typeof event.payload.replyToSeq === 'number' ? ` ↩ #${event.payload.replyToSeq}` : ''
+      const mentionPrefix = mentionNames.length > 0 ? ` → ${mentionNames.join(', ')}` : ''
       const body = projectChannelMessageText(event.payload.text, event.payload.mentions, currentNameById)
         .replace(/\s+/g, ' ')
         .trim()
       const preview = body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body
-      return `${sender} → @${recipient}: ${preview || '(attachment)'}`
+      return `${sender}${replyPrefix}${mentionPrefix}: ${preview || '(attachment)'}`
     }
     case 'bot.turn.settled': {
       const name = resolveChannelDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
@@ -1032,6 +1537,162 @@ export function formatChannelEventSummary(
       const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
       return preview ? `${name} ${verb}: ${preview}` : `${name} ${verb}`
     }
+  }
+}
+
+export interface FormattedChannelEventForTool {
+  /** Rendered multi-line tool text representation of the event (never truncated to 140 chars). */
+  rendered: string
+  /** Full projected primary text content (e.g. `message.posted` text or `bot.turn.settled` summary). */
+  contentText: string
+  /** Returned slice of `contentText` after applying `offset`/`maxChars`. */
+  returnedContent: string
+  totalChars: number
+  returnedChars: number
+  offset: number
+  truncated: boolean
+  hasMore: boolean
+  nextOffset: number | null
+}
+
+/**
+ * Render a full rename-projected channel event for `read_channel` and `get_channel_event` tool text output.
+ * Supports deterministic character-offset chunking for oversized events with a `get_channel_event` hint.
+ */
+export function formatChannelEventForReadTool(
+  event: BotChannelEvent,
+  currentNameById: ReadonlyMap<string, string> = new Map(),
+  options?: { offset?: number; maxChars?: number },
+): FormattedChannelEventForTool {
+  const ts = new Date(event.at).toISOString()
+  const maxChars =
+    typeof options?.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars >= 1
+      ? Math.floor(options.maxChars)
+      : undefined
+
+  if (event.type === 'message.posted') {
+    const sender = resolveChannelDisplayName(
+      event.payload.senderBotId,
+      event.payload.senderNameAtSend,
+      currentNameById,
+    )
+    const displayMentions = resolveChannelEventMentionsForDisplay(event.payload)
+    const mentionList = displayMentions.map(
+      (m) => `@${resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById)} (${formatBotHandle(m.botId)})`,
+    )
+    const replyPart =
+      typeof event.payload.replyToSeq === 'number'
+        ? (() => {
+            const replyAuthor = event.payload.replyToAuthorBotId
+              ? resolveChannelDisplayName(
+                  event.payload.replyToAuthorBotId,
+                  event.payload.replyToAuthorNameAtSend ?? event.payload.replyToAuthorBotId,
+                  currentNameById,
+                )
+              : event.payload.replyToAuthorNameAtSend?.trim() || ''
+            return replyAuthor
+              ? ` (reply to #${event.payload.replyToSeq} by ${replyAuthor})`
+              : ` (reply to #${event.payload.replyToSeq})`
+          })()
+        : ''
+    const mentionPart = mentionList.length > 0 ? ` → ${mentionList.join(', ')}` : ''
+    const header = `#${event.seq} [message.posted] (${ts}) ${sender} (${formatBotHandle(event.payload.senderBotId)})${replyPart}${mentionPart}`
+
+    const projectedText = projectChannelMessageText(event.payload.text, event.payload.mentions, currentNameById)
+    const totalChars = projectedText.length
+    const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
+    const limit = maxChars ?? Math.max(1, totalChars)
+    const returnedContent = maxChars !== undefined ? projectedText.slice(safeOffset, safeOffset + limit) : projectedText.slice(safeOffset)
+    const hasMore = safeOffset + returnedContent.length < totalChars
+    const truncated = safeOffset > 0 || hasMore
+    const nextOffset = hasMore ? safeOffset + returnedContent.length : null
+
+    const lines: string[] = [header]
+    if (typeof event.payload.replyToSeq === 'number' && event.payload.replyToPreview) {
+      lines.push(`> #${event.payload.replyToSeq}: ${event.payload.replyToPreview}`)
+    }
+    if (returnedContent) {
+      lines.push(returnedContent)
+    } else if (totalChars === 0 && event.payload.attachments?.length) {
+      lines.push('(attachment)')
+    }
+    if (hasMore && nextOffset !== null) {
+      lines.push(
+        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_channel_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
+      )
+    }
+    if (event.payload.attachments && event.payload.attachments.length > 0) {
+      const attDesc = event.payload.attachments
+        .map((att) => (att.kind ? `${att.name} (${att.kind})` : att.name))
+        .join(', ')
+      lines.push(`Attachments: ${attDesc}`)
+    }
+    return {
+      rendered: lines.join('\n'),
+      contentText: projectedText,
+      returnedContent,
+      totalChars,
+      returnedChars: returnedContent.length,
+      offset: safeOffset,
+      truncated,
+      hasMore,
+      nextOffset,
+    }
+  }
+
+  if (event.type === 'bot.turn.settled') {
+    const name = resolveChannelDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+    const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
+    const outcomeTag = event.payload.responseOutcome ? ` [${event.payload.responseOutcome}]` : ''
+    const respSeqTag =
+      typeof event.payload.responseChannelSeq === 'number' ? ` (response #${event.payload.responseChannelSeq})` : ''
+    const fullContent = [event.payload.summary, event.payload.error].filter(Boolean).join(' — ').trim()
+    const totalChars = fullContent.length
+    const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
+    const limit = maxChars ?? Math.max(1, totalChars)
+    const returnedContent = maxChars !== undefined ? fullContent.slice(safeOffset, safeOffset + limit) : fullContent.slice(safeOffset)
+    const hasMore = safeOffset + returnedContent.length < totalChars
+    const truncated = safeOffset > 0 || hasMore
+    const nextOffset = hasMore ? safeOffset + returnedContent.length : null
+    const header = `#${event.seq} [bot.turn.settled] (${ts}) ${name} (${formatBotHandle(event.payload.botId)}) ${verb}${outcomeTag}${respSeqTag}`
+    const lines = [returnedContent ? `${header}: ${returnedContent}` : header]
+    if (hasMore && nextOffset !== null) {
+      lines.push(
+        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_channel_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
+      )
+    }
+    return {
+      rendered: lines.join('\n'),
+      contentText: fullContent,
+      returnedContent,
+      totalChars,
+      returnedChars: returnedContent.length,
+      offset: safeOffset,
+      truncated,
+      hasMore,
+      nextOffset,
+    }
+  }
+
+  const summary = formatChannelEventSummary(event, currentNameById)
+  const totalChars = summary.length
+  const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
+  const limit = maxChars ?? Math.max(1, totalChars)
+  const returnedContent = maxChars !== undefined ? summary.slice(safeOffset, safeOffset + limit) : summary.slice(safeOffset)
+  const hasMore = safeOffset + returnedContent.length < totalChars
+  const truncated = safeOffset > 0 || hasMore
+  const nextOffset = hasMore ? safeOffset + returnedContent.length : null
+  const rendered = `#${event.seq} [${event.type}] (${ts}) ${returnedContent}`
+  return {
+    rendered,
+    contentText: summary,
+    returnedContent,
+    totalChars,
+    returnedChars: returnedContent.length,
+    offset: safeOffset,
+    truncated,
+    hasMore,
+    nextOffset,
   }
 }
 
@@ -1088,14 +1749,23 @@ export function matchesChannelEventSearch(
     case 'message.posted':
       return (
         event.payload.text.toLowerCase().includes(needle) ||
+        (event.payload.replyToPreview?.toLowerCase().includes(needle) ?? false) ||
+        (event.payload.replyToSeq !== undefined && `#${event.payload.replyToSeq}`.includes(needle)) ||
         matchesIdentity(event.payload.senderNameAtSend, event.payload.senderBotId) ||
         matchesIdentity(currentNameById.get(event.payload.senderBotId), event.payload.senderBotId) ||
-        matchesIdentity(currentNameById.get(event.payload.recipientBotId), event.payload.recipientBotId) ||
+        (event.payload.recipientBotId
+          ? matchesIdentity(currentNameById.get(event.payload.recipientBotId), event.payload.recipientBotId)
+          : false) ||
+        (event.payload.replyToAuthorBotId
+          ? matchesIdentity(event.payload.replyToAuthorNameAtSend, event.payload.replyToAuthorBotId) ||
+            matchesIdentity(currentNameById.get(event.payload.replyToAuthorBotId), event.payload.replyToAuthorBotId)
+          : false) ||
         event.payload.mentions.some(
           (m) =>
             matchesIdentity(m.nameAtSend, m.botId) ||
             matchesIdentity(currentNameById.get(m.botId), m.botId),
-        )
+        ) ||
+        (event.payload.attachments?.some((att) => att.name.toLowerCase().includes(needle)) ?? false)
       )
     case 'bot.turn.settled':
       return (

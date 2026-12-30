@@ -245,7 +245,7 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
 
     // All descendants are reparented directly to bot-root.
     expect(db.getBot('bot-root')?.parentBotId).toBeNull()
@@ -339,8 +339,8 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
     if (!ambig.ok) {
       expect(ambig.code).toBe('ambiguous_mention')
       expect(ambig.candidates).toEqual([
-        { botId: 'bot-dup1', name: 'Helper' },
-        { botId: 'bot-dup2', name: 'Helper' },
+        { botId: 'bot-dup1', name: 'Helper', handle: '@bot-dup1' },
+        { botId: 'bot-dup2', name: 'Helper', handle: '@bot-dup2' },
       ])
       expect(ambig.reason).toContain('bot-dup1')
       expect(ambig.reason).toContain('bot-dup2')
@@ -548,17 +548,14 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
           receivedPrompts.push({ sessionId, message })
           if (message === 'MENTION_WORKER_A') {
             toolResults.mentionA = await callTool('post_channel_message', {
-              mention: '@Worker A',
-              text: 'Please analyze module X',
+              text: '@"Worker A" Please analyze module X',
             })
             // Try invalid self-mention and unknown mention -> must NOT append channel events.
             toolResults.selfMention = await callTool('post_channel_message', {
-              mention: '@Coordinator',
-              text: 'Talking to myself',
+              text: '@Coordinator Talking to myself',
             })
             toolResults.unknownMention = await callTool('post_channel_message', {
-              mention: '@Nobody',
-              text: 'Hello?',
+              text: '@Nobody Hello?',
             })
             // Cross-channel top-level peer message -> accepted via message_bot, NOT in family channel stream.
             toolResults.peerMsg = await callTool('message_bot', {
@@ -569,9 +566,10 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
             toolResults.workerACatchUp = await callTool('read_channel', {})
             // Sibling-to-sibling mention inside same flat channel via post_channel_message!
             toolResults.siblingMsg = await callTool('post_channel_message', {
-              mention: '@Worker B',
-              text: 'Cross-check module X results',
+              text: '@"Worker B" Cross-check module X results',
             })
+            // Satisfy Worker A's channel obligation silently so settle stays clean.
+            await callTool('respond_to_channel_message', { noResponse: true })
             // Sub-bot trying to create sub-bot -> rejected server-side!
             toolResults.subCreate = await callTool('create_bot', {
               name: 'Illegal Nested',
@@ -583,6 +581,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
             toolResults.subStatus = await callTool('bot_status', { botId: workerBId })
           } else if (sessionId === workerBId && message.includes('Cross-check module X results')) {
             toolResults.workerBCatchUp = await callTool('read_channel', { limit: 10 })
+            await callTool('respond_to_channel_message', { noResponse: true })
           } else if (message === 'READ_AFTER_RESTART') {
             toolResults.afterRestartRead = await callTool('read_channel', {})
           }
@@ -698,7 +697,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       payload: { botId: workerA.id, previousName: 'Worker A', newName: 'Analyst Prime' },
     })
     const historicalPost = afterRename.events.find(
-      (e) => e.type === 'message.posted' && e.payload.text === 'Please analyze module X',
+      (e) => e.type === 'message.posted' && e.payload.text.includes('Please analyze module X'),
     )
     expect(historicalPost?.type === 'message.posted' && historicalPost.payload.mentions[0]).toEqual({
       botId: workerA.id,
@@ -839,13 +838,18 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       }),
       postChannelMessage: async () => ({
         ok: true,
-        targetBotId: 'b',
-        targetBotName: 'B',
-        chain: { chainId: 'c1', hops: 1, path: ['a', 'b'] },
-        queued: true,
-        messageId: 'm2',
         channelId: 'root-1',
         channelSeq: 4,
+        mentions: [{ botId: 'b', nameAtSend: 'B' }],
+        deliveries: [
+          {
+            targetBotId: 'b',
+            targetBotName: 'B',
+            chain: { chainId: 'c1', hops: 1, path: ['a', 'b'] },
+            queued: true,
+            messageId: 'm2',
+          },
+        ],
       }),
       notifyUser: async () => ({
         ok: true,
@@ -900,13 +904,13 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     expect(msgBlockedBudget.decision).toBe('block')
 
-    const postBlockedDepth = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { mention: '@Owner', text: 'hi' }, {
+    const postBlockedDepth = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { text: '@Owner hi' }, {
       botId: 'sub-1',
       communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
     })
     expect(postBlockedDepth.decision).toBe('block')
 
-    const postBlockedBudget = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { mention: '@Owner', text: 'hi' }, {
+    const postBlockedBudget = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { text: '@Owner hi' }, {
       botId: 'sub-1',
       communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
     })
@@ -947,8 +951,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
           })
           // Owner trying post_channel_message targeting cross-channel top-level peer -> rejected!
           toolResults.ownerPostToPeer = await callTool('post_channel_message', {
-            botId: otherOwnerId,
-            text: 'Should not cross channels',
+            text: `@${otherOwnerId} Should not cross channels`,
           })
           // Owner calling message_bot targeting top-level peer -> succeeds, zero message.posted!
           toolResults.ownerMsgPeer = await callTool('message_bot', {
@@ -971,9 +974,10 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
           })
           // Sub-bot using post_channel_message to sibling -> succeeds!
           toolResults.subPostSibling = await callTool('post_channel_message', {
-            mention: '@Sub B',
-            text: 'Channel-only hello to Sub B',
+            text: '@"Sub B" Channel-only hello to Sub B',
           })
+        } else if (sessionId === subBId && message.includes('Channel-only hello to Sub B')) {
+          await callTool('respond_to_channel_message', { noResponse: true })
         }
         emit({ type: 'text', delta: `Done ${sessionId}` })
         emit({ type: 'message_end' })
@@ -1110,10 +1114,10 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     const ownerChannelFinal = await mgr.api.getChannel(owner.id)
     const postedEvents = ownerChannelFinal.events.filter((e) => e.type === 'message.posted')
     expect(postedEvents).toHaveLength(1)
-    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('Channel-only hello to Sub B')
+    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('@"Sub B" Channel-only hello to Sub B')
   })
 
-  it('emits canonical bounded bot.turn.settled event + durable channel-settle owner wake with seq metadata (no direct sub-bot-settle summary outside channel) and continues cursor catch-up', async () => {
+  it('emits lifecycle-only bot.turn.settled event (never copying private assistant text) + durable channel-settle owner wake with seq metadata on noResponse and continues cursor catch-up', async () => {
     const dir = await makeTempDir('opengit-ch-settle-')
     const ownerWakes: Array<{ message: string }> = []
     let ownerReadAfterSettle: FakeToolResult | null = null
@@ -1125,8 +1129,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'START_TASK') {
           const postRes = await callTool('post_channel_message', {
-            mention: '@Worker',
-            text: 'Inspect deployment logs',
+            text: '@Worker Inspect deployment logs',
           })
           expect(postRes.isError).toBe(false)
           emit({ type: 'text', delta: 'Delegated via channel.' })
@@ -1135,11 +1138,14 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
           return
         }
         if (sessionId === workerId && message.includes('Inspect deployment logs')) {
-          // Emit hidden thinking + bulky tool output + concise final reply to prove thinking/tool output stay out of bot.turn.settled.
+          // Emit hidden thinking + bulky tool output + private final assistant text, then close with noResponse:
+          // none of the private assistant text/thinking/tool output may leak into bot.turn.settled!
           emit({ type: 'thinking', delta: 'SECRET_HIDDEN_THINKING_999' })
           emit({ type: 'tool_start', id: 'tc-worker-1', name: 'read', summary: 'deploy.log' })
           emit({ type: 'tool_end', id: 'tc-worker-1', isError: false, output: 'SECRET_FULL_TOOL_OUTPUT_888' })
-          emit({ type: 'text', delta: 'SETTLE_SUMMARY_TOKEN_777: deployment healthy.' })
+          const closeRes = await callTool('respond_to_channel_message', { noResponse: true })
+          expect(closeRes.isError).toBe(false)
+          emit({ type: 'text', delta: 'PRIVATE_ASSISTANT_TEXT_777: internal scratchpad.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
@@ -1176,34 +1182,36 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     await mgr.api.prompt(owner.id, 'START_TASK')
     await waitFor(() => Boolean(ownerReadAfterSettle), (v) => v)
 
-    // 1. Canonical bot.turn.settled event in channel stream has bounded summary and NO thinking or tool output.
+    // 1. Canonical bot.turn.settled event in channel stream has lifecycle-only summary and NO private text, thinking, or tool output.
     const channel = await mgr.api.getChannel(owner.id)
     const settleEvent = channel.events.find((e) => e.type === 'bot.turn.settled')
     expect(settleEvent).toBeDefined()
     if (settleEvent?.type === 'bot.turn.settled') {
       expect(settleEvent.payload.botId).toBe(worker.id)
       expect(settleEvent.payload.status).toBe('completed')
-      expect(settleEvent.payload.summary).toContain('SETTLE_SUMMARY_TOKEN_777')
+      expect(settleEvent.payload.responseOutcome).toBe('no_response')
+      expect(settleEvent.payload.summary).toContain('noResponse')
+      expect(settleEvent.payload.summary).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
       expect(settleEvent.payload.summary).not.toContain('SECRET_HIDDEN_THINKING_999')
       expect(settleEvent.payload.summary).not.toContain('SECRET_FULL_TOOL_OUTPUT_888')
     }
 
-    // 2. Owner wake carried channel/seq metadata and read_channel instruction, WITHOUT the settlement summary text!
+    // 2. Owner wake carried channel/seq metadata and read_channel instruction, WITHOUT private assistant text!
     expect(ownerWakes).toHaveLength(1)
     expect(ownerWakes[0].message).toContain('<turn-instructions>')
     expect(ownerWakes[0].message).toContain('Active turn: channel settle wake')
     expect(ownerWakes[0].message).toContain(`channel ${owner.id}`)
     expect(ownerWakes[0].message).toContain(`seq #${settleEvent!.seq}`)
     expect(ownerWakes[0].message).toContain('read_channel')
-    expect(ownerWakes[0].message).not.toContain('SETTLE_SUMMARY_TOKEN_777')
+    expect(ownerWakes[0].message).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
 
-    // 3. No direct `sub-bot-settle` system message containing the settlement summary exists in owner's bot_messages!
+    // 3. No direct `sub-bot-settle` system message exists in owner's bot_messages!
     const db = mgr.getDb()!
     const ownerMessages = db.listMessages(owner.id)
     expect(ownerMessages.some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
     const systemRows = ownerMessages.filter((m) => m.role === 'system')
     expect(systemRows).toHaveLength(1)
-    expect(systemRows[0].payload).not.toContain('SETTLE_SUMMARY_TOKEN_777')
+    expect(systemRows[0].payload).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
     const wakePayload = JSON.parse(systemRows[0].payload) as {
       origin?: { kind: string; source?: string; channelId?: string; channelSeq?: number }
     }
@@ -1216,7 +1224,8 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
     // 4. Catch-up/read cursor behavior continues cleanly after settle wake!
     expect(ownerReadAfterSettle!.isError).toBe(false)
-    expect(ownerReadAfterSettle!.text).toContain('SETTLE_SUMMARY_TOKEN_777')
+    expect(ownerReadAfterSettle!.text).toContain('noResponse')
+    expect(ownerReadAfterSettle!.text).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
     const readDetails = ownerReadAfterSettle!.details as { highWaterMark: number; latestSeq: number }
     expect(readDetails.highWaterMark).toBe(settleEvent!.seq)
     expect(db.getChannelCursor(owner.id, owner.id)?.lastSeenSeq).toBe(settleEvent!.seq)

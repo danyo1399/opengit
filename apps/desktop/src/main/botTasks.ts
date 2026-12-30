@@ -318,6 +318,7 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
         targetBotId: wait.targetBotId,
         channelId: wait.channelId,
         channelSeq: wait.channelSeq,
+        responseChannelSeq: wait.responseChannelSeq,
         outgoingMessageId: wait.sourceMessageId,
         traceId: wait.traceId,
         parentTurnId: wait.parentTurnId,

@@ -267,7 +267,7 @@ describe('Bots: sub-bots and monitoring', () => {
       if (req.system.includes('You are "Coordinator"')) {
         coordinatorOfferedTools.push([...req.tools])
         if (last?.role === 'tool') {
-          if (last.text.includes('SUBBOT_DONE_TOKEN_99')) {
+          if (last.text.includes('noResponse')) {
             parentNotified = true
             return 'Received summary from Runner.'
           }
@@ -286,13 +286,21 @@ describe('Bots: sub-bots and monitoring', () => {
             type: 'tool_call',
             id: 'call-msg-child',
             name: 'post_channel_message',
-            args: { botId: childId, text: 'Run audit check.' },
+            args: { text: `@${childId} Run audit check.` },
           }
         }
       }
       if (req.system.includes('You are "Runner"') && req.lastUser.includes('Run audit check.')) {
         runnerOfferedTools.push([...req.tools])
-        return 'SUBBOT_DONE_TOKEN_99: all suites green.'
+        if (last?.role !== 'tool') {
+          return {
+            type: 'tool_call',
+            id: 'call-runner-noresp',
+            name: 'respond_to_channel_message',
+            args: { noResponse: true },
+          }
+        }
+        return 'SUBBOT_PRIVATE_NOTE_99: all suites green.'
       }
       return 'Idle.'
     })
@@ -353,13 +361,14 @@ describe('Bots: sub-bots and monitoring', () => {
       })
       expect(typeof payload.origin?.channelSeq).toBe('number')
 
-      // Canonical bot.turn.settled event in channel stream holds the bounded summary.
+      // Canonical bot.turn.settled event in channel stream holds lifecycle-only metadata (never private assistant text).
       const channelRows = db
         .prepare('SELECT seq, type, payload FROM bot_channel_events WHERE channel_id = ? ORDER BY seq ASC')
         .all(parentId)
       const settleRow = channelRows.find((r) => r.type === 'bot.turn.settled')
       expect(settleRow).toBeDefined()
-      expect(String(settleRow!.payload)).toContain('SUBBOT_DONE_TOKEN_99')
+      expect(String(settleRow!.payload)).toContain('noResponse')
+      expect(String(settleRow!.payload)).not.toContain('SUBBOT_PRIVATE_NOTE_99')
       expect(settleRow!.seq).toBe(payload.origin?.channelSeq)
     } finally {
       db.close()

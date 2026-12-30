@@ -489,13 +489,13 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(directReplyPrompt).not.toContain('Do NOT call `message_bot`')
     expect(directReplyPrompt).not.toContain('## Bot-to-bot messaging')
 
-    // Channel bot-origin turn instructions keep channel read_channel + answer-once guidance without respond_to_message obligation.
+    // Channel bot-origin turn instructions require respond_to_channel_message (NOT respond_to_message).
     const channelReplyPrompt = renderBotTurnInstructions({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, channelId: 'arch-1', channelSeq: 3 },
     })
     expect(channelReplyPrompt).toContain('read_channel')
-    expect(channelReplyPrompt).toContain('Answer once directly')
-    expect(channelReplyPrompt).not.toContain('respond_to_message')
+    expect(channelReplyPrompt).toContain('respond_to_channel_message')
+    expect(channelReplyPrompt).not.toContain('`respond_to_message`')
   })
 
   it('tracks bot completions with origin and ignores aborted runs', () => {
@@ -1764,7 +1764,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     expect(hopCapBlockedReason).toMatch(/depth limit|maximum chain depth/i)
   })
 
-  it('keeps channel mentions free of response obligations and supports silent routine wakes + explicit monitoring alert to parent', async () => {
+  it('enforces respond_to_channel_message on channel turns (rejecting respond_to_message) and supports silent routine wakes + explicit monitoring alert to parent', async () => {
     const dataDir = await makeTempDir('opengit-monitor-sub-')
     let parentId = ''
     let monitorId = ''
@@ -1778,7 +1778,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
           if (message === 'POST_CHANNEL_PING') {
-            await callTool('post_channel_message', { mention: '@CI Monitor', text: 'Channel check-in' })
+            await callTool('post_channel_message', { text: '@"CI Monitor" Channel check-in' })
             emit({ type: 'text', delta: 'Posted to channel.' })
             emit({ type: 'message_end' })
             return 'completed'
@@ -1796,10 +1796,12 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
         if (sessionId === monitorId) {
           monitorSteps.push(message)
           if (message.includes('Channel check-in')) {
-            // Channel mention turn carries NO response obligation -> calling respond_to_message returns error; settles with 0 reminders.
-            const res = await callTool('respond_to_message', { noResponse: true })
-            expect(res.isError).toBe(true)
-            channelRespondErr = res.text
+            // Channel turn rejects respond_to_message with a cross-tool hint and requires respond_to_channel_message!
+            const wrongToolRes = await callTool('respond_to_message', { noResponse: true })
+            expect(wrongToolRes.isError).toBe(true)
+            channelRespondErr = wrongToolRes.text
+            const okChannelClose = await callTool('respond_to_channel_message', { noResponse: true })
+            expect(okChannelClose.isError).toBe(false)
             emit({ type: 'text', delta: 'Channel check complete.' })
             emit({ type: 'message_end' })
             return 'completed'
@@ -1943,7 +1945,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     await manager.api.prompt(parent.id, 'POST_CHANNEL_PING')
     await waitFor(() => channelRespondErr.length > 0, Boolean)
     await new Promise((r) => setTimeout(r, 40))
-    expect(channelRespondErr).toMatch(/no pending direct bot message/i)
+    expect(channelRespondErr).toMatch(/respond_to_channel_message/i)
     expect(monitorSteps.length - beforeChannelSteps).toBe(1) // Exactly one step, zero reminders!
   })
 
@@ -2109,7 +2111,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
             return 'completed'
           }
           if (message === 'SEND_CHANNEL') {
-            await callTool('post_channel_message', { mention: '@Sub Steer', text: 'CHANNEL_STEER_MSG' })
+            await callTool('post_channel_message', { text: '@"Sub Steer" CHANNEL_STEER_MSG' })
             emit({ type: 'text', delta: 'Sent channel message.' })
             emit({ type: 'message_end' })
             return 'completed'
@@ -2120,8 +2122,11 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
           if (message.includes('DIRECT_HELD_TASK')) {
             subStartedDirect = true
             await subTurnGate
+            // Steered channel message replaced direct obligation with channel obligation; satisfy it cleanly.
+            const res = await callTool('respond_to_channel_message', { noResponse: true })
+            expect(res.isError).toBe(false)
           }
-          emit({ type: 'text', delta: 'Handled steered channel message without respond_to_message.' })
+          emit({ type: 'text', delta: 'Handled steered channel message with respond_to_channel_message.' })
           emit({ type: 'message_end' })
           return 'completed'
         }
@@ -2153,20 +2158,21 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     // 2. While Sub is busy on that direct turn, enqueue a channel message and steer it onto Sub.
     await manager.api.prompt(owner.id, 'SEND_CHANNEL')
     await waitFor(
-      async () => ((await manager.api.open(sub.id)).transcript.queued ?? []).some((q) => q.text === 'CHANNEL_STEER_MSG'),
+      async () => ((await manager.api.open(sub.id)).transcript.queued ?? []).some((q) => q.text.includes('CHANNEL_STEER_MSG')),
       Boolean,
     )
     const queuedChannel = ((await manager.api.open(sub.id)).transcript.queued ?? []).find(
-      (q) => q.text === 'CHANNEL_STEER_MSG',
+      (q) => q.text.includes('CHANNEL_STEER_MSG'),
     )!
     await manager.api.steerQueued(sub.id, queuedChannel.id)
     fake.emittersBySession.get(sub.id)!({ type: 'steer_delivered' })
 
-    // Steered channel message carries channel-turn instructions (no stale respond_to_message obligation).
+    // Steered channel message carries channel-turn instructions (respond_to_channel_message, no stale respond_to_message).
     expect(fake.steerCalls).toHaveLength(1)
     expect(fake.steerCalls[0].message).toContain('<turn-instructions>')
     expect(fake.steerCalls[0].message).toContain('read_channel')
-    expect(fake.steerCalls[0].message).not.toContain('respond_to_message')
+    expect(fake.steerCalls[0].message).toContain('respond_to_channel_message')
+    expect(fake.steerCalls[0].message).not.toContain('`respond_to_message`')
 
     // 3. Release the held turn without calling respond_to_message -> must settle cleanly with ZERO reminder continuations!
     releaseSubTurn()

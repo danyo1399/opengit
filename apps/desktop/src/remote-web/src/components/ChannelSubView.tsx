@@ -13,6 +13,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Clock,
+  CornerDownRight,
   Hash,
   Hourglass,
   LoaderCircle,
@@ -37,6 +38,7 @@ import {
   formatBotMessageTime,
   projectChannelMessageText,
   resolveChannelDisplayName,
+  resolveChannelEventMentionsForDisplay,
   type BotAvatarColorId,
   type BotChannelEvent,
   type BotChannelEventFilter,
@@ -218,11 +220,17 @@ export function ChannelSubView({
           currentNameById,
         )
         const senderDeleted = !currentNameById.has(ev.payload.senderBotId)
-        const mention = ev.payload.mentions[0]
-        const recipientBotId = mention?.botId ?? ev.payload.recipientBotId
-        const recipientFallback = mention?.nameAtSend ?? ev.payload.recipientBotId
-        const recipientName = resolveChannelDisplayName(recipientBotId, recipientFallback, currentNameById)
-        const recipientDeleted = !currentNameById.has(recipientBotId)
+        const displayMentions = resolveChannelEventMentionsForDisplay(ev.payload)
+        const hasReply = typeof ev.payload.replyToSeq === 'number'
+        const replyAuthorBotId = ev.payload.replyToAuthorBotId
+        const replyAuthorName = replyAuthorBotId
+          ? resolveChannelDisplayName(
+              replyAuthorBotId,
+              ev.payload.replyToAuthorNameAtSend ?? replyAuthorBotId,
+              currentNameById,
+            )
+          : ev.payload.replyToAuthorNameAtSend?.trim() || ''
+        const replyAuthorDeleted = Boolean(replyAuthorBotId && !currentNameById.has(replyAuthorBotId))
         const projectedText = projectChannelMessageText(ev.payload.text, ev.payload.mentions, currentNameById)
         const senderAvatar = avatarForBotId(ev.payload.senderBotId, senderName, participantsById, botsById)
         return (
@@ -238,25 +246,71 @@ export function ChannelSubView({
               <span className="rw-channel__event-actor" data-deleted={senderDeleted ? 'true' : 'false'}>
                 {senderName}
               </span>
-              <span className="rw-channel__event-arrow" aria-hidden>
-                →
-              </span>
-              <span
-                className={cx(
-                  'rw-channel__mention-chip',
-                  recipientDeleted && 'rw-channel__mention-chip--deleted',
-                )}
-                data-testid="bot-channel-mention"
-                data-bot-id={recipientBotId}
-                data-deleted={recipientDeleted ? 'true' : 'false'}
-              >
-                @{recipientName}
-              </span>
+              {displayMentions.length > 0 && (
+                <>
+                  <span className="rw-channel__event-arrow" aria-hidden>
+                    →
+                  </span>
+                  {displayMentions.map((mention) => {
+                    const recipientName = resolveChannelDisplayName(
+                      mention.botId,
+                      mention.nameAtSend,
+                      currentNameById,
+                    )
+                    const recipientDeleted = !currentNameById.has(mention.botId)
+                    return (
+                      <span
+                        key={mention.botId}
+                        className={cx(
+                          'rw-channel__mention-chip',
+                          recipientDeleted && 'rw-channel__mention-chip--deleted',
+                        )}
+                        data-testid="bot-channel-mention"
+                        data-bot-id={mention.botId}
+                        data-deleted={recipientDeleted ? 'true' : 'false'}
+                      >
+                        @{recipientName}
+                      </span>
+                    )
+                  })}
+                </>
+              )}
               <span className="rw-channel__event-meta">
                 <span className="rw-channel__seq">#{ev.seq}</span>
                 <span className="rw-channel__time">{timeText}</span>
               </span>
             </div>
+            {hasReply && (
+              <div
+                className="rw-channel__reply-context"
+                data-testid="bot-channel-reply-context"
+                data-reply-to-seq={String(ev.payload.replyToSeq)}
+              >
+                <CornerDownRight className="rw-icon-xs rw-channel__reply-icon" aria-hidden />
+                <span className="rw-channel__reply-ref">
+                  Replying to <span className="rw-channel__seq">#{ev.payload.replyToSeq}</span>
+                  {replyAuthorName && (
+                    <>
+                      {' · '}
+                      <span
+                        className={cx(
+                          'rw-channel__reply-author',
+                          replyAuthorDeleted && 'rw-channel__reply-author--deleted',
+                        )}
+                        data-deleted={replyAuthorDeleted ? 'true' : 'false'}
+                      >
+                        {replyAuthorName}
+                      </span>
+                    </>
+                  )}
+                </span>
+                {ev.payload.replyToPreview && (
+                  <span className="rw-channel__reply-preview" data-testid="bot-channel-reply-preview">
+                    {ev.payload.replyToPreview}
+                  </span>
+                )}
+              </div>
+            )}
             {projectedText && (
               <div className="rw-channel__event-body" data-testid="bot-channel-event-text">
                 <MarkdownContent source={projectedText} />

@@ -437,8 +437,8 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
 
     const migrated = openBotsDb(dbPath)
     cleanups.push(() => migrated.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
-    expect(migrated.getSchemaVersion()).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(migrated.getSchemaVersion()).toBe(31)
 
     const active = migrated.getBot('bot-aaaaaaaaaa')
     const fresh = migrated.getBot('bot-bbbbbbbbbb')
@@ -527,11 +527,11 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
           const targetId = message.slice('SEND_DIRECT:'.length)
           await executeTool('message_bot', { botId: targetId, text: 'Direct hello from peer' })
         } else if (message.startsWith('SEND_CHANNEL:')) {
-          const targetId = message.slice('SEND_CHANNEL:'.length)
           await executeTool('post_channel_message', {
-            botId: targetId,
             text: '@TargetBot please check this channel update',
           })
+        } else if (message.includes('please check this channel update')) {
+          await executeTool('respond_to_channel_message', { noResponse: true })
         } else if (message.includes('Direct hello from peer')) {
           await executeTool('respond_to_message', { noResponse: true })
         }

@@ -235,7 +235,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
             type: 'tool_call',
             id: `tc-${++seq}`,
             name: 'post_channel_message',
-            args: { mention: '@Worker Sub', text: 'HOLD_CHANNEL_TASK: run checks' },
+            args: { text: '@"Worker Sub" HOLD_CHANNEL_TASK: run checks' },
           }
         }
         return { type: 'text', text: 'Lead acknowledged.' }
@@ -252,10 +252,15 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
             args: { text: 'Direct audit complete.' },
           }
         }
-        if (lastUser.includes('HOLD_CHANNEL_TASK')) {
+        if (lastUser.includes('HOLD_CHANNEL_TASK') && !lastIsToolResult) {
           channelWorkerEnteredResolve()
           await channelWorkerGate
-          return { type: 'text', text: 'Channel check complete.' }
+          return {
+            type: 'tool_call',
+            id: `tc-${++seq}`,
+            name: 'respond_to_channel_message',
+            args: { noResponse: true },
+          }
         }
         if (lastUser.includes('START_BG_JOB') && !lastIsToolResult) {
           return {

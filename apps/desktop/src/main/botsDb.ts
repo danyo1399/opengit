@@ -48,12 +48,16 @@ import {
   botGroupNameError,
   botMessagePreview,
   clampChannelReadLimit,
+  clampChannelSearchLimit,
   clampChannelUiLimit,
   clampTranscriptPageLimit,
   defaultBotBuiltinGroupCollapseState,
+  deriveBotNameSlug,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
+  extractChannelEventSearchText,
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
+  formatChannelEventForReadTool,
   isBuiltinBotGroupId,
   isValidBotAvatarColor,
   isValidBotAvatarImageVersion,
@@ -66,6 +70,7 @@ import {
   legacyBotAvatarColorId,
   matchesChannelEventFilter,
   matchesChannelEventSearch,
+  resolveChannelEventMentionsForDisplay,
   memoryContentError,
   memoryTitleError,
   nextDefaultBotGroupName,
@@ -409,7 +414,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 30
+export const BOTS_SCHEMA_VERSION = 31
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -454,6 +459,10 @@ function rowToWaitTaskRecord(row: Record<string, unknown>): BotWaitTaskRecord {
     targetBotName: typeof row.target_bot_name === 'string' ? row.target_bot_name : String(row.target_bot_id),
     channelId: typeof row.channel_id === 'string' ? row.channel_id : null,
     channelSeq: row.channel_seq === null || row.channel_seq === undefined ? null : Number(row.channel_seq),
+    responseChannelSeq:
+      row.response_channel_seq === null || row.response_channel_seq === undefined
+        ? null
+        : Number(row.response_channel_seq),
     sourceMessageId: typeof row.source_message_id === 'string' ? row.source_message_id : null,
     toolCallId: typeof row.tool_call_id === 'string' ? row.tool_call_id : null,
     targetInboxId: typeof row.target_inbox_id === 'string' ? row.target_inbox_id : null,
@@ -1138,6 +1147,29 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       ...(typeof obj.linkedOutgoingMessageId === 'string' && obj.linkedOutgoingMessageId.trim()
         ? { linkedOutgoingMessageId: obj.linkedOutgoingMessageId.trim() }
         : {}),
+      ...(obj.channelResponse &&
+      typeof obj.channelResponse === 'object' &&
+      (obj.channelResponse as { responded?: unknown }).responded === true &&
+      typeof (obj.channelResponse as { channelId?: unknown }).channelId === 'string' &&
+      typeof (obj.channelResponse as { channelSeq?: unknown }).channelSeq === 'number'
+        ? {
+            channelResponse: {
+              responded: true as const,
+              mode:
+                (obj.channelResponse as { mode?: unknown }).mode === 'no_response'
+                  ? ('no_response' as const)
+                  : ('replied' as const),
+              channelId: (obj.channelResponse as { channelId: string }).channelId,
+              channelSeq: (obj.channelResponse as { channelSeq: number }).channelSeq,
+              ...(typeof (obj.channelResponse as { responseChannelSeq?: unknown }).responseChannelSeq === 'number'
+                ? { responseChannelSeq: (obj.channelResponse as { responseChannelSeq: number }).responseChannelSeq }
+                : {}),
+              ...(typeof (obj.channelResponse as { turnId?: unknown }).turnId === 'string'
+                ? { turnId: (obj.channelResponse as { turnId: string }).turnId }
+                : {}),
+            },
+          }
+        : {}),
       ...(approval ? { approval } : {}),
     }
   }
@@ -1596,7 +1628,12 @@ export interface BotsDb {
   }): { record: BotWaitTaskRecord; created: boolean }
   getWaitTask(id: string): BotWaitTaskRecord | null
   getWaitTaskByTargetInboxId(inboxId: string): BotWaitTaskRecord | null
-  getWaitTaskByChannelEvent(channelId: string, channelSeq: number): BotWaitTaskRecord | null
+  getWaitTaskByChannelEvent(
+    channelId: string,
+    channelSeq: number,
+    targetBotId?: string,
+  ): BotWaitTaskRecord | null
+  listWaitTasksByChannelEvent(channelId: string, channelSeq: number): BotWaitTaskRecord[]
   listWaitTasksForOwner(
     ownerBotId: string,
     options?: { activeOnly?: boolean; limit?: number },
@@ -1617,7 +1654,12 @@ export interface BotsDb {
   updateWaitTaskStatus(id: string, patch: { status: BotTaskStatus; updatedAt: number }): BotWaitTaskRecord | null
   completeWaitTask(
     id: string,
-    input: { outcome: string; finishedAt: number; targetMessageId?: string | null },
+    input: {
+      outcome: string
+      finishedAt: number
+      targetMessageId?: string | null
+      responseChannelSeq?: number | null
+    },
   ): { record: BotWaitTaskRecord | null; transitioned: boolean }
   failWaitTask(
     id: string,
@@ -1654,6 +1696,7 @@ export interface BotsDb {
     payload: BotChannelPayloadMap[T]
     at?: number
   }): Extract<BotChannelEvent, { type: T }>
+  getChannelEvent(channelId: string, seq: number): BotChannelEvent | null
   getChannelLatestSeq(channelId: string): number
   getChannelCursor(channelId: string, botId: string): BotChannelCursor | null
   listChannelCursors(channelId: string): BotChannelCursor[]
@@ -1661,8 +1704,44 @@ export interface BotsDb {
   consumeChannelEvents(
     channelId: string,
     botId: string,
-    options?: { limit?: number; now?: number },
+    options?: {
+      limit?: number
+      maxBatchChars?: number
+      currentNameById?: ReadonlyMap<string, string>
+      now?: number
+    },
   ): BotChannelReadBatch
+  searchChannelEvents(
+    channelId: string,
+    options: {
+      query?: string
+      types?: readonly BotChannelEventType[]
+      actorBotId?: string
+      actorRaw?: string
+      mentionBotId?: string
+      mentionRaw?: string
+      replyToSeq?: number
+      afterSeq?: number
+      beforeSeq?: number
+      limit?: number
+      currentNameById?: ReadonlyMap<string, string>
+    },
+  ): Array<{
+    event: BotChannelEvent
+    rank: number | null
+    excerpt: string
+  }>
+  findChannelResponseEvidenceForTurn(input: {
+    targetBotId: string
+    channelId: string
+    channelSeq: number
+    targetTurnId: string
+    targetMessageId?: string | null
+  }): {
+    outcome: 'replied' | 'no_response'
+    responseChannelSeq?: number
+    at: number
+  } | null
   listChannelEventsPage(
     channelId: string,
     options?: {
@@ -3213,6 +3292,83 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 31,
+    description:
+      'Widen bot_wait_tasks channel unique index per recipient, add response_channel_seq, and add bot_channel_events_fts with backfill and triggers',
+    up({ db }) {
+      db.exec(`DROP INDEX IF EXISTS idx_bot_wait_tasks_channel_event_unique;`)
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wait_tasks_channel_event_unique
+          ON bot_wait_tasks(owner_bot_id, channel_id, channel_seq, target_bot_id)
+          WHERE kind = 'channel_wait' AND channel_id IS NOT NULL AND channel_seq IS NOT NULL;
+      `)
+      if (!hasColumn(db, 'bot_wait_tasks', 'response_channel_seq')) {
+        db.exec(`ALTER TABLE bot_wait_tasks ADD COLUMN response_channel_seq INTEGER;`)
+      }
+      if (!hasColumn(db, 'bot_channel_events', 'search_text')) {
+        db.exec(`ALTER TABLE bot_channel_events ADD COLUMN search_text TEXT NOT NULL DEFAULT '';`)
+      }
+
+      // Backfill search_text for all existing channel events before building FTS5 index.
+      const existingEvents = db
+        .prepare('SELECT rowid, channel_id, seq, type, actor_bot_id, payload, at FROM bot_channel_events')
+        .all()
+      if (existingEvents.length > 0) {
+        const updateSearchText = db.prepare('UPDATE bot_channel_events SET search_text = ? WHERE rowid = ?')
+        for (const row of existingEvents) {
+          const rawType = String(row.type ?? '')
+          const type: BotChannelEventType = isValidBotChannelEventType(rawType) ? rawType : 'channel.created'
+          let payload: unknown = {}
+          try {
+            payload = JSON.parse(String(row.payload ?? '{}'))
+          } catch {
+            payload = {}
+          }
+          const ev = {
+            channelId: String(row.channel_id),
+            seq: Number(row.seq),
+            type,
+            actorBotId: String(row.actor_bot_id),
+            payload,
+            at: Number(row.at),
+          } as BotChannelEvent
+          updateSearchText.run(extractChannelEventSearchText(ev), Number(row.rowid))
+        }
+      }
+
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_channel_events_fts USING fts5(
+          search_text,
+          content='bot_channel_events',
+          content_rowid='rowid',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_channel_events_fts(bot_channel_events_fts) VALUES('rebuild');
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_channel_events_fts_insert
+        AFTER INSERT ON bot_channel_events
+        BEGIN
+          INSERT INTO bot_channel_events_fts(rowid, search_text) VALUES (NEW.rowid, NEW.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_channel_events_fts_delete
+        AFTER DELETE ON bot_channel_events
+        BEGIN
+          INSERT INTO bot_channel_events_fts(bot_channel_events_fts, rowid, search_text)
+          VALUES ('delete', OLD.rowid, OLD.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_channel_events_fts_update
+        AFTER UPDATE OF search_text ON bot_channel_events
+        BEGIN
+          INSERT INTO bot_channel_events_fts(bot_channel_events_fts, rowid, search_text)
+          VALUES ('delete', OLD.rowid, OLD.search_text);
+          INSERT INTO bot_channel_events_fts(rowid, search_text) VALUES (NEW.rowid, NEW.search_text);
+        END;
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3262,6 +3418,12 @@ export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   if (hasExternalSkillsFts) {
     db.exec("INSERT INTO profile_external_skills_fts(profile_external_skills_fts) VALUES('integrity-check');")
   }
+  const hasChannelEventsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_channel_events_fts'")
+    .get()
+  if (hasChannelEventsFts) {
+    db.exec("INSERT INTO bot_channel_events_fts(bot_channel_events_fts) VALUES('integrity-check');")
+  }
 }
 
 export interface OpenBotsDbOptions {
@@ -3290,8 +3452,33 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_channel_events WHERE channel_id = ?',
   )
   const stmtInsertChannelEvent = db.prepare(`
-    INSERT INTO bot_channel_events (channel_id, seq, type, actor_bot_id, payload, at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO bot_channel_events (channel_id, seq, type, actor_bot_id, payload, at, search_text)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtGetChannelEvent = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND seq = ?
+  `)
+  const stmtDeleteChannelEventsForChannel = db.prepare('DELETE FROM bot_channel_events WHERE channel_id = ?')
+  const stmtListChannelMessagesAfterByActor = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND seq > ? AND type = 'message.posted' AND actor_bot_id = ?
+    ORDER BY seq ASC
+  `)
+  const stmtListRespondChannelToolMessages = db.prepare(`
+    SELECT id, payload, at
+    FROM bot_messages
+    WHERE bot_id = ? AND tool_name = 'respond_to_channel_message' AND id > ?
+    ORDER BY id ASC
+  `)
+  const stmtNextUserMessageIdAfter = db.prepare(`
+    SELECT id
+    FROM bot_messages
+    WHERE bot_id = ? AND kind = 'user' AND id > ?
+    ORDER BY id ASC
+    LIMIT 1
   `)
   const stmtListChannelEventsAfter = db.prepare(`
     SELECT channel_id, seq, type, actor_bot_id, payload, at
@@ -3393,15 +3580,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   }): Extract<BotChannelEvent, { type: T }> {
     const row = stmtChannelLatestSeq.get(input.channelId)
     const nextSeq = Number(row?.max_seq ?? 0) + 1
-    stmtInsertChannelEvent.run(
-      input.channelId,
-      nextSeq,
-      input.type,
-      input.actorBotId,
-      JSON.stringify(input.payload),
-      input.at,
-    )
-    return {
+    const event = {
       channelId: input.channelId,
       seq: nextSeq,
       type: input.type,
@@ -3409,6 +3588,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       payload: input.payload,
       at: input.at,
     } as Extract<BotChannelEvent, { type: T }>
+    const searchText = extractChannelEventSearchText(event)
+    stmtInsertChannelEvent.run(
+      input.channelId,
+      nextSeq,
+      input.type,
+      input.actorBotId,
+      JSON.stringify(input.payload),
+      input.at,
+      searchText,
+    )
+    return event
   }
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
@@ -4016,8 +4206,14 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetWaitTaskByChannelEvent = db.prepare(
     "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? ORDER BY created_at DESC LIMIT 1",
   )
-  const stmtGetWaitTaskByOwnerChannelEvent = db.prepare(
-    "SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? LIMIT 1",
+  const stmtGetWaitTaskByChannelEventAndTarget = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? AND target_bot_id = ? ORDER BY created_at DESC LIMIT 1",
+  )
+  const stmtListWaitTasksByChannelEvent = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? ORDER BY created_at ASC, id ASC",
+  )
+  const stmtGetWaitTaskByOwnerChannelEventTarget = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? AND target_bot_id = ? LIMIT 1",
   )
   const stmtListWaitTasksForOwnerActive = db.prepare(`
     SELECT * FROM bot_wait_tasks
@@ -4080,6 +4276,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       status = 'completed',
       outcome = ?,
       target_message_id = COALESCE(?, target_message_id),
+      response_channel_seq = COALESCE(?, response_channel_seq),
       finished_at = ?,
       updated_at = ?
     WHERE id = ?
@@ -5106,6 +5303,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
 
           let deletedTarget = false
           for (const targetId of idsToDelete) {
+            // Delete channel events explicitly before bot delete so AFTER DELETE FTS5 trigger always runs.
+            stmtDeleteChannelEventsForChannel.run(targetId)
             const res = stmtDeleteBot.run(targetId)
             if (targetId === id && Number(res.changes) > 0) {
               deletedTarget = true
@@ -7323,6 +7522,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         'IMMEDIATE',
       )
     },
+    getChannelEvent(channelId, seq) {
+      if (!Number.isSafeInteger(seq) || seq <= 0) return null
+      const row = stmtGetChannelEvent.get(channelId, seq)
+      return row ? rowToChannelEvent(row) : null
+    },
     getChannelLatestSeq(channelId) {
       const row = stmtChannelLatestSeq.get(channelId)
       return Number(row?.max_seq ?? 0)
@@ -7352,6 +7556,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     consumeChannelEvents(channelId, botId, options = {}) {
       const limit = clampChannelReadLimit(options.limit)
       const nowMs = typeof options.now === 'number' && Number.isFinite(options.now) ? Math.floor(options.now) : Date.now()
+      const maxBatchChars =
+        typeof options.maxBatchChars === 'number' && Number.isFinite(options.maxBatchChars) && options.maxBatchChars > 0
+          ? Math.floor(options.maxBatchChars)
+          : undefined
+      const currentNameById = options.currentNameById ?? new Map<string, string>()
       return withTransaction(
         db,
         () => {
@@ -7362,8 +7571,26 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           const fetched = stmtListChannelEventsAfter
             .all(channelId, previousHighWaterMark, limit + 1)
             .map(rowToChannelEvent)
-          const hasMore = fetched.length > limit
-          const events = hasMore ? fetched.slice(0, limit) : fetched
+          const candidates = fetched.length > limit ? fetched.slice(0, limit) : fetched
+          let events: BotChannelEvent[]
+          if (maxBatchChars !== undefined && candidates.length > 0) {
+            events = []
+            let usedChars = 0
+            for (const ev of candidates) {
+              const formatted = formatChannelEventForReadTool(ev, currentNameById, {
+                maxChars: maxBatchChars,
+              })
+              const evChars = formatted.rendered.length
+              if (events.length > 0 && usedChars + evChars > maxBatchChars) {
+                break
+              }
+              events.push(ev)
+              usedChars += evChars
+            }
+          } else {
+            events = candidates
+          }
+          const hasMore = fetched.length > events.length
           const highWaterMark = events.length > 0 ? events[events.length - 1].seq : previousHighWaterMark
           // Monotonically advance cursor to highest returned event seq (never backward, never beyond batch).
           stmtUpsertChannelCursorMonotonic.run(channelId, botId, highWaterMark, nowMs)
@@ -7379,6 +7606,247 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         },
         'IMMEDIATE',
       )
+    },
+    searchChannelEvents(channelId, options) {
+      const limit = clampChannelSearchLimit(options.limit)
+      const query = typeof options.query === 'string' ? options.query.trim() : ''
+      const types = options.types?.filter((t): t is BotChannelEventType => isValidBotChannelEventType(t)) ?? []
+      const afterSeq =
+        typeof options.afterSeq === 'number' && Number.isSafeInteger(options.afterSeq) && options.afterSeq >= 0
+          ? options.afterSeq
+          : undefined
+      const beforeSeq =
+        typeof options.beforeSeq === 'number' && Number.isSafeInteger(options.beforeSeq) && options.beforeSeq > 0
+          ? options.beforeSeq
+          : undefined
+      const replyToSeq =
+        typeof options.replyToSeq === 'number' && Number.isSafeInteger(options.replyToSeq) && options.replyToSeq > 0
+          ? options.replyToSeq
+          : undefined
+      const currentNameById = options.currentNameById ?? new Map<string, string>()
+
+      const matchesIdentityFilter = (
+        targetBotId: string | undefined,
+        rawFilter: string | undefined,
+        evBotId: string | null | undefined,
+        evNameSnapshot: string | null | undefined,
+      ): boolean => {
+        if (targetBotId) {
+          return Boolean(evBotId && evBotId === targetBotId)
+        }
+        if (!rawFilter) return true
+        const needle = rawFilter.trim().replace(/^@/, '').replace(/^"(.*)"$/, '$1').trim().toLowerCase()
+        if (!needle) return true
+        const slugNeedle = deriveBotNameSlug(needle) ?? needle
+        if (evBotId && evBotId.toLowerCase() === needle) return true
+        if (evNameSnapshot) {
+          if (evNameSnapshot.trim().toLowerCase() === needle) return true
+          const snapSlug = deriveBotNameSlug(evNameSnapshot)
+          if (snapSlug && snapSlug === slugNeedle) return true
+        }
+        if (evBotId) {
+          const liveName = currentNameById.get(evBotId)
+          if (liveName) {
+            if (liveName.trim().toLowerCase() === needle) return true
+            const liveSlug = deriveBotNameSlug(liveName)
+            if (liveSlug && liveSlug === slugNeedle) return true
+          }
+        }
+        return false
+      }
+
+      const matchesPostFilters = (ev: BotChannelEvent): boolean => {
+        if (replyToSeq !== undefined) {
+          if (ev.type !== 'message.posted' || ev.payload.replyToSeq !== replyToSeq) return false
+        }
+        if (options.actorBotId || options.actorRaw) {
+          let actorSnap: string | undefined
+          if (ev.type === 'message.posted') actorSnap = ev.payload.senderNameAtSend
+          else if (ev.type === 'bot.turn.settled') actorSnap = ev.payload.botNameAtSend
+          else if (ev.type === 'bot.joined' || ev.type === 'bot.left') actorSnap = ev.payload.botName
+          else if (ev.type === 'bot.renamed') actorSnap = ev.payload.newName
+          else if (ev.type === 'channel.created') actorSnap = ev.payload.ownerName
+          const actorMatched =
+            matchesIdentityFilter(options.actorBotId, options.actorRaw, ev.actorBotId, actorSnap) ||
+            (ev.type === 'bot.renamed' &&
+              matchesIdentityFilter(options.actorBotId, options.actorRaw, ev.payload.botId, ev.payload.previousName))
+          if (!actorMatched) return false
+        }
+        if (options.mentionBotId || options.mentionRaw) {
+          if (ev.type !== 'message.posted') return false
+          const mentions = resolveChannelEventMentionsForDisplay(ev.payload)
+          const anyMentionMatched = mentions.some((m) =>
+            matchesIdentityFilter(options.mentionBotId, options.mentionRaw, m.botId, m.nameAtSend),
+          )
+          if (!anyMentionMatched) return false
+        }
+        return true
+      }
+
+      const baseClauses: string[] = ['e.channel_id = ?']
+      const baseParams: unknown[] = [channelId]
+      if (types.length > 0) {
+        baseClauses.push(`e.type IN (${types.map(() => '?').join(', ')})`)
+        baseParams.push(...types)
+      }
+      if (afterSeq !== undefined) {
+        baseClauses.push('e.seq > ?')
+        baseParams.push(afterSeq)
+      }
+      if (beforeSeq !== undefined) {
+        baseClauses.push('e.seq < ?')
+        baseParams.push(beforeSeq)
+      }
+
+      if (query) {
+        const ftsQueries = buildFtsQueries(query)
+        if (!ftsQueries) return []
+        const clauses = ['bot_channel_events_fts MATCH ?', ...baseClauses]
+        const sql = `
+          SELECT
+            e.channel_id,
+            e.seq,
+            e.type,
+            e.actor_bot_id,
+            e.payload,
+            e.at,
+            bm25(bot_channel_events_fts) AS rank,
+            snippet(bot_channel_events_fts, 0, '[', ']', '…', 24) AS excerpt
+          FROM bot_channel_events_fts
+          JOIN bot_channel_events e ON e.rowid = bot_channel_events_fts.rowid
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY rank ASC, e.seq DESC
+        `
+        const stmt = db.prepare(sql)
+        const hits: Array<{ event: BotChannelEvent; rank: number | null; excerpt: string }> = []
+        const seenSeqs = new Set<number>()
+        const queryCandidates = ftsQueries.fallback
+          ? [ftsQueries.strict, ftsQueries.fallback]
+          : [ftsQueries.strict]
+        for (const ftsQuery of queryCandidates) {
+          let rows: Array<Record<string, unknown>>
+          try {
+            rows = stmt.all(ftsQuery, ...baseParams)
+          } catch {
+            continue
+          }
+          for (const row of rows) {
+            const ev = rowToChannelEvent(row)
+            if (seenSeqs.has(ev.seq)) continue
+            if (!matchesPostFilters(ev)) continue
+            seenSeqs.add(ev.seq)
+            hits.push({
+              event: ev,
+              rank: typeof row.rank === 'number' ? row.rank : Number(row.rank ?? 0),
+              excerpt: String(row.excerpt ?? ''),
+            })
+            if (hits.length >= limit) return hits
+          }
+          if (hits.length > 0) break
+        }
+        return hits
+      }
+
+      const sql = `
+        SELECT e.channel_id, e.seq, e.type, e.actor_bot_id, e.payload, e.at
+        FROM bot_channel_events e
+        WHERE ${baseClauses.join(' AND ')}
+        ORDER BY e.seq DESC
+      `
+      const rows = db.prepare(sql).all(...baseParams)
+      const hits: Array<{ event: BotChannelEvent; rank: number | null; excerpt: string }> = []
+      for (const row of rows) {
+        const ev = rowToChannelEvent(row)
+        if (!matchesPostFilters(ev)) continue
+        const preview = formatChannelEventForReadTool(ev, currentNameById, { maxChars: 240 })
+        hits.push({
+          event: ev,
+          rank: null,
+          excerpt: preview.returnedContent || preview.rendered,
+        })
+        if (hits.length >= limit) break
+      }
+      return hits
+    },
+    findChannelResponseEvidenceForTurn(input) {
+      if (!input.targetTurnId) return null
+      // 1. Check persisted `message.posted` reply in the same channel tied to exact `targetTurnId`.
+      const channelRows = stmtListChannelMessagesAfterByActor.all(
+        input.channelId,
+        input.channelSeq,
+        input.targetBotId,
+      )
+      for (const row of channelRows) {
+        const ev = rowToChannelEvent(row)
+        if (
+          ev.type === 'message.posted' &&
+          ev.payload.replyToSeq === input.channelSeq &&
+          ev.payload.sourceTurnId === input.targetTurnId
+        ) {
+          return {
+            outcome: 'replied',
+            responseChannelSeq: ev.seq,
+            at: ev.at,
+          }
+        }
+      }
+
+      // 2. Check persisted `respond_to_channel_message` tool call result in `bot_messages`.
+      const startMsgId =
+        input.targetMessageId && /^\d+$/.test(input.targetMessageId) ? Number(input.targetMessageId) : 0
+      const nextUserRow =
+        startMsgId > 0 ? stmtNextUserMessageIdAfter.get(input.targetBotId, startMsgId) : undefined
+      const endExclusiveId =
+        nextUserRow && typeof nextUserRow.id === 'number' ? nextUserRow.id : Number.MAX_SAFE_INTEGER
+
+      const toolRows = stmtListRespondChannelToolMessages.all(input.targetBotId, startMsgId)
+      for (const row of toolRows) {
+        const msgId = Number(row.id)
+        let parsed: Record<string, unknown> | null = null
+        try {
+          parsed = JSON.parse(String(row.payload ?? '{}')) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        if (!parsed || parsed.status !== 'done') continue
+
+        // Prefer exact structured `channelResponse` metadata carrying `turnId`.
+        const meta = (parsed.channelResponse ?? parsed.resultDetails ?? parsed.details) as
+          | Record<string, unknown>
+          | undefined
+        if (meta && meta.responded === true) {
+          const metaTurnId = typeof meta.turnId === 'string' ? meta.turnId : undefined
+          const metaChannelSeq = typeof meta.channelSeq === 'number' ? meta.channelSeq : undefined
+          const metaChannelId = typeof meta.channelId === 'string' ? meta.channelId : undefined
+          if (metaTurnId) {
+            if (metaTurnId !== input.targetTurnId) continue
+            if (metaChannelId && metaChannelId !== input.channelId) continue
+            if (metaChannelSeq !== undefined && metaChannelSeq !== input.channelSeq) continue
+            const mode = meta.mode === 'no_response' ? 'no_response' : 'replied'
+            const responseChannelSeq =
+              typeof meta.responseChannelSeq === 'number' ? meta.responseChannelSeq : undefined
+            return {
+              outcome: mode,
+              ...(responseChannelSeq !== undefined ? { responseChannelSeq } : {}),
+              at: Number(row.at ?? 0),
+            }
+          }
+          // Fallback when a row has `responded: true` without `turnId`: must lie strictly within this turn's message window.
+          if (startMsgId > 0 && msgId > startMsgId && msgId < endExclusiveId) {
+            if (metaChannelId && metaChannelId !== input.channelId) continue
+            if (metaChannelSeq !== undefined && metaChannelSeq !== input.channelSeq) continue
+            const mode = meta.mode === 'no_response' ? 'no_response' : 'replied'
+            const responseChannelSeq =
+              typeof meta.responseChannelSeq === 'number' ? meta.responseChannelSeq : undefined
+            return {
+              outcome: mode,
+              ...(responseChannelSeq !== undefined ? { responseChannelSeq } : {}),
+              at: Number(row.at ?? 0),
+            }
+          }
+        }
+      }
+      return null
     },
     listChannelEventsPage(channelId, options = {}) {
       const limit = clampChannelUiLimit(options.limit)
@@ -7482,10 +7950,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             }
           }
           if (input.kind === 'channel_wait' && input.channelId && input.channelSeq !== null && input.channelSeq !== undefined) {
-            const existingByChannel = stmtGetWaitTaskByOwnerChannelEvent.get(
+            const existingByChannel = stmtGetWaitTaskByOwnerChannelEventTarget.get(
               input.ownerBotId,
               input.channelId,
               input.channelSeq,
+              input.targetBotId,
             )
             if (existingByChannel) {
               return { record: rowToWaitTaskRecord(existingByChannel), created: false }
@@ -7531,9 +8000,14 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const row = stmtGetWaitTaskByTargetInbox.get(inboxId)
       return row ? rowToWaitTaskRecord(row) : null
     },
-    getWaitTaskByChannelEvent(channelId, channelSeq) {
-      const row = stmtGetWaitTaskByChannelEvent.get(channelId, channelSeq)
+    getWaitTaskByChannelEvent(channelId, channelSeq, targetBotId) {
+      const row = targetBotId
+        ? stmtGetWaitTaskByChannelEventAndTarget.get(channelId, channelSeq, targetBotId)
+        : stmtGetWaitTaskByChannelEvent.get(channelId, channelSeq)
       return row ? rowToWaitTaskRecord(row) : null
+    },
+    listWaitTasksByChannelEvent(channelId, channelSeq) {
+      return stmtListWaitTasksByChannelEvent.all(channelId, channelSeq).map(rowToWaitTaskRecord)
     },
     listWaitTasksForOwner(ownerBotId, listOptions) {
       const limit =
@@ -7599,6 +8073,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           const res = stmtCompleteWaitTask.run(
             input.outcome,
             input.targetMessageId ?? null,
+            input.responseChannelSeq ?? null,
             input.finishedAt,
             input.finishedAt,
             id,

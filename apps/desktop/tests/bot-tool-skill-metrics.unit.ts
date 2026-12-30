@@ -232,8 +232,8 @@ describe('bots.sqlite migration v22 -> v23', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
 
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
-    expect(db.getSchemaVersion()).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
+    expect(db.getSchemaVersion()).toBe(31)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     const checkRaw = openSqliteConnection(dbPath)
@@ -1697,7 +1697,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
         const allowedRes = await beforeToolCall({
           toolCallId: 'call-sub-postch',
           toolName: 'post_channel_message',
-          input: { mention: '@Channel Owner', text: 'Status update via channel' },
+          input: { text: '@"Channel Owner" Status update via channel' },
         })
         expect(allowedRes?.block).toBeFalsy()
         traceSink.recordToolCall?.({

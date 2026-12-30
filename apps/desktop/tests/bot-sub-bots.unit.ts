@@ -285,7 +285,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
@@ -1089,14 +1089,15 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === leadId && message.includes('DISPATCH')) {
-          await callTool('post_channel_message', { botId: childId, text: 'Run smoke audit.' })
+          await callTool('post_channel_message', { text: `@${childId} Run smoke audit.` })
           emit({ type: 'text', delta: 'Delegated to child.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
         }
         if (sessionId === childId) {
-          emit({ type: 'text', delta: 'AUDIT_RESULT: all green.' })
+          await callTool('respond_to_channel_message', { noResponse: true })
+          emit({ type: 'text', delta: 'PRIVATE_ASSISTANT_NOTE: do not leak into bot.turn.settled.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
@@ -1131,16 +1132,17 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     expect(parentSystemMessages[0]).toContain('System message (Channel · Worker)')
     expect(parentSystemMessages[0]).toContain('read_channel')
-    // Settlement summary is canonical in the channel stream, NOT duplicated in the wake message outside the stream.
-    expect(parentSystemMessages[0]).not.toContain('AUDIT_RESULT: all green.')
-    expect(ownerReadResult!.text).toContain('AUDIT_RESULT: all green.')
+    // Private final assistant text must NEVER leak into the wake message or bot.turn.settled.
+    expect(parentSystemMessages[0]).not.toContain('PRIVATE_ASSISTANT_NOTE')
+    expect(ownerReadResult!.text).not.toContain('PRIVATE_ASSISTANT_NOTE')
+    expect(ownerReadResult!.text).toContain('Closed channel turn with noResponse')
 
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     expect(db.listMessages(lead.id).some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
     const sysRow = db.listMessages(lead.id).find((m) => m.role === 'system' && m.payload.includes('channel-settle'))
     expect(sysRow).toBeDefined()
-    expect(sysRow!.payload).not.toContain('AUDIT_RESULT: all green.')
+    expect(sysRow!.payload).not.toContain('PRIVATE_ASSISTANT_NOTE')
     const payload = JSON.parse(sysRow!.payload) as {
       origin?: { kind: string; source?: string; label?: string; channelId?: string; channelSeq?: number }
       chain?: { hops: number; path: string[] }

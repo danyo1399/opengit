@@ -59,6 +59,8 @@ export type MessageOrigin =
       botName?: string
       channelId?: string
       channelSeq?: number
+      /** Referenced `replyToSeq` of the triggering channel event, when applicable. */
+      replyToSeq?: number
       /** Direct bot-to-bot message semantic kind (`'request'` vs `'reply'`; omitted for channel and legacy messages). */
       directKind?: DirectBotMessageKind
       /** Structured reply correlation metadata for direct `respond_to_message` replies (independent of `quotedMessageId`). */
@@ -193,6 +195,15 @@ export type AgentChatEvent =
       outputStorageTruncated?: boolean
       durationMs?: number
       linkedOutgoingMessageId?: string
+      /** Structured channel-response evidence persisted for `respond_to_channel_message` tool calls (startup reconciliation). */
+      channelResponse?: {
+        responded: true
+        mode: 'replied' | 'no_response'
+        channelId: string
+        channelSeq: number
+        responseChannelSeq?: number
+        turnId?: string
+      }
       at?: number
     }
   /** A tool call waits for the user to allow it. */
@@ -318,6 +329,15 @@ export type AgentTranscriptItem =
       durationMs?: number
       /** When set, this successful direct-message tool call is represented by the linked outgoing message row. */
       linkedOutgoingMessageId?: string
+      /** Structured channel-response evidence persisted for `respond_to_channel_message` tool calls (startup reconciliation). */
+      channelResponse?: {
+        responded: true
+        mode: 'replied' | 'no_response'
+        channelId: string
+        channelSeq: number
+        responseChannelSeq?: number
+        turnId?: string
+      }
       approval?: { requestId: string; answer: AgentApprovalState; allowAlways?: boolean }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
@@ -1645,18 +1665,50 @@ export function toolSummary(tool: string, args: unknown): string {
       return `${snippet}${attSuffix}${quoteSuffix}`.trim() || 'reply'
     }
     case 'post_channel_message': {
-      const target = text('mention') || text('botId')
+      const replySeq =
+        typeof input.replyToSeq === 'number' && Number.isSafeInteger(input.replyToSeq) && input.replyToSeq > 0
+          ? input.replyToSeq
+          : null
+      const replyPrefix = replySeq !== null ? `reply #${replySeq}: ` : ''
       const body = text('text').replace(/\s+/g, ' ').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
       const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
       const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
-      if (target && snippet) return `to ${target}: ${snippet}${attSuffix}`
-      if (target && attSuffix) return `to ${target}${attSuffix}`
-      return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
+      if (snippet) return `${replyPrefix}${snippet}${attSuffix}`.trim()
+      if (replySeq !== null && attSuffix) return `reply #${replySeq}${attSuffix}`
+      if (replySeq !== null) return `reply #${replySeq}`
+      return attSuffix.trim() || 'channel post'
+    }
+    case 'respond_to_channel_message': {
+      if (input.noResponse === true) return 'no response'
+      const body = text('text').replace(/\s+/g, ' ').trim()
+      const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
+      const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      return `${snippet}${attSuffix}`.trim() || 'channel reply'
     }
     case 'read_channel': {
       const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) ? Math.floor(input.limit) : null
       return limit ? `limit ${limit}` : 'catch up'
+    }
+    case 'get_channel_event': {
+      const seq = typeof input.seq === 'number' && Number.isSafeInteger(input.seq) && input.seq > 0 ? input.seq : null
+      const offset = typeof input.offset === 'number' && Number.isFinite(input.offset) && input.offset > 0 ? Math.floor(input.offset) : 0
+      if (seq !== null) return offset > 0 ? `#${seq} (offset ${offset})` : `#${seq}`
+      return 'event'
+    }
+    case 'search_channel': {
+      const q = text('query').replace(/\s+/g, ' ').trim()
+      const parts: string[] = []
+      if (q) parts.push(`"${q.length > 60 ? `${q.slice(0, 59).trimEnd()}…` : q}"`)
+      const actor = text('actor').trim()
+      if (actor) parts.push(`actor:${actor}`)
+      const mention = text('mention').trim()
+      if (mention) parts.push(`mention:${mention}`)
+      if (typeof input.replyToSeq === 'number' && Number.isSafeInteger(input.replyToSeq) && input.replyToSeq > 0) {
+        parts.push(`replyTo:#${input.replyToSeq}`)
+      }
+      return parts.join(' ') || 'search'
     }
     case 'notify_user': {
       const title = text('title').replace(/\s+/g, ' ').trim()
@@ -2086,8 +2138,14 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     }
     case 'message_bot':
     case 'post_channel_message': {
-      const target =
-        tool === 'post_channel_message' ? text('mention').trim() || text('botId').trim() : text('botId').trim()
+      const target = tool === 'message_bot' ? text('botId').trim() : ''
+      const replySeq =
+        tool === 'post_channel_message' &&
+        typeof input.replyToSeq === 'number' &&
+        Number.isSafeInteger(input.replyToSeq) &&
+        input.replyToSeq > 0
+          ? input.replyToSeq
+          : null
       const body = text('text').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments : []
       const attLines = atts
@@ -2103,18 +2161,18 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
           return rec.store === false ? `- ${label} (path-only)` : `- ${label}`
         })
         .filter(Boolean)
+      const prefix = target ? `to ${target}` : replySeq !== null ? `reply #${replySeq}` : ''
       const head =
-        target && body
+        prefix && body
           ? body.includes('\n')
-            ? `to ${target}:\n${body}`
-            : `to ${target}: ${body}`
-          : target
-            ? `to ${target}`
-            : body
+            ? `${prefix}:\n${body}`
+            : `${prefix}: ${body}`
+          : prefix || body
       const full = attLines.length > 0 ? [head, `Attachments:\n${attLines.join('\n')}`].filter(Boolean).join('\n\n') : head
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
-    case 'respond_to_message': {
+    case 'respond_to_message':
+    case 'respond_to_channel_message': {
       if (input.noResponse === true) return undefined
       const body = text('text').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments : []
@@ -2736,6 +2794,9 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
                 ...(event.outputStorageTruncated !== undefined ? { outputStorageTruncated: event.outputStorageTruncated } : {}),
                 ...(event.linkedOutgoingMessageId && !event.isError
                   ? { linkedOutgoingMessageId: event.linkedOutgoingMessageId }
+                  : {}),
+                ...(event.channelResponse && !event.isError
+                  ? { channelResponse: event.channelResponse }
                   : {}),
               }
             },

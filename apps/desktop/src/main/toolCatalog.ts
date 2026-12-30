@@ -520,10 +520,15 @@ export function evaluateRegisteredToolPolicy(
 
   if (entry.category === 'communication') {
     const isNoResponseClose =
-      entry.name === 'respond_to_message' &&
+      (entry.name === 'respond_to_message' || entry.name === 'respond_to_channel_message') &&
       Boolean(input && typeof input === 'object' && (input as { noResponse?: unknown }).noResponse === true)
+    const isExemptReadOrNotify =
+      entry.name === 'notify_user' ||
+      entry.name === 'read_channel' ||
+      entry.name === 'get_channel_event' ||
+      entry.name === 'search_channel'
     const limits =
-      entry.name !== 'notify_user' && entry.name !== 'read_channel' && !isNoResponseClose
+      !isExemptReadOrNotify && !isNoResponseClose
         ? options.communicationLimits
         : undefined
     if (limits) {
@@ -532,7 +537,9 @@ export function evaluateRegisteredToolPolicy(
         const suffix =
           entry.name === 'respond_to_message'
             ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
-            : ''
+            : entry.name === 'respond_to_channel_message'
+              ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+              : ''
         return {
           decision: 'block',
           category: 'communication',
@@ -543,7 +550,9 @@ export function evaluateRegisteredToolPolicy(
         const suffix =
           entry.name === 'respond_to_message'
             ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
-            : ''
+            : entry.name === 'respond_to_channel_message'
+              ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+              : ''
         return {
           decision: 'block',
           category: 'communication',

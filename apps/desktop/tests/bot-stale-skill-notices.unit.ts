@@ -368,7 +368,7 @@ async function createBotsEnv(options?: {
 
 describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
   it('upgrades a real v28 database to v29 with PK, FK cascade, nullable notified_hash, and zero backfill', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(30)
+    expect(BOTS_SCHEMA_VERSION).toBe(31)
     const dir = await makeTempDir('opengit-v28-v29-')
     const dbPath = path.join(dir, 'bots.sqlite')
 
@@ -404,7 +404,7 @@ describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
     // Re-open with openBotsDb -> upgrades v28 -> v29 cleanly.
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(30)
+    expect(db.getSchemaVersion()).toBe(31)
 
     // No backfill: existing bots start with 0 load records.
     expect(db.listLoadedSkillsForBot('bot-owner')).toEqual([])

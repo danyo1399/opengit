@@ -73,6 +73,7 @@ import {
 } from '../shared/botMetrics'
 import {
   BOT_AVATAR_MAX_BYTES,
+  BOT_CHANNEL_READ_BATCH_MAX_CHARS,
   BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_PAYLOAD_VERSION,
   BOT_INBOX_QUEUE_NAME,
@@ -83,6 +84,7 @@ import {
   botInboxPartitionKey,
   botMessagePreview,
   botNameError,
+  clampChannelEventMaxChars,
   clampTranscriptPageLimit,
   cliBotHarnessDisplayName,
   collectPageMessageIds,
@@ -103,7 +105,9 @@ import {
   formatAttachmentBytes,
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
+  formatChannelEventForReadTool,
   formatChannelEventSummary,
+  formatChannelResponseObligationReminder,
   formatDirectResponseObligationReminder,
   formatOriginPrompt,
   formatQuotedPrompt,
@@ -116,15 +120,20 @@ import {
   isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
+  listChannelMembers,
   listVisibleBotsForCaller,
+  makeChannelReplyPreview,
   makeQuoteExcerpt,
+  matchBotCandidatesByRef,
   normalizeBotSettings,
   parseBotInboxPartitionKey,
+  parseBotTargetInput,
   parseDirectBotMessageReplyTo,
   parseMessageOrigin,
   parseMessageQuote,
   parseSafeReplyMessageId,
   pickNextBotAvatarDefaults,
+  projectChannelMessageText,
   resetsIdleCompactionAnchor,
   formatTurnInstructionsBlock,
   prependOlderTranscriptItems,
@@ -133,12 +142,15 @@ import {
   resolveBotChannelId,
   resolveBotTarget,
   resolveChannelDisplayName,
-  resolveChannelMessageTarget,
+  resolveChannelEventMentionsForDisplay,
+  resolveChannelMessageMentions,
   sortBotSummariesForList,
   validateBotAvatarEmoji,
   validateBotBackendCreateConfig,
+  validateChannelPostArgs,
   validateCliBotModel,
   validateCliBotReasoningEffort,
+  validateRespondToChannelArgs,
   type BotActiveTasksSummary,
   type BotAttachmentRecord,
   type BotAvatarColorId,
@@ -147,6 +159,7 @@ import {
   type BotChannelAttachmentMeta,
   type BotChannelDetail,
   type BotChannelEvent,
+  type BotChannelEventType,
   type BotChannelMention,
   type BotChannelParticipant,
   type BotChannelQueryOptions,
@@ -157,7 +170,9 @@ import {
   type BotGroup,
   type BotHandleMetadata,
   type BotInboxAttachmentRef,
+  type BotInboxChannelSettleItem,
   type BotInboxItem,
+  type ChannelTurnResponseOutcome,
   type BotKnowledgeItem,
   type BotKnowledgeListOptions,
   type BotListInfo,
@@ -254,10 +269,17 @@ import {
   BotCommunicationGuard,
   registerCommunicationBotTools,
   type BotCommunicationGuardConfig,
+  type ChannelDeliveryRecord,
   type DeliverUserNotificationResult,
   type DispatchBotMessageResult,
+  type GetChannelEventToolResult,
+  type PostChannelMessageResult,
+  type ReadChannelToolEvent,
   type ReadChannelToolResult,
+  type RespondToChannelMessageResult,
   type RespondToMessageResult,
+  type SearchChannelToolHit,
+  type SearchChannelToolResult,
 } from './botCommunication'
 import {
   canBotMessagePeer,
@@ -405,26 +427,35 @@ interface PendingBuiltinAudit {
 }
 
 interface PendingResponseObligation {
+  kind: 'direct' | 'channel'
   senderBotId: string
   senderBotName?: string
   inboundMessageId?: string
   /**
    * Sender-local persisted `bot_messages.id` of the sender's outgoing message that
-   * triggered this turn, when known (used to populate `replyTo.messageId` on a reply).
+   * triggered this turn, when known (used to populate `replyTo.messageId` on a direct reply).
    */
   senderMessageId?: string
+  /** Flat channel ID when `kind === 'channel'`. */
+  channelId?: string
+  /** Triggering channel event `seq` when `kind === 'channel'`. */
+  channelSeq?: number
+  /** Triggering channel event's own `replyToSeq`, when present. */
+  triggerReplyToSeq?: number
   chain?: MessageChainMeta
   lineage?: BotTurnLineage
-  /** Internal durable wait-task ID owned by `senderBotId` for this direct exchange (requests only). */
+  /** Internal durable wait-task ID owned by `senderBotId` for this exchange. */
   waitTaskId?: string
   /**
-   * True for direct requests (`message_bot` and legacy direct messages without `directKind`):
-   * enforces `beforeSettle` reminder retries until `respond_to_message` is called.
+   * True for direct requests (`message_bot`) and all channel-triggered message turns:
+   * enforces `beforeSettle` reminder retries until the response tool is called.
    * False for direct replies (`respond_to_message`): optional response context with no reminders.
    */
   required: boolean
   satisfied: boolean
   outcome?: 'replied' | 'no_response'
+  /** Channel seq posted by `respond_to_channel_message`, when satisfied with a reply. */
+  responseChannelSeq?: number
   reminderCount: number
 }
 
@@ -455,8 +486,19 @@ interface LiveBotSession {
   activeChain?: MessageChainMeta
   /** Correlation and causation lineage of the currently running turn (if any). */
   activeLineage?: BotTurnLineage
-  /** Pending explicit response obligation for the active direct bot-origin message turn (null for user/channel/routine/system turns). */
+  /** Pending explicit response obligation for the active direct or channel bot-origin turn. */
   pendingResponseObligation: PendingResponseObligation | null
+  /** True when a sub-bot's active channel turn has already posted a `message.posted` event waking its channel owner. */
+  activeTurnWokeOwner: boolean
+  /** Structured channel-response evidence queued to stamp onto the next `respond_to_channel_message` `tool_end` row. */
+  pendingChannelResponseMeta: {
+    responded: true
+    mode: 'replied' | 'no_response'
+    channelId: string
+    channelSeq: number
+    responseChannelSeq?: number
+    turnId?: string
+  } | null
   /** Internal durable wait-task ID(s) associated with the currently executing turn on this session. */
   activeWaitTaskIds: Set<string>
   /** True when the active turn is being aborted specifically for a precision-scoped wait-task cancellation. */
@@ -575,10 +617,12 @@ export interface CreateBotsApiOptions {
   }) => BotToolPolicyBlock | null
   /** Optional sub-bot creation depth cap override (defaults to `DEFAULT_BOT_MAX_SUB_BOT_DEPTH`, 2 levels). */
   maxSubBotDepth?: number
-  /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
+  /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets, fan-out cap). */
   communicationGuard?: BotCommunicationGuardConfig
-  /** Maximum internal reminder continuations before settling an unsatisfied direct-message response obligation (default 2). */
+  /** Maximum internal reminder continuations before settling an unsatisfied direct/channel response obligation (default 2). */
   maxDirectResponseReminders?: number
+  /** Optional soft character budget per `read_channel` batch (defaults to 32,768 chars). */
+  readChannelMaxChars?: number
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
   /** Optional profile-scoped in-memory keyed lock service (falls back to an isolated instance when omitted). */
@@ -995,6 +1039,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     options.maxDirectResponseReminders >= 0
       ? Math.floor(options.maxDirectResponseReminders)
       : DEFAULT_DIRECT_RESPONSE_MAX_REMINDERS
+  const readChannelMaxChars =
+    typeof options.readChannelMaxChars === 'number' &&
+    Number.isFinite(options.readChannelMaxChars) &&
+    options.readChannelMaxChars >= 1
+      ? Math.floor(options.readChannelMaxChars)
+      : BOT_CHANNEL_READ_BATCH_MAX_CHARS
   const liveTranscriptWindowLimit =
     typeof options.liveTranscriptWindowLimit === 'number' &&
     Number.isFinite(options.liveTranscriptWindowLimit) &&
@@ -2485,6 +2535,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             targetBotId: w.targetBotId,
             channelId: w.channelId,
             channelSeq: w.channelSeq,
+            responseChannelSeq: w.responseChannelSeq,
             outgoingMessageId: w.sourceMessageId,
             traceId: w.traceId,
             parentTurnId: w.parentTurnId,
@@ -2534,13 +2585,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     for (const wtId of input.waitTaskIds) {
       const existing = store.getWaitTask(wtId)
       if (!existing || isTerminalBotTaskStatus(existing.status)) continue
-      if (existing.kind === 'direct_wait') {
+      if (existing.kind === 'direct_wait' || existing.kind === 'channel_wait') {
         const reason =
           input.aborted || input.manualAbort
-            ? 'Target bot turn was stopped before replying.'
+            ? 'Target bot turn was stopped before responding.'
             : input.turnError
               ? sanitizeBotTaskDisplayText(redact(input.turnError), 240) || 'Target bot turn failed.'
-              : 'Target bot ended its turn without replying.'
+              : existing.kind === 'channel_wait'
+                ? 'Target bot ended its channel turn without calling respond_to_channel_message.'
+                : 'Target bot ended its turn without replying.'
         const outcome =
           input.aborted || input.manualAbort
             ? 'target_aborted'
@@ -2549,29 +2602,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               : 'no_reply'
         const res = store.failWaitTask(wtId, { reason, outcome, finishedAt: input.finishedAt })
         if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
-      } else {
-        if (input.aborted || input.manualAbort) {
-          const res = store.failWaitTask(wtId, {
-            reason: 'Target bot turn was stopped.',
-            outcome: 'target_aborted',
-            finishedAt: input.finishedAt,
-          })
-          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
-        } else if (input.turnError) {
-          const reason = sanitizeBotTaskDisplayText(redact(input.turnError), 240) || 'Target bot turn failed.'
-          const res = store.failWaitTask(wtId, {
-            reason,
-            outcome: 'target_error',
-            finishedAt: input.finishedAt,
-          })
-          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
-        } else {
-          const res = store.completeWaitTask(wtId, {
-            outcome: 'settled',
-            finishedAt: input.finishedAt,
-          })
-          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
-        }
       }
     }
     for (const ownerId of affectedOwners) {
@@ -2758,42 +2788,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         continue
       }
 
-      // For channel waits, check if a matching `bot.turn.settled` event was persisted before restart.
-      // Require an exact persisted `targetTurnId` match so an unstarted wait (`targetTurnId === null`)
-      // is never falsely completed by an unrelated earlier/later settle event on the same target bot.
+      // For channel waits, reconcile ONLY from exact persisted response evidence tied to `wt.targetTurnId`:
+      // either a persisted `message.posted` reply (`replyToSeq === wt.channelSeq`, `sourceTurnId === wt.targetTurnId`)
+      // or a persisted `respond_to_channel_message` tool result (`responded: true`) from that turn.
+      // Never complete from `bot.turn.settled` alone or from an unrelated turn.
       if (wt.kind === 'channel_wait' && wt.channelId && wt.channelSeq !== null && wt.targetTurnId) {
-        const eventsPage = store.listChannelEventsPage(wt.channelId, { limit: 200 })
-        const matchingSettle = eventsPage.events.find(
-          (ev): ev is Extract<BotChannelEvent, { type: 'bot.turn.settled' }> =>
-            ev.type === 'bot.turn.settled' &&
-            ev.seq > wt.channelSeq! &&
-            ev.actorBotId === wt.targetBotId &&
-            ev.payload.sourceTurnId === wt.targetTurnId,
-        )
-        if (matchingSettle) {
-          if (matchingSettle.payload.status === 'error') {
-            const res = store.failWaitTask(wt.id, {
-              reason:
-                sanitizeBotTaskDisplayText(redact(matchingSettle.payload.error ?? ''), 240) ||
-                'Target bot channel turn failed.',
-              outcome: 'target_error',
-              finishedAt: matchingSettle.at,
-            })
-            if (res.transitioned) {
-              reconciled++
-              failed++
-              affectedOwners.add(wt.ownerBotId)
-            }
-          } else {
-            const res = store.completeWaitTask(wt.id, {
-              outcome: 'settled',
-              finishedAt: matchingSettle.at,
-            })
-            if (res.transitioned) {
-              reconciled++
-              completed++
-              affectedOwners.add(wt.ownerBotId)
-            }
+        const evidence = store.findChannelResponseEvidenceForTurn({
+          targetBotId: wt.targetBotId,
+          channelId: wt.channelId,
+          channelSeq: wt.channelSeq,
+          targetTurnId: wt.targetTurnId,
+          targetMessageId: wt.targetMessageId,
+        })
+        if (evidence) {
+          const res = store.completeWaitTask(wt.id, {
+            outcome: evidence.outcome,
+            ...(evidence.responseChannelSeq !== undefined
+              ? { responseChannelSeq: evidence.responseChannelSeq }
+              : {}),
+            finishedAt: evidence.at || ts,
+          })
+          if (res.transitioned) {
+            reconciled++
+            completed++
+            affectedOwners.add(wt.ownerBotId)
           }
           continue
         }
@@ -3737,6 +3755,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       messageId?: string
       channelId?: string
       channelSeq?: number
+      replyToSeq?: number
       directKind?: DirectBotMessageKind
       replyTo?: DirectBotMessageReplyTo
     }
@@ -3759,6 +3778,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ...(messageId ? { messageId } : {}),
           ...(origin.channelId ? { channelId: origin.channelId } : {}),
           ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
+          ...(origin.channelId && origin.replyToSeq !== undefined ? { replyToSeq: origin.replyToSeq } : {}),
           ...(!origin.channelId && origin.directKind ? { directKind: origin.directKind } : {}),
           ...(!origin.channelId && origin.replyTo ? { replyTo: origin.replyTo } : {}),
         },
@@ -3837,6 +3857,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeChain = undefined
     session.activeLineage = undefined
     session.pendingResponseObligation = null
+    session.activeTurnWokeOwner = false
+    session.pendingChannelResponseMeta = null
     session.activeWaitTaskIds.clear()
     session.taskCancelAbortPending = false
     session.activeTurnPromptText = ''
@@ -4116,7 +4138,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
-  function buildPendingDirectResponseContext(input: {
+  function buildPendingResponseContext(input: {
     origin?: MessageOrigin
     chain?: MessageChainMeta
     inboundMessageId?: string
@@ -4124,7 +4146,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     lineage?: BotTurnLineage
     waitTaskId?: string
   }): PendingResponseObligation | null {
-    if (input.origin?.kind !== 'bot' || input.origin.channelId) return null
+    if (input.origin?.kind !== 'bot') return null
+    if (input.origin.channelId) {
+      if (typeof input.origin.channelSeq !== 'number') return null
+      return {
+        kind: 'channel',
+        channelId: input.origin.channelId,
+        channelSeq: input.origin.channelSeq,
+        ...(input.origin.replyToSeq !== undefined ? { triggerReplyToSeq: input.origin.replyToSeq } : {}),
+        senderBotId: input.origin.botId,
+        ...(input.origin.botName ? { senderBotName: input.origin.botName } : {}),
+        ...(input.inboundMessageId ? { inboundMessageId: input.inboundMessageId } : {}),
+        ...(input.chain ? { chain: input.chain } : {}),
+        ...(input.lineage ? { lineage: input.lineage } : {}),
+        ...(input.waitTaskId ? { waitTaskId: input.waitTaskId } : {}),
+        required: true,
+        satisfied: false,
+        reminderCount: 0,
+      }
+    }
     const required = !isDirectBotReplyOrigin(input.origin)
     let senderMessageId = parseSafeReplyMessageId(input.senderMessageId)
     if (!senderMessageId && input.waitTaskId) {
@@ -4132,6 +4172,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       senderMessageId = parseSafeReplyMessageId(waitRecord?.sourceMessageId ?? undefined)
     }
     return {
+      kind: 'direct',
       senderBotId: input.origin.botId,
       ...(input.origin.botName ? { senderBotName: input.origin.botName } : {}),
       ...(input.inboundMessageId ? { inboundMessageId: input.inboundMessageId } : {}),
@@ -4160,6 +4201,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnError = null
     session.manualAbortPending = false
     session.taskCancelAbortPending = false
+    session.activeTurnWokeOwner = false
+    session.pendingChannelResponseMeta = null
     session.activeWaitTaskIds.clear()
     session.lastChatExchangeId = null
     session.pendingAssistantReservedId = null
@@ -4197,7 +4240,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnUserMessageId = userMessageId ?? null
     session.activeTurnStartRowId =
       (userMessageId ? parseNumericId(userMessageId) : undefined) ?? latestPersistedRowIdInSession(session) ?? 0
-    session.pendingResponseObligation = buildPendingDirectResponseContext({
+    session.pendingResponseObligation = buildPendingResponseContext({
       origin: entry.item.origin,
       chain: entry.item.chain,
       inboundMessageId: userMessageId,
@@ -4959,6 +5002,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function actorNameForChannelEvent(
+    ev: BotChannelEvent,
+    currentNameById: ReadonlyMap<string, string>,
+  ): string {
+    let fallbackActorName = ev.actorBotId
+    if (ev.type === 'channel.created') fallbackActorName = ev.payload.ownerName
+    else if (ev.type === 'bot.joined' || ev.type === 'bot.left') fallbackActorName = ev.payload.botName
+    else if (ev.type === 'bot.renamed') fallbackActorName = ev.payload.newName
+    else if (ev.type === 'message.posted') fallbackActorName = ev.payload.senderNameAtSend
+    else if (ev.type === 'bot.turn.settled') fallbackActorName = ev.payload.botNameAtSend
+    return resolveChannelDisplayName(ev.actorBotId, fallbackActorName, currentNameById)
+  }
+
+  function metadataOnlyChannelAttachments(
+    attachments?: readonly BotChannelAttachmentMeta[],
+  ): BotChannelAttachmentMeta[] | undefined {
+    if (!attachments || attachments.length === 0) return undefined
+    return attachments.map((att) => ({
+      name: att.name,
+      ...(att.kind ? { kind: att.kind } : {}),
+    }))
+  }
+
   async function readChannelForTool(input: {
     botId: string
     limit?: number
@@ -4975,23 +5041,50 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!channelId) {
       return { ok: false, code: 'not_found', reason: `Bot "${input.botId}" does not exist.` }
     }
+    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
     const batch = store.consumeChannelEvents(channelId, input.botId, {
       limit: input.limit,
+      maxBatchChars: readChannelMaxChars,
+      currentNameById,
       now: now(),
     })
-    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
-    const projectedEvents = batch.events.map((ev) => {
-      let fallbackActorName = ev.actorBotId
-      if (ev.type === 'channel.created') fallbackActorName = ev.payload.ownerName
-      else if (ev.type === 'bot.joined' || ev.type === 'bot.left') fallbackActorName = ev.payload.botName
-      else if (ev.type === 'bot.renamed') fallbackActorName = ev.payload.newName
-      else if (ev.type === 'message.posted') fallbackActorName = ev.payload.senderNameAtSend
-      else if (ev.type === 'bot.turn.settled') fallbackActorName = ev.payload.botNameAtSend
-      const actorName = resolveChannelDisplayName(ev.actorBotId, fallbackActorName, currentNameById)
+    const projectedEvents: ReadChannelToolEvent[] = batch.events.map((ev) => {
+      const actorName = actorNameForChannelEvent(ev, currentNameById)
+      const formatted = formatChannelEventForReadTool(ev, currentNameById, {
+        maxChars: readChannelMaxChars,
+      })
+      const replyToAuthorName =
+        ev.type === 'message.posted' && ev.payload.replyToAuthorBotId
+          ? resolveChannelDisplayName(
+              ev.payload.replyToAuthorBotId,
+              ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
+              currentNameById,
+            )
+          : undefined
+      const sanitizedEvent: BotChannelEvent =
+        ev.type === 'message.posted' && ev.payload.attachments?.length
+          ? {
+              ...ev,
+              payload: {
+                ...ev.payload,
+                attachments: metadataOnlyChannelAttachments(ev.payload.attachments),
+              },
+            }
+          : ev
       return {
-        ...ev,
+        ...sanitizedEvent,
         actorName,
         summary: formatChannelEventSummary(ev, currentNameById),
+        rendered: formatted.rendered,
+        ...(ev.type === 'message.posted' ? { projectedText: formatted.returnedContent } : {}),
+        ...(replyToAuthorName ? { replyToAuthorName } : {}),
+        ...(formatted.truncated
+          ? {
+              truncated: true,
+              totalChars: formatted.totalChars,
+              nextOffset: formatted.nextOffset,
+            }
+          : {}),
       }
     })
     return {
@@ -5002,6 +5095,210 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       highWaterMark: batch.highWaterMark,
       latestSeq: batch.latestSeq,
       hasMore: batch.hasMore,
+    }
+  }
+
+  async function getChannelEventForTool(input: {
+    botId: string
+    seq: number
+    offset?: number
+    maxChars?: number
+  }): Promise<GetChannelEventToolResult> {
+    if (closed) {
+      return { ok: false, code: 'degraded', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const allBots = store.listBots()
+    const channelId = resolveBotChannelId(input.botId, allBots)
+    if (!channelId) {
+      return { ok: false, code: 'not_found', reason: `Bot "${input.botId}" does not exist.` }
+    }
+    const ev = store.getChannelEvent(channelId, input.seq)
+    if (!ev) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Channel event #${input.seq} was not found in channel ${channelId}.`,
+      }
+    }
+    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
+    const maxChars = clampChannelEventMaxChars(input.maxChars)
+    const offset =
+      typeof input.offset === 'number' && Number.isSafeInteger(input.offset) && input.offset >= 0
+        ? input.offset
+        : 0
+    const formatted = formatChannelEventForReadTool(ev, currentNameById, { offset, maxChars })
+    const actorName = actorNameForChannelEvent(ev, currentNameById)
+
+    const sanitizedEvent: BotChannelEvent =
+      ev.type === 'message.posted' && ev.payload.attachments?.length
+        ? {
+            ...ev,
+            payload: {
+              ...ev.payload,
+              attachments: metadataOnlyChannelAttachments(ev.payload.attachments),
+            },
+          }
+        : ev
+
+    const extra =
+      ev.type === 'message.posted'
+        ? {
+            mentions: resolveChannelEventMentionsForDisplay(ev.payload).map((m) => ({
+              ...m,
+              displayName: resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById),
+            })),
+            ...(ev.payload.replyToSeq !== undefined ? { replyToSeq: ev.payload.replyToSeq } : {}),
+            ...(ev.payload.replyToAuthorBotId ? { replyToAuthorBotId: ev.payload.replyToAuthorBotId } : {}),
+            ...(ev.payload.replyToAuthorBotId
+              ? {
+                  replyToAuthorName: resolveChannelDisplayName(
+                    ev.payload.replyToAuthorBotId,
+                    ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
+                    currentNameById,
+                  ),
+                }
+              : {}),
+            ...(ev.payload.replyToPreview ? { replyToPreview: ev.payload.replyToPreview } : {}),
+            ...(ev.payload.attachments?.length
+              ? { attachments: metadataOnlyChannelAttachments(ev.payload.attachments) }
+              : {}),
+          }
+        : {}
+
+    return {
+      ok: true,
+      channelId,
+      seq: ev.seq,
+      type: ev.type,
+      at: ev.at,
+      actorBotId: ev.actorBotId,
+      actorName,
+      event: sanitizedEvent,
+      rendered: formatted.rendered,
+      content: formatted.returnedContent,
+      offset: formatted.offset,
+      maxChars,
+      totalChars: formatted.totalChars,
+      returnedChars: formatted.returnedChars,
+      truncated: formatted.truncated,
+      hasMore: formatted.hasMore,
+      nextOffset: formatted.nextOffset,
+      ...extra,
+    }
+  }
+
+  async function searchChannelForTool(input: {
+    botId: string
+    query?: string
+    types?: readonly BotChannelEventType[]
+    actor?: string
+    mention?: string
+    replyToSeq?: number
+    afterSeq?: number
+    beforeSeq?: number
+    limit?: number
+  }): Promise<SearchChannelToolResult> {
+    if (closed) {
+      return { ok: false, code: 'degraded', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const allBots = store.listBots()
+    const channelId = resolveBotChannelId(input.botId, allBots)
+    if (!channelId) {
+      return { ok: false, code: 'not_found', reason: `Bot "${input.botId}" does not exist.` }
+    }
+    const channelMembers = listChannelMembers(channelId, allBots)
+    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
+
+    const resolveFilterMember = (raw: string | undefined): { botId?: string; raw?: string } => {
+      const trimmed = raw?.trim() ?? ''
+      if (!trimmed) return {}
+      const parsed = parseBotTargetInput(trimmed)
+      if (parsed.ok) {
+        const matched = matchBotCandidatesByRef(parsed.value, channelMembers, { allowDisplayName: true })
+        if (matched.status === 'matched') {
+          return { botId: matched.bot.id, raw: trimmed }
+        }
+      }
+      return { raw: trimmed }
+    }
+
+    const actorFilter = resolveFilterMember(input.actor)
+    const mentionFilter = resolveFilterMember(input.mention)
+
+    const rawHits = store.searchChannelEvents(channelId, {
+      query: input.query,
+      types: input.types,
+      actorBotId: actorFilter.botId,
+      actorRaw: actorFilter.raw,
+      mentionBotId: mentionFilter.botId,
+      mentionRaw: mentionFilter.raw,
+      replyToSeq: input.replyToSeq,
+      afterSeq: input.afterSeq,
+      beforeSeq: input.beforeSeq,
+      limit: input.limit,
+      currentNameById,
+    })
+
+    const hits: SearchChannelToolHit[] = rawHits.map(({ event: ev, rank, excerpt }) => {
+      const actorName = actorNameForChannelEvent(ev, currentNameById)
+      const sanitizedEvent: BotChannelEvent =
+        ev.type === 'message.posted' && ev.payload.attachments?.length
+          ? {
+              ...ev,
+              payload: {
+                ...ev.payload,
+                attachments: metadataOnlyChannelAttachments(ev.payload.attachments),
+              },
+            }
+          : ev
+      return {
+        seq: ev.seq,
+        type: ev.type,
+        at: ev.at,
+        actorBotId: ev.actorBotId,
+        actorName,
+        rank,
+        excerpt,
+        summary: formatChannelEventSummary(ev, currentNameById),
+        ...(ev.type === 'message.posted'
+          ? {
+              ...(ev.payload.replyToSeq !== undefined ? { replyToSeq: ev.payload.replyToSeq } : {}),
+              ...(ev.payload.replyToAuthorBotId ? { replyToAuthorBotId: ev.payload.replyToAuthorBotId } : {}),
+              ...(ev.payload.replyToAuthorBotId
+                ? {
+                    replyToAuthorName: resolveChannelDisplayName(
+                      ev.payload.replyToAuthorBotId,
+                      ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
+                      currentNameById,
+                    ),
+                  }
+                : {}),
+              mentions: resolveChannelEventMentionsForDisplay(ev.payload).map((m) => ({
+                ...m,
+                displayName: resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById),
+              })),
+              ...(ev.payload.attachments?.length
+                ? { attachments: metadataOnlyChannelAttachments(ev.payload.attachments) }
+                : {}),
+            }
+          : {}),
+        event: sanitizedEvent,
+      }
+    })
+
+    return {
+      ok: true,
+      channelId,
+      hits,
+      totalReturned: hits.length,
     }
   }
 
@@ -5768,6 +6065,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           'No pending direct bot message to respond to on this turn. Use message_bot to start a new direct message.',
       }
     }
+    if (obligation.kind === 'channel') {
+      return {
+        ok: false,
+        code: 'no_obligation',
+        reason: `This turn was triggered by a channel message (#${obligation.channelSeq}), not a direct message. Use respond_to_channel_message (with text/attachments or { noResponse: true }) instead.`,
+      }
+    }
     if (obligation.satisfied) {
       return {
         ok: false,
@@ -5920,22 +6224,44 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  interface ResolvedChannelPostPlan {
+    channelId: string
+    senderRecord: BotRecord
+    mentions: BotChannelMention[]
+    wokenRecipients: BotRecord[]
+    replySnapshot?: {
+      replyToSeq: number
+      replyToAuthorBotId: string
+      replyToAuthorNameAtSend: string
+      replyToPreview: string
+    }
+  }
+
   /**
-   * Channel-only family messaging (`post_channel_message`):
-   * - Sole path for owner ↔ sub-bot and sub-bot ↔ sub-bot communication.
-   * - Resolves structured `@<name>` mentions (or same-channel `botId` disambiguation).
-   * - Rejects targets outside the caller's flat channel.
-   * - Sole path that appends `message.posted` channel events and attaches channel/seq wake metadata.
+   * Shared multi-target pre-post planner/validator used identically by BOTH `beforeToolCall`
+   * policy pre-checks (Pi and CLI MCP bridge) and `dispatchChannelPost`.
+   * Zero side effects on failure.
    */
-  async function dispatchChannelMessage(input: {
+  function validateAndResolveChannelPostPlan(input: {
+    store: BotsDb
     senderBotId: string
-    targetBotId?: string
-    mention?: string
     text: string
-    attachments?: readonly unknown[]
-  }): Promise<DispatchBotMessageResult> {
-    const store = ensureDb()
-    const allBots = store.listBots()
+    replyToSeq?: number
+  }):
+    | { ok: true; plan: ResolvedChannelPostPlan }
+    | {
+        ok: false
+        code:
+          | 'not_found'
+          | 'invalid_args'
+          | 'self_message'
+          | 'access_denied'
+          | 'unknown_mention'
+          | 'ambiguous_mention'
+        reason: string
+        candidates?: Array<{ botId: string; name: string; handle?: string }>
+      } {
+    const allBots = input.store.listBots()
     const senderRecord = allBots.find((b) => b.id === input.senderBotId)
     if (!senderRecord) {
       return {
@@ -5944,42 +6270,814 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         reason: `Sender bot "${input.senderBotId}" does not exist.`,
       }
     }
-
-    const resolved = resolveChannelMessageTarget({
-      senderBotId: input.senderBotId,
-      targetBotId: input.targetBotId,
-      mention: input.mention,
-      text: input.text,
-      allBots,
-    })
-    if (!resolved.ok) {
+    const channelId = resolveBotChannelId(input.senderBotId, allBots)
+    if (!channelId) {
       return {
         ok: false,
-        code: resolved.code,
-        reason: resolved.reason,
-        ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+        code: 'not_found',
+        reason: `Channel for bot "${input.senderBotId}" does not exist.`,
+      }
+    }
+    const channelMembers = listChannelMembers(channelId, allBots)
+    const membersById = new Map(channelMembers.map((m) => [m.id, m]))
+    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
+
+    let replySnapshot: ResolvedChannelPostPlan['replySnapshot']
+    let replyRecipient: BotRecord | null = null
+    if (input.replyToSeq !== undefined) {
+      if (!Number.isSafeInteger(input.replyToSeq) || input.replyToSeq <= 0) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Invalid replyToSeq: provide a positive integer channel event seq.',
+        }
+      }
+      const targetEvent = input.store.getChannelEvent(channelId, input.replyToSeq)
+      if (!targetEvent) {
+        return {
+          ok: false,
+          code: 'not_found',
+          reason: `Channel event #${input.replyToSeq} was not found in this channel.`,
+        }
+      }
+      if (targetEvent.type !== 'message.posted') {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: `Channel event #${input.replyToSeq} is a ${targetEvent.type} event; replyToSeq must reference an existing message.posted event.`,
+        }
+      }
+      const projectedReplyText = projectChannelMessageText(
+        targetEvent.payload.text,
+        targetEvent.payload.mentions,
+        currentNameById,
+      )
+      const authorBotId = targetEvent.payload.senderBotId
+      const authorNameAtSend = resolveChannelDisplayName(
+        authorBotId,
+        targetEvent.payload.senderNameAtSend,
+        currentNameById,
+      )
+      replySnapshot = {
+        replyToSeq: targetEvent.seq,
+        replyToAuthorBotId: authorBotId,
+        replyToAuthorNameAtSend: authorNameAtSend,
+        replyToPreview: makeChannelReplyPreview(projectedReplyText, targetEvent.payload.attachments),
+      }
+      // Wake replied-to author when active in this channel and not self; skip silently if self or deleted/left.
+      if (authorBotId !== input.senderBotId) {
+        const activeAuthor = membersById.get(authorBotId)
+        if (activeAuthor) {
+          replyRecipient = activeAuthor
+        }
       }
     }
 
-    return deliverResolvedBotMessage({
+    const mentionResult = resolveChannelMessageMentions({
+      senderBotId: input.senderBotId,
+      text: input.text,
+      allBots,
+    })
+    if (!mentionResult.ok) {
+      return {
+        ok: false,
+        code: mentionResult.code,
+        reason: mentionResult.reason,
+        ...(mentionResult.candidates ? { candidates: mentionResult.candidates } : {}),
+      }
+    }
+
+    const wokenRecipients: BotRecord[] = []
+    const seenRecipientIds = new Set<string>()
+    if (replyRecipient) {
+      seenRecipientIds.add(replyRecipient.id)
+      wokenRecipients.push(replyRecipient)
+    }
+    for (const target of mentionResult.targets) {
+      if (!seenRecipientIds.has(target.id)) {
+        seenRecipientIds.add(target.id)
+        wokenRecipients.push(target)
+      }
+    }
+
+    return {
+      ok: true,
+      plan: {
+        channelId,
+        senderRecord,
+        mentions: mentionResult.mentions,
+        wokenRecipients,
+        ...(replySnapshot ? { replySnapshot } : {}),
+      },
+    }
+  }
+
+  /**
+   * Shared atomic multi-recipient channel posting pipeline used by BOTH `post_channel_message`
+   * and textual/attachment `respond_to_channel_message`.
+   *
+   * - Atomic pre-post validation: zero DB events, inbox items, recipient attachment copies,
+   *   wait tasks, guard debits, or wakes on any failure.
+   * - Rollback-safe recipient attachment preparation across fan-out recipients.
+   * - Zero-recipient posts succeed without waking/obligating any bot or creating wait tasks.
+   */
+  async function dispatchChannelPost(input: {
+    senderBotId: string
+    text: string
+    attachments?: readonly unknown[]
+    replyToSeq?: number
+    isResponseTool: boolean
+    activeChainOverride?: MessageChainMeta | null
+    senderLineageOverride?: BotTurnLineage | null
+  }): Promise<PostChannelMessageResult> {
+    if (closed) {
+      return { ok: false, code: 'degraded', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable (degraded mode, writes disabled).' }
+    }
+    if (!inboxQueues.getCore()) {
+      return { ok: false, code: 'degraded', reason: 'opengit database is unavailable (degraded mode, writes disabled).' }
+    }
+
+    const planned = validateAndResolveChannelPostPlan({
       store,
-      senderRecord,
-      target: resolved.target,
+      senderBotId: input.senderBotId,
+      text: input.text,
+      replyToSeq: input.replyToSeq,
+    })
+    if (!planned.ok) {
+      return planned
+    }
+
+    const { channelId, senderRecord, mentions, wokenRecipients, replySnapshot } = planned.plan
+    const senderBotId = senderRecord.id
+    const senderName = senderRecord.name
+    const senderLive = resolvedLive.get(senderBotId)
+    const activeChain =
+      input.activeChainOverride !== undefined ? input.activeChainOverride : (senderLive?.activeChain ?? null)
+    const senderHomeDir = senderLive?.homeDir ?? botHomeDir(senderBotId)
+    const trimmed = input.text.trim()
+
+    // 1. Validate sender attachments without creating recipient copies.
+    let validatedAttachments: Awaited<ReturnType<typeof validateAndResolveBotAttachmentInputs>> | null = null
+    let estimatedAttachmentText = ''
+    if (input.attachments && input.attachments.length > 0) {
+      validatedAttachments = await validateAndResolveBotAttachmentInputs({
+        callerBotId: senderBotId,
+        callerHomeDir: senderHomeDir,
+        store,
+        items: input.attachments,
+        requireFileOnDiskForId: true,
+      })
+      if (!validatedAttachments.ok) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: validatedAttachments.error,
+        }
+      }
+      estimatedAttachmentText = await estimateValidatedAttachmentsPromptText(validatedAttachments.items)
+    }
+
+    // Metadata-only channel attachments (never carrying a single recipient's attachmentId).
+    const channelAttachments: BotChannelAttachmentMeta[] =
+      validatedAttachments?.ok && validatedAttachments.items.length > 0
+        ? validatedAttachments.items.map((att) => ({
+            name: att.displayName,
+            kind: att.kind,
+          }))
+        : []
+
+    // 2. Dry-run aggregate communication guard across all woken recipients (including fan-out cap).
+    const wokenIds = wokenRecipients.map((r) => r.id)
+    const dryRunTokensPerTarget = estimatePromptTokens([estimatedAttachmentText, trimmed].filter(Boolean).join('\n'))
+    const dryRun = communicationGuard.evaluateBatch({
+      senderBotId,
+      targetBotIds: wokenIds,
+      activeChain,
+      estimatedTokensPerTarget: dryRunTokensPerTarget,
+      originKind: 'bot',
+      allowDirectContinuation: true,
+    })
+    if (!dryRun.allowed) {
+      const noRespHint =
+        input.isResponseTool &&
+        (dryRun.code === 'depth_cap' || dryRun.code === 'call_budget_exceeded' || dryRun.code === 'token_budget_exceeded')
+          ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+          : ''
+      return {
+        ok: false,
+        code: dryRun.code,
+        reason: `${dryRun.reason}${noRespHint}`,
+      }
+    }
+
+    // 3. Verify EVERY woken recipient has an available AI model / CLI harness BEFORE preparing any recipient copies.
+    const liveByRecipientId = new Map<string, LiveBotSession>()
+    for (const target of wokenRecipients) {
+      const targetIsCliBot = target.backend === 'cli-agent'
+      let targetLive: LiveBotSession
+      try {
+        targetLive = await ensureLiveSession(target.id)
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'no_model',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+      if (!targetLive.handle.model) {
+        if (targetIsCliBot) {
+          const harnesses = await cliBackendRegistry.listHarnesses()
+          const avail = resolveCliHarnessInfoForRecord(target, harnesses)
+          return {
+            ok: false,
+            code: 'no_model',
+            reason:
+              avail.reason ??
+              `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+          }
+        }
+        return {
+          ok: false,
+          code: 'no_model',
+          reason: `Target bot "${target.name}" has no AI model configured.`,
+        }
+      }
+      liveByRecipientId.set(target.id, targetLive)
+    }
+
+    // Re-check DB/inbox availability after async awaits before entering commit phase.
+    if (closed || !tryEnsureDb() || !inboxQueues.getCore()) {
+      return { ok: false, code: 'degraded', reason: 'Database became unavailable before commit.' }
+    }
+
+    // 4. Prepare recipient attachments with full cross-recipient rollback on any error.
+    const startedAt = now()
+    const preparedByRecipientId = new Map<string, Awaited<ReturnType<typeof prepareAttachmentsForRecipient>>>()
+    const rollbackAllPrepared = () => {
+      for (const [recipientId, prep] of preparedByRecipientId.entries()) {
+        if (prep.newlyCreatedRecords.length > 0) {
+          cleanupUnlinkedAttachments(
+            recipientId,
+            prep.newlyCreatedRecords.map((r) => r.id),
+          )
+        }
+      }
+    }
+
+    if (validatedAttachments?.ok && validatedAttachments.items.length > 0 && wokenRecipients.length > 0) {
+      for (const target of wokenRecipients) {
+        const targetLive = liveByRecipientId.get(target.id)!
+        const targetIsCliBot = target.backend === 'cli-agent'
+        try {
+          const prepared = await prepareAttachmentsForRecipient({
+            recipientBotId: target.id,
+            recipientHomeDir: targetLive.homeDir,
+            store,
+            items: validatedAttachments.items,
+            modelSupportsImages: targetIsCliBot ? false : Boolean(targetLive.handle.model?.images),
+            forceStoreExternalPaths: targetIsCliBot,
+            cliBackend: targetIsCliBot,
+            skipModelMaterialization: true,
+            prepareImageForModel: targetIsCliBot
+              ? undefined
+              : targetLive.handle.prepareImageForModel
+                ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
+                : undefined,
+            prepareAttachments: targetIsCliBot ? undefined : (atts) => targetLive.handle.prepareAttachments(atts),
+            mediaRegistry,
+            thumbnailGenerator: options.thumbnailGenerator,
+            now,
+          })
+          preparedByRecipientId.set(target.id, prepared)
+        } catch (error) {
+          rollbackAllPrepared()
+          return {
+            ok: false,
+            code: 'invalid_args',
+            reason: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
+    }
+
+    // 5. Commit aggregate communication guard debit atomically.
+    let maxManifestChars = 0
+    let sampleManifest = ''
+    for (const prep of preparedByRecipientId.values()) {
+      if (prep.manifestText.length > maxManifestChars) {
+        maxManifestChars = prep.manifestText.length
+        sampleManifest = prep.manifestText
+      }
+    }
+    const finalPerTargetTokens = estimatePromptTokens(
+      [sampleManifest, estimatedAttachmentText, trimmed].filter(Boolean).join('\n'),
+    )
+    const committed = communicationGuard.checkAndRecordBatchCall({
+      senderBotId,
+      targetBotIds: wokenIds,
+      activeChain,
+      estimatedTokensPerTarget: finalPerTargetTokens,
+      originKind: 'bot',
+      allowDirectContinuation: true,
+    })
+    if (!committed.allowed) {
+      rollbackAllPrepared()
+      const noRespHint =
+        input.isResponseTool &&
+        (committed.code === 'depth_cap' ||
+          committed.code === 'call_budget_exceeded' ||
+          committed.code === 'token_budget_exceeded')
+          ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+          : ''
+      return {
+        ok: false,
+        code: committed.code,
+        reason: `${committed.reason}${noRespHint}`,
+      }
+    }
+
+    // 6. Append ONE canonical `message.posted` event to the channel stream (no `recipientBotId` on v2 events).
+    const senderLineage =
+      input.senderLineageOverride !== undefined
+        ? input.senderLineageOverride
+        : (resolvedLive.get(senderBotId)?.activeLineage ?? null)
+    const sourceTurnId = senderLineage?.turnId ?? null
+    const eventAt = now()
+    const posted = store.appendChannelEvent({
+      channelId,
+      type: 'message.posted',
+      actorBotId: senderBotId,
+      payload: {
+        senderBotId,
+        senderNameAtSend: senderName,
+        mentions,
+        ...(replySnapshot ? replySnapshot : {}),
+        text: trimmed,
+        ...(channelAttachments.length > 0 ? { attachments: channelAttachments } : {}),
+        ...(sourceTurnId ? { sourceTurnId } : {}),
+        ...(committed.chainId ? { chainId: committed.chainId, hops: committed.hops } : {}),
+      },
+      at: eventAt,
+    })
+    emitChannelEvent(posted)
+    broadcastList()
+
+    // 7. Fan out one durable `bot.inbox` item and one independent `channel_wait` per woken recipient.
+    const deliveries: ChannelDeliveryRecord[] = []
+    const partialErrors: Array<{ targetBotId: string; targetBotName: string; reason: string }> = []
+    const rawWaitSummary =
+      trimmed ||
+      (channelAttachments.length > 0
+        ? `${channelAttachments.length} ${channelAttachments.length === 1 ? 'attachment' : 'attachments'}`
+        : '')
+    const attachmentNames = channelAttachments.map((a) => a.name)
+
+    for (const target of wokenRecipients) {
+      const recipientChain = committed.nextChainsByTarget.get(target.id)!
+      const prepared = preparedByRecipientId.get(target.id)
+      const newlyCreatedIdSet = new Set(prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : [])
+
+      const inboxAttachmentRefs: BotInboxAttachmentRef[] = []
+      if (validatedAttachments?.ok && prepared) {
+        let storedIdx = 0
+        for (let idx = 0; idx < validatedAttachments.items.length; idx++) {
+          const item = validatedAttachments.items[idx]
+          const wasStored = prepared.effectiveStoredFlags[idx] ?? item.store
+          if (wasStored) {
+            const rec = prepared.storedRecords[storedIdx++]
+            if (!rec) continue
+            const newlyCreated = newlyCreatedIdSet.has(rec.id)
+            const fallbackDesc =
+              !rec.imageDescription.trim() && item.sourceRecord?.imageDescription.trim()
+                ? item.sourceRecord.imageDescription.trim()
+                : undefined
+            inboxAttachmentRefs.push({
+              mode: 'stored',
+              attachmentId: rec.id,
+              ...(item.displayName !== rec.originalName ? { displayName: item.displayName } : {}),
+              ...(newlyCreated ? { newlyCreated: true } : {}),
+              ...(rec.kind === 'image' && newlyCreated ? { needsImageDescription: true } : {}),
+              ...(fallbackDesc ? { fallbackImageDescription: fallbackDesc } : {}),
+            })
+          } else {
+            inboxAttachmentRefs.push({
+              mode: 'path-only',
+              name: item.displayName,
+              path: item.sourcePath,
+              mimeType: item.mimeType,
+              sizeBytes: item.sizeBytes,
+              kind: item.kind,
+              ...(item.sourceRecord?.imageDescription.trim()
+                ? { imageDescription: item.sourceRecord.imageDescription.trim() }
+                : {}),
+            })
+          }
+        }
+      }
+
+      const messageLineage = createChildQueuedLineage({
+        parent: senderLineage,
+        parentBotId: senderBotId,
+        parentBotName: senderName,
+        causeKind: 'bot_message',
+        causeRef: sanitizeCauseRef(`channel:${channelId}/seq:${posted.seq}/from:${senderBotId}`),
+        fallbackTriggerKind: 'system',
+        now: now(),
+      })
+      const waitTaskId = generateUuidV7()
+      const safeWaitSummary =
+        sanitizeBotTaskDisplayText(redact(rawWaitSummary), 120) ||
+        (replySnapshot
+          ? `Channel reply #${posted.seq} to ${target.name || target.id}`
+          : `Mentioned ${target.name || target.id} in channel`)
+
+      const inboxItem: BotInboxItem = {
+        version: BOT_INBOX_PAYLOAD_VERSION,
+        botId: target.id,
+        kind: 'bot',
+        text: trimmed,
+        origin: {
+          kind: 'bot',
+          botId: senderBotId,
+          botName: senderName,
+          channelId,
+          channelSeq: posted.seq,
+          ...(replySnapshot ? { replyToSeq: replySnapshot.replyToSeq } : {}),
+        },
+        chain: recipientChain,
+        lineage: messageLineage,
+        waitTaskId,
+        ...(inboxAttachmentRefs.length > 0 ? { attachments: inboxAttachmentRefs } : {}),
+        createdAt: now(),
+      }
+
+      let waitCreated = false
+      clearAllIdleTimers(target.id)
+      try {
+        const delivery = await enqueueInboxItemAndMaybeDispatch(target.id, inboxItem, {
+          allowQueueWhenBusy: true,
+          onEnqueued: (inboxId) => {
+            store.createWaitTask({
+              id: waitTaskId,
+              ownerBotId: senderBotId,
+              kind: 'channel_wait',
+              targetBotId: target.id,
+              targetBotName: target.name || target.id,
+              channelId,
+              channelSeq: posted.seq,
+              targetInboxId: inboxId,
+              chainId: recipientChain.chainId,
+              traceId: messageLineage.traceId,
+              parentTurnId: sourceTurnId,
+              summary: safeWaitSummary,
+              status: 'queued',
+              createdAt: eventAt,
+            })
+            waitCreated = true
+            notifyWaitTasksChanged(senderBotId, 'wait_created')
+            return inboxItem
+          },
+        })
+
+        if (prepared && prepared.newlyCreatedRecords.length > 0) {
+          broadcastAttachments(target.id)
+          for (const attRecord of prepared.newlyCreatedRecords) {
+            options.eventBus?.publish('attachment.added', {
+              botId: target.id,
+              attachment: toAttachmentSummary(attRecord),
+            })
+            if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
+              runBackgroundExtraction(target.id, attRecord)
+            }
+          }
+        }
+
+        // Track when a sub-bot's channel turn woke its channel owner so we skip duplicate `channel-settle` wakes.
+        const currentSenderLive = resolvedLive.get(senderBotId)
+        if (currentSenderLive && !currentSenderLive.disposed && senderRecord.parentBotId === target.id) {
+          currentSenderLive.activeTurnWokeOwner = true
+        }
+
+        deliveries.push({
+          targetBotId: target.id,
+          targetBotName: target.name || target.id,
+          queued: delivery.queued,
+          chain: recipientChain,
+          ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+          waitTaskId,
+        })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        if (prepared?.newlyCreatedRecords.length) {
+          cleanupUnlinkedAttachments(
+            target.id,
+            prepared.newlyCreatedRecords.map((r) => r.id),
+          )
+        }
+        if (waitCreated) {
+          const failedRes = store.failWaitTask(waitTaskId, {
+            reason: sanitizeBotTaskDisplayText(redact(reason), 240) || 'Failed to deliver channel message.',
+            outcome: 'delivery_failed',
+            finishedAt: now(),
+          })
+          if (failedRes.transitioned && failedRes.record) {
+            notifyWaitTasksChanged(failedRes.record.ownerBotId, 'wait_settled')
+          }
+        }
+        partialErrors.push({
+          targetBotId: target.id,
+          targetBotName: target.name || target.id,
+          reason,
+        })
+      }
+    }
+
+    if (attachmentNames.length > 0) {
+      const targetDesc =
+        deliveries.length > 0
+          ? deliveries.map((d) => `${d.targetBotName} (${d.targetBotId})`).join(', ')
+          : 'channel (no recipients woken)'
+      recordActivity({
+        scope: 'bot',
+        botId: senderBotId,
+        repoPath: null,
+        at: startedAt,
+        label: `Bot (${senderName}): ${input.isResponseTool ? 'Respond to channel message attachments' : 'Post channel message attachments'}`,
+        detail: `to ${targetDesc}: ${attachmentNames.length} ${attachmentNames.length === 1 ? 'attachment' : 'attachments'} (${attachmentNames.join(', ')})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+
+    return {
+      ok: true,
+      channelId,
+      channelSeq: posted.seq,
+      mentions,
+      ...(replySnapshot
+        ? {
+            replyToSeq: replySnapshot.replyToSeq,
+            replyToAuthorBotId: replySnapshot.replyToAuthorBotId,
+            replyToAuthorName: replySnapshot.replyToAuthorNameAtSend,
+          }
+        : {}),
+      deliveries,
+      ...(attachmentNames.length > 0 ? { attachmentCount: attachmentNames.length, attachmentNames } : {}),
+      ...(partialErrors.length > 0 ? { partialErrors } : {}),
+    }
+  }
+
+  /**
+   * Channel-only family messaging (`post_channel_message`):
+   * - Accepts only `text`, optional `attachments`, and optional `replyToSeq`.
+   * - Derives recipients exclusively from inline body `@handle` mentions and `replyToSeq` author (deduplicated).
+   * - Supports zero-recipient posts as well as multi-mention fan-out with atomic validation.
+   */
+  async function dispatchChannelMessage(input: {
+    senderBotId: string
+    text: string
+    attachments?: readonly unknown[]
+    replyToSeq?: number
+  }): Promise<PostChannelMessageResult> {
+    return dispatchChannelPost({
+      senderBotId: input.senderBotId,
       text: input.text,
       attachments: input.attachments,
-      channelId: resolved.channelId,
-      resolvedMention: resolved.mention,
-      attachmentAuditLabel: 'Post channel message attachments',
-      allowDirectContinuation: false,
+      replyToSeq: input.replyToSeq,
+      isResponseTool: false,
     })
   }
 
   /**
-   * Wake the channel owner via its durable inbox when a sub-bot settles a turn.
-   * The canonical settlement summary lives strictly in the `bot.turn.settled` channel event;
-   * this wake carries channel/event sequence metadata and instructs the owner to call `read_channel`,
-   * reusing depth/cycle/budget guards and durable inbox queuing without injecting a direct
-   * `sub-bot-settle` summary system message outside the channel stream.
+   * Mandatory response tool (`respond_to_channel_message`) for an active channel-triggered turn:
+   * - Requires an active, unresponded channel-message obligation (`obligation.kind === 'channel'`).
+   * - Automatically binds `replyToSeq` to the triggering channel event `seq` (does not accept `replyToSeq`).
+   * - Either closes silently (`noResponse: true`) with zero channel events, zero wakes, and zero guard debits,
+   *   OR posts a threaded reply through `dispatchChannelPost` waking the triggering author + any inline `@handle`s.
+   */
+  async function dispatchChannelResponse(input: {
+    responderBotId: string
+    noResponse?: boolean
+    text?: string
+    attachments?: readonly unknown[]
+    toolCallId?: string
+  }): Promise<RespondToChannelMessageResult> {
+    if (closed) {
+      return { ok: false, code: 'degraded', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const live = resolvedLive.get(input.responderBotId)
+    const obligation = live && !live.disposed ? live.pendingResponseObligation : null
+    if (!obligation) {
+      return {
+        ok: false,
+        code: 'no_obligation',
+        reason:
+          'No pending channel message to respond to on this turn. Use post_channel_message to post a new message to the channel.',
+      }
+    }
+    if (obligation.kind === 'direct') {
+      return {
+        ok: false,
+        code: 'no_obligation',
+        reason:
+          'This turn was triggered by a direct bot message, not a channel message. Use respond_to_message instead.',
+      }
+    }
+    if (obligation.satisfied) {
+      return {
+        ok: false,
+        code: 'already_responded',
+        reason: `The pending channel message (#${obligation.channelSeq}) on this turn has already been responded to. Use post_channel_message to post a separate channel message.`,
+      }
+    }
+
+    const triggerChannelId = obligation.channelId!
+    const triggerChannelSeq = obligation.channelSeq!
+    const turnId = obligation.lineage?.turnId ?? live?.activeLineage?.turnId
+
+    if (input.noResponse) {
+      obligation.satisfied = true
+      obligation.outcome = 'no_response'
+      if (live && !live.disposed) {
+        live.pendingChannelResponseMeta = {
+          responded: true,
+          mode: 'no_response',
+          channelId: triggerChannelId,
+          channelSeq: triggerChannelSeq,
+          ...(turnId ? { turnId } : {}),
+        }
+      }
+      if (obligation.waitTaskId) {
+        const closedWait = store.completeWaitTask(obligation.waitTaskId, {
+          outcome: 'no_response',
+          finishedAt: now(),
+        })
+        if (closedWait.transitioned && closedWait.record) {
+          notifyWaitTasksChanged(closedWait.record.ownerBotId, 'wait_completed')
+        }
+      }
+      return {
+        ok: true,
+        mode: 'no_response',
+        channelId: triggerChannelId,
+        triggerChannelSeq,
+        senderBotId: obligation.senderBotId,
+        ...(obligation.senderBotName ? { senderBotName: obligation.senderBotName } : {}),
+        ...(turnId ? { turnId } : {}),
+      }
+    }
+
+    const posted = await dispatchChannelPost({
+      senderBotId: input.responderBotId,
+      text: input.text ?? '',
+      attachments: input.attachments,
+      replyToSeq: triggerChannelSeq,
+      isResponseTool: true,
+      activeChainOverride: obligation.chain ?? live?.activeChain ?? null,
+      senderLineageOverride: obligation.lineage ?? live?.activeLineage ?? null,
+    })
+
+    if (!posted.ok) {
+      return posted
+    }
+
+    obligation.satisfied = true
+    obligation.outcome = 'replied'
+    obligation.responseChannelSeq = posted.channelSeq
+    if (live && !live.disposed) {
+      live.pendingChannelResponseMeta = {
+        responded: true,
+        mode: 'replied',
+        channelId: triggerChannelId,
+        channelSeq: triggerChannelSeq,
+        responseChannelSeq: posted.channelSeq,
+        ...(turnId ? { turnId } : {}),
+      }
+    }
+    if (obligation.waitTaskId) {
+      const closedWait = store.completeWaitTask(obligation.waitTaskId, {
+        outcome: 'replied',
+        responseChannelSeq: posted.channelSeq,
+        finishedAt: now(),
+      })
+      if (closedWait.transitioned && closedWait.record) {
+        notifyWaitTasksChanged(closedWait.record.ownerBotId, 'wait_completed')
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'replied',
+      channelId: posted.channelId,
+      triggerChannelSeq,
+      responseChannelSeq: posted.channelSeq,
+      mentions: posted.mentions,
+      deliveries: posted.deliveries,
+      ...(posted.attachmentCount !== undefined ? { attachmentCount: posted.attachmentCount } : {}),
+      ...(posted.attachmentNames ? { attachmentNames: posted.attachmentNames } : {}),
+      ...(posted.partialErrors?.length ? { partialErrors: posted.partialErrors } : {}),
+      ...(turnId ? { turnId } : {}),
+    }
+  }
+
+  function tryCoalesceChannelSettleWakeInDurableInbox(
+    parentId: string,
+    entry: BotInboxChannelSettleItem,
+  ): boolean {
+    if (closed) return false
+    const queuedForParent = inboxQueues
+      .peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(parentId),
+        limit: 200,
+      })
+      .filter(
+        (msg) =>
+          isBotInboxItem(msg.payload) &&
+          msg.payload.kind === 'system' &&
+          msg.payload.origin?.kind === 'system' &&
+          msg.payload.origin.source === 'channel-settle' &&
+          msg.payload.origin.channelId === parentId,
+      )
+
+    const existing = queuedForParent[0]
+    if (!existing) return false
+
+    const updated = inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, existing.id, (current) => {
+      if (
+        !isBotInboxItem(current.payload) ||
+        current.payload.origin?.kind !== 'system' ||
+        current.payload.origin.source !== 'channel-settle'
+      ) {
+        return null
+      }
+      const existingEvents: BotInboxChannelSettleItem[] = Array.isArray(current.payload.channelSettleEvents)
+        ? [...current.payload.channelSettleEvents]
+        : typeof current.payload.origin.channelSeq === 'number'
+          ? [
+              {
+                channelId: parentId,
+                channelSeq: current.payload.origin.channelSeq,
+                childId: '',
+                childName: current.payload.origin.label?.replace(/^Channel\s*·\s*/, '') || 'Sub-bot',
+                status: 'completed',
+              },
+            ]
+          : []
+      const seenSeqs = new Set(existingEvents.map((e) => e.channelSeq))
+      if (!seenSeqs.has(entry.channelSeq)) {
+        existingEvents.push(entry)
+      }
+      const latestSeq = existingEvents.reduce((max, item) => Math.max(max, item.channelSeq), entry.channelSeq)
+      const label =
+        existingEvents.length === 1
+          ? `Channel · ${existingEvents[0].childName}`
+          : `Channel · ${existingEvents.length} updates`
+      const text = formatChannelSettleWakeText({
+        channelId: parentId,
+        channelSeq: latestSeq,
+        childId: entry.childId,
+        childName: entry.childName,
+        status: entry.status,
+        responseOutcome: entry.responseOutcome,
+        responseChannelSeq: entry.responseChannelSeq,
+        coalesced: existingEvents,
+      })
+      return {
+        payload: {
+          ...current.payload,
+          text,
+          origin: {
+            ...current.payload.origin,
+            label,
+            channelSeq: latestSeq,
+          },
+          channelSettleEvents: existingEvents,
+        },
+      }
+    })
+    if (!updated) return false
+
+    const projected = projectInboxMessageToQueued(parentId, updated, tryEnsureDb())
+    emitQueuedEventForBot(parentId, queuedEventFromProjected(projected))
+    return true
+  }
+
+  /**
+   * Wake the channel owner via its durable inbox when a sub-bot settles a channel turn
+   * without already having woken the owner via `message.posted`.
+   * Informational only — carries zero `respond_to_channel_message` obligation and coalesces
+   * duplicate queued `channel-settle` wakes in `bot.inbox` while preserving every canonical
+   * `bot.turn.settled` event in `bot_channel_events`.
    */
   async function dispatchChannelSettleWake(input: {
     childId: string
@@ -5987,6 +7085,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     parentId: string
     status: 'completed' | 'error'
     channelSeq: number
+    responseOutcome?: ChannelTurnResponseOutcome | null
+    responseChannelSeq?: number | null
     activeChain: MessageChainMeta | null
     childLineage?: BotTurnLineage | null
   }): Promise<void> {
@@ -5996,12 +7096,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const parent = store.getBot(input.parentId)
     if (!parent) return
 
+    const settleEntry: BotInboxChannelSettleItem = {
+      channelId: input.parentId,
+      channelSeq: input.channelSeq,
+      childId: input.childId,
+      childName: input.childName,
+      status: input.status,
+      ...(input.responseOutcome !== undefined ? { responseOutcome: input.responseOutcome } : {}),
+      ...(input.responseChannelSeq !== undefined ? { responseChannelSeq: input.responseChannelSeq } : {}),
+    }
+
+    // Coalesce into an already-queued `channel-settle` wake for the owner without adding a duplicate wake turn.
+    if (tryCoalesceChannelSettleWakeInDurableInbox(input.parentId, settleEntry)) {
+      return
+    }
+
     const wakeText = formatChannelSettleWakeText({
       channelId: input.parentId,
       channelSeq: input.channelSeq,
       childId: input.childId,
       childName: input.childName,
       status: input.status,
+      responseOutcome: input.responseOutcome,
+      responseChannelSeq: input.responseChannelSeq,
     })
 
     const estimatedTokens = estimatePromptTokens(wakeText)
@@ -6033,6 +7150,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     if (!parentLive.handle.model || parentLive.disposed || isBotUnavailable(input.parentId)) return
 
+    // Re-check coalescing after async hydration in case another settle queued while hydrating.
+    if (tryCoalesceChannelSettleWakeInDurableInbox(input.parentId, settleEntry)) {
+      return
+    }
+
     const committed = communicationGuard.checkAndRecordCall({
       senderBotId: input.childId,
       targetBotId: input.parentId,
@@ -6063,18 +7185,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
 
     if (isBotUnavailable(input.parentId)) return
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId: input.parentId,
+      kind: 'system',
+      text: wakeText,
+      origin: {
+        kind: 'system',
+        source: 'channel-settle',
+        label: `Channel · ${input.childName}`,
+        channelId: input.parentId,
+        channelSeq: input.channelSeq,
+      },
+      chain: committed.nextChain,
+      lineage: settleLineage,
+      channelSettleEvents: [settleEntry],
+      createdAt: now(),
+    }
     try {
-      await enqueueOrDispatchPrompt(input.parentId, {
-        text: wakeText,
-        origin: {
-          kind: 'system',
-          source: 'channel-settle',
-          label: `Channel · ${input.childName}`,
-          channelId: input.parentId,
-          channelSeq: input.channelSeq,
-        },
-        chain: committed.nextChain,
-        lineage: settleLineage,
+      await enqueueInboxItemAndMaybeDispatch(input.parentId, inboxItem, {
         allowQueueWhenBusy: true,
       })
     } catch (error) {
@@ -7787,6 +8916,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             }
           }
         }
+        if (
+          currentTool?.kind === 'tool' &&
+          !stamped.isError &&
+          currentTool.name === 'respond_to_channel_message' &&
+          session.pendingChannelResponseMeta
+        ) {
+          const channelResponseMeta = session.pendingChannelResponseMeta
+          session.pendingChannelResponseMeta = null
+          const updatedTool: AgentTranscriptItem = {
+            ...currentTool,
+            channelResponse: channelResponseMeta,
+          }
+          const nextItems = session.transcript.items.slice()
+          nextItems[idx] = updatedTool
+          session.transcript = { ...session.transcript, items: nextItems }
+          const existingRowId = getItemRowId(session, currentTool)
+          if (existingRowId !== undefined) {
+            setItemRowId(session, updatedTool, existingRowId)
+          }
+        }
         toolRowId = persistItemAt(session, idx, at)
       }
       const mcpBridgeManaged =
@@ -8207,8 +9356,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           : delivered.item.text
       }
       const deliveredMsgId = emitUserPromptEntry(session, delivered, delivered.reservedMessageId)
-      if (delivered.item.origin?.kind === 'bot' && !delivered.item.origin.channelId) {
-        session.pendingResponseObligation = buildPendingDirectResponseContext({
+      if (delivered.item.origin?.kind === 'bot') {
+        session.pendingResponseObligation = buildPendingResponseContext({
           origin: delivered.item.origin,
           chain: delivered.item.chain,
           inboundMessageId: deliveredMsgId,
@@ -8259,6 +9408,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledOrigin = session.activeOrigin
       const settledChain = session.activeChain ?? null
       const settledLineage = session.activeLineage ?? null
+      const settledObligation = session.pendingResponseObligation
+      const settledWokeOwner = session.activeTurnWokeOwner
       const settledPromptText = session.activeTurnPromptText
       const settledReplyText = session.activeTurnReplyText
       const settledTurnError = session.activeTurnError
@@ -8666,29 +9817,56 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const isChannelTurn = settledOrigin?.kind === 'bot' && Boolean(settledOrigin.channelId)
       if (record?.parentBotId && isChannelTurn && !deletingBots.has(record.parentBotId)) {
         const parentId = record.parentBotId
-        let replyText = settledReplyText.trim()
-        let errorText = ''
-        if (!replyText) {
+        let errorText = settledTurnError?.trim() ?? ''
+        if (!errorText) {
           for (let i = session.transcript.items.length - 1; i >= 0; i--) {
             const item = session.transcript.items[i]
             if (item.kind === 'assistant') {
-              if (item.text.trim()) replyText = item.text.trim()
-              else if (item.attachments?.length) replyText = formatAttachmentSummaryPreview(item.attachments)
               if (item.error?.trim()) errorText = item.error.trim()
               break
             }
           }
         }
-        const boundedSummary = (() => {
-          const raw = replyText || (errorText ? `Run ended with error: ${errorText}` : 'Completed with no text response.')
-          return raw.length > 1_500 ? `${raw.slice(0, 1_499).trimEnd()}…` : raw
-        })()
         const boundedError = errorText
           ? errorText.length > 500
             ? `${errorText.slice(0, 499).trimEnd()}…`
             : errorText
           : null
         const settleStatus: 'completed' | 'error' = boundedError ? 'error' : 'completed'
+
+        // Never copy private final assistant text into `bot.turn.settled.payload.summary`.
+        // Record concise lifecycle/status/error metadata only.
+        const channelObligation = settledObligation?.kind === 'channel' ? settledObligation : null
+        const obligationUnsatisfied = Boolean(
+          channelObligation && channelObligation.required && !channelObligation.satisfied,
+        )
+        const responseChannelSeq =
+          channelObligation?.satisfied && channelObligation.outcome === 'replied'
+            ? (channelObligation.responseChannelSeq ?? null)
+            : null
+        const responseOutcome: ChannelTurnResponseOutcome = boundedError
+          ? 'error'
+          : channelObligation?.satisfied
+            ? channelObligation.outcome === 'no_response'
+              ? 'no_response'
+              : 'replied'
+            : obligationUnsatisfied
+              ? 'no_reply'
+              : 'replied'
+        const lifecycleSummary = (() => {
+          if (boundedError) return `Run ended with error: ${boundedError}`
+          if (responseOutcome === 'replied' && responseChannelSeq !== null) {
+            return `Responded via channel message #${responseChannelSeq}.`
+          }
+          if (responseOutcome === 'no_response') {
+            return 'Closed channel turn with noResponse.'
+          }
+          if (responseOutcome === 'no_reply') {
+            return 'Ended without required channel response.'
+          }
+          return 'Channel turn settled.'
+        })()
+
         let settledChannelSeq: number | undefined
         const storeForSettle = tryEnsureDb()
         if (storeForSettle && storeForSettle.getBot(parentId)) {
@@ -8702,8 +9880,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 botNameAtSend: record.name,
                 parentBotId: parentId,
                 status: settleStatus,
-                summary: boundedSummary,
+                summary: lifecycleSummary,
                 ...(boundedError ? { error: boundedError } : {}),
+                responseOutcome,
+                ...(responseChannelSeq !== null ? { responseChannelSeq } : {}),
                 ...(settledLineage?.turnId ? { sourceTurnId: settledLineage.turnId } : {}),
               },
               at: now(),
@@ -8719,7 +9899,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             })
           }
         }
-        if (settledChannelSeq !== undefined) {
+        // Skip duplicate informational owner wake when this sub-bot turn already posted a
+        // `message.posted` event that woke the channel owner (unless error or unsatisfied obligation).
+        const skipOwnerWake = settleStatus === 'completed' && !obligationUnsatisfied && settledWokeOwner
+        if (settledChannelSeq !== undefined && !skipOwnerWake) {
           trackBackgroundTask(
             dispatchChannelSettleWake({
               childId: record.id,
@@ -8727,6 +9910,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               parentId,
               status: settleStatus,
               channelSeq: settledChannelSeq,
+              responseOutcome,
+              responseChannelSeq,
               activeChain: settledChain,
               childLineage: settledLineage,
             }).catch((error: unknown) => {
@@ -8899,7 +10084,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         dispatchMessage: dispatchBotMessage,
         respondToMessage: dispatchDirectResponse,
         postChannelMessage: dispatchChannelMessage,
+        respondToChannelMessage: dispatchChannelResponse,
         readChannel: readChannelForTool,
+        getChannelEvent: getChannelEventForTool,
+        searchChannel: searchChannelForTool,
         notifyUser: deliverUserNotification,
       })
       registerSubBotTools(registry, {
@@ -8957,15 +10145,35 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       if (obligation.satisfied) return undefined
       if (obligation.reminderCount >= maxDirectResponseReminders) {
-        log.warn('direct bot message turn settled without satisfying response obligation after max reminders', {
-          botId: session.botId,
-          senderBotId: obligation.senderBotId,
-          reminderCount: obligation.reminderCount,
-        })
-        session.pendingResponseObligation = null
+        log.warn(
+          obligation.kind === 'channel'
+            ? 'channel bot message turn settled without satisfying response obligation after max reminders'
+            : 'direct bot message turn settled without satisfying response obligation after max reminders',
+          {
+            botId: session.botId,
+            senderBotId: obligation.senderBotId,
+            ...(obligation.channelSeq !== undefined ? { channelSeq: obligation.channelSeq } : {}),
+            reminderCount: obligation.reminderCount,
+          },
+        )
+        // Leave `session.pendingResponseObligation` intact so the immediate `settled` handler
+        // can inspect `obligation.satisfied === false` before `clearActiveTurn(session)` clears it.
         return undefined
       }
       obligation.reminderCount++
+      if (obligation.kind === 'channel') {
+        return {
+          continueMessage: formatChannelResponseObligationReminder({
+            channelId: obligation.channelId!,
+            channelSeq: obligation.channelSeq!,
+            senderBotId: obligation.senderBotId,
+            senderBotName: obligation.senderBotName,
+            attempt: obligation.reminderCount,
+            maxAttempts: maxDirectResponseReminders,
+          }),
+          customType: 'channel-bot-response-reminder',
+        }
+      }
       return {
         continueMessage: formatDirectResponseObligationReminder({
           senderBotId: obligation.senderBotId,
@@ -9039,6 +10247,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
             const isNoResponse = args.noResponse === true
             const obligation = session!.pendingResponseObligation
+            if (obligation?.kind === 'channel') {
+              return {
+                reason: `This turn was triggered by a channel message (#${obligation.channelSeq}), not a direct message. Use respond_to_channel_message (with text/attachments or { noResponse: true }) instead.`,
+              }
+            }
             if (!isNoResponse && obligation && !obligation.satisfied) {
               const text = typeof args.text === 'string' ? args.text : ''
               const check = communicationGuard.evaluate({
@@ -9058,32 +10271,74 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               }
             }
           } else if (commCall.toolName === 'post_channel_message') {
-            const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
-            const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
-            const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
-            const text = typeof args.text === 'string' ? args.text : ''
-            if (rawTargetId || rawMention || text.includes('@')) {
-              const allBots = ensureDb().listBots()
-              const resolved = resolveChannelMessageTarget({
+            const validated = validateChannelPostArgs(commCall.input)
+            if (!validated.ok) {
+              return { reason: validated.reason }
+            }
+            const store = tryEnsureDb()
+            if (store) {
+              const planned = validateAndResolveChannelPostPlan({
+                store,
                 senderBotId: session!.botId,
-                targetBotId: rawTargetId || undefined,
-                mention: rawMention || undefined,
-                text,
-                allBots,
+                text: validated.value.text,
+                replyToSeq: validated.value.replyToSeq,
               })
-              if (!resolved.ok) {
-                return { reason: resolved.reason }
+              if (!planned.ok) {
+                return { reason: planned.reason }
               }
-              const check = communicationGuard.evaluate({
+              const check = communicationGuard.evaluateBatch({
                 senderBotId: session!.botId,
-                targetBotId: resolved.target.id,
+                targetBotIds: planned.plan.wokenRecipients.map((r) => r.id),
                 activeChain: session!.activeChain ?? null,
-                estimatedTokens: estimatePromptTokens(text),
+                estimatedTokensPerTarget: estimatePromptTokens(validated.value.text),
                 originKind: 'bot',
-                allowDirectContinuation: false,
+                allowDirectContinuation: true,
               })
               if (!check.allowed) {
                 return { reason: check.reason }
+              }
+            }
+          } else if (commCall.toolName === 'respond_to_channel_message') {
+            const validated = validateRespondToChannelArgs(commCall.input)
+            if (!validated.ok) {
+              return { reason: validated.reason }
+            }
+            const obligation = session!.pendingResponseObligation
+            if (obligation?.kind === 'direct') {
+              return {
+                reason:
+                  'This turn was triggered by a direct bot message, not a channel message. Use respond_to_message instead.',
+              }
+            }
+            if (!validated.value.noResponse && obligation?.kind === 'channel' && !obligation.satisfied) {
+              const store = tryEnsureDb()
+              if (store) {
+                const planned = validateAndResolveChannelPostPlan({
+                  store,
+                  senderBotId: session!.botId,
+                  text: validated.value.text ?? '',
+                  replyToSeq: obligation.channelSeq,
+                })
+                if (!planned.ok) {
+                  return { reason: planned.reason }
+                }
+                const check = communicationGuard.evaluateBatch({
+                  senderBotId: session!.botId,
+                  targetBotIds: planned.plan.wokenRecipients.map((r) => r.id),
+                  activeChain: obligation.chain ?? session!.activeChain ?? null,
+                  estimatedTokensPerTarget: estimatePromptTokens(validated.value.text ?? ''),
+                  originKind: 'bot',
+                  allowDirectContinuation: true,
+                })
+                if (!check.allowed) {
+                  const noRespHint =
+                    check.code === 'depth_cap' ||
+                    check.code === 'call_budget_exceeded' ||
+                    check.code === 'token_budget_exceeded'
+                      ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+                      : ''
+                  return { reason: `${check.reason}${noRespHint}` }
+                }
               }
             }
           }
@@ -9379,6 +10634,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChain: undefined,
       activeLineage: undefined,
       pendingResponseObligation: null,
+      activeTurnWokeOwner: false,
+      pendingChannelResponseMeta: null,
       activeWaitTaskIds: new Set(),
       taskCancelAbortPending: false,
       activeTurnPromptText: '',
@@ -12298,6 +13555,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             targetBotId: w.targetBotId,
             channelId: w.channelId,
             channelSeq: w.channelSeq,
+            responseChannelSeq: w.responseChannelSeq,
             outgoingMessageId: w.sourceMessageId,
             traceId: w.traceId,
             parentTurnId: w.parentTurnId,
@@ -12780,7 +14038,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       dispatchMessage: dispatchBotMessage,
       respondToMessage: dispatchDirectResponse,
       postChannelMessage: dispatchChannelMessage,
+      respondToChannelMessage: dispatchChannelResponse,
       readChannel: readChannelForTool,
+      getChannelEvent: getChannelEventForTool,
+      searchChannel: searchChannelForTool,
       notifyUser: deliverUserNotification,
     })
     registerSubBotTools(sharedCatalog, {
