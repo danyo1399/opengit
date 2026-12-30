@@ -101,7 +101,7 @@ export interface BotNotificationPushSummary {
   delivered: number
   failed: number
   removed: number
-  skippedReason?: 'opt_out' | 'no_devices' | 'unconfigured'
+  skippedReason?: 'opt_out' | 'no_devices' | 'unconfigured' | 'category_disabled'
 }
 
 /** Durable metadata attached to a user-visible bot chat notification (`notify_user`). */

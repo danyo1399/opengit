@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#preferences", "#notifications", "#agents", "#settings"]
 created: 2026-12-20
-updated: 2026-12-29
+updated: 2026-12-30
 related: [docs/specs/app/notifications-preferences.md]
 ---
 
@@ -22,11 +22,11 @@ Previously this preference defaulted to on, so a fresh profile started posting O
 ## Non-goals
 
 - Changing behavior for profiles that have already explicitly enabled or disabled system notifications.
-- Per-event-type or per-repository notification preferences.
+- Per-repository notification preferences (event-category eligibility preferences are specified in `docs/specs/app/notifications-preferences.md`).
 
 ## Functional requirements
 
-- **FR-1** — A profile that has never set the `systemNotifications` preference must default to off: completed agent and agent chat runs are recorded in the in-app notification list but no operating system notification is posted.
+- **FR-1** — A profile that has never set the `systemNotifications` preference must default to off: category-eligible completed agent, agent chat, and bot runs are recorded in the in-app notification list but no operating system notification is posted.
 - **FR-2** — Enabling system notifications (**Preferences › Notifications** or notification bell popover) must immediately post operating system notifications for subsequent completed runs, and the choice must persist across restarts per profile.
 - **FR-3** — Disabling system notifications must immediately stop posting operating system notifications while in-app notifications continue to work.
 
@@ -39,7 +39,7 @@ Previously this preference defaulted to on, so a fresh profile started posting O
 
 ### Functional constraints
 
-- **C-1** — In-app notifications (notification bell list) are unaffected by this setting and must always be recorded.
+- **C-1** — In-app notifications (notification bell list) are unaffected by the `systemNotifications` master switch and continue recording every event eligible under the profile's notification category policy (`docs/specs/app/notifications-preferences.md`).
 
 ### Technical constraints
 

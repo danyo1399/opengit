@@ -3,7 +3,7 @@ status: implemented
 tags: ["#notifications", "#agent-chat", "#agents", "#ux"]
 created: 2026-12-18
 updated: 2026-12-30
-related: [docs/specs/system-notifications-default-off.md, docs/specs/bots/dedicated-bots-window.md]
+related: [docs/specs/system-notifications-default-off.md, docs/specs/app/notifications-preferences.md, docs/specs/bots/dedicated-bots-window.md]
 ---
 
 # Completion notification suppression while actively engaged
@@ -51,7 +51,7 @@ To avoid noisy notification spam without hiding completions for unattended agent
 
 ### Functional constraints
 
-- **C-1** — In-app notifications must always be recorded for every qualifying completion, unaffected by OS notification suppression.
+- **C-1** — For every completion eligible under the active profile's notification category policy (see `docs/specs/app/notifications-preferences.md`), in-app notifications must always be recorded unaffected by OS engagement suppression; categories disabled by policy are suppressed centrally before bell recording or OS delivery, while failures remain always eligible and bypass engagement suppression.
 - **C-2** — OS notification suppression must respect the profile's existing system notifications preference; when that preference is disabled, no OS notifications are posted even after the quiet window lapses or on failure.
 
 ### Technical constraints

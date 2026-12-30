@@ -15,10 +15,15 @@ import {
 } from '../shared/botsWindow'
 import {
   BotCompletionTracker,
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
   MAX_NOTIFICATIONS,
+  classifyBotCompletionCategory,
   firstNonEmptyLine,
   formatSystemNotificationBody,
+  isNotificationCategoryEnabled,
   type AppNotification,
+  type NotificationCategory,
+  type NotificationCategorySettings,
   type SystemNotificationInput,
 } from '../shared/notifications'
 import type { BotRoutineFailureNotification } from '../shared/routines'
@@ -27,6 +32,7 @@ export interface BotNotificationServiceDeps {
   getBotsPresence: () => BotsWindowPresenceState
   resolveBotName: (botId: string) => string | null
   isSystemNotificationsEnabled: () => Promise<boolean>
+  getNotificationCategories?: () => NotificationCategorySettings
   showSystemNotification: (input: SystemNotificationInput) => Promise<void>
   deliverToPrimaryBell: (notification: AppNotification) => boolean
   now?: () => number
@@ -49,9 +55,13 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
   const pendingForPrimary: AppNotification[] = []
 
   const emitNotification = (
-    input: Omit<AppNotification, 'id' | 'createdAt' | 'read'>,
+    input: Omit<AppNotification, 'id' | 'createdAt' | 'read'> & { category: NotificationCategory },
     options: { failed: boolean; botId: string },
   ): void => {
+    const categories = deps.getNotificationCategories?.() ?? DEFAULT_NOTIFICATION_CATEGORY_SETTINGS
+    if (!isNotificationCategoryEnabled(input.category, categories)) {
+      return
+    }
     const timestamp = now()
     const notification: AppNotification = {
       ...input,
@@ -114,6 +124,7 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
         emitNotification(
           {
             kind: 'bot-notification',
+            category: 'bot-notification',
             title,
             body,
             context,
@@ -132,10 +143,16 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
       if (visible && !completion.failed) return
 
       const origin = completion.origin
-      if (origin?.kind === 'system' && origin.source === 'routine' && completion.failed) {
-        // Routine failure notifications are emitted authoritatively on final failure.
+      if (
+        origin?.kind === 'system' &&
+        origin.source === 'routine' &&
+        origin.triggerKind !== 'manual' &&
+        completion.failed
+      ) {
+        // Scheduled/retry/catch-up routine failure notifications are emitted authoritatively on final failure.
         return
       }
+      const category = classifyBotCompletionCategory(origin, completion.failed)
       const botName = deps.resolveBotName(botId) ?? botId
       const senderLabel =
         origin?.kind === 'bot'
@@ -146,6 +163,7 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
       emitNotification(
         {
           kind: 'bot-message',
+          category,
           title: completion.failed ? `${botName} failed` : `${botName} replied`,
           body: completion.body,
           context: senderLabel,
@@ -159,6 +177,7 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
       emitNotification(
         {
           kind: 'bot-message',
+          category: 'system-warning-error',
           title: `${payload.botName} — Routine failed`,
           body:
             payload.error ||

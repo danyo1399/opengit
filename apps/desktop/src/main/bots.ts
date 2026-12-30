@@ -212,7 +212,11 @@ import {
 } from '../shared/bots'
 import { generateUuidV7 } from '../shared/uuid'
 import { formatMcpToolLabel, isMcpToolName, mcpServerNamespace, normalizeBotMcpServerNames } from '../shared/mcp'
-import type { DatabaseAlert } from '../shared/notifications'
+import {
+  normalizeNotificationCategorySettings,
+  type DatabaseAlert,
+  type NotificationCategorySettings,
+} from '../shared/notifications'
 import {
   clampReasoningEffort,
   DEFAULT_AI_REASONING_EFFORT,
@@ -594,6 +598,8 @@ export interface CreateBotsApiOptions {
   initialSettings?: AiSettings
   /** Profile-level idle compaction settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
   initialBotsSettings?: BotsSettings
+  /** Profile-level notification category settings (controls `notify_user` Web Push eligibility). */
+  initialNotificationCategories?: Partial<NotificationCategorySettings>
   /** Profile-level user context (optional display name, required IANA timezone, optional free-form aboutMe). */
   initialUserContext?: Partial<UserContextSettings>
   /** Optional clock override for deterministic idle-threshold testing. */
@@ -898,12 +904,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   locks: LockService
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
+  syncNotificationCategories: (next: Partial<NotificationCategorySettings>) => void
   syncUserContext: (next: Partial<UserContextSettings>) => Promise<void>
   /** Synchronously stop timers, sessions, and databases, and return a promise that resolves once in-flight background work settles. */
   shutdown: () => Promise<void>
 } {
   let aiSettings: AiSettings | undefined = options.initialSettings
   let botsSettings: BotsSettings = normalizeBotsSettings(options.initialBotsSettings)
+  let notificationCategories: NotificationCategorySettings = normalizeNotificationCategorySettings(
+    options.initialNotificationCategories,
+  )
   let userContext: UserContextSettings = normalizeUserContextSettings(options.initialUserContext)
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
@@ -4973,6 +4983,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     let pushSummary: BotNotificationPushSummary
     if (!pushRequested) {
       pushSummary = { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'opt_out' }
+    } else if (!notificationCategories.botNotifications) {
+      pushSummary = { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'category_disabled' }
     } else if (!options.dispatchPushNotification) {
       pushSummary = { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'no_devices' }
     } else {
@@ -14303,6 +14315,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         armIdleDisposeTimer(live.botId, live)
       }
+    },
+    syncNotificationCategories(next: Partial<NotificationCategorySettings>) {
+      notificationCategories = normalizeNotificationCategorySettings(next, notificationCategories)
     },
     async syncUserContext(next: Partial<UserContextSettings>) {
       const normalized = normalizeUserContextSettings(next, userContext)

@@ -1,13 +1,21 @@
 import { describe, expect, test } from 'vitest'
 import {
+  BotCompletionTracker,
   ChatCompletionTracker,
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
   MAX_NOTIFICATIONS,
   NOTIFICATION_QUIET_WINDOW_MS,
+  classifyAgentChatCategory,
+  classifyAgentTerminalCategory,
+  classifyBotCompletionCategory,
+  defaultNotificationCategoryForKind,
   filterNotifications,
   firstNonEmptyLine,
   formatSystemNotificationBody,
+  isNotificationCategoryEnabled,
   markAllNotificationsRead,
   markNotificationRead,
+  normalizeNotificationCategorySettings,
   prependNotification,
   shouldNotifyAgentExit,
   shouldNotifyAgentStatus,
@@ -219,5 +227,157 @@ describe('notifications helpers', () => {
         failed: true,
       }),
     ).toBe(false)
+  })
+
+  test('classifies bot, CLI terminal, and Agent Chat notifications strictly from provenance metadata', () => {
+    // Bot completions: user & legacy undefined -> user-initiated
+    expect(classifyBotCompletionCategory(undefined, false)).toBe('user-initiated')
+    expect(classifyBotCompletionCategory({ kind: 'user' }, false)).toBe('user-initiated')
+
+    // Manual routine run -> user-initiated on success, system-warning-error on failure
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'manual' },
+        false,
+      ),
+    ).toBe('user-initiated')
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'manual' },
+        true,
+      ),
+    ).toBe('system-warning-error')
+
+    // Scheduled, retry, catch-up, and omitted triggerKind routines -> routine-success on success
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'scheduled' },
+        false,
+      ),
+    ).toBe('routine-success')
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'retry' },
+        false,
+      ),
+    ).toBe('routine-success')
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'catch-up' },
+        false,
+      ),
+    ).toBe('routine-success')
+    expect(
+      classifyBotCompletionCategory({ kind: 'system', source: 'routine', routineId: 'r1' }, false),
+    ).toBe('routine-success')
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'system', source: 'routine', routineId: 'r1', triggerKind: 'scheduled' },
+        true,
+      ),
+    ).toBe('system-warning-error')
+
+    // Direct bot-to-bot (request & reply) and channel-origin (including #215 replies) -> automated-completion
+    expect(
+      classifyBotCompletionCategory({ kind: 'bot', botId: 'bot-a', directKind: 'request' }, false),
+    ).toBe('automated-completion')
+    expect(
+      classifyBotCompletionCategory({ kind: 'bot', botId: 'bot-a', directKind: 'reply' }, false),
+    ).toBe('automated-completion')
+    expect(
+      classifyBotCompletionCategory(
+        { kind: 'bot', botId: 'bot-a', channelId: 'ch-1', channelSeq: 4, replyToSeq: 2 },
+        false,
+      ),
+    ).toBe('automated-completion')
+    expect(classifyBotCompletionCategory({ kind: 'bot', botId: 'bot-a' }, true)).toBe('system-warning-error')
+
+    // Non-routine system wakes -> automated-completion on success, system-warning-error on failure
+    for (const source of ['channel-settle', 'background-job', 'cli-agent-watch', 'unknown-wake', undefined]) {
+      expect(classifyBotCompletionCategory({ kind: 'system', ...(source ? { source } : {}) }, false)).toBe(
+        'automated-completion',
+      )
+      expect(classifyBotCompletionCategory({ kind: 'system', ...(source ? { source } : {}) }, true)).toBe(
+        'system-warning-error',
+      )
+    }
+
+    // CLI agent terminal completions
+    expect(classifyAgentTerminalCategory(undefined, false)).toBe('user-initiated')
+    expect(classifyAgentTerminalCategory('user', false)).toBe('user-initiated')
+    expect(classifyAgentTerminalCategory('bot', false)).toBe('automated-completion')
+    expect(classifyAgentTerminalCategory('user', true)).toBe('system-warning-error')
+    expect(classifyAgentTerminalCategory('bot', true)).toBe('system-warning-error')
+
+    // Built-in Agent Chat completions
+    expect(classifyAgentChatCategory(false)).toBe('user-initiated')
+    expect(classifyAgentChatCategory(true)).toBe('system-warning-error')
+
+    // Defensive fallback by NotificationKind
+    expect(defaultNotificationCategoryForKind('database', false)).toBe('system-warning-error')
+    expect(defaultNotificationCategoryForKind('database', true)).toBe('system-warning-error')
+    expect(defaultNotificationCategoryForKind('bot-notification', false)).toBe('bot-notification')
+    expect(defaultNotificationCategoryForKind('agent-complete', false)).toBe('user-initiated')
+    expect(defaultNotificationCategoryForKind('agent-complete', true)).toBe('system-warning-error')
+  })
+
+  test('normalizes notificationCategorySettings field-by-field and always enables system-warning-error', () => {
+    expect(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS).toEqual({
+      userInitiated: true,
+      botNotifications: true,
+      routineSuccess: false,
+      automatedCompletions: false,
+    })
+
+    expect(normalizeNotificationCategorySettings(undefined)).toEqual(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS)
+    expect(normalizeNotificationCategorySettings(null)).toEqual(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS)
+    expect(normalizeNotificationCategorySettings(['bad'])).toEqual(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS)
+    expect(
+      normalizeNotificationCategorySettings({
+        userInitiated: false,
+        botNotifications: 'yes',
+        routineSuccess: true,
+        automatedCompletions: 1,
+      }),
+    ).toEqual({
+      userInitiated: false,
+      botNotifications: true,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+
+    // Default eligibility
+    expect(isNotificationCategoryEnabled('user-initiated')).toBe(true)
+    expect(isNotificationCategoryEnabled('bot-notification')).toBe(true)
+    expect(isNotificationCategoryEnabled('system-warning-error')).toBe(true)
+    expect(isNotificationCategoryEnabled('routine-success')).toBe(false)
+    expect(isNotificationCategoryEnabled('automated-completion')).toBe(false)
+
+    // System warnings/errors stay enabled even when every toggle is false.
+    const allOff = {
+      userInitiated: false,
+      botNotifications: false,
+      routineSuccess: false,
+      automatedCompletions: false,
+    }
+    expect(isNotificationCategoryEnabled('system-warning-error', allOff)).toBe(true)
+    expect(isNotificationCategoryEnabled('user-initiated', allOff)).toBe(false)
+    expect(isNotificationCategoryEnabled('bot-notification', allOff)).toBe(false)
+    expect(isNotificationCategoryEnabled('routine-success', allOff)).toBe(false)
+    expect(isNotificationCategoryEnabled('automated-completion', allOff)).toBe(false)
+  })
+
+  test('BotCompletionTracker suppresses redundant Response ready settle after notify_user with no assistant text', () => {
+    const tracker = new BotCompletionTracker()
+    expect(tracker.observe('bot-1', { type: 'user', text: 'Check deploys', origin: { kind: 'user' } })).toBeNull()
+    expect(
+      tracker.observe('bot-1', {
+        type: 'notification',
+        notificationId: 'notif-1',
+        botId: 'bot-1',
+        message: 'All green',
+      }),
+    ).toBeNull()
+    expect(tracker.observe('bot-1', { type: 'settled', aborted: false })).toBeNull()
   })
 })

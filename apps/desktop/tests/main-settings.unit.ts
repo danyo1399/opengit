@@ -187,4 +187,58 @@ describe('main/settings persistence isolation and write serialization', () => {
     expect(result2.userContext.aboutMe).toBe('Initial')
     expect((await loadSettings()).userContext.aboutMe).toBe('Initial')
   })
+
+  it('loads legacy settings.json lacking notificationCategories with defaults and persists category updates', async () => {
+    await fs.writeFile(
+      path.join(activeDir, 'settings.json'),
+      `${JSON.stringify({ theme: 'light', systemNotifications: true }, null, 2)}\n`,
+      'utf8',
+    )
+
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+    const loaded = await loadSettings()
+    expect(loaded.systemNotifications).toBe(true)
+    expect(loaded.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: true,
+      routineSuccess: false,
+      automatedCompletions: false,
+    })
+
+    const patched = await updateSettings({
+      notificationCategories: { routineSuccess: true, botNotifications: false },
+    })
+    expect(patched.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: false,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+
+    // Reload from disk in a fresh module instance with corrupt partial field mixed in.
+    const rawDisk = JSON.parse(await fs.readFile(path.join(activeDir, 'settings.json'), 'utf8')) as Record<string, unknown>
+    expect(rawDisk.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: false,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+    rawDisk.notificationCategories = {
+      userInitiated: 'corrupt',
+      botNotifications: false,
+      routineSuccess: true,
+      automatedCompletions: null,
+    }
+    await fs.writeFile(path.join(activeDir, 'settings.json'), `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8')
+
+    vi.resetModules()
+    const reloadedModule = await import('../src/main/settings')
+    const reloaded = await reloadedModule.loadSettings()
+    expect(reloaded.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: false,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+  })
 })

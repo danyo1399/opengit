@@ -22,7 +22,7 @@ import type {
   BotsDatabaseDegradedInfo,
   CliBotTerminalStateEvent,
 } from './bots'
-import type { AppNotification, DatabaseAlert } from './notifications'
+import type { AppNotification, DatabaseAlert, NotificationCategorySettings } from './notifications'
 import type { OpenBotsWindowOptions, PrimaryWindowNavigationTarget } from './botsWindow'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
@@ -58,6 +58,7 @@ import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflo
 import type { SkillLibraryChangedEvent } from './skillLibrary'
 
 export type {
+  NotificationCategorySettings,
   RemoteWebPushDevicesListResult,
   RemoteWebPushDeviceSummary,
   RemoteWebSettings,
@@ -420,6 +421,8 @@ export interface AppSettings {
   extendedActivityLog: boolean
   /** Send operating system notifications when an AI agent or agent chat completes. */
   systemNotifications: boolean
+  /** Per-profile category filter controlling which events produce in-app bell entries, OS alerts, and `notify_user` Web Push. */
+  notificationCategories: NotificationCategorySettings
   /** Scan sequentially from port 5500 for Live Server instead of binding an ephemeral port (risks reusing browser origin state across projects). */
   liveServerUsePreferredPort: boolean
   /** Known Live Server repo-relative root folders per repository, keyed by normalized repository common dir. */

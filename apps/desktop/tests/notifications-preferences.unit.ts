@@ -147,12 +147,18 @@ describe('Preferences › Notifications architecture', () => {
     expect(html).not.toContain('preferences-system-notifications')
   })
 
-  it('renders Preferences › Notifications with System notifications, Web Push readiness, VAPID subject, and enlisted devices', () => {
+  it('renders Preferences › Notifications with System notifications, Notification categories, Web Push readiness, VAPID subject, and enlisted devices', () => {
     appStore.setState({
       preferencesSection: 'notifications',
       settings: {
         ...structuredClone(DEFAULT_SETTINGS),
         systemNotifications: true,
+        notificationCategories: {
+          userInitiated: false,
+          botNotifications: true,
+          routineSuccess: true,
+          automatedCompletions: false,
+        },
         remoteWeb: {
           ...DEFAULT_SETTINGS.remoteWeb,
           vapidSubject: 'mailto:alerts@example.com',
@@ -165,6 +171,25 @@ describe('Preferences › Notifications architecture', () => {
     expect(html).toContain('data-testid="preferences-system-notifications"')
     expect(html).toContain('aria-checked="true"')
     expect(html).toContain('Send operating system notifications when an AI agent or agent chat completes.')
+    expect(html).toContain('data-testid="notifications-categories-section"')
+    expect(html).toContain('Notification categories')
+    expect(html).toContain('User-initiated replies &amp; completions')
+    expect(html).toContain('Explicit bot notifications')
+    expect(html).toContain('Successful routine completions')
+    expect(html).toContain('Successful bot-to-bot &amp; automated completions')
+    expect(html).toContain('System warnings &amp; errors')
+    expect(html).toContain('Always on')
+    expect(html).toContain('data-testid="preferences-notif-category-user-initiated"')
+    expect(html).toContain('data-testid="preferences-notif-category-bot-notifications"')
+    expect(html).toContain('data-testid="preferences-notif-category-routine-success"')
+    expect(html).toContain('data-testid="preferences-notif-category-automated-completions"')
+    expect(html).toContain('data-testid="preferences-notif-category-warnings-errors"')
+    // Warnings & errors row has no toggle switch; no internal identifiers leak into UI copy.
+    expect(html).not.toContain('bot-message')
+    expect(html).not.toContain('cli-agent-watch')
+    expect(html).not.toContain('channel-settle')
+    expect(html).not.toContain('agent-chat-complete')
+
     expect(html).toContain('data-testid="remote-web-push-devices-section"')
     expect(html).toContain('data-testid="remote-web-push-configured"')
     expect(html).toContain('data-testid="remote-web-vapid-subject"')
@@ -174,11 +199,20 @@ describe('Preferences › Notifications architecture', () => {
     expect(html).toContain('data-testid="remote-web-vapid-subject-apply"')
     expect(html).toContain('data-testid="remote-web-push-devices-loading"')
 
-    // Standalone reusable panel renders identically with default-off systemNotifications.
+    // Standalone reusable panel renders default-off systemNotifications and default category toggle states.
     appStore.setState({ settings: structuredClone(DEFAULT_SETTINGS) })
     const panelHtml = renderToStaticMarkup(createElement(NotificationPreferences))
     expect(panelHtml).toContain('data-testid="preferences-notifications"')
-    expect(panelHtml).toContain('aria-checked="false"')
+    expect(panelHtml).toMatch(/aria-checked="false"[^>]*data-testid="preferences-system-notifications"|data-testid="preferences-system-notifications"[^>]*aria-checked="false"/)
+    expect(panelHtml).toMatch(/aria-checked="true"[^>]*data-testid="preferences-notif-category-user-initiated"|data-testid="preferences-notif-category-user-initiated"[^>]*aria-checked="true"/)
+    expect(panelHtml).toMatch(/aria-checked="true"[^>]*data-testid="preferences-notif-category-bot-notifications"|data-testid="preferences-notif-category-bot-notifications"[^>]*aria-checked="true"/)
+    expect(panelHtml).toMatch(/aria-checked="false"[^>]*data-testid="preferences-notif-category-routine-success"|data-testid="preferences-notif-category-routine-success"[^>]*aria-checked="false"/)
+    expect(panelHtml).toMatch(/aria-checked="false"[^>]*data-testid="preferences-notif-category-automated-completions"|data-testid="preferences-notif-category-automated-completions"[^>]*aria-checked="false"/)
+    // Warnings & errors row renders the Always on badge without any switch control.
+    const warningsSection = panelHtml.slice(panelHtml.indexOf('data-testid="preferences-notif-category-warnings-errors"'))
+    const warningsRow = warningsSection.slice(0, warningsSection.indexOf('</section>'))
+    expect(warningsRow).toContain('Always on')
+    expect(warningsRow).not.toContain('role="switch"')
   })
 
   it('removes Notification devices and VAPID controls from Remote Access and renders a cross-link to Notifications', () => {

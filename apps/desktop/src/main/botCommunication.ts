@@ -1992,11 +1992,14 @@ export function createSearchChannelTool(options: {
 }
 
 /** Format a concise, endpoint/key-free summary of Web Push delivery for tool results and audit logs. */
-function formatPushOutcomeSummary(summary: BotNotificationPushSummary | undefined, pushRequested: boolean): string {
+export function formatPushOutcomeSummary(summary: BotNotificationPushSummary | undefined, pushRequested: boolean): string {
   if (!pushRequested || summary?.skippedReason === 'opt_out') {
     return 'device push skipped (push=false)'
   }
   if (!summary) return ''
+  if (summary.skippedReason === 'category_disabled') {
+    return 'device push skipped (explicit bot notifications disabled)'
+  }
   if (summary.skippedReason === 'no_devices' || summary.attempted === 0) {
     return 'no subscribed push devices'
   }

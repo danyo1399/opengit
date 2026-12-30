@@ -184,6 +184,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   }
   const initialSettings = await loadSettings()
   let currentTheme = initialSettings.theme
+  let currentNotificationCategories = initialSettings.notificationCategories
   let lastIgnoredPatternsKey = initialSettings.agents.ignoredArtifactPatterns.join('\0')
   await configureGit(initialSettings.gitPath, { broadcast: false })
   // Native surfaces such as dialogs and scrollbars follow the chosen theme.
@@ -519,6 +520,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     },
     onSettingsChanged: (settings: AppSettings) => {
       currentTheme = settings.theme
+      currentNotificationCategories = settings.notificationCategories
+      botsRef?.syncNotificationCategories(settings.notificationCategories)
       applyWindowTheme(settings.theme)
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
@@ -635,6 +638,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
+    initialNotificationCategories: initialSettings.notificationCategories,
     initialUserContext: initialSettings.userContext,
     locks,
     queues,
@@ -667,6 +671,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       },
     resolveBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
     isSystemNotificationsEnabled: async () => (await loadSettings()).systemNotifications,
+    getNotificationCategories: () => currentNotificationCategories,
     showSystemNotification,
     deliverToPrimaryBell: (notification) => windowManager?.sendToPrimary('notification:bot', notification) ?? false,
   })

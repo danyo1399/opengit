@@ -11,6 +11,7 @@ import {
   normalizeBotsSettings,
   normalizeConflictPrevention,
   normalizeLiveServerRoots,
+  normalizeNotificationCategorySettings,
   normalizeRemoteWebSettings,
   normalizeRepoAliases,
   normalizeCustomTerminal,
@@ -37,12 +38,13 @@ const log = logger('settings')
 export { DEFAULT_SETTINGS }
 
 /** What is written to disk: provider API keys are encrypted when the OS provides a keychain. */
-type StoredSettings = Omit<AppSettings, 'ai' | 'agents' | 'bots' | 'userContext' | 'remoteWeb'> & {
+type StoredSettings = Omit<AppSettings, 'ai' | 'agents' | 'bots' | 'userContext' | 'remoteWeb' | 'notificationCategories'> & {
   ai?: unknown
   agents?: Partial<AppSettings['agents']> & { piAccess?: unknown; terminal?: unknown }
   bots?: unknown
   userContext?: unknown
   remoteWeb?: unknown
+  notificationCategories?: unknown
   /** Encrypted API keys by provider id. */
   providerKeysEncrypted?: Record<string, string>
   /** Legacy single encrypted API key (migrated on load). */
@@ -106,7 +108,7 @@ export async function loadSettings(): Promise<AppSettings> {
       recordActivityError({ label: 'Settings', detail: 'Read settings file', error })
     }
   }
-  const { ai, agents, bots, userContext, remoteWeb, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
+  const { ai, agents, bots, userContext, remoteWeb, notificationCategories, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
   const decryptedKeys: Record<string, string> = {}
   if (providerKeysEncrypted && typeof providerKeysEncrypted === 'object') {
     for (const [id, cipher] of Object.entries(providerKeysEncrypted)) {
@@ -128,6 +130,7 @@ export async function loadSettings(): Promise<AppSettings> {
     issuesScope: validIssuesScope(rest.issuesScope),
     pullRequestMergeMethod: validPullRequestMergeMethod(rest.pullRequestMergeMethod),
     systemNotifications: typeof rest.systemNotifications === 'boolean' ? rest.systemNotifications : base.systemNotifications,
+    notificationCategories: normalizeNotificationCategorySettings(notificationCategories),
     smartAmendHint: typeof rest.smartAmendHint === 'boolean' ? rest.smartAmendHint : base.smartAmendHint,
     liveServerUsePreferredPort:
       typeof rest.liveServerUsePreferredPort === 'boolean' ? rest.liveServerUsePreferredPort : base.liveServerUsePreferredPort,

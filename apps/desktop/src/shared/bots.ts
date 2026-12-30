@@ -668,7 +668,10 @@ function parseBotNotificationPushSummary(raw: unknown): BotNotificationMeta['pus
   const removed = toCount(obj.removed)
   if (attempted === null || delivered === null || failed === null || removed === null) return undefined
   const skippedReason =
-    obj.skippedReason === 'opt_out' || obj.skippedReason === 'no_devices' || obj.skippedReason === 'unconfigured'
+    obj.skippedReason === 'opt_out' ||
+    obj.skippedReason === 'no_devices' ||
+    obj.skippedReason === 'unconfigured' ||
+    obj.skippedReason === 'category_disabled'
       ? obj.skippedReason
       : undefined
   return {

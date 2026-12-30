@@ -29,6 +29,7 @@ import type {
 } from '@opengit/core'
 import type { AiPromptFeatureKey, AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import type { CliAgentLaunchOrigin } from '@shared/cliAgents'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { conflictPreventionFor, normalizeConflictRepoKey } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
@@ -146,6 +147,8 @@ export interface TerminalTab {
     live?: { hooks: AgentHooks; settings: string }
     /** UUIDv7 id of the persisted `cli_agents` stream in `opengit.sqlite`. */
     cliAgentId?: string
+    /** Launcher origin (`'user'` or `'bot'`); omitted for legacy/hook-discovered terminals (treated as `'user'`). */
+    origin?: CliAgentLaunchOrigin
     /** What it last told of what it is doing. */
     status?: AgentStatus
   }

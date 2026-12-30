@@ -16,6 +16,7 @@ import {
   BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
   BOT_NOTIFICATION_TITLE_MAX_CHARS,
   formatBotNotificationPreview,
+  parseBotNotificationMeta,
   validateBotUserNotificationInput,
 } from '../src/shared/bots'
 import {
@@ -26,7 +27,7 @@ import {
 } from '../src/shared/remoteWeb'
 import { projectBotTranscriptIncremental } from '../src/shared/transcriptProjection'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, CreateChatSessionOptions } from '../src/main/aiBackend'
-import { registerCommunicationBotTools } from '../src/main/botCommunication'
+import { formatPushOutcomeSummary, registerCommunicationBotTools } from '../src/main/botCommunication'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry, defaultBotProfileIdentity, type BotToolAuditInput } from '../src/main/botToolRegistry'
@@ -566,6 +567,112 @@ describe('bots.sqlite persistence, search, pagination, and Pi session isolation'
       botId: childBot.id,
       botName: 'Child Watcher',
       title: 'Deploy complete',
+    })
+  })
+
+  it('suppresses notify_user Web Push with skippedReason category_disabled when botNotifications is disabled and restores live', async () => {
+    const dataDir = await makeTempDir('opengit-notify-category-push-')
+    const events: Array<{ botId: string; event: AgentChatEvent }> = []
+    const toolResults: Array<{ text: string; details?: unknown }> = []
+    const dispatchPushMock = vi.fn(async () => ({
+      attempted: 1,
+      delivered: 1,
+      failed: 0,
+      removed: 0,
+    }))
+
+    expect(
+      parseBotNotificationMeta({
+        source: 'notify_user',
+        pushRequested: true,
+        pushSummary: { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'category_disabled' },
+      }),
+    ).toEqual({
+      source: 'notify_user',
+      pushRequested: true,
+      pushSummary: { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'category_disabled' },
+    })
+    expect(
+      formatPushOutcomeSummary(
+        { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'category_disabled' },
+        true,
+      ),
+    ).toContain('explicit bot notifications disabled')
+
+    const fakeBackend = createFakeAiBackend(async ({ text, customTools, emit }) => {
+      const notifyTool = customTools.get('notify_user')!
+      const push = !text.includes('PUSH_FALSE')
+      emit({ type: 'tool_start', id: 'tc-push', name: 'notify_user', summary: 'Push check' })
+      const res = await notifyTool.execute({ title: 'Push check', message: `Body for ${text}`, push })
+      toolResults.push({ text: res.text, details: res.details })
+      emit({ type: 'tool_end', id: 'tc-push', isError: Boolean(res.isError), output: res.text })
+      emit({ type: 'settled', aborted: false })
+    })
+
+    const manager = createBotsApi({
+      dataDir: () => dataDir,
+      backend: fakeBackend,
+      initialNotificationCategories: { botNotifications: false },
+      dispatchPushNotification: dispatchPushMock,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event') events.push(payload as { botId: string; event: AgentChatEvent })
+      },
+    })
+    cleanups.push(async () => manager.shutdown())
+    await manager.ready
+
+    const bot = await manager.api.create({ name: 'Push Watcher', about: 'Tests Web Push gating' })
+
+    const waitSettled = (expectedCount: number) =>
+      new Promise<void>((resolve) => {
+        const check = () => {
+          const settledCount = events.filter((e) => e.botId === bot.id && e.event.type === 'settled').length
+          if (settledCount >= expectedCount) resolve()
+          else setTimeout(check, 10)
+        }
+        check()
+      })
+
+    // 1. With botNotifications=false: durable card persists & unread increments, but Web Push is skipped as category_disabled.
+    await manager.api.prompt(bot.id, 'RUN_1')
+    await waitSettled(1)
+
+    expect(dispatchPushMock).not.toHaveBeenCalled()
+    expect(toolResults[0]?.details).toMatchObject({
+      notified: true,
+      pushRequested: true,
+      pushSummary: { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'category_disabled' },
+    })
+    expect(toolResults[0]?.text).toContain('explicit bot notifications disabled')
+
+    // Durable transcript card and bot unread/preview state remain intact.
+    const listAfterDisabled = await manager.api.list()
+    const summaryDisabled = listAfterDisabled.bots.find((b) => b.id === bot.id)
+    expect(summaryDisabled?.unread).toBeGreaterThanOrEqual(1)
+    expect(summaryDisabled?.lastMessage).toContain('Push check')
+    const openedDisabled = await manager.api.open(bot.id)
+    expect(openedDisabled.transcript.items.some((item) => item.kind === 'notification' && item.message.includes('RUN_1'))).toBe(true)
+
+    // 2. Re-enabling botNotifications live immediately restores Web Push dispatch.
+    manager.syncNotificationCategories({ botNotifications: true })
+    await manager.api.prompt(bot.id, 'RUN_2')
+    await waitSettled(2)
+
+    expect(dispatchPushMock).toHaveBeenCalledTimes(1)
+    expect(toolResults[1]?.details).toMatchObject({
+      notified: true,
+      pushRequested: true,
+      pushSummary: { attempted: 1, delivered: 1, failed: 0, removed: 0 },
+    })
+
+    // 3. Explicit push=false still records opt_out even when botNotifications is enabled.
+    await manager.api.prompt(bot.id, 'RUN_3_PUSH_FALSE')
+    await waitSettled(3)
+    expect(dispatchPushMock).toHaveBeenCalledTimes(1)
+    expect(toolResults[2]?.details).toMatchObject({
+      notified: true,
+      pushRequested: false,
+      pushSummary: { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'opt_out' },
     })
   })
 })

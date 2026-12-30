@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Bell, Check, Pencil, Smartphone, Trash2, X } from 'lucide-react'
+import { normalizeNotificationCategorySettings } from '@shared/notifications'
 import {
   DEFAULT_VAPID_SUBJECT,
   PUSH_DEVICE_NAME_MAX_CHARS,
@@ -88,6 +89,7 @@ export function NotificationPreferences() {
   })
 
   const configuredVapidSubject = settings.remoteWeb?.vapidSubject ?? ''
+  const categories = normalizeNotificationCategorySettings(settings.notificationCategories)
 
   const handleApplyVapidSubject = async () => {
     const trimmed = vapidSubjectInput.trim()
@@ -194,6 +196,101 @@ export function NotificationPreferences() {
               testId="preferences-system-notifications"
               onChange={(systemNotifications) => void updateSettings({ systemNotifications })}
             />
+          </div>
+        </div>
+      </section>
+
+      <section className="og-pref__group" data-testid="notifications-categories-section">
+        <h2>Notification categories</h2>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>User-initiated replies &amp; completions</div>
+            <div className="og-hint">
+              Replies to your bot messages, manual routine runs, Agent Chat sessions, and CLI agents you started.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Toggle
+              checked={categories.userInitiated}
+              label="User-initiated replies and completions"
+              testId="preferences-notif-category-user-initiated"
+              onChange={(userInitiated) => void updateSettings({ notificationCategories: { userInitiated } })}
+            />
+          </div>
+        </div>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Explicit bot notifications</div>
+            <div className="og-hint">
+              Alerts a bot explicitly sends to you. Also controls Remote Web push delivery for those alerts; in-chat
+              notification cards remain in the bot transcript.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Toggle
+              checked={categories.botNotifications}
+              label="Explicit bot notifications"
+              testId="preferences-notif-category-bot-notifications"
+              onChange={(botNotifications) => void updateSettings({ notificationCategories: { botNotifications } })}
+            />
+          </div>
+        </div>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Successful routine completions</div>
+            <div className="og-hint">
+              Completed scheduled routine runs. Off by default while routine history and bot transcripts remain
+              available.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Toggle
+              checked={categories.routineSuccess}
+              label="Successful routine completions"
+              testId="preferences-notif-category-routine-success"
+              onChange={(routineSuccess) => void updateSettings({ notificationCategories: { routineSuccess } })}
+            />
+          </div>
+        </div>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Successful bot-to-bot &amp; automated completions</div>
+            <div className="og-hint">
+              Completed bot-to-bot or channel replies, background-job or watch wakes, and bot-launched CLI agents. Off
+              by default while transcripts and activity remain available.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Toggle
+              checked={categories.automatedCompletions}
+              label="Successful bot-to-bot and automated completions"
+              testId="preferences-notif-category-automated-completions"
+              onChange={(automatedCompletions) =>
+                void updateSettings({ notificationCategories: { automatedCompletions } })
+              }
+            />
+          </div>
+        </div>
+
+        <div className="og-pref__row" data-testid="preferences-notif-category-warnings-errors">
+          <div className="og-pref__label">
+            <div>System warnings &amp; errors</div>
+            <div className="og-hint">
+              Failed agent or bot runs, final routine failures, and database recovery or degraded-mode alerts are
+              always recorded for safety.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <span
+              className="og-pref__badge og-pref__badge--always-on"
+              data-testid="preferences-notif-category-warnings-errors-badge"
+            >
+              Always on
+            </span>
           </div>
         </div>
       </section>

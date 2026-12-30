@@ -434,4 +434,154 @@ describe('notification bell and OS notifications', () => {
 
     await expect.poll(() => restartedPage.getByTestId('preferences-system-notifications').getAttribute('aria-checked')).toBe('false')
   })
+
+  test('loads legacy profiles with default notification category toggles, enforces live category filtering, and persists across restart', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-notif-categories-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    // Pre-seed a legacy default-profile settings.json WITHOUT notificationCategories (and with systemNotifications: true).
+    await fs.writeFile(
+      path.join(userDataDir, 'settings.json'),
+      `${JSON.stringify({ theme: 'dark', systemNotifications: true }, null, 2)}\n`,
+      'utf8',
+    )
+
+    let replyIndex = 0
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        replyIndex++
+        emit(`Reply #${replyIndex} completed.`)
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# categories demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // 1. Open Preferences › Notifications: verify default category toggles and always-on Warnings & errors row.
+    await page.getByRole('button', { name: 'Preferences' }).click()
+    await page.getByTestId('preferences').getByRole('button', { name: 'Notifications', exact: true }).click()
+    await page.getByTestId('preferences-notifications').waitFor()
+
+    const userToggle = page.getByTestId('preferences-notif-category-user-initiated')
+    const botNotifToggle = page.getByTestId('preferences-notif-category-bot-notifications')
+    const routineToggle = page.getByTestId('preferences-notif-category-routine-success')
+    const automatedToggle = page.getByTestId('preferences-notif-category-automated-completions')
+    const warningsRow = page.getByTestId('preferences-notif-category-warnings-errors')
+
+    expect(await page.getByTestId('preferences-system-notifications').getAttribute('aria-checked')).toBe('true')
+    expect(await userToggle.getAttribute('aria-checked')).toBe('true')
+    expect(await botNotifToggle.getAttribute('aria-checked')).toBe('true')
+    expect(await routineToggle.getAttribute('aria-checked')).toBe('false')
+    expect(await automatedToggle.getAttribute('aria-checked')).toBe('false')
+    expect(await warningsRow.getByTestId('preferences-notif-category-warnings-errors-badge').innerText()).toBe('Always on')
+    expect(await warningsRow.getByRole('switch').count()).toBe(0)
+
+    // 2. Create two bots headless and verify default filtering:
+    //    - user-initiated bot prompt notifies in bell + OS
+    //    - bot-origin automated prompt is suppressed from bell + OS (while still running and updating unread)
+    const createdA = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        { name: 'User Bot', about: 'Responds to user.', model: { provider: 'standin', id: 'stand-in' } },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    expect(createdA.ok).toBe(true)
+    const botAId = createdA.value.id
+
+    const createdB = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        { name: 'Auto Bot', about: 'Handles automated wakes.', model: { provider: 'standin', id: 'stand-in' } },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    expect(createdB.ok).toBe(true)
+    const botBId = createdB.value.id
+
+    // Automated bot-origin turn: succeeds silently (no bell item, no OS notification), while unread increments.
+    await page.evaluate(
+      ({ targetId, fromId }: { targetId: string; fromId: string }) =>
+        window.opengit.invoke('bots.prompt', [
+          targetId,
+          'Automated peer wake',
+          { origin: { kind: 'bot', botId: fromId, botName: 'User Bot' } },
+        ]),
+      { targetId: botBId, fromId: botAId },
+    )
+    await expect
+      .poll(async () => {
+        const res = (await page.evaluate(() => window.opengit.invoke('bots.list', []))) as {
+          ok: boolean
+          value: { bots: Array<{ id: string; unread: number }> }
+        }
+        return res.value.bots.find((b) => b.id === botBId)?.unread ?? 0
+      }, { timeout: 15_000 })
+      .toBeGreaterThanOrEqual(1)
+    expect(await page.getByTestId('notification-badge').count()).toBe(0)
+    expect(await readOsNotifications(userDataDir)).toHaveLength(0)
+
+    // User-initiated turn: notifies in bell and OS.
+    await page.evaluate(
+      (id: string) => window.opengit.invoke('bots.prompt', [id, 'User prompt']),
+      botAId,
+    )
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('1')
+    await waitFor(() => readOsNotifications(userDataDir), (list) => list.length === 1, 'OS notification for user-initiated bot reply')
+
+    // 3. Toggle categories live: disable User-initiated & Explicit bot notifications, enable Automated & Routine successes.
+    await userToggle.click()
+    await expect.poll(() => userToggle.getAttribute('aria-checked')).toBe('false')
+    await botNotifToggle.click()
+    await expect.poll(() => botNotifToggle.getAttribute('aria-checked')).toBe('false')
+    await routineToggle.click()
+    await expect.poll(() => routineToggle.getAttribute('aria-checked')).toBe('true')
+    await automatedToggle.click()
+    await expect.poll(() => automatedToggle.getAttribute('aria-checked')).toBe('true')
+
+    // Subsequent user-initiated turn is now suppressed (count stays at 1).
+    await page.evaluate(
+      (id: string) => window.opengit.invoke('bots.prompt', [id, 'Second user prompt']),
+      botAId,
+    )
+    await waitFor(() => replyIndex, (count) => count >= 3, 'third model reply')
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(await page.getByTestId('notification-badge').innerText()).toBe('1')
+
+    // Subsequent automated turn now notifies in bell (count becomes 2) and OS!
+    await page.evaluate(
+      ({ targetId, fromId }: { targetId: string; fromId: string }) =>
+        window.opengit.invoke('bots.prompt', [
+          targetId,
+          'Second automated wake',
+          { origin: { kind: 'bot', botId: fromId, botName: 'User Bot' } },
+        ]),
+      { targetId: botBId, fromId: botAId },
+    )
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('2')
+    const osAfterAuto = await waitFor(
+      () => readOsNotifications(userDataDir),
+      (list) => list.length === 2,
+      'OS notification after enabling automatedCompletions',
+    )
+    expect(osAfterAuto[1].title).toBe('Auto Bot replied')
+
+    // 4. Restart the app and confirm all four category toggles persisted per profile.
+    await app.close()
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const restartedPage = app.page
+    await restartedPage.getByTestId('repo-view').waitFor()
+    await restartedPage.getByRole('button', { name: 'Preferences' }).click()
+    await restartedPage.getByTestId('preferences').getByRole('button', { name: 'Notifications', exact: true }).click()
+    await restartedPage.getByTestId('preferences-notifications').waitFor()
+
+    expect(await restartedPage.getByTestId('preferences-notif-category-user-initiated').getAttribute('aria-checked')).toBe('false')
+    expect(await restartedPage.getByTestId('preferences-notif-category-bot-notifications').getAttribute('aria-checked')).toBe('false')
+    expect(await restartedPage.getByTestId('preferences-notif-category-routine-success').getAttribute('aria-checked')).toBe('true')
+    expect(await restartedPage.getByTestId('preferences-notif-category-automated-completions').getAttribute('aria-checked')).toBe('true')
+  }, 60_000)
 })

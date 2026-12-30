@@ -5,7 +5,12 @@ import type { StoreApi } from 'zustand'
 import { cleanSessionTitle, findAgentByName } from '@shared/agents'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import type { TerminalAgentLaunchOptions } from '@shared/api'
-import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } from '@shared/notifications'
+import {
+  classifyAgentTerminalCategory,
+  firstNonEmptyLine,
+  shouldNotifyAgentExit,
+  shouldNotifyAgentStatus,
+} from '@shared/notifications'
 import type { CliAgentLaunchEvent } from '@shared/cliAgents'
 import { api, errorMessage } from '@renderer/api/client'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
@@ -321,9 +326,11 @@ export function agentStatusHeard(
     const cwd = after?.cwd ?? before.cwd ?? repoPath
     const agentName = after?.agent?.name ?? agent ?? before.agent?.name ?? 'Agent'
     const failed = status!.activity === 'failed'
+    const origin = after?.agent?.origin ?? before.agent?.origin
     useNotifications.getState().add(
       {
         kind: 'agent-complete',
+        category: classifyAgentTerminalCategory(origin, failed),
         title: failed ? `${agentName} failed` : `${agentName} completed`,
         body: firstNonEmptyLine(status!.detail) || (failed ? 'The turn failed' : 'Finished'),
         context: repoContextLabel(repoPath, cwd),
@@ -350,15 +357,17 @@ export function terminalExited(store: StoreApi<RepoState>, id: string, exitCode:
   if (tab.agent && shouldNotifyAgentExit(true, tab.agent.status?.activity)) {
     const repoPath = store.getState().path
     const cwd = tab.cwd ?? repoPath
+    const failed = exitCode !== 0
     useNotifications.getState().add(
       {
         kind: 'agent-complete',
+        category: classifyAgentTerminalCategory(tab.agent.origin, failed),
         title: exitCode === 0 ? `${tab.agent.name} completed` : `${tab.agent.name} exited (${exitCode})`,
         body: firstNonEmptyLine(tab.agent.task) || (exitCode === 0 ? 'Finished' : `Exited with code ${exitCode}`),
         context: repoContextLabel(repoPath, cwd),
         source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName: tab.agent.name },
       },
-      { failed: exitCode !== 0 },
+      { failed },
     )
   }
 }
@@ -473,6 +482,7 @@ export function adoptCliAgentSession(
     ...(launched.harnessSessionId ? { sessionId: launched.harnessSessionId, savedAt: Date.now() } : {}),
     ...(launched.status ? { status: launched.status } : {}),
     cliAgentId: launched.cliAgentId,
+    origin: launched.origin,
     ...(launched.hooks && launched.agentStatusSettings
       ? { live: { hooks: launched.hooks, settings: launched.agentStatusSettings } }
       : {}),
@@ -588,6 +598,7 @@ export function adoptedAgentStatusHeard(
     useNotifications.getState().add(
       {
         kind: 'agent-complete',
+        category: classifyAgentTerminalCategory(current.tab.agent?.origin, failed),
         title: failed ? `${agentName} failed` : `${agentName} completed`,
         body: firstNonEmptyLine(status!.detail) || (failed ? 'The turn failed' : 'Finished'),
         context: repoContextLabel(current.repoPath, cwd),
@@ -609,9 +620,11 @@ export function adoptedTerminalExited(id: string, exitCode: number): void {
   }))
   if (current.tab.agent && shouldNotifyAgentExit(true, current.tab.agent.status?.activity)) {
     const cwd = current.tab.cwd ?? current.repoPath
+    const failed = exitCode !== 0
     useNotifications.getState().add(
       {
         kind: 'agent-complete',
+        category: classifyAgentTerminalCategory(current.tab.agent.origin, failed),
         title: exitCode === 0 ? `${current.tab.agent.name} completed` : `${current.tab.agent.name} exited (${exitCode})`,
         body: firstNonEmptyLine(current.tab.agent.task) || (exitCode === 0 ? 'Finished' : `Exited with code ${exitCode}`),
         context: repoContextLabel(current.repoPath, cwd),
@@ -623,7 +636,7 @@ export function adoptedTerminalExited(id: string, exitCode: number): void {
           agentName: current.tab.agent.name,
         },
       },
-      { failed: exitCode !== 0 },
+      { failed },
     )
   }
 }

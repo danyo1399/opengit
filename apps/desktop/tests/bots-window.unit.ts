@@ -25,7 +25,13 @@ import {
   readStoredSidebarWidthForKey,
   writeStoredSidebarWidthForKey,
 } from '../src/shared/botsSidebarWidth'
-import { NOTIFICATION_QUIET_WINDOW_MS, type AppNotification, type SystemNotificationInput } from '../src/shared/notifications'
+import {
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
+  NOTIFICATION_QUIET_WINDOW_MS,
+  type AppNotification,
+  type NotificationCategorySettings,
+  type SystemNotificationInput,
+} from '../src/shared/notifications'
 import { createBotNotificationService } from '../src/main/botNotifications'
 
 const PRIMARY_DISPLAY: DisplayWorkArea = { x: 0, y: 25, width: 1440, height: 875 }
@@ -374,6 +380,110 @@ describe('Main-process bot notification suppression and primary-closed dispatch'
     await Promise.resolve()
     expect(osNotifs).toHaveLength(3)
     expect(osNotifs[2]).toMatchObject({ title: 'Audit alert', source: { kind: 'bot', botId: 'bot-b' } })
+  })
+
+  it('enforces notification category policy centrally in main-process botNotifications before bell, pending queue, and OS dispatch', async () => {
+    let categories: NotificationCategorySettings = { ...DEFAULT_NOTIFICATION_CATEGORY_SETTINGS }
+    const bellItems: AppNotification[] = []
+    const osNotifs: SystemNotificationInput[] = []
+
+    const service = createBotNotificationService({
+      getBotsPresence: () => ({
+        open: false,
+        focused: false,
+        activeBotId: null,
+        subView: null,
+        skillLibraryOpen: false,
+      }),
+      resolveBotName: (id) => (id === 'bot-a' ? 'Alpha' : id === 'bot-b' ? 'Beta' : null),
+      isSystemNotificationsEnabled: async () => true,
+      getNotificationCategories: () => categories,
+      showSystemNotification: async (input) => {
+        osNotifs.push(input)
+      },
+      deliverToPrimaryBell: (notif) => {
+        bellItems.push(notif)
+        return true
+      },
+    })
+
+    // Default policy suppresses scheduled routine success, bot-to-bot, and system wakes.
+    service.handleBotEvent('bot-a', {
+      type: 'user',
+      text: 'scheduled',
+      origin: { kind: 'system', source: 'routine', routineId: 'r1', label: 'Routine: Daily', triggerKind: 'scheduled' },
+    })
+    service.handleBotEvent('bot-a', { type: 'text', delta: 'Routine done' })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+
+    service.handleBotEvent('bot-b', {
+      type: 'user',
+      text: 'peer msg',
+      origin: { kind: 'bot', botId: 'bot-a', botName: 'Alpha' },
+    })
+    service.handleBotEvent('bot-b', { type: 'text', delta: 'Peer reply' })
+    service.handleBotEvent('bot-b', { type: 'settled', aborted: false })
+
+    service.handleBotEvent('bot-a', {
+      type: 'user',
+      text: 'watch wake',
+      origin: { kind: 'system', source: 'cli-agent-watch', label: 'CLI agent watch' },
+    })
+    service.handleBotEvent('bot-a', { type: 'text', delta: 'Watched' })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+    await Promise.resolve()
+    expect(bellItems).toHaveLength(0)
+    expect(osNotifs).toHaveLength(0)
+
+    // Manual routine success & failure both emit by default (user-initiated & system-warning-error).
+    service.handleBotEvent('bot-a', {
+      type: 'user',
+      text: 'manual ok',
+      origin: { kind: 'system', source: 'routine', routineId: 'r2', label: 'Routine: Manual', triggerKind: 'manual' },
+    })
+    service.handleBotEvent('bot-a', { type: 'text', delta: 'Manual ok' })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+
+    service.handleBotEvent('bot-a', {
+      type: 'user',
+      text: 'manual fail',
+      origin: { kind: 'system', source: 'routine', routineId: 'r2', label: 'Routine: Manual', triggerKind: 'manual' },
+    })
+    service.handleBotEvent('bot-a', { type: 'message_end', error: 'Manual routine error' })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+    await Promise.resolve()
+    expect(bellItems.map((n) => n.category)).toEqual(['user-initiated', 'system-warning-error'])
+    expect(osNotifs).toHaveLength(2)
+
+    // Disabling botNotifications suppresses notify_user and still prevents redundant settle notification.
+    categories = { ...categories, botNotifications: false }
+    service.handleBotEvent('bot-a', { type: 'user', text: 'check', origin: { kind: 'user' } })
+    service.handleBotEvent('bot-a', {
+      type: 'notification',
+      notificationId: 'n-disabled',
+      botId: 'bot-a',
+      botName: 'Alpha',
+      title: 'Muted',
+      message: 'Should not appear',
+    })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+    await Promise.resolve()
+    expect(bellItems).toHaveLength(2)
+    expect(osNotifs).toHaveLength(2)
+
+    // Enabling routineSuccess and automatedCompletions live immediately allows subsequent events.
+    categories = { ...categories, routineSuccess: true, automatedCompletions: true }
+    service.handleBotEvent('bot-a', {
+      type: 'user',
+      text: 'scheduled 2',
+      origin: { kind: 'system', source: 'routine', routineId: 'r1', label: 'Routine: Daily', triggerKind: 'scheduled' },
+    })
+    service.handleBotEvent('bot-a', { type: 'text', delta: 'Now enabled' })
+    service.handleBotEvent('bot-a', { type: 'settled', aborted: false })
+    await Promise.resolve()
+    expect(bellItems).toHaveLength(3)
+    expect(bellItems[2].category).toBe('routine-success')
+    expect(osNotifs).toHaveLength(3)
   })
 
   it('menuTemplate includes View -> Bots and routes clicks through setMenuActionHandler when registered', async () => {

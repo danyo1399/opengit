@@ -18,11 +18,16 @@ import type {
   IssuesFilterScope,
   LeftPanelSettings,
   MergeMethod,
+  NotificationCategorySettings,
   PreviewFeatureSettings,
   RemoteWebSettings,
   ThemeId,
   UserContextSettings,
 } from './types'
+import {
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
+  normalizeNotificationCategorySettings,
+} from './notifications'
 import { DEFAULT_REMOTE_WEB_SETTINGS, normalizeRemoteWebSettings } from './remoteWeb'
 import {
   DEFAULT_USER_CONTEXT_SETTINGS,
@@ -49,6 +54,7 @@ import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } f
 
 export {
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
   DEFAULT_REMOTE_WEB_SETTINGS,
   DEFAULT_USER_CONTEXT_SETTINGS,
   DEFAULT_USER_CONTEXT_TIMEZONE,
@@ -59,6 +65,7 @@ export {
   normalizeAiPromptOverrides,
   normalizeIanaTimezone,
   normalizeIgnoredArtifactPatterns,
+  normalizeNotificationCategorySettings,
   normalizeRemoteWebSettings,
   normalizeUserContextAboutMe,
   normalizeUserContextName,
@@ -68,7 +75,19 @@ export {
 
 /** A settings update: every part is optional, including the nested groups. */
 export type SettingsPatch = Partial<
-  Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'userContext' | 'remoteWeb' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>
+  Omit<
+    AppSettings,
+    | 'graph'
+    | 'ai'
+    | 'agents'
+    | 'bots'
+    | 'userContext'
+    | 'remoteWeb'
+    | 'customTerminal'
+    | 'previewFeatures'
+    | 'leftPanel'
+    | 'notificationCategories'
+  >
 > & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
@@ -79,6 +98,7 @@ export type SettingsPatch = Partial<
   customTerminal?: Partial<CustomTerminalConfig>
   previewFeatures?: Partial<PreviewFeatureSettings>
   leftPanel?: Partial<LeftPanelSettings>
+  notificationCategories?: Partial<NotificationCategorySettings>
 }
 
 /** `current` with `patch` on top, the nested groups merged key by key. */
@@ -136,6 +156,10 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
       ? normalizeUserContextSettings(patch.userContext, current.userContext)
       : normalizeUserContextSettings(current.userContext)
   const remoteWeb = patch.remoteWeb !== undefined ? normalizeRemoteWebSettings(patch.remoteWeb, current.remoteWeb) : current.remoteWeb
+  const notificationCategories =
+    patch.notificationCategories !== undefined
+      ? normalizeNotificationCategorySettings(patch.notificationCategories, current.notificationCategories)
+      : normalizeNotificationCategorySettings(current.notificationCategories)
   return {
     ...current,
     ...patch,
@@ -151,6 +175,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
         : current.liveServerUsePreferredPort,
     smartAmendHint: typeof patch.smartAmendHint === 'boolean' ? patch.smartAmendHint : current.smartAmendHint,
     liveServerRoots,
+    notificationCategories,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
@@ -485,6 +510,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reopenLastTabs: true,
   extendedActivityLog: false,
   systemNotifications: false,
+  notificationCategories: DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
   liveServerUsePreferredPort: false,
   liveServerRoots: {},
   predictTargetConflicts: true,

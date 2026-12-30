@@ -1278,11 +1278,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       verifyDb.close()
     }
 
-    // Verify tab-bar Bots unread badge and notification bell entry while Bots window is still closed.
+    // Verify tab-bar Bots unread badge while Bots window is still closed.
+    // Under the default notification category policy, Architect's user-initiated reply notifies in the bell,
+    // while Reviewer's successful bot-to-bot reply is suppressed from the bell without affecting Reviewer's unread state.
     await expect.poll(() => page.getByTestId('tab-bots-badge').getAttribute('data-badge'), { timeout: 15_000 }).toBe('unread')
     await expect.poll(() => page.getByTestId('notification-badge').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
     await page.getByTestId('notification-bell').click()
-    await page.getByTestId('notification-popover').getByText(/Reviewer replied/).waitFor()
+    await page.getByTestId('notification-popover').getByText(/Architect replied/).waitFor()
+    expect(await page.getByTestId('notification-popover').getByText(/Reviewer replied/).count()).toBe(0)
     await page.getByTestId('notification-bell').click()
 
     // Open Bots window -> verify unread badge on Reviewer row -> open Reviewer -> verify "from Architect" & avatar.

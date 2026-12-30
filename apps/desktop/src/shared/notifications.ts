@@ -4,6 +4,7 @@
  */
 import type { AgentChatEvent, MessageOrigin } from './agentChat'
 import type { AgentActivity, AgentStatus } from './agentStatus'
+import type { CliAgentLaunchOrigin } from './cliAgents'
 
 export type NotificationKind =
   | 'agent-complete'
@@ -11,6 +12,103 @@ export type NotificationKind =
   | 'bot-message'
   | 'bot-notification'
   | 'database'
+
+export type NotificationCategory =
+  | 'user-initiated'
+  | 'bot-notification'
+  | 'system-warning-error'
+  | 'routine-success'
+  | 'automated-completion'
+
+/** Per-profile notification category preferences persisted in `settings.json`. */
+export interface NotificationCategorySettings {
+  userInitiated: boolean
+  botNotifications: boolean
+  routineSuccess: boolean
+  automatedCompletions: boolean
+}
+
+/** Default notification category policy: user-initiated replies and explicit bot notifications on; routine/automated successes off. */
+export const DEFAULT_NOTIFICATION_CATEGORY_SETTINGS: NotificationCategorySettings = {
+  userInitiated: true,
+  botNotifications: true,
+  routineSuccess: false,
+  automatedCompletions: false,
+}
+
+/** Normalize notification category settings field-by-field, falling back to `base` for missing or non-boolean fields. */
+export function normalizeNotificationCategorySettings(
+  raw: unknown,
+  base: NotificationCategorySettings = DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
+): NotificationCategorySettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...base }
+  }
+  const obj = raw as Record<string, unknown>
+  return {
+    userInitiated: typeof obj.userInitiated === 'boolean' ? obj.userInitiated : base.userInitiated,
+    botNotifications: typeof obj.botNotifications === 'boolean' ? obj.botNotifications : base.botNotifications,
+    routineSuccess: typeof obj.routineSuccess === 'boolean' ? obj.routineSuccess : base.routineSuccess,
+    automatedCompletions:
+      typeof obj.automatedCompletions === 'boolean' ? obj.automatedCompletions : base.automatedCompletions,
+  }
+}
+
+/** Whether notifications in `category` are eligible under `settings`. System warnings/errors are always enabled. */
+export function isNotificationCategoryEnabled(
+  category: NotificationCategory,
+  settings?: Partial<NotificationCategorySettings> | null,
+): boolean {
+  if (category === 'system-warning-error') return true
+  const effective = normalizeNotificationCategorySettings(settings)
+  switch (category) {
+    case 'user-initiated':
+      return effective.userInitiated
+    case 'bot-notification':
+      return effective.botNotifications
+    case 'routine-success':
+      return effective.routineSuccess
+    case 'automated-completion':
+      return effective.automatedCompletions
+  }
+}
+
+/** Classify a settled bot turn from its explicit `origin` metadata and failure state. */
+export function classifyBotCompletionCategory(
+  origin: MessageOrigin | undefined,
+  failed: boolean,
+): NotificationCategory {
+  if (failed) return 'system-warning-error'
+  if (!origin || origin.kind === 'user') return 'user-initiated'
+  if (origin.kind === 'system' && origin.source === 'routine') {
+    return origin.triggerKind === 'manual' ? 'user-initiated' : 'routine-success'
+  }
+  return 'automated-completion'
+}
+
+/** Classify a CLI agent terminal completion from its launch `origin` and failure state. */
+export function classifyAgentTerminalCategory(
+  origin: CliAgentLaunchOrigin | undefined,
+  failed: boolean,
+): NotificationCategory {
+  if (failed) return 'system-warning-error'
+  return origin === 'bot' ? 'automated-completion' : 'user-initiated'
+}
+
+/** Classify a built-in Agent Chat completion from its failure state. */
+export function classifyAgentChatCategory(failed: boolean): NotificationCategory {
+  return failed ? 'system-warning-error' : 'user-initiated'
+}
+
+/** Defensive fallback category when a direct caller omits `category` on a notification input. */
+export function defaultNotificationCategoryForKind(
+  kind: NotificationKind,
+  failed: boolean = false,
+): NotificationCategory {
+  if (failed || kind === 'database') return 'system-warning-error'
+  if (kind === 'bot-notification') return 'bot-notification'
+  return 'user-initiated'
+}
 
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
@@ -39,6 +137,8 @@ export interface DatabaseAlert {
 export interface AppNotification {
   id: string
   kind: NotificationKind
+  /** Provenance-based interest category assigned at creation. */
+  category?: NotificationCategory
   title: string
   body: string
   context?: string

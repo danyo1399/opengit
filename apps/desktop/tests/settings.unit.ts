@@ -4,6 +4,7 @@ import {
   AUTO_FETCH_INTERVALS,
   DEFAULT_AI_WINDOWS_SHELL_TOOL,
   DEFAULT_BOTS_SETTINGS,
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
   DEFAULT_SETTINGS,
   DEFAULT_USER_CONTEXT_SETTINGS,
   DEFAULT_USER_CONTEXT_TIMEZONE,
@@ -19,6 +20,7 @@ import {
   normalizeIanaTimezone,
   normalizeLiveServerRoot,
   normalizeLiveServerRoots,
+  normalizeNotificationCategorySettings,
   normalizeUserContextAboutMe,
   normalizeUserContextName,
   normalizeUserContextSettings,
@@ -532,5 +534,56 @@ describe('profile-level user context settings', () => {
     expect(zones).toContain('America/New_York')
     expect(zones).toContain(resolveSystemTimezone())
     expect(new Set(zones).size).toBe(zones.length)
+  })
+})
+
+describe('notification category settings', () => {
+  it('defaults to user-initiated and explicit bot notifications enabled, routine and automated disabled', () => {
+    expect(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS).toEqual({
+      userInitiated: true,
+      botNotifications: true,
+      routineSuccess: false,
+      automatedCompletions: false,
+    })
+    expect(DEFAULT_SETTINGS.notificationCategories).toEqual(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS)
+  })
+
+  it('merges partial notificationCategories patches cleanly and normalizes corrupt fields', () => {
+    const enabledRoutines = mergeSettings(DEFAULT_SETTINGS, {
+      notificationCategories: { routineSuccess: true },
+    })
+    expect(enabledRoutines.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: true,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+
+    // Unrelated patch preserves customized category toggles.
+    const unrelated = mergeSettings(enabledRoutines, { wordDiff: false })
+    expect(unrelated.notificationCategories).toEqual(enabledRoutines.notificationCategories)
+
+    // Corrupt field falls back to current valid value while valid fields apply.
+    const mixed = mergeSettings(unrelated, {
+      notificationCategories: {
+        botNotifications: false,
+        routineSuccess: 'nope' as unknown as boolean,
+      },
+    })
+    expect(mixed.notificationCategories).toEqual({
+      userInitiated: true,
+      botNotifications: false,
+      routineSuccess: true,
+      automatedCompletions: false,
+    })
+
+    expect(
+      normalizeNotificationCategorySettings({ userInitiated: 'bad', automatedCompletions: true }),
+    ).toEqual({
+      userInitiated: true,
+      botNotifications: true,
+      routineSuccess: false,
+      automatedCompletions: true,
+    })
   })
 })
