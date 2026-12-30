@@ -2505,6 +2505,20 @@ function parseNonNegativeWholeNumber(value: string, unit: string): { value: numb
   return { value: parsed }
 }
 
+function parseMessageMaxHopsInput(value: string): { value: number } | { error: string } {
+  const trimmed = value.trim()
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    return { error: 'Enter a non-negative whole number of hops (0 for unlimited).' }
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return {
+      error: `Enter a whole number up to ${Number.MAX_SAFE_INTEGER.toLocaleString('en-US')} (0 for unlimited).`,
+    }
+  }
+  return { value: parsed }
+}
+
 interface PreferencesTabItem<T extends string> {
   id: T
   label: string
@@ -2846,7 +2860,7 @@ function TimezonePicker({
   )
 }
 
-type BotsPrefTabId = 'about-me' | 'idle-compaction' | 'diagnostics'
+type BotsPrefTabId = 'about-me' | 'communication' | 'idle-compaction' | 'diagnostics'
 
 /** Profile-level settings for persistent AI bots. */
 function BotsSection() {
@@ -2860,6 +2874,7 @@ function BotsSection() {
   useEffect(() => {
     if (
       requestedSubTab === 'about-me' ||
+      requestedSubTab === 'communication' ||
       requestedSubTab === 'idle-compaction' ||
       requestedSubTab === 'diagnostics'
     ) {
@@ -2959,11 +2974,14 @@ function BotsSection() {
   const defaultIdleMinutes = Math.round(DEFAULT_BOTS_SETTINGS.resumeCompactIdleMs / 60_000)
   const savedIdleMinutes = String(Math.round(bots.resumeCompactIdleMs / 60_000))
   const savedMinTokens = String(bots.resumeCompactMinTokens)
+  const savedMaxHops = String(bots.messageMaxHops)
 
   const [idleMinutesText, setIdleMinutesText] = useState(savedIdleMinutes)
   const [idleMinutesError, setIdleMinutesError] = useState<string | undefined>()
   const [minTokensText, setMinTokensText] = useState(savedMinTokens)
   const [minTokensError, setMinTokensError] = useState<string | undefined>()
+  const [maxHopsText, setMaxHopsText] = useState(savedMaxHops)
+  const [maxHopsError, setMaxHopsError] = useState<string | undefined>()
 
   useEffect(() => {
     setIdleMinutesText(savedIdleMinutes)
@@ -2974,6 +2992,32 @@ function BotsSection() {
     setMinTokensText(savedMinTokens)
     setMinTokensError(undefined)
   }, [savedMinTokens])
+
+  useEffect(() => {
+    setMaxHopsText(savedMaxHops)
+    setMaxHopsError(undefined)
+  }, [savedMaxHops, profiles.current])
+
+  const commitMessageMaxHops = () => {
+    const parsed = parseMessageMaxHopsInput(maxHopsText)
+    if ('error' in parsed) {
+      setMaxHopsError(parsed.error)
+      return
+    }
+    setMaxHopsError(undefined)
+    setMaxHopsText(String(parsed.value))
+    if (parsed.value !== bots.messageMaxHops) {
+      void update({ bots: { messageMaxHops: parsed.value } })
+    }
+  }
+
+  const resetMessageMaxHops = () => {
+    setMaxHopsError(undefined)
+    setMaxHopsText(String(DEFAULT_BOTS_SETTINGS.messageMaxHops))
+    if (bots.messageMaxHops !== DEFAULT_BOTS_SETTINGS.messageMaxHops) {
+      void update({ bots: { messageMaxHops: DEFAULT_BOTS_SETTINGS.messageMaxHops } })
+    }
+  }
 
   const commitIdleMinutes = () => {
     const trimmed = idleMinutesText.trim()
@@ -3136,6 +3180,61 @@ function BotsSection() {
               </div>
             </div>
           </div>
+        </Group>
+      ),
+    },
+    {
+      id: 'communication',
+      label: 'Communication',
+      testId: 'bots-tab-communication',
+      content: (
+        <Group>
+          <Row
+            label="Maximum bot-to-bot chain hops"
+            hint={`Maximum hops allowed in a bot-to-bot message chain before stopping (default ${DEFAULT_BOTS_SETTINGS.messageMaxHops}; enter 0 for unlimited chain depth). Cycle detection, hourly budgets, and channel fan-out limits remain enforced.`}
+          >
+            <div className="og-pref__inline og-pref__default-branch og-pref__bots-hops">
+              <TextField
+                mono
+                inputMode="numeric"
+                aria-label="Maximum bot-to-bot chain hops"
+                data-testid="bots-message-max-hops"
+                placeholder={String(DEFAULT_BOTS_SETTINGS.messageMaxHops)}
+                value={maxHopsText}
+                error={maxHopsError}
+                hint={
+                  !maxHopsError && bots.messageMaxHops === 0 ? (
+                    <span data-testid="bots-message-max-hops-status">Unlimited (hop-depth cap disabled)</span>
+                  ) : undefined
+                }
+                onChange={(event) => {
+                  setMaxHopsText(event.target.value)
+                  if (maxHopsError) setMaxHopsError(undefined)
+                }}
+                onBlur={commitMessageMaxHops}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.currentTarget.blur()
+                  } else if (event.key === 'Escape') {
+                    setMaxHopsText(savedMaxHops)
+                    setMaxHopsError(undefined)
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                data-testid="bots-message-max-hops-reset"
+                disabled={
+                  bots.messageMaxHops === DEFAULT_BOTS_SETTINGS.messageMaxHops &&
+                  maxHopsText === String(DEFAULT_BOTS_SETTINGS.messageMaxHops) &&
+                  !maxHopsError
+                }
+                onClick={resetMessageMaxHops}
+              >
+                Reset
+              </Button>
+            </div>
+          </Row>
         </Group>
       ),
     },

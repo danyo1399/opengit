@@ -46,7 +46,7 @@ export type BotCommunicationRefusalCode =
   | 'fanout_cap'
 
 export interface BotCommunicationGuardConfig {
-  /** Maximum hops allowed per bot-to-bot chain before refusing (defaults to 5). */
+  /** Maximum hops allowed per bot-to-bot chain before refusing (defaults to 5; `0` = unlimited). */
   maxHops?: number
   /** Maximum outbound `message_bot` calls allowed per bot per rolling window (defaults to 30). */
   maxCallsPerHour?: number
@@ -114,6 +114,13 @@ function normalizeNonNegativeInt(value: number | undefined, fallback: number): n
   return fallback
 }
 
+function normalizeMaxHops(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return value
+  }
+  return fallback
+}
+
 function normalizePositiveInt(value: number | undefined, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     return Math.floor(value)
@@ -124,13 +131,13 @@ function normalizePositiveInt(value: number | undefined, fallback: number): numb
 /**
  * Enforces mandatory loop-prevention guards on bot-to-bot messaging:
  * 1. Rejects self-messages (`A -> A`).
- * 2. Stamps and enforces a per-chain hop cap (default 5 hops).
+ * 2. Stamps and enforces a configurable per-chain hop cap (default 5 hops; `0` = unlimited).
  * 3. Detects directed-edge cycles so `A -> B -> A -> B` and longer loops stop
  *    while allowing a single request-reply (`A -> B -> A`).
  * 4. Enforces rolling per-bot hourly call and token budgets.
  */
 export class BotCommunicationGuard {
-  readonly maxHops: number
+  private _maxHops: number
   readonly maxCallsPerHour: number
   readonly maxTokensPerHour: number
   readonly maxChannelFanout: number
@@ -139,12 +146,22 @@ export class BotCommunicationGuard {
   private readonly usageByBot = new Map<string, UsageEntry[]>()
 
   constructor(config: BotCommunicationGuardConfig = {}) {
-    this.maxHops = normalizeNonNegativeInt(config.maxHops, DEFAULT_BOT_MESSAGE_MAX_HOPS)
+    this._maxHops = normalizeMaxHops(config.maxHops, DEFAULT_BOT_MESSAGE_MAX_HOPS)
     this.maxCallsPerHour = normalizeNonNegativeInt(config.maxCallsPerHour, DEFAULT_BOT_HOURLY_CALL_BUDGET)
     this.maxTokensPerHour = normalizeNonNegativeInt(config.maxTokensPerHour, DEFAULT_BOT_HOURLY_TOKEN_BUDGET)
     this.maxChannelFanout = normalizeNonNegativeInt(config.maxChannelFanout, DEFAULT_BOT_CHANNEL_MAX_FANOUT)
     this.windowMs = normalizePositiveInt(config.windowMs, DEFAULT_BOT_BUDGET_WINDOW_MS)
     this.now = config.now ?? Date.now
+  }
+
+  /** Effective maximum chain hops (`0` = unlimited). */
+  get maxHops(): number {
+    return this._maxHops
+  }
+
+  /** Update the live chain hop limit without clearing rolling hourly usage counters (`0` = unlimited). */
+  setMaxHops(maxHops: number | undefined): void {
+    this._maxHops = normalizeMaxHops(maxHops, DEFAULT_BOT_MESSAGE_MAX_HOPS)
   }
 
   private pruneAndSum(botId: string, currentNow: number): { callsUsed: number; tokensUsed: number; entries: UsageEntry[] } {
@@ -221,11 +238,11 @@ export class BotCommunicationGuard {
     }
     const nextPath = [...basePath, targetBotId]
 
-    if (nextHops > this.maxHops) {
+    if (this._maxHops > 0 && nextHops > this._maxHops) {
       return {
         allowed: false,
         code: 'depth_cap',
-        reason: `${prefix}: maximum chain depth of ${this.maxHops} hops reached.`,
+        reason: `${prefix}: maximum chain depth of ${this._maxHops} ${this._maxHops === 1 ? 'hop' : 'hops'} reached.`,
       }
     }
 
@@ -391,11 +408,11 @@ export class BotCommunicationGuard {
       nextHops = 1
     }
 
-    if (nextHops > this.maxHops) {
+    if (this._maxHops > 0 && nextHops > this._maxHops) {
       return {
         allowed: false,
         code: 'depth_cap',
-        reason: `${prefix}: maximum chain depth of ${this.maxHops} hops reached.`,
+        reason: `${prefix}: maximum chain depth of ${this._maxHops} ${this._maxHops === 1 ? 'hop' : 'hops'} reached.`,
       }
     }
 
@@ -533,11 +550,11 @@ export class BotCommunicationGuard {
     const nextHops = activeChain ? activeChain.hops + 1 : 1
     const nextPath = activeChain ? [...activeChain.path, targetBotId] : ['system', targetBotId]
 
-    if (nextHops > this.maxHops) {
+    if (this._maxHops > 0 && nextHops > this._maxHops) {
       return {
         allowed: false,
         code: 'depth_cap',
-        reason: `${prefix}: maximum chain depth of ${this.maxHops} hops reached.`,
+        reason: `${prefix}: maximum chain depth of ${this._maxHops} ${this._maxHops === 1 ? 'hop' : 'hops'} reached.`,
       }
     }
 
@@ -977,7 +994,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     promptSnippet:
       'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by @handle or botId (top-level: direct sub-bots or top-level peers; sub-bot: channel owner or top-level peers)',
     description:
-      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message their channel owner or any top-level peer bot (sibling sub-bots are rejected with a post_channel_message hint; foreign sub-bots are private and invisible). Use post_channel_message for shared channel collaboration. Use list_bots (scope: "channel", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign sub-bot that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget.',
+      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message their channel owner or any top-level peer bot (sibling sub-bots are rejected with a post_channel_message hint; foreign sub-bots are private and invisible). Use post_channel_message for shared channel collaboration. Use list_bots (scope: "channel", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign sub-bot that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a profile-configurable hop limit (default 5; 0 = unlimited), cycle detection, and an hourly per-bot budget.',
     parameters: {
       type: 'object',
       properties: {
@@ -1339,7 +1356,7 @@ export function createPostChannelMessageTool(options: {
     promptSnippet:
       'Post a message or reply to your flat bot channel using inline @<handle> mentions and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
     description:
-      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot channel, appending one canonical message.posted event. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline @<handle> mentions in text (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` resolved strictly against current members of your channel) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body @handles) are allowed and append to the channel without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_channel_message obligation and channel_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), ambiguous names, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals fail atomically with zero side effects. Use list_bots (scope: "channel") to discover channel members and channel-scoped handles. For answering a channel message that triggered your current turn, call respond_to_channel_message instead (post_channel_message does NOT satisfy an active channel response obligation). For private direct exchanges with your owner, owned sub-bots, or external top-level peers without channel events, use message_bot and respond_to_message.',
+      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot channel, appending one canonical message.posted event. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline @<handle> mentions in text (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` resolved strictly against current members of your channel) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body @handles) are allowed and append to the channel without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_channel_message obligation and channel_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), ambiguous names, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Use list_bots (scope: "channel") to discover channel members and channel-scoped handles. For answering a channel message that triggered your current turn, call respond_to_channel_message instead (post_channel_message does NOT satisfy an active channel response obligation). For private direct exchanges with your owner, owned sub-bots, or external top-level peers without channel events, use message_bot and respond_to_message.',
     parameters: {
       type: 'object',
       properties: {

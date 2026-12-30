@@ -2764,6 +2764,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
       proactiveIdleCompact: true,
       recordAiExchanges: true,
       recordAiMetrics: true,
+      messageMaxHops: 5,
     })
     expect(defaultBotSettings()).toEqual({ showThinkingAndTools: false })
 
@@ -5210,7 +5211,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(sys1).toContain('- Name: Ada')
     expect(sys1).toContain('- Timezone: UTC')
 
-    // 3. Updating idle compaction / diagnostics settings MUST NOT rewrite AGENTS.md.
+    // 3. Updating communication / idle compaction / diagnostics settings MUST NOT rewrite AGENTS.md.
     writtenTargets.length = 0
     mgr1.syncBotsSettings({
       resumeCompactIdleMs: 15 * 60_000,
@@ -5218,6 +5219,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       proactiveIdleCompact: false,
       recordAiExchanges: false,
       recordAiMetrics: false,
+      messageMaxHops: 0,
     })
     expect(writtenTargets).toEqual([])
 

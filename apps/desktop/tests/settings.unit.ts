@@ -253,6 +253,7 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: true,
       recordAiExchanges: true,
       recordAiMetrics: true,
+      messageMaxHops: 5,
     })
     expect(DEFAULT_SETTINGS.bots).toEqual(DEFAULT_BOTS_SETTINGS)
   })
@@ -268,6 +269,7 @@ describe('profile-level bots idle compaction settings', () => {
         resumeCompactIdleMs: 0,
         resumeCompactMinTokens: 0,
         proactiveIdleCompact: false,
+        messageMaxHops: 0,
       }),
     ).toEqual({
       resumeCompactIdleMs: 0,
@@ -275,6 +277,7 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: false,
       recordAiExchanges: true,
       recordAiMetrics: true,
+      messageMaxHops: 0,
     })
 
     expect(
@@ -284,6 +287,7 @@ describe('profile-level bots idle compaction settings', () => {
         proactiveIdleCompact: true,
         recordAiExchanges: false,
         recordAiMetrics: false,
+        messageMaxHops: Number.MAX_SAFE_INTEGER,
       }),
     ).toEqual({
       resumeCompactIdleMs: 90_000,
@@ -291,6 +295,7 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: true,
       recordAiExchanges: false,
       recordAiMetrics: false,
+      messageMaxHops: Number.MAX_SAFE_INTEGER,
     })
 
     const customBase = {
@@ -299,6 +304,7 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: false,
       recordAiExchanges: false,
       recordAiMetrics: false,
+      messageMaxHops: 12,
     }
     expect(
       normalizeBotsSettings(
@@ -308,6 +314,7 @@ describe('profile-level bots idle compaction settings', () => {
           proactiveIdleCompact: 'yes',
           recordAiExchanges: 'yes',
           recordAiMetrics: 'yes',
+          messageMaxHops: -1,
         },
         customBase,
       ),
@@ -318,6 +325,34 @@ describe('profile-level bots idle compaction settings', () => {
         {
           resumeCompactIdleMs: Number.POSITIVE_INFINITY,
           resumeCompactMinTokens: '1000',
+          messageMaxHops: 5.5,
+        },
+        customBase,
+      ),
+    ).toEqual(customBase)
+
+    expect(
+      normalizeBotsSettings(
+        {
+          messageMaxHops: Number.MAX_SAFE_INTEGER + 1,
+        },
+        customBase,
+      ),
+    ).toEqual(customBase)
+
+    expect(
+      normalizeBotsSettings(
+        {
+          messageMaxHops: Number.POSITIVE_INFINITY,
+        },
+        customBase,
+      ),
+    ).toEqual(customBase)
+
+    expect(
+      normalizeBotsSettings(
+        {
+          messageMaxHops: '0',
         },
         customBase,
       ),
@@ -334,6 +369,7 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: false,
       recordAiExchanges: true,
       recordAiMetrics: true,
+      messageMaxHops: 5,
     })
 
     const adjustedThreshold = mergeSettings(disabledProactive, {
@@ -345,19 +381,38 @@ describe('profile-level bots idle compaction settings', () => {
       proactiveIdleCompact: false,
       recordAiExchanges: true,
       recordAiMetrics: true,
+      messageMaxHops: 5,
     })
 
-    const unrelated = mergeSettings(adjustedThreshold, { wordDiff: false })
-    expect(unrelated.bots).toEqual(adjustedThreshold.bots)
+    const unlimitedHops = mergeSettings(adjustedThreshold, {
+      bots: { messageMaxHops: 0 },
+    })
+    expect(unlimitedHops.bots).toEqual({
+      resumeCompactIdleMs: 15 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+      recordAiExchanges: true,
+      recordAiMetrics: true,
+      messageMaxHops: 0,
+    })
 
-    const invalid = mergeSettings(adjustedThreshold, {
+    const highHops = mergeSettings(unlimitedHops, {
+      bots: { messageMaxHops: 250_000 },
+    })
+    expect(highHops.bots.messageMaxHops).toBe(250_000)
+
+    const unrelated = mergeSettings(highHops, { wordDiff: false })
+    expect(unrelated.bots).toEqual(highHops.bots)
+
+    const invalid = mergeSettings(highHops, {
       bots: {
         resumeCompactIdleMs: -5,
         resumeCompactMinTokens: -10,
         proactiveIdleCompact: 'nope' as unknown as boolean,
+        messageMaxHops: -3,
       },
     })
-    expect(invalid.bots).toEqual(adjustedThreshold.bots)
+    expect(invalid.bots).toEqual(highHops.bots)
   })
 })
 

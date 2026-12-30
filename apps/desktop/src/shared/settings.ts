@@ -44,6 +44,7 @@ import {
 } from './userContext'
 import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
+  DEFAULT_BOT_MESSAGE_MAX_HOPS,
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   DEFAULT_BOT_RECORD_AI_EXCHANGES,
   DEFAULT_BOT_RECORD_AI_METRICS,
@@ -205,6 +206,7 @@ export const DEFAULT_BOTS_SETTINGS: BotsSettings = {
   proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   recordAiExchanges: DEFAULT_BOT_RECORD_AI_EXCHANGES,
   recordAiMetrics: DEFAULT_BOT_RECORD_AI_METRICS,
+  messageMaxHops: DEFAULT_BOT_MESSAGE_MAX_HOPS,
 }
 
 /** Default state for all experimental preview features (every toggle off by default). */
@@ -1078,6 +1080,13 @@ function parseNonNegativeInt(value: unknown): number | null {
   return null
 }
 
+function parseNonNegativeSafeInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return value
+  }
+  return null
+}
+
 /** Normalize profile-level Bots settings from disk or a partial patch, falling back to `base`. */
 export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT_BOTS_SETTINGS): BotsSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1098,12 +1107,17 @@ export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT
     typeof obj.recordAiExchanges === 'boolean' ? obj.recordAiExchanges : base.recordAiExchanges
   const recordAiMetrics =
     typeof obj.recordAiMetrics === 'boolean' ? obj.recordAiMetrics : base.recordAiMetrics
+  const messageMaxHops =
+    'messageMaxHops' in obj
+      ? (parseNonNegativeSafeInt(obj.messageMaxHops) ?? base.messageMaxHops)
+      : base.messageMaxHops
   return {
     resumeCompactIdleMs,
     resumeCompactMinTokens,
     proactiveIdleCompact,
     recordAiExchanges,
     recordAiMetrics,
+    messageMaxHops,
   }
 }
 

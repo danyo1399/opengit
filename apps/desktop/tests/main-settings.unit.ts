@@ -241,4 +241,46 @@ describe('main/settings persistence isolation and write serialization', () => {
       automatedCompletions: false,
     })
   })
+
+  it('defaults legacy bots settings lacking messageMaxHops to 5 and persists 0 and large safe integers across reload', async () => {
+    await fs.writeFile(
+      path.join(activeDir, 'settings.json'),
+      `${JSON.stringify(
+        {
+          bots: {
+            resumeCompactIdleMs: 30 * 60_000,
+            resumeCompactMinTokens: 80_000,
+            proactiveIdleCompact: false,
+            recordAiExchanges: true,
+            recordAiMetrics: true,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+    const loaded = await loadSettings()
+    expect(loaded.bots.messageMaxHops).toBe(5)
+    expect(loaded.bots.resumeCompactIdleMs).toBe(30 * 60_000)
+
+    const unlimited = await updateSettings({ bots: { messageMaxHops: 0 } })
+    expect(unlimited.bots.messageMaxHops).toBe(0)
+    expect(unlimited.bots.resumeCompactIdleMs).toBe(30 * 60_000)
+
+    vi.resetModules()
+    const reloadedUnlimited = await (await import('../src/main/settings')).loadSettings()
+    expect(reloadedUnlimited.bots.messageMaxHops).toBe(0)
+
+    const largeSaved = await (await import('../src/main/settings')).updateSettings({
+      bots: { messageMaxHops: Number.MAX_SAFE_INTEGER },
+    })
+    expect(largeSaved.bots.messageMaxHops).toBe(Number.MAX_SAFE_INTEGER)
+
+    vi.resetModules()
+    const reloadedLarge = await (await import('../src/main/settings')).loadSettings()
+    expect(reloadedLarge.bots.messageMaxHops).toBe(Number.MAX_SAFE_INTEGER)
+  })
 })

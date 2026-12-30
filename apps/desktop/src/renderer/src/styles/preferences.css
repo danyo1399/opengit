@@ -133,6 +133,15 @@
   min-width: 0;
 }
 
+.og-pref__bots-hops {
+  align-items: flex-start;
+}
+
+.og-pref__bots-hops .og-btn {
+  flex: none;
+  margin-top: 1px;
+}
+
 .og-pref__warning {
   margin-top: 4px;
   color: var(--warning);

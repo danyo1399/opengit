@@ -3998,7 +3998,15 @@ export function formatOriginPrompt(
           ? options.messageId.trim()
           : ''
     const messageInfo = rawMsgId ? `, message #${rawMsgId}` : ''
-    const hopInfo = chain ? `, hop ${chain.hops}/${maxHops}` : ''
+    const effectiveMaxHops =
+      typeof maxHops === 'number' && Number.isSafeInteger(maxHops) && maxHops >= 0
+        ? maxHops
+        : DEFAULT_BOT_MESSAGE_MAX_HOPS
+    const hopInfo = chain
+      ? effectiveMaxHops > 0
+        ? `, hop ${chain.hops}/${effectiveMaxHops}`
+        : `, hop ${chain.hops}`
+      : ''
     const replySeqInfo =
       origin.channelId && typeof origin.replyToSeq === 'number'
         ? `, replyToSeq: ${origin.replyToSeq}`

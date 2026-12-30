@@ -645,7 +645,45 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         ...base,
         communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
       }),
-    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/depth limit/i) })
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/depth limit \(5\)/i) })
+    // Custom higher maxDepth allows depth < maxDepth and blocks at depth >= maxDepth naming maxDepth.
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 7, maxDepth: 8, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'allow', category: 'communication' })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 8, maxDepth: 8, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/depth limit \(8\)/i) })
+    // maxDepth === 0 disables hop-depth refusal (unlimited), while budgets and communication policy checks remain enforced.
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 0, maxDepth: 0, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'allow', category: 'communication' })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 25, maxDepth: 0, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'allow', category: 'communication' })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 25, maxDepth: 0, budgetRemaining: 0 },
+      }),
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/budget/i) })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        communicationLimits: { depth: 100, maxDepth: Number.MAX_SAFE_INTEGER, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'allow', category: 'communication' })
     expect(
       registry.evaluatePolicy('message_bot', {}, {
         ...base,

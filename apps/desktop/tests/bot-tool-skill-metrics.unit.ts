@@ -1275,6 +1275,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
         proactiveIdleCompact: false,
         recordAiExchanges: true,
         recordAiMetrics: opts?.initialRecordAiMetrics ?? true,
+        messageMaxHops: 5,
       },
     })
     cleanups.push(() => bots.shutdown())
@@ -1469,6 +1470,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       proactiveIdleCompact: false,
       recordAiExchanges: true,
       recordAiMetrics: false,
+      messageMaxHops: 5,
     })
 
     harness.setPromptRunner(async ({ beforeToolCall, traceSink }) => {
@@ -1584,6 +1586,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       proactiveIdleCompact: false,
       recordAiExchanges: true,
       recordAiMetrics: false,
+      messageMaxHops: 5,
     })
     harness.setPromptRunner(async ({ emit, beforeToolCall, traceSink }) => {
       await beforeToolCall({ toolCallId: 'call-midturn-off', toolName: 'read', input: { path: 'a.txt' } })
@@ -1604,6 +1607,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
         proactiveIdleCompact: false,
         recordAiExchanges: true,
         recordAiMetrics: true,
+        messageMaxHops: 5,
       })
     })
     await harness.promptAndWait(created.id, 'Mid-turn toggle turn')

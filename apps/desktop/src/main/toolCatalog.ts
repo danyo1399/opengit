@@ -311,7 +311,7 @@ export const DEFAULT_COMMUNICATION_MAX_DEPTH = 5
 export interface CommunicationLimits {
   /** Current hop depth in a bot-to-bot message chain (0 for user-initiated runs). */
   depth?: number
-  /** Maximum allowed hops before refusing further communication (defaults to 5). */
+  /** Maximum allowed hops before refusing further communication (defaults to 5; `0` = unlimited). */
   maxDepth?: number
   /** Remaining call/token budget for the current window; <= 0 refuses communication. */
   budgetRemaining?: number
@@ -534,8 +534,11 @@ export function evaluateRegisteredToolPolicy(
         ? options.communicationLimits
         : undefined
     if (limits) {
-      const maxDepth = limits.maxDepth ?? DEFAULT_COMMUNICATION_MAX_DEPTH
-      if (typeof limits.depth === 'number' && limits.depth >= maxDepth) {
+      const maxDepth =
+        typeof limits.maxDepth === 'number' && Number.isSafeInteger(limits.maxDepth) && limits.maxDepth >= 0
+          ? limits.maxDepth
+          : DEFAULT_COMMUNICATION_MAX_DEPTH
+      if (maxDepth > 0 && typeof limits.depth === 'number' && limits.depth >= maxDepth) {
         const suffix =
           entry.name === 'respond_to_message'
             ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'

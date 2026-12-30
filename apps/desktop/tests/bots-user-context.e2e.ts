@@ -89,16 +89,22 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
     const tablist = page.getByRole('tablist', { name: 'Bots preferences' })
     await tablist.waitFor()
     const aboutMeTab = page.getByRole('tab', { name: 'About me', exact: true })
+    const commTab = page.getByRole('tab', { name: 'Communication', exact: true })
     const idleTab = page.getByRole('tab', { name: 'Idle compaction', exact: true })
     const diagnosticsTab = page.getByRole('tab', { name: 'Diagnostics', exact: true })
 
     expect(await aboutMeTab.getAttribute('aria-selected')).toBe('true')
+    expect(await commTab.getAttribute('aria-selected')).toBe('false')
     expect(await idleTab.getAttribute('aria-selected')).toBe('false')
     expect(await diagnosticsTab.getAttribute('aria-selected')).toBe('false')
     await page.getByRole('tabpanel', { name: 'About me' }).waitFor({ state: 'visible' })
 
-    // Keyboard tab navigation: ArrowRight -> Idle compaction -> ArrowRight -> Diagnostics -> Home -> About me -> End -> Diagnostics -> ArrowLeft -> Idle compaction -> ArrowLeft -> About me.
+    // Keyboard tab navigation: ArrowRight -> Communication -> ArrowRight -> Idle compaction -> ArrowRight -> Diagnostics -> Home -> About me -> End -> Diagnostics -> ArrowLeft -> Idle compaction -> ArrowLeft -> Communication -> ArrowLeft -> About me.
     await aboutMeTab.focus()
+    await page.keyboard.press('ArrowRight')
+    expect(await commTab.getAttribute('aria-selected')).toBe('true')
+    await page.getByTestId('bots-message-max-hops').waitFor({ state: 'visible' })
+
     await page.keyboard.press('ArrowRight')
     expect(await idleTab.getAttribute('aria-selected')).toBe('true')
     await page.getByTestId('bots-idle-threshold-minutes').waitFor({ state: 'visible' })
@@ -116,6 +122,9 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
 
     await page.keyboard.press('ArrowLeft')
     expect(await idleTab.getAttribute('aria-selected')).toBe('true')
+
+    await page.keyboard.press('ArrowLeft')
+    expect(await commTab.getAttribute('aria-selected')).toBe('true')
 
     await page.keyboard.press('ArrowLeft')
     expect(await aboutMeTab.getAttribute('aria-selected')).toBe('true')
@@ -244,9 +253,24 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
     await aboutInput.press('Escape')
     expect(await page.getByTestId('bots-user-about-error').count()).toBe(0)
 
-    // Editing Idle compaction from its tab saves settings without rewriting AGENTS.md.
+    // Editing Communication from its tab saves settings without rewriting AGENTS.md.
     const parentStatBeforeIdle = await fs.stat(parentAgentsPath)
     const childStatBeforeIdle = await fs.stat(childAgentsPath)
+    await commTab.click()
+    const maxHopsInput = page.getByTestId('bots-message-max-hops')
+    await maxHopsInput.waitFor()
+    expect(await maxHopsInput.inputValue()).toBe('5')
+    await maxHopsInput.fill('9')
+    await maxHopsInput.press('Enter')
+    await expect
+      .poll(async () => {
+        const raw = await fs.readFile(path.join(userDataDir, 'settings.json'), 'utf8').catch(() => '{}')
+        const parsed = JSON.parse(raw) as { bots?: { messageMaxHops?: number } }
+        return parsed.bots?.messageMaxHops
+      })
+      .toBe(9)
+
+    // Editing Idle compaction from its tab saves settings without rewriting AGENTS.md.
     await idleTab.click()
     const thresholdInput = page.getByTestId('bots-idle-threshold-minutes')
     const floorInput = page.getByTestId('bots-idle-min-tokens')

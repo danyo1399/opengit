@@ -580,6 +580,7 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
         proactiveIdleCompact: true,
         recordAiExchanges: false,
         recordAiMetrics: true,
+        messageMaxHops: 5,
       },
       mcp: {
         async defaultServerNamesForNewBots() {

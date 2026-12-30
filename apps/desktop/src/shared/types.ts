@@ -343,6 +343,12 @@ export interface BotsSettings {
    * in `bots.sqlite` for the Bots Dashboard independently of full request/response capture (defaults to `true`).
    */
   recordAiMetrics: boolean
+  /**
+   * Maximum hops allowed per bot-to-bot message chain across the profile (defaults to `5`).
+   * Any non-negative safe integer is accepted; `0` disables the hop-depth cap (unlimited chain depth)
+   * while keeping cycle detection, hourly budgets, and channel fan-out limits enforced.
+   */
+  messageMaxHops: number
 }
 
 /** Opt-in experimental feature toggles; every toggle defaults to off. */

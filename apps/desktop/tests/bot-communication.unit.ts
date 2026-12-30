@@ -36,10 +36,11 @@ import type {
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
-import { BotCommunicationGuard, createMessageBotTool, createRespondToMessageTool } from '../src/main/botCommunication'
+import { BotCommunicationGuard, createMessageBotTool, createPostChannelMessageTool, createRespondToMessageTool } from '../src/main/botCommunication'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { createPiBackend } from '../src/main/piBackend'
+import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -400,6 +401,138 @@ describe('BotCommunicationGuard', () => {
     expect(guard.getUsage('bot-a').tokensUsed).toBe(0)
     expect(guard.checkAndRecordCall({ senderBotId: 'bot-a', targetBotId: 'bot-b', estimatedTokens: 50 }).allowed).toBe(true)
   })
+
+  it('supports custom and high safe-integer hop limits with refusal messages naming N', () => {
+    const oneHop = new BotCommunicationGuard({ maxHops: 1 })
+    const h1 = oneHop.checkAndRecordCall({ senderBotId: 'b0', targetBotId: 'b1' })
+    expect(h1.allowed).toBe(true)
+    if (!h1.allowed) return
+    const h2 = oneHop.checkAndRecordCall({ senderBotId: 'b1', targetBotId: 'b2', activeChain: h1.nextChain })
+    expect(h2).toMatchObject({ allowed: false, code: 'depth_cap' })
+    if (!h2.allowed) expect(h2.reason).toContain('1 hop')
+    expect(oneHop.getUsage('b1').callsUsed).toBe(0)
+
+    const eightHops = new BotCommunicationGuard({ maxHops: 8, maxCallsPerHour: 50 })
+    let chain = null
+    for (let hop = 1; hop <= 8; hop++) {
+      const res = eightHops.checkAndRecordCall({ senderBotId: `n${hop - 1}`, targetBotId: `n${hop}`, activeChain: chain })
+      expect(res.allowed).toBe(true)
+      if (!res.allowed) return
+      expect(res.nextChain.hops).toBe(hop)
+      chain = res.nextChain
+    }
+    const hop9 = eightHops.checkAndRecordCall({ senderBotId: 'n8', targetBotId: 'n9', activeChain: chain })
+    expect(hop9).toMatchObject({ allowed: false, code: 'depth_cap' })
+    if (!hop9.allowed) expect(hop9.reason).toContain('8 hops')
+    expect(eightHops.getUsage('n8').callsUsed).toBe(0)
+
+    const hugeGuard = new BotCommunicationGuard({ maxHops: Number.MAX_SAFE_INTEGER })
+    expect(hugeGuard.maxHops).toBe(Number.MAX_SAFE_INTEGER)
+    const hugeDecision = hugeGuard.evaluate({
+      senderBotId: 'a',
+      targetBotId: 'b',
+      activeChain: { chainId: 'huge', hops: 1_000_000, path: ['x', 'a'] },
+    })
+    expect(hugeDecision.allowed).toBe(true)
+  })
+
+  it('treats maxHops === 0 as unlimited chain depth while still enforcing self-send, cycles, fan-out, and budgets', () => {
+    const guard = new BotCommunicationGuard({
+      maxHops: 0,
+      maxCallsPerHour: 20,
+      maxTokensPerHour: 5_000,
+      maxChannelFanout: 2,
+    })
+    expect(guard.maxHops).toBe(0)
+
+    // Chains beyond 5 hops succeed across direct, batch, and system-inbound checks.
+    let chain = null
+    for (let hop = 1; hop <= 8; hop++) {
+      const res = guard.checkAndRecordCall({ senderBotId: `u${hop - 1}`, targetBotId: `u${hop}`, activeChain: chain })
+      expect(res.allowed).toBe(true)
+      if (!res.allowed) return
+      expect(res.nextChain.hops).toBe(hop)
+      chain = res.nextChain
+    }
+
+    const batchHop9 = guard.checkAndRecordBatchCall({
+      senderBotId: 'u8',
+      targetBotIds: ['u9'],
+      activeChain: chain,
+    })
+    expect(batchHop9.allowed).toBe(true)
+    if (!batchHop9.allowed) return
+    expect(batchHop9.hops).toBe(9)
+
+    const sysHop10 = guard.checkAndRecordSystemInbound({
+      targetBotId: 'u10',
+      activeChain: batchHop9.nextChainsByTarget.get('u9'),
+    })
+    expect(sysHop10.allowed).toBe(true)
+    if (!sysHop10.allowed) return
+    expect(sysHop10.nextChain.hops).toBe(10)
+
+    // Self-send, forwarding ring cycle, fan-out cap, and budgets remain enforced even with maxHops === 0.
+    expect(guard.evaluate({ senderBotId: 'u0', targetBotId: 'u0' })).toMatchObject({
+      allowed: false,
+      code: 'self_message',
+    })
+    const ring = guard.evaluate({
+      senderBotId: 'A',
+      targetBotId: 'B',
+      activeChain: { chainId: 'ring', hops: 12, path: ['A', 'B', 'C', 'A'] },
+      allowDirectContinuation: true,
+    })
+    expect(ring).toMatchObject({ allowed: false, code: 'cycle_detected' })
+
+    const fanout = guard.evaluateBatch({
+      senderBotId: 'owner',
+      targetBotIds: ['w1', 'w2', 'w3'],
+      activeChain: { chainId: 'fan', hops: 12, path: ['x', 'owner'] },
+    })
+    expect(fanout).toMatchObject({ allowed: false, code: 'fanout_cap' })
+
+    const tightBudget = new BotCommunicationGuard({ maxHops: 0, maxCallsPerHour: 1, maxTokensPerHour: 50 })
+    expect(tightBudget.checkAndRecordCall({ senderBotId: 'a', targetBotId: 'b', estimatedTokens: 20 }).allowed).toBe(true)
+    expect(tightBudget.checkAndRecordCall({ senderBotId: 'a', targetBotId: 'c', estimatedTokens: 20 })).toMatchObject({
+      allowed: false,
+      code: 'call_budget_exceeded',
+    })
+  })
+
+  it('updates maxHops live via setMaxHops without resetting hourly call or token usage', () => {
+    const guard = new BotCommunicationGuard({ maxHops: 2, maxCallsPerHour: 5, maxTokensPerHour: 1_000 })
+    const h1 = guard.checkAndRecordCall({ senderBotId: 'a', targetBotId: 'b', estimatedTokens: 120 })
+    expect(h1.allowed).toBe(true)
+    if (!h1.allowed) return
+    const h2 = guard.checkAndRecordCall({ senderBotId: 'b', targetBotId: 'c', activeChain: h1.nextChain, estimatedTokens: 80 })
+    expect(h2.allowed).toBe(true)
+    if (!h2.allowed) return
+
+    // Hop 3 is refused while maxHops === 2.
+    expect(guard.evaluate({ senderBotId: 'c', targetBotId: 'd', activeChain: h2.nextChain })).toMatchObject({
+      allowed: false,
+      code: 'depth_cap',
+    })
+
+    // Raising to 0 (unlimited) allows hop 3 immediately and preserves usage counters.
+    guard.setMaxHops(0)
+    expect(guard.maxHops).toBe(0)
+    expect(guard.getUsage('a')).toMatchObject({ callsUsed: 1, tokensUsed: 120 })
+    expect(guard.getUsage('b')).toMatchObject({ callsUsed: 1, tokensUsed: 80 })
+    const h3 = guard.checkAndRecordCall({ senderBotId: 'c', targetBotId: 'd', activeChain: h2.nextChain, estimatedTokens: 50 })
+    expect(h3.allowed).toBe(true)
+    if (!h3.allowed) return
+
+    // Lowering to 3 immediately refuses hop 4 while preserving recorded usage.
+    guard.setMaxHops(3)
+    expect(guard.maxHops).toBe(3)
+    expect(guard.getUsage('a')).toMatchObject({ callsUsed: 1, tokensUsed: 120 })
+    expect(guard.getUsage('c')).toMatchObject({ callsUsed: 1, tokensUsed: 50 })
+    const h4 = guard.evaluate({ senderBotId: 'd', targetBotId: 'e', activeChain: h3.nextChain })
+    expect(h4).toMatchObject({ allowed: false, code: 'depth_cap' })
+    if (!h4.allowed) expect(h4.reason).toContain('3 hops')
+  })
 })
 
 describe('Shared origin, chain, persona, and completion tracker helpers', () => {
@@ -419,6 +552,18 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
 
     expect(formatOriginPrompt('Please check tests', botOrigin, chain, 5)).toContain('Message from bot "Architect"')
     expect(formatOriginPrompt('Please check tests', botOrigin, chain, 5)).toContain('hop 2/5')
+    expect(formatOriginPrompt('Please check tests', botOrigin, chain, 12)).toContain('hop 2/12')
+    const unlimitedDirect = formatOriginPrompt('Please check tests', botOrigin, chain, 0)
+    expect(unlimitedDirect).toContain('hop 2')
+    expect(unlimitedDirect).not.toContain('hop 2/0')
+    const unlimitedReply = formatOriginPrompt(
+      'Done',
+      { kind: 'bot', botId: 'arch-1', botName: 'Architect', directKind: 'reply', replyTo: { messageId: '7' } },
+      { chainId: 'chain-1', hops: 7, path: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] },
+      0,
+    )
+    expect(unlimitedReply).toContain('hop 7')
+    expect(unlimitedReply).not.toContain('hop 7/0')
     expect(formatOriginPrompt('Disk low', { kind: 'system', label: 'Monitor' })).toContain('System message (Monitor)')
     expect(toolSummary('message_bot', { botId: 'rev-1', text: 'Check this PR' })).toBe('to rev-1: Check this PR')
 
@@ -463,11 +608,20 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(msgTool.description).toContain('"peers"')
     expect(msgTool.description).toContain('"all"')
     expect(msgTool.description).toMatch(/hop limit/i)
+    expect(msgTool.description).not.toMatch(/max 5/i)
+    expect(msgTool.description).toMatch(/0\s*=\s*unlimited/i)
     expect(msgTool.description).toMatch(/cycle detection/i)
     expect(msgTool.description).toMatch(/hourly per-bot budget/i)
     expect(msgTool.description).toMatch(/top-level peer/i)
     expect(msgTool.description).toMatch(/post_channel_message/i)
     expect(msgTool.description).toMatch(/respond_to_message/i)
+
+    const postChannelTool = createPostChannelMessageTool({
+      postChannelMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    expect(postChannelTool.description).not.toMatch(/max 5/i)
+    expect(postChannelTool.description).toMatch(/hop limit/i)
+    expect(postChannelTool.description).toMatch(/0\s*=\s*unlimited/i)
 
     const respondTool = createRespondToMessageTool({
       respondToMessage: async () => ({ ok: false, code: 'no_obligation', reason: 'unused' }),
@@ -853,6 +1007,81 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const budgetDb = openBotsDb(path.join(budgetDir, 'bots.sqlite'))
     closeables.push(() => budgetDb.close())
     expect(budgetDb.listMessages(s2.id)).toHaveLength(0)
+  })
+
+  it('applies profile messageMaxHops from initialBotsSettings and syncBotsSettings live without restart or resetting hourly usage', async () => {
+    const dataDir = await makeTempDir('opengit-bot-live-hops-')
+    const deliveredPrompts: Array<{ botId: string; message: string }> = []
+    const toolErrors: string[] = []
+    let botIds: string[] = []
+    let mode: 'chain' | 'budget-check' = 'chain'
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        deliveredPrompts.push({ botId: sessionId, message })
+        if (mode === 'chain' && message.includes('LIVE_CHAIN:')) {
+          const idx = botIds.indexOf(sessionId)
+          if (idx >= 0 && idx < botIds.length - 1) {
+            const res = await callTool('message_bot', { botId: botIds[idx + 1], text: `LIVE_CHAIN:${idx + 1}` })
+            if (res.isError) toolErrors.push(res.text)
+          }
+        } else if (mode === 'budget-check' && sessionId === botIds[0]) {
+          const res = await callTool('message_bot', { botId: botIds[1], text: 'BUDGET_AFTER_SYNC' })
+          if (res.isError) toolErrors.push(res.text)
+        }
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    // Start with initialBotsSettings.messageMaxHops = 2 (no communicationGuard.maxHops override) and tight call budget (2/hour).
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, messageMaxHops: 2 },
+      communicationGuard: { maxCallsPerHour: 2 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    for (let i = 0; i < 8; i++) {
+      const created = await manager.api.create({ name: `LiveHop ${i}`, about: '' })
+      botIds.push(created.id)
+    }
+
+    // 1. With messageMaxHops = 2, chain stops at hop 2 (hop 3 refused naming 2) and bot0 uses 1/2 hourly calls.
+    await manager.api.prompt(botIds[0], 'LIVE_CHAIN:0')
+    await waitFor(
+      () => toolErrors.length,
+      (len) => len >= 1,
+    )
+    expect(toolErrors[0]).toMatch(/depth limit \(2\)|maximum chain depth of 2 hops/i)
+    expect(deliveredPrompts.some((p) => p.botId === botIds[2] && p.message.includes('hop 2/2'))).toBe(true)
+    expect(deliveredPrompts.some((p) => p.botId === botIds[3])).toBe(false)
+
+    // 2. Live sync to messageMaxHops = 0 (unlimited) allows a 7-hop chain immediately without restart and omits /0 in prompts.
+    toolErrors.length = 0
+    manager.syncBotsSettings({ ...DEFAULT_BOTS_SETTINGS, messageMaxHops: 0 })
+    await manager.api.prompt(botIds[0], 'LIVE_CHAIN:0')
+    await waitFor(
+      () => deliveredPrompts.some((p) => p.botId === botIds[7]),
+      (reached) => reached === true,
+    )
+    expect(toolErrors).toHaveLength(0)
+    const hop7Prompt = deliveredPrompts.find((p) => p.botId === botIds[7])?.message ?? ''
+    expect(hop7Prompt).toContain('hop 7')
+    expect(hop7Prompt).not.toContain('hop 7/0')
+
+    // 3. Hourly usage counters were NOT reset by syncBotsSettings: bot0 has now made 2/2 calls, so a 3rd call is refused by call budget.
+    mode = 'budget-check'
+    manager.syncBotsSettings({ ...DEFAULT_BOTS_SETTINGS, messageMaxHops: 10 })
+    await manager.api.prompt(botIds[0], 'CHECK_BUDGET')
+    await waitFor(
+      () => toolErrors.length,
+      (len) => len >= 1,
+    )
+    expect(toolErrors[0]).toMatch(/budget/i)
   })
 })
 

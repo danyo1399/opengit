@@ -817,6 +817,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       resumeCompactIdleMs: 75 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      recordAiExchanges: true,
+      recordAiMetrics: true,
+      messageMaxHops: 5,
     })
 
     const { DatabaseSync } = require('node:sqlite') as {

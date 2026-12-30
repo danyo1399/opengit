@@ -627,7 +627,7 @@ export interface CreateBotsApiOptions {
   /** Active profile data directory holding `bots.sqlite` and `bots/<botId>/`. */
   dataDir: () => string
   initialSettings?: AiSettings
-  /** Profile-level idle compaction settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
+  /** Profile-level Bots settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
   initialBotsSettings?: BotsSettings
   /** Profile-level notification category settings (controls `notify_user` Web Push eligibility). */
   initialNotificationCategories?: Partial<NotificationCategorySettings>
@@ -1122,7 +1122,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     options.maxLiveSessions >= 0
       ? Math.floor(options.maxLiveSessions)
       : DEFAULT_BOT_MAX_LIVE_SESSIONS
-  const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
+  const communicationGuard = new BotCommunicationGuard({
+    ...options.communicationGuard,
+    maxHops: options.communicationGuard?.maxHops ?? botsSettings.messageMaxHops,
+    now,
+  })
   const cliBackendRegistry =
     options.cliBotBackendRegistry ??
     createCliBotBackendRegistry({
@@ -14852,6 +14856,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
     syncBotsSettings(next: BotsSettings) {
       botsSettings = normalizeBotsSettings(next)
+      communicationGuard.setMaxHops(botsSettings.messageMaxHops)
       if (closed) return
       const store = db
       for (const live of resolvedLive.values()) {
