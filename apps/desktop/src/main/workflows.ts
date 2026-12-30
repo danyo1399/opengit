@@ -1241,6 +1241,10 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
           authorKind: workflow?.authorKind ?? 'user',
           authorBotId: workflow?.authorBotId ?? null,
           runAsBotId: run.runAsBotId,
+          triggerActorBotId:
+            typeof run.trigger?.actorBotId === 'string' && run.trigger.actorBotId.trim()
+              ? run.trigger.actorBotId.trim()
+              : null,
         },
         botId: resolvedBot?.botId ?? run.runAsBotId ?? undefined,
         botName: resolvedBot?.botName,

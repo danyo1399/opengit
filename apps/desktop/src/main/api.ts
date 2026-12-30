@@ -37,6 +37,7 @@ import { createWebPushService } from './webPush'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
 import { createCliAgentRuntime } from './cliAgentRuntime'
+import { createCliAgentTemplatesService, type CliAgentTemplatesService } from './cliAgentTemplates'
 import { createCliAgentWatchService, type CliAgentWatchService } from './cliAgentWatches'
 import { registerCliAgentBotTools } from './botCliAgentTools'
 import { createSavedAgentSessionsStore } from './savedAgentSessions'
@@ -578,6 +579,36 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     }
   }
 
+  let routineServiceRef: RoutineService | null = null
+  let workflowsServiceRef: WorkflowsService | null = null
+  let cliAgentWatchesRef: CliAgentWatchService | null = null
+  let botTasksServiceRef: BotTasksService | null = null
+  let remoteWebRef: RemoteWebServerHandle | null = null
+  let cliAgentTemplatesRef: CliAgentTemplatesService | null = null
+
+  const cliAgentTemplates = createCliAgentTemplatesService({
+    sharedDb: sharedOpengitDb,
+    listBots: () =>
+      (botsRef?.getDb()?.listBots() ?? []).map((b) => ({
+        id: b.id,
+        name: b.name,
+      })),
+    listAvailableAgents: () => app.listAgents(),
+    getManagedLibrarySkill: (skillId) => {
+      const loaded = botsRef?.loadManagedLibrarySkillForTemplate(skillId) ?? null
+      return loaded ? { id: loaded.id, name: loaded.name } : null
+    },
+    isBotsDbDegraded: () => Boolean(botsRef?.isDegraded()),
+    listMcpServers: () => mcp.list(),
+    onAssignmentsRevoked: (revocations) =>
+      cliAgentWatchesRef?.cancelWatchesForTemplateRevocation(revocations) ?? 0,
+    eventBus: events,
+    onBotAssignmentsChanged: () => {
+      botsRef?.broadcastList()
+    },
+  })
+  cliAgentTemplatesRef = cliAgentTemplates
+
   const cliAgentRuntime = createCliAgentRuntime({
     cliAgents: cliAgentsService,
     terminal,
@@ -588,6 +619,14 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     repoPins,
     savedSessions: savedAgentSessionsStore,
     eventBus: events,
+    profileDataDir: () => activeProfileDataDir(),
+    templates: cliAgentTemplates,
+    templateResources: {
+      isBotsDbDegraded: () => Boolean(botsRef?.isDegraded()),
+      loadManagedSkill: (skillId) => botsRef?.loadManagedLibrarySkillForTemplate(skillId) ?? null,
+      resolveTemplateMcpServers: (serverNames, harnessId) =>
+        mcp.resolveTemplateMcpServers(serverNames, harnessId),
+    },
   })
 
   // Workspace-level shared tool catalog: all OpenGit, CLI agent, bot, workflow capability, and workflow authoring
@@ -617,11 +656,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     emitHostAction: (action) => events.publish('workflow.hostAction', action),
   })
 
-  let routineServiceRef: RoutineService | null = null
-  let workflowsServiceRef: WorkflowsService | null = null
-  let cliAgentWatchesRef: CliAgentWatchService | null = null
-  let botTasksServiceRef: BotTasksService | null = null
-  let remoteWebRef: RemoteWebServerHandle | null = null
   const webPush = createWebPushService({
     dataDir: () => activeProfileDataDir(),
     sharedDb: sharedOpengitDb,
@@ -649,9 +683,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getRoutineService: () => routineServiceRef,
     getWorkflowsService: () => workflowsServiceRef,
     getTasksService: () => botTasksServiceRef,
+    getCliAgentTemplatesService: () => cliAgentTemplatesRef,
     dispatchPushNotification: (input) => webPush.dispatchNotification(input),
     onBotDeleted: (botId) => {
       cliAgentWatchesRef?.onBotDeleted(botId)
+      cliAgentTemplatesRef?.onBotDeleted(botId)
     },
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
@@ -873,13 +909,14 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     events: cliAgentsService.eventsApi,
     cliAgents: {
       ...cliAgentsService.cliAgentsApi,
-      start: (input) => cliAgentRuntime.startSession(input),
-      resume: (input) => cliAgentRuntime.resumeSession(input),
-      sendMessage: (cliAgentId, text) => cliAgentRuntime.sendMessage(cliAgentId, text),
-      stop: (cliAgentId, stopOptions) => cliAgentRuntime.stopSession(cliAgentId, stopOptions),
-      removeWorktree: (input) => cliAgentRuntime.removeWorktree(input),
+      start: (input) => cliAgentRuntime.startSession(input, { kind: 'owner' }),
+      resume: (input) => cliAgentRuntime.resumeSession(input, { kind: 'owner' }),
+      sendMessage: (cliAgentId, text) => cliAgentRuntime.sendMessage(cliAgentId, text, { kind: 'owner' }),
+      stop: (cliAgentId, stopOptions) => cliAgentRuntime.stopSession(cliAgentId, stopOptions, { kind: 'owner' }),
+      removeWorktree: (input) => cliAgentRuntime.removeWorktree(input, { kind: 'owner' }),
       listLive: async () => cliAgentRuntime.listLive(),
     },
+    cliAgentTemplates: cliAgentTemplates.api,
     database: databaseService.api,
     queues: queues.api,
     jobs: jobs.api,
@@ -889,8 +926,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
-  // Phase 2 startup: recover prior durable queue claims first so routine and wait-task
-  // startup reconciliation sees queued `bot.inbox` triggers before auto-drain begins.
+  // Phase 2 startup: sweep orphaned session template runtime dirs, then recover prior durable queue claims.
+  cliAgentRuntime.sweepOrphanedSessionArtifacts()
   queues.start()
   botRoutines.reconcileOnStartup()
   bots.reconcileWaitTasksOnStartup()

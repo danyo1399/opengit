@@ -355,7 +355,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude Watch E2E',
               sessionName: 'Finish Watch Session',
               task: 'FINISH_DELAYED build widget',
             },
@@ -411,7 +411,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude Watch E2E',
               sessionName: 'Waiting Session',
               task: 'WAIT_PERMISSION edit file',
             },
@@ -449,7 +449,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude Watch E2E',
               sessionName: 'Failed Session',
               task: 'FAIL_TURN trigger error',
             },
@@ -487,7 +487,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude Watch E2E',
               sessionName: 'Timeout Session',
               task: 'HOLD_FOREVER stall',
             },
@@ -526,6 +526,17 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
+    await page.evaluate(async () => {
+      await window.opengit.invoke('cliAgentTemplates.create', [
+        {
+          name: 'Claude Watch E2E',
+          about: 'Assigned Claude template for watch E2E tests',
+          harnessId: 'claude',
+          model: 'sonnet',
+          assignToAllBots: true,
+        },
+      ])
+    })
     const botsPage = await createBot(app, 'Watch Coordinator', 'Watches CLI agents without polling.')
 
     // 1. Start + default attention watch -> bot finishes turn immediately, then wakes automatically when done with text-only output.
@@ -621,7 +632,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude Watch E2E',
               sessionName: 'Restart Watch Agent',
               task: 'HOLD_FOREVER across restart',
             },
@@ -661,6 +672,17 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await configureAi(app.page, ai.url)
+    await app.page.evaluate(async () => {
+      await window.opengit.invoke('cliAgentTemplates.create', [
+        {
+          name: 'Claude Watch E2E',
+          about: 'Assigned Claude template for restart recovery watch E2E test',
+          harnessId: 'claude',
+          model: 'sonnet',
+          assignToAllBots: true,
+        },
+      ])
+    })
     const botsPage1 = await createBot(app, 'Restart Watcher', 'Recovers watches across restarts.')
     await sendBotMessage(botsPage1, 'REGISTER_RESTART_WATCH', 'WATCH_REGISTERED_FOR_RESTART:')
     expect(agentId).toBeTruthy()

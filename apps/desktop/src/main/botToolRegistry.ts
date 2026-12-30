@@ -40,6 +40,7 @@ import {
   type RegisterBuiltinSandboxToolsOptions,
   type RegisteredCatalogTool,
   type SandboxBuiltinToolName,
+  type ToolActor,
   type ToolContext,
   type ToolResult,
   type ToolScope,
@@ -77,6 +78,7 @@ export type {
   McpToolPolicyMetadata,
   RegisterBuiltinSandboxToolsOptions,
   SandboxBuiltinToolName,
+  ToolActor,
   ToolContext,
   ToolResult,
   ToolScope,
@@ -84,6 +86,7 @@ export type {
 
 /** Shared execution context passed to every registered `BotTool` handler. */
 export interface BotToolContext {
+  actor?: ToolActor
   botId: string
   botName?: string
   homeDir?: string
@@ -247,7 +250,7 @@ export class BotToolRegistry extends ToolCatalog {
       name,
       args,
       {
-        actor: { kind: 'bot', botId: ctx.botId, botName: ctx.botName },
+        actor: ctx.actor ?? { kind: 'bot', botId: ctx.botId, botName: ctx.botName },
         botId: ctx.botId,
         botName: ctx.botName,
         homeDir: ctx.homeDir,

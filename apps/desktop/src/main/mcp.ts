@@ -13,6 +13,9 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { McpApi } from '../shared/api'
 import {
+  checkMcpServerTemplateCompatibility,
+} from '../shared/cliAgentTemplates'
+import {
   collectMcpServerSecretReferences,
   isHttpMcpServerConfig,
   isStdioMcpServerConfig,
@@ -83,6 +86,17 @@ export interface CreateMcpServiceOptions {
   onConfigChanged?: (reason: { serverNames?: string[] }) => void
 }
 
+export interface ResolvedTemplateMcpServer {
+  name: string
+  transport: 'stdio' | 'http'
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  cwd?: string
+  url?: string
+  headers?: Record<string, string>
+}
+
 export interface McpService {
   api: McpApi
   /** Adapter exposed so `piBackend` shares the exact same profile-scoped credential store helper. */
@@ -94,6 +108,15 @@ export interface McpService {
   enabledServerNames(): Promise<Set<string>>
   /** Build a sanitized, direct-exposure, secret-resolved MCP config for one bot's assigned servers. */
   resolveBotMcpConfig(assignedServerNames: readonly string[]): Promise<ResolvedBotMcpConfig>
+  /**
+   * Resolve explicit profile MCP servers for a CLI Agent Template session in memory.
+   * Rejects missing, disabled, OAuth, Pi `!command`, unsupported-transport, or missing-secret servers.
+   * Resolves `${secret:NAME}` placeholders to exact literal values without Pi `$$` escaping.
+   */
+  resolveTemplateMcpServers(
+    serverNames: readonly string[],
+    harnessId: string,
+  ): Promise<ResolvedTemplateMcpServer[]>
   /** Record a connection notice/error emitted by a live bot session's MCP extension. */
   recordSessionNotice(message: string, level?: 'info' | 'warning' | 'error'): void
   /** Re-broadcast status and notify bots when managed secrets change. */
@@ -834,6 +857,84 @@ export function createMcpService(options: CreateMcpServiceOptions): McpService {
     signOut,
   }
 
+  const resolveTemplateMcpServers = async (
+    serverNames: readonly string[],
+    harnessId: string,
+  ): Promise<ResolvedTemplateMcpServer[]> => {
+    await writeChain
+    const uniqueNames = [...new Set(serverNames.map((n) => n.trim()).filter(Boolean))]
+    if (uniqueNames.length === 0) return []
+    const { servers, errors } = await readRawConfigDoc()
+    const resolved: ResolvedTemplateMcpServer[] = []
+
+    const resolveLiteralValue = async (raw: string): Promise<string> => {
+      if (!raw || !raw.includes('${secret:')) return raw
+      return options.secrets.resolveSecretPlaceholders(raw)
+    }
+
+    for (const name of uniqueNames) {
+      const config = servers.get(name)
+      if (!config) {
+        const parseErr = errors.find((e) => e.startsWith(`Server "${name}":`))
+        throw new Error(parseErr ?? `Profile MCP server "${name}" was not found in Preferences › MCP.`)
+      }
+      const compat = checkMcpServerTemplateCompatibility(name, config, harnessId)
+      if (!compat.ok) {
+        throw new Error(compat.reason)
+      }
+
+      if (isStdioMcpServerConfig(config)) {
+        let resolvedEnv: Record<string, string> | undefined
+        if (config.env) {
+          resolvedEnv = {}
+          for (const [k, v] of Object.entries(config.env)) {
+            try {
+              resolvedEnv[k] = await resolveLiteralValue(v)
+            } catch (error) {
+              const msg =
+                error instanceof SecretResolutionError
+                  ? error.message
+                  : ((await redactText(error instanceof Error ? error.message : String(error))) ?? 'Invalid secret reference.')
+              throw new Error(`MCP server "${name}" (env.${k}): ${msg}`)
+            }
+          }
+        }
+        resolved.push({
+          name,
+          transport: 'stdio',
+          command: config.command,
+          ...(config.args?.length ? { args: [...config.args] } : {}),
+          ...(resolvedEnv && Object.keys(resolvedEnv).length > 0 ? { env: resolvedEnv } : {}),
+          ...(config.cwd ? { cwd: config.cwd } : {}),
+        })
+      } else if (isHttpMcpServerConfig(config)) {
+        let resolvedHeaders: Record<string, string> | undefined
+        if (config.headers) {
+          resolvedHeaders = {}
+          for (const [k, v] of Object.entries(config.headers)) {
+            try {
+              resolvedHeaders[k] = await resolveLiteralValue(v)
+            } catch (error) {
+              const msg =
+                error instanceof SecretResolutionError
+                  ? error.message
+                  : ((await redactText(error instanceof Error ? error.message : String(error))) ?? 'Invalid secret reference.')
+              throw new Error(`MCP server "${name}" (headers.${k}): ${msg}`)
+            }
+          }
+        }
+        resolved.push({
+          name,
+          transport: 'http',
+          url: config.url,
+          ...(resolvedHeaders && Object.keys(resolvedHeaders).length > 0 ? { headers: resolvedHeaders } : {}),
+        })
+      }
+    }
+
+    return resolved
+  }
+
   return {
     api,
     cli,
@@ -841,6 +942,7 @@ export function createMcpService(options: CreateMcpServiceOptions): McpService {
     defaultServerNamesForNewBots,
     enabledServerNames,
     resolveBotMcpConfig,
+    resolveTemplateMcpServers,
     recordSessionNotice,
     notifySecretsChanged,
     shutdown,

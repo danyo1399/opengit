@@ -302,7 +302,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             name: 'start_cli_agent',
             args: {
               repoPath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude E2E Template',
               newBranch: 'feat-bot-cli',
               sessionName: '  Bot\nWidget Build  ',
               task: 'Build initial widget',
@@ -421,7 +421,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude E2E Template',
               task: 'Quick main checkout check',
             },
           }
@@ -471,6 +471,15 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
               setupCommands: { [repoPath]: `OPENAI_API_KEY=${secret} true` },
               configs: { claude: { allowAllTools: true, defaultModel: 'sonnet' } },
             },
+          },
+        ])
+        await window.opengit.invoke('cliAgentTemplates.create', [
+          {
+            name: 'Claude E2E Template',
+            about: 'Assigned Claude template for E2E lifecycle tests',
+            harnessId: 'claude',
+            model: 'sonnet',
+            assignToAllBots: true,
           },
         ])
       },
@@ -603,7 +612,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             args: {
               repoPath: realRepoPath,
               worktreePath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude E2E Template',
               task: 'HOLD_UNTIL_STOP',
             },
           }
@@ -690,6 +699,17 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
+    await page.evaluate(async () => {
+      await window.opengit.invoke('cliAgentTemplates.create', [
+        {
+          name: 'Claude E2E Template',
+          about: 'Assigned Claude template for wait/stop E2E test',
+          harnessId: 'claude',
+          model: 'sonnet',
+          assignToAllBots: true,
+        },
+      ])
+    })
     const botsPage = await createBot(app, 'Wait Watcher', 'Verifies wait_cli_agent coherent ended status.')
     await sendBotMessage(botsPage, 'STOP_DURING_WAIT', 'STOP_DURING_WAIT_DONE:')
     await stopTriggered
@@ -766,7 +786,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             name: 'start_cli_agent',
             args: {
               repoPath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude E2E Template',
               newBranch: 'feat-stop-only',
               task: 'Stop only work',
             },
@@ -808,7 +828,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             name: 'start_cli_agent',
             args: {
               repoPath: realRepoPath,
-              agent: 'claude',
+              template: 'Claude E2E Template',
               newBranch: 'feat-stop-cleanup',
               task: 'Build merged feature',
             },
@@ -879,6 +899,17 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     await page.getByTestId('graph-row').first().waitFor()
 
     await configureAi(page, ai.url)
+    await page.evaluate(async () => {
+      await window.opengit.invoke('cliAgentTemplates.create', [
+        {
+          name: 'Claude E2E Template',
+          about: 'Assigned Claude template for cleanup E2E test',
+          harnessId: 'claude',
+          model: 'sonnet',
+          assignToAllBots: true,
+        },
+      ])
+    })
     const botsPage = await createBot(app, 'Cleanup Orchestrator', 'Tests stop_cli_agent with optional managed worktree cleanup.')
 
     // Phase 1: stop-only preserves worktree and local branch.

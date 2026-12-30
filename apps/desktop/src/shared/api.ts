@@ -197,6 +197,16 @@ import type {
   StoredEvent,
 } from './cliAgents'
 import type {
+  BotCliAgentTemplateAssignmentItem,
+  BotCliAgentTemplateOverrideInput,
+  CliAgentTemplateProvenance,
+  CliAgentTemplateReferenceInfo,
+  CliAgentTemplateSummary,
+  DeleteCliAgentTemplateOptions,
+  DeleteCliAgentTemplateResult,
+  SaveCliAgentTemplateInput,
+} from './cliAgentTemplates'
+import type {
   AgentApproval,
   AgentAttachment,
   AgentModelInfo,
@@ -968,6 +978,8 @@ export interface TerminalAgentLaunchOptions {
   allowAllTools?: boolean
   /** Model override configured at launch, or null/undefined for the agent's default model. */
   model?: string | null
+  /** Optional reasoning/thinking effort configured at launch. */
+  reasoningEffort?: string | null
   /** Pre-trusted workspace paths passed to the agent. */
   trustPaths?: string[]
   /** Initial file/image attachments staged for this session. */
@@ -984,6 +996,8 @@ export interface TerminalAgentLaunchOptions {
   launchedByBotId?: string | null
   /** True when the session created and owns its managed linked worktree; false when run in an existing checkout. */
   managedWorktree?: boolean
+  /** Immutable redacted CLI Agent Template provenance snapshot when launched from a template. */
+  template?: CliAgentTemplateProvenance | null
 }
 
 /** Optional context passed when opening a built-in terminal for a CLI agent (or plain shell). */
@@ -1414,6 +1428,28 @@ export interface CliAgentsApi {
   listLive(): Promise<CliAgentLaunchEvent[]>
 }
 
+/** Owner-only profile-scoped CLI Agent Template management and per-bot assignment IPC API. */
+export interface CliAgentTemplatesApi {
+  /** List all active profile templates with effective bot counts and harness availability. */
+  list(): Promise<CliAgentTemplateSummary[]>
+  /** Fetch one active profile template by ID. */
+  get(id: string): Promise<CliAgentTemplateSummary | null>
+  /** Create a new profile CLI Agent Template and initial immutable revision. */
+  create(input: SaveCliAgentTemplateInput): Promise<CliAgentTemplateSummary>
+  /** Update an existing profile CLI Agent Template (creates a new immutable revision for future launches). */
+  update(id: string, input: SaveCliAgentTemplateInput): Promise<CliAgentTemplateSummary>
+  /** Delete a template (blocked if effectively assigned unless `unassignFirst: true` is explicitly confirmed). */
+  delete(id: string, options?: DeleteCliAgentTemplateOptions): Promise<DeleteCliAgentTemplateResult>
+  /** List all active templates with their tri-state override and effective assignment status for `botId` (or default inherit state when `botId` is null/omitted for Create bot). */
+  listBotAssignments(botId?: string | null): Promise<BotCliAgentTemplateAssignmentItem[]>
+  /** Update explicit per-bot tri-state template overrides (`inherit` | `include` | `exclude`) for `botId`. */
+  setBotOverrides(botId: string, overrides: BotCliAgentTemplateOverrideInput[]): Promise<BotCliAgentTemplateAssignmentItem[]>
+  /** Return active templates referencing a profile MCP server name (for delete/disable/update warnings). */
+  getMcpServerImpact(serverName: string): Promise<CliAgentTemplateReferenceInfo[]>
+  /** Return active templates referencing a managed Skill Library ID (for delete-impact warnings). */
+  getSkillImpact(skillId: number): Promise<CliAgentTemplateReferenceInfo[]>
+}
+
 /** Database querying and maintenance workbench (SQLite first, extensible to other engines). */
 export interface DatabaseApi {
   listDrivers(): Promise<DatabaseDriverInfo[]>
@@ -1508,6 +1544,7 @@ export interface OpenGitApi {
   remoteWeb: RemoteWebApi
   events: EventStreamApi
   cliAgents: CliAgentsApi
+  cliAgentTemplates: CliAgentTemplatesApi
   database: DatabaseApi
   queues: QueuesApi
   jobs: JobsApi

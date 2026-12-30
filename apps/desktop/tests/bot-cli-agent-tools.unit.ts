@@ -26,8 +26,9 @@ import {
 import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
 import { generateUuidV7 } from '../src/shared/uuid'
 import { TRANSCRIPT_PARSER_VERSIONS } from '../src/main/cliAgentTranscript'
-import { openOpengitDb } from '../src/main/db/opengitDb'
+import { createSharedOpengitDb, openOpengitDb } from '../src/main/db/opengitDb'
 import { createCliAgentsService } from '../src/main/cliAgents'
+import { createCliAgentTemplatesService } from '../src/main/cliAgentTemplates'
 import {
   createCliAgentRuntime,
   DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -83,8 +84,12 @@ async function setupToolPlatform(options?: {
   gitSync(repoDir, ['commit', '-m', 'Initial'])
   const realRepoDir = await fs.realpath(repoDir)
 
-  const eventBus = createEventBus()
-  const cliAgents = createCliAgentsService({ dataDir: () => dataDir, eventBus })
+  const sharedDb = createSharedOpengitDb({
+    filePath: () => path.join(dataDir, 'opengit.sqlite'),
+  })
+  sharedDb.open()
+  const eventBus = createEventBus({ sharedDb })
+  const cliAgents = createCliAgentsService({ dataDir: () => dataDir, sharedDb, eventBus })
   cliAgents.setRecordingEnabled(options?.recordConversations ?? true)
   cliAgents.open()
 
@@ -266,8 +271,30 @@ async function setupToolPlatform(options?: {
     getRepoPins: () => repoPins.getAll(),
   }
 
+  const templates = createCliAgentTemplatesService({
+    sharedDb,
+    eventBus,
+    listBots: () => [{ id: 'bot-alpha', name: 'Alpha' }],
+    listAvailableAgents: () => app.listAgents(),
+  })
+  await templates.api.create({
+    name: 'Claude Tool Template',
+    about: 'Default Claude template for bot CLI agent tool tests',
+    harnessId: 'claude',
+    model: 'sonnet',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Antigravity Tool Template',
+    about: 'Default Antigravity template for bot CLI agent tool tests',
+    harnessId: 'antigravity',
+    model: 'gemini-3-pro',
+    assignToAllBots: true,
+  })
+
   const runtime = createCliAgentRuntime({
     cliAgents,
+    templates,
     terminal,
     repos,
     git,
@@ -302,6 +329,7 @@ async function setupToolPlatform(options?: {
     cliAgents.shutdown()
     repos.close()
     eventBus.dispose()
+    sharedDb.close()
   })
 
   return {
@@ -348,7 +376,7 @@ describe('cli-agents tool category, policy, permissions, and summaries', () => {
       const entry = h.registry.get(name)!
       expect(entry).toMatchObject({
         category: 'cli-agents',
-        scope: 'workspace',
+        scope: name === 'list_cli_agent_templates' ? 'bot' : 'workspace',
         approval: 'none',
         readOnlySafe: true,
         mutating: false,
@@ -477,19 +505,19 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     ])
     expect(h.audits).toHaveLength(0)
 
-    // 2. start_cli_agent rejects per-call model/allowAllTools overrides.
+    // 2. start_cli_agent rejects per-call model/allowAllTools/raw-agent overrides.
     const overrideErr = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       model: 'opus',
     })
     expect(overrideErr.isError).toBe(true)
-    expect(overrideErr.text).toContain('Preferences')
+    expect((overrideErr.details as { code?: string }).code).toBe('invalid_input')
 
     // 3. start_cli_agent launches managed session in new worktree and audits under bot scope.
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Implement fix for issue 42',
       newBranch: 'feat/issue-42',
     })
@@ -666,14 +694,14 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const s1 = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Alpha task',
       sessionName: 'Alpha',
     })
     const s2 = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Beta task',
       sessionName: 'Beta',
     })
@@ -704,7 +732,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Investigate flaky job',
     })
     expect(started.isError).toBeFalsy()
@@ -796,7 +824,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'antigravity',
+      template: 'Antigravity Tool Template',
       task: 'Fix Antigravity step transcript parsing',
     })
     expect(started.isError).toBeFalsy()
@@ -899,7 +927,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const failedStart = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'antigravity',
+      template: 'Antigravity Tool Template',
       task: 'Run failing turn',
     })
     const failedSession = failedStart.details as { cliAgentId: string; terminalId: string }
@@ -942,7 +970,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const disabledStart = await hDisabled.exec('start_cli_agent', {
       repoPath: hDisabled.repoDir,
       worktreePath: hDisabled.repoDir,
-      agent: 'antigravity',
+      template: 'Antigravity Tool Template',
       task: 'Disabled recording task',
     })
     const disabledSession = disabledStart.details as { cliAgentId: string; terminalId: string }
@@ -1102,7 +1130,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 1. Non-string sessionName rejected.
     const nonString = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       worktreePath: h.repoDir,
       sessionName: 12345,
     })
@@ -1113,7 +1141,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 2. Over-length sessionName rejected cleanly.
     const tooLong = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       worktreePath: h.repoDir,
       sessionName: 'n'.repeat(MAX_SESSION_NAME_LENGTH + 1),
       task: 'Should not launch',
@@ -1125,7 +1153,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 3. Valid sessionName with newlines/control chars is normalized and returned in both text and details.
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       worktreePath: h.repoDir,
       sessionName: '  Release\nChecklist\x07 #151  ',
       task: 'Verify release checklist items',
@@ -1171,7 +1199,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 6. Blank/control-only sessionName falls back to task-derived cleanSessionTitle, and omitted with empty task has null sessionName.
     const blankFallback = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       worktreePath: h.repoDir,
       sessionName: '   \r\n\t\x00  ',
       task: 'Audit login middleware\nSecond line ignored',
@@ -1182,7 +1210,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
 
     const omittedNoTask = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       worktreePath: h.repoDir,
     })
     expect(omittedNoTask.isError).toBeFalsy()
@@ -1203,7 +1231,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       .exec('start_cli_agent', {
         repoPath: h.repoDir,
         worktreePath: h.repoDir,
-        agent: 'antigravity',
+        template: 'Antigravity Tool Template',
         task: 'Investigate startup timing',
       })
       .then((res) => {
@@ -1318,7 +1346,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const failingStartPromise = h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Will fail on shell boot',
     })
     await waitUntil(() => [...h.liveTerms.keys()].some((id) => id !== termId))
@@ -1347,7 +1375,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Long-running task within 10 minutes',
     })
     expect(started.isError).toBeFalsy()
@@ -1454,7 +1482,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
 
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Tool cleanup test',
       newBranch: 'feat/tool-stop-cleanup',
     })
@@ -1528,7 +1556,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const mainStarted = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       worktreePath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Main check',
     })
     const mainId = (mainStarted.details as { cliAgentId: string }).cliAgentId
@@ -1546,7 +1574,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 4. Post-stop cleanup failure surfaces isError: true (no silent success) with redacted cleanup error and stopped: true.
     const failStarted = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'Cleanup failure test',
       newBranch: 'feat/tool-partial-fail',
     })
@@ -1574,7 +1602,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     // 5. CLI-backed bot MCP bridge parity: tools/list exposes new stop_cli_agent schema and tools/call executes cleanup!
     const mcpStarted = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
-      agent: 'claude',
+      template: 'Claude Tool Template',
       task: 'MCP parity session',
       newBranch: 'feat/mcp-stop-cleanup',
     })

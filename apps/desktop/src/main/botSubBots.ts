@@ -48,6 +48,9 @@ import {
 export { BOT_UNGROUPED_SECTION_NAME, resolveEffectiveBotSection, type BotKind, type ResolvedBotSection }
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
+import {
+  BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS,
+} from '../shared/cliAgentTemplates'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
 import { redact } from './logFile'
 
@@ -1443,6 +1446,15 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         return { text: 'Aborted.', details: { created: false, aborted: true }, isError: true }
       }
       const params = asRecord(args)
+      for (const key of Object.keys(params)) {
+        if (BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS.has(key)) {
+          return {
+            text: `Field "${key}" is owner-only and cannot be set via create_bot. CLI Agent Template assignments are managed by the owner in Preferences › CLI Agent Templates and Edit bot.`,
+            details: { created: false, code: 'invalid_args', field: key },
+            isError: true,
+          }
+        }
+      }
       const name = typeof params.name === 'string' ? params.name.trim() : ''
       const nameErr = botNameError(name)
       if (nameErr) {
@@ -2092,6 +2104,13 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const params = args as Record<string, unknown>
 
       for (const key of Object.keys(params)) {
+        if (BOT_FORBIDDEN_TEMPLATE_MUTATION_KEYS.has(key)) {
+          return {
+            text: `Field "${key}" is owner-only and cannot be modified via update_bot. CLI Agent Template assignments are managed by the owner in Preferences › CLI Agent Templates and Edit bot.`,
+            details: { updated: false, code: 'invalid_args', field: key },
+            isError: true,
+          }
+        }
         if (key === 'parentBotId') {
           return {
             text: 'Bot parentage ("parentBotId") is immutable and cannot be changed.',

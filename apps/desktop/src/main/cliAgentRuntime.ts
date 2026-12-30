@@ -50,12 +50,27 @@ import {
   type StopCliAgentOptions,
   type StopCliAgentResult,
 } from '../shared/cliAgents'
+import {
+  resolveBotTemplateSelector,
+  type BotAssignedCliAgentTemplateSummary,
+} from '../shared/cliAgentTemplates'
 import { defaultBranchName } from '../shared/defaultBranch'
 import { linkedRemoteBranches, refNameError, refNameTaken } from '../shared/refs'
 import { normalizeRepoPinKey } from '../shared/repoPins'
 import { findRepoAlias } from '../shared/settings'
 import type { AgentInfo, AppSettings, RepoInfo, SavedAgentSession } from '../shared/types'
 import type { CliAgentsService, HookNoteInput } from './cliAgents'
+import {
+  TemplatePreflightError,
+  cleanupSessionRuntimeDir,
+  materializeTemplateSessionArtifacts,
+  preflightTemplateRevision,
+  sweepOrphanedSessionRuntimeDirs,
+  type MaterializedTemplateArtifacts,
+  type PreflightedTemplatePlan,
+  type TemplateResourceResolvers,
+} from './cliAgentTemplateArtifacts'
+import type { CliAgentTemplatesService } from './cliAgentTemplates'
 import type { EventBus, EventPublisher } from './events'
 import { logger } from './log'
 import { collectKnownRepositories, normalizeFsPathKey, resolveEffectiveDefaultBranch } from './repoMetadata'
@@ -63,6 +78,7 @@ import type { RepoPinsStore } from './repoPins'
 import type { RepoManager } from './repos'
 import type { SavedAgentSessionsStore } from './savedAgentSessions'
 import type { TerminalController } from './terminal'
+import type { ToolContext } from './toolCatalog'
 
 const log = logger('cli-agent-runtime')
 
@@ -73,6 +89,14 @@ export const MAX_WAIT_TIMEOUT_SECONDS = 600
 
 export type CliAgentRuntimeErrorCode =
   | 'invalid_input'
+  | 'access_denied'
+  | 'no_templates_assigned'
+  | 'template_not_found'
+  | 'template_ambiguous'
+  | 'unsupported_capability'
+  | 'skill_unavailable'
+  | 'mcp_unavailable'
+  | 'degraded'
   | 'not_found'
   | 'repo_not_found'
   | 'path_outside_repo'
@@ -87,6 +111,86 @@ export type CliAgentRuntimeErrorCode =
   | 'not_resumable'
   | 'guard_refused'
   | 'operation_failed'
+
+/**
+ * Trusted main-process caller identity required by every mutating CLI agent lifecycle
+ * operation and watch registration (FR-4, TR-3). Never constructed from tool arguments
+ * or renderer-supplied flags.
+ */
+export type CliAgentCaller =
+  | { kind: 'owner' }
+  | { kind: 'bot'; botId: string; actorBotId?: string }
+
+/**
+ * Derive a trusted `CliAgentCaller` from the main-process `ToolContext`.
+ *
+ * Workflow rules (Resolved Decisions #1 & #2, FR-4):
+ * - Strictly user-authored (or system) workspace workflows (`runAsBotId` null and no `triggerActorBotId`)
+ *   are owner-exempt.
+ * - Bot-authored workflows and workflows bound to a bot (`runAsBotId` set) always enforce bot
+ *   template/session authorization (a bot-authored workflow without a resolved bot fails closed).
+ * - When a root bot invokes a direct sub-bot's workflow (`triggerActorBotId` set), the returned
+ *   caller carries both `botId` (`runAsBotId`) and `actorBotId` so enforcement applies their
+ *   effective template intersection (`actorBotId ∩ runAsBotId`).
+ */
+export function resolveCliAgentCallerFromToolContext(
+  ctx: Pick<ToolContext, 'actor' | 'botId'>,
+): CliAgentCaller {
+  const actor = ctx.actor
+  if (actor?.kind === 'workflow') {
+    const runAsBotId = typeof actor.runAsBotId === 'string' ? actor.runAsBotId.trim() : ''
+    const authorBotId = typeof actor.authorBotId === 'string' ? actor.authorBotId.trim() : ''
+    const triggerActorBotId = typeof actor.triggerActorBotId === 'string' ? actor.triggerActorBotId.trim() : ''
+    const ctxBotId = typeof ctx.botId === 'string' ? ctx.botId.trim() : ''
+
+    if ((actor.authorKind === 'user' || actor.authorKind === 'system') && !runAsBotId && !triggerActorBotId) {
+      return { kind: 'owner' }
+    }
+
+    const effectiveBotId = runAsBotId || ctxBotId || authorBotId
+    if (!effectiveBotId) {
+      throw new CliAgentRuntimeError(
+        'access_denied',
+        'Bot-authored or bot-bound workflow has no resolved bot identity and cannot perform managed CLI agent actions.',
+      )
+    }
+    return {
+      kind: 'bot',
+      botId: effectiveBotId,
+      ...(triggerActorBotId && triggerActorBotId !== effectiveBotId ? { actorBotId: triggerActorBotId } : {}),
+    }
+  }
+
+  if (actor?.kind === 'user' || actor?.kind === 'system') {
+    return { kind: 'owner' }
+  }
+
+  const botId =
+    (typeof ctx.botId === 'string' ? ctx.botId.trim() : '') ||
+    (actor?.kind === 'bot' ? actor.botId.trim() : '')
+  if (!botId) {
+    throw new CliAgentRuntimeError(
+      'access_denied',
+      'A trusted bot identity is required to perform managed CLI agent actions.',
+    )
+  }
+  return { kind: 'bot', botId }
+}
+
+const BOT_START_FORBIDDEN_OVERRIDE_KEYS: readonly string[] = [
+  'agent',
+  'command',
+  'model',
+  'effort',
+  'reasoningEffort',
+  'systemPromptAddition',
+  'systemPrompt',
+  'skills',
+  'skillIds',
+  'mcpServers',
+  'mcp',
+  'allowAllTools',
+]
 
 export type CliAgentStartupState = 'starting' | 'booting' | 'ready'
 
@@ -235,6 +339,12 @@ export interface CliAgentRuntimeDeps {
   repoPins?: Pick<RepoPinsStore, 'getPinnedWorktrees' | 'setPinnedWorktrees'>
   savedSessions: SavedAgentSessionsStore
   eventBus?: Pick<EventBus, 'publish' | 'subscribe'> | EventPublisher
+  /** Active profile data directory used for `<profileDataDir>/cli-agent-runtime/sessions/<cliAgentId>/`. */
+  profileDataDir?: () => string
+  /** Profile-scoped CLI Agent Templates service used for bot authorization and frozen revisions. */
+  templates?: CliAgentTemplatesService
+  /** Profile resource resolvers (managed Skill Library + MCP servers) for template preflight/materialization. */
+  templateResources?: TemplateResourceResolvers
   /** Injectable platform override (defaults to `process.platform`). */
   platform?: string
   /** Injectable clock (defaults to `Date.now`). */
@@ -255,12 +365,22 @@ export interface CliAgentRuntimeDeps {
 }
 
 export interface CliAgentRuntime {
-  startSession(input: StartCliAgentInput): Promise<CliAgentLaunchResult>
-  resumeSession(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
-  sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
-  stopSession(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult>
+  startSession(input: StartCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult>
+  resumeSession(input: ResumeCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult>
+  sendMessage(cliAgentId: string, text: string, caller: CliAgentCaller): Promise<SendCliAgentMessageResult>
+  stopSession(cliAgentId: string, options: StopCliAgentOptions | undefined, caller: CliAgentCaller): Promise<StopCliAgentResult>
   waitSession(cliAgentId: string, options?: WaitCliAgentOptions): Promise<WaitCliAgentResult>
-  removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
+  removeWorktree(input: RemoveCliWorktreeInput, caller: CliAgentCaller): Promise<RemoveCliWorktreeResult>
+  /** Return sanitized summaries of templates currently allowed for `caller` (respecting `actorBotId ∩ botId` intersection). */
+  listAllowedTemplatesForCaller(caller: CliAgentCaller): Promise<BotAssignedCliAgentTemplateSummary[]>
+  /** Verify whether `caller` is authorized to mutate or watch `cliAgentId`. */
+  authorizeSessionForCaller(
+    cliAgentId: string,
+    caller: CliAgentCaller,
+    action?: string,
+  ): Promise<{ ok: true; record: CliAgentRecord } | { ok: false; code: CliAgentRuntimeErrorCode; message: string }>
+  /** Remove orphaned ended/crashed session artifact directories under `<profileDataDir>/cli-agent-runtime/sessions/`. */
+  sweepOrphanedSessionArtifacts(): { removed: string[]; failed: string[] }
   listLive(): CliAgentLaunchEvent[]
   getLiveInfo(cliAgentId: string): {
     live: boolean
@@ -635,6 +755,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         liveByAgentId.delete(agent.id)
       }
       liveByTerminalId.delete(terminalId)
+      if (deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), agent.id)
+      }
       persistPausedSessionIfResumable(agent, terminalId)
       suppressedSaveTerminals.delete(terminalId)
       notifyWaiters(agent.id, 'exited')
@@ -903,9 +1026,205 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function startSession(input: StartCliAgentInput): Promise<CliAgentLaunchResult> {
-    const origin: CliAgentLaunchOrigin = input.origin === 'bot' ? 'bot' : 'user'
-    const launchedByBotId = origin === 'bot' ? (input.launchedByBotId?.trim() || null) : null
+  function mapPreflightError(error: unknown): CliAgentRuntimeError {
+    if (error instanceof CliAgentRuntimeError) return error
+    if (error instanceof TemplatePreflightError) {
+      const codeMap: Record<TemplatePreflightError['code'], CliAgentRuntimeErrorCode> = {
+        degraded: 'degraded',
+        unsupported_capability: 'unsupported_capability',
+        invalid_template: 'invalid_input',
+        skill_unavailable: 'skill_unavailable',
+        mcp_unavailable: 'mcp_unavailable',
+      }
+      return new CliAgentRuntimeError(codeMap[error.code], error.message)
+    }
+    return new CliAgentRuntimeError('operation_failed', error instanceof Error ? error.message : String(error))
+  }
+
+  function requireTemplatesService(): CliAgentTemplatesService {
+    if (!deps.templates || deps.templates.isDegraded()) {
+      throw new CliAgentRuntimeError(
+        'degraded',
+        'CLI Agent Templates are unavailable because opengit.sqlite is degraded or not initialized.',
+      )
+    }
+    return deps.templates
+  }
+
+  function allowedTemplateIdsForBotCaller(caller: Extract<CliAgentCaller, { kind: 'bot' }>): Set<string> {
+    const templates = requireTemplatesService()
+    const ownIds = templates.listEffectiveTemplateIdsForBot(caller.botId)
+    if (caller.actorBotId && caller.actorBotId !== caller.botId) {
+      const actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      const intersection = new Set<string>()
+      for (const id of ownIds) {
+        if (actorIds.has(id)) intersection.add(id)
+      }
+      return intersection
+    }
+    return ownIds
+  }
+
+  async function listAllowedTemplatesForCaller(caller: CliAgentCaller): Promise<BotAssignedCliAgentTemplateSummary[]> {
+    const templates = requireTemplatesService()
+    const availableAgents = await deps.app.listAgents().catch(() => [] as AgentInfo[])
+    if (caller.kind === 'owner') {
+      return []
+    }
+    const ownSummaries = await templates.listEffectiveTemplatesForBot(caller.botId, { availableAgents })
+    if (caller.actorBotId && caller.actorBotId !== caller.botId) {
+      const actorIds = templates.listEffectiveTemplateIdsForBot(caller.actorBotId)
+      return ownSummaries.filter((t) => actorIds.has(t.id))
+    }
+    return ownSummaries
+  }
+
+  function assertBotAuthorizedForRecord(
+    record: CliAgentRecord,
+    caller: CliAgentCaller,
+    action: string,
+  ): void {
+    if (caller.kind === 'owner') return
+    const allowedIds = allowedTemplateIdsForBotCaller(caller)
+    const origin = cliAgentOriginOf(record)
+    const launchedBy = cliAgentLaunchedByBotIdOf(record)
+    const templateId = record.config?.template?.templateId ?? null
+
+    if (origin !== 'bot' || launchedBy !== caller.botId) {
+      throw new CliAgentRuntimeError(
+        'access_denied',
+        `Bot "${caller.botId}" cannot ${action} CLI agent session "${record.id}": bots may only operate on sessions launched by themselves under an assigned CLI Agent Template.`,
+        { cliAgentId: record.id, callerBotId: caller.botId },
+      )
+    }
+    if (!templateId) {
+      throw new CliAgentRuntimeError(
+        'access_denied',
+        `Bot "${caller.botId}" cannot ${action} legacy untemplated CLI agent session "${record.id}".`,
+        { cliAgentId: record.id, callerBotId: caller.botId },
+      )
+    }
+    if (!allowedIds.has(templateId)) {
+      const suffix = caller.actorBotId && caller.actorBotId !== caller.botId
+        ? ` (enforcing intersection of actor bot "${caller.actorBotId}" and workflow bot "${caller.botId}")`
+        : ''
+      throw new CliAgentRuntimeError(
+        'access_denied',
+        `Bot "${caller.botId}" cannot ${action} CLI agent session "${record.id}": its template "${record.config?.template?.templateName ?? templateId}" is no longer assigned${suffix}.`,
+        { cliAgentId: record.id, callerBotId: caller.botId, templateId },
+      )
+    }
+  }
+
+  async function authorizeSessionForCaller(
+    cliAgentId: string,
+    caller: CliAgentCaller,
+    action = 'access',
+  ): Promise<{ ok: true; record: CliAgentRecord } | { ok: false; code: CliAgentRuntimeErrorCode; message: string }> {
+    const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+    if (!trimmedId) {
+      return { ok: false, code: 'invalid_input', message: 'cliAgentId is required.' }
+    }
+    const record = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+    if (!record) {
+      return { ok: false, code: 'not_found', message: `CLI agent session "${trimmedId}" was not found.` }
+    }
+    try {
+      assertBotAuthorizedForRecord(record, caller, action)
+      return { ok: true, record }
+    } catch (error) {
+      if (error instanceof CliAgentRuntimeError) {
+        return { ok: false, code: error.code, message: error.message }
+      }
+      return { ok: false, code: 'access_denied', message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async function assertBotAuthorizedForWorktreeSessions(
+    repoPath: string,
+    targetWorktreePath: string,
+    caller: CliAgentCaller,
+  ): Promise<void> {
+    if (caller.kind === 'owner') return
+
+    const checkedIds = new Set<string>()
+
+    // 1. Check all currently live sessions bound to this worktree.
+    const liveMatches = listLiveAgentsInWorktree(targetWorktreePath)
+    for (const binding of liveMatches) {
+      checkedIds.add(binding.cliAgentId)
+      const rec = await deps.cliAgents.cliAgentsApi.get(binding.cliAgentId)
+      if (!rec) {
+        throw new CliAgentRuntimeError(
+          'access_denied',
+          `Cannot remove worktree "${targetWorktreePath}": an active CLI agent session ("${binding.cliAgentId}") in this worktree is not authorized for bot "${caller.botId}".`,
+          { worktreePath: targetWorktreePath, cliAgentId: binding.cliAgentId },
+        )
+      }
+      assertBotAuthorizedForRecord(rec, caller, 'remove worktree containing')
+    }
+
+    // 2. Check all persisted live or resumable CLI agent sessions bound to this worktree.
+    const repoRecords = await deps.cliAgents.cliAgentsApi.list({ repoPath }).catch(() => [] as CliAgentRecord[])
+    for (const rec of repoRecords) {
+      if (checkedIds.has(rec.id)) continue
+      const inTarget =
+        isSameOrSubpathCanonical(rec.cwd, targetWorktreePath) ||
+        Boolean(rec.worktreePath && sameCanonicalPath(rec.worktreePath, targetWorktreePath))
+      if (!inTarget) continue
+      const isLiveOrUnended = rec.endedAt === null || isLiveTerminal(rec.id) !== null
+      const resumable = isResumable(rec).resumable
+      if (!isLiveOrUnended && !resumable) continue
+      checkedIds.add(rec.id)
+      assertBotAuthorizedForRecord(rec, caller, 'remove worktree containing')
+    }
+
+    // 3. Check saved paused sessions for this worktree (catches user/legacy paused sessions even without DB rows).
+    const saved = await deps.savedSessions.list().catch(() => [] as SavedAgentSession[])
+    for (const entry of saved) {
+      if (!isSameOrSubpathCanonical(entry.cwd, targetWorktreePath)) continue
+      const candidates = deps.cliAgents
+        .findByHarnessSession(entry.agentId, entry.sessionId)
+        .filter((c) => sameCanonicalPath(c.cwd, entry.cwd))
+      if (candidates.length === 0) {
+        throw new CliAgentRuntimeError(
+          'access_denied',
+          `Cannot remove worktree "${targetWorktreePath}": it contains a paused CLI agent session not owned by bot "${caller.botId}".`,
+          { worktreePath: targetWorktreePath },
+        )
+      }
+      for (const candidate of candidates) {
+        if (checkedIds.has(candidate.id)) continue
+        checkedIds.add(candidate.id)
+        assertBotAuthorizedForRecord(candidate, caller, 'remove worktree containing')
+      }
+    }
+  }
+
+  async function startSession(input: StartCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult> {
+    if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
+    }
+    const origin: CliAgentLaunchOrigin = caller.kind === 'bot' ? 'bot' : 'user'
+    const launchedByBotId = caller.kind === 'bot' ? caller.botId.trim() : null
+    if (origin === 'bot' && !launchedByBotId) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted bot identity is required.')
+    }
+
+    // Reject raw harness or per-call config overrides from bot callers before any side effects.
+    if (caller.kind === 'bot') {
+      const rawInput = input as unknown as Record<string, unknown>
+      for (const forbidden of BOT_START_FORBIDDEN_OVERRIDE_KEYS) {
+        if (forbidden in rawInput && rawInput[forbidden] !== undefined) {
+          throw new CliAgentRuntimeError(
+            'invalid_input',
+            `Parameter "${forbidden}" is not allowed for bot callers. Select an assigned CLI Agent Template via "template" instead (call list_cli_agent_templates to see your assigned templates).`,
+            { forbiddenParameter: forbidden },
+          )
+        }
+      }
+    }
+
     enforceBotConcurrencyCap(origin, launchedByBotId)
 
     const validatedSessionName = validateSessionName(input.sessionName)
@@ -915,8 +1234,63 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       })
     }
 
+    let templatePlan: PreflightedTemplatePlan | null = null
+    let effectiveAgentId: string
+    let effectiveCustomCommand: string | undefined
+
+    if (caller.kind === 'bot') {
+      const selector = typeof input.template === 'string' ? input.template.trim() : ''
+      const allowedTemplates = await listAllowedTemplatesForCaller(caller)
+      const resolvedSelector = resolveBotTemplateSelector(selector, allowedTemplates)
+      if (!resolvedSelector.ok) {
+        throw new CliAgentRuntimeError(resolvedSelector.code, resolvedSelector.message, {
+          ...(resolvedSelector.candidates ? { candidates: resolvedSelector.candidates } : {}),
+        })
+      }
+      const templatesService = requireTemplatesService()
+      const revision = templatesService.getCurrentRevision(resolvedSelector.template.id)
+      if (!revision) {
+        throw new CliAgentRuntimeError(
+          'template_not_found',
+          `Template "${resolvedSelector.template.name}" has no active revision available.`,
+          { templateId: resolvedSelector.template.id },
+        )
+      }
+      effectiveAgentId = revision.harnessId
+      effectiveCustomCommand = undefined
+      // Validate harness installation and atomically preflight ALL template resources BEFORE touching Git/worktrees/PTYs.
+      await validateAgentSelection(effectiveAgentId)
+      try {
+        templatePlan = await preflightTemplateRevision(revision, deps.templateResources ?? {})
+      } catch (error) {
+        throw mapPreflightError(error)
+      }
+    } else if (typeof input.template === 'string' && input.template.trim() && !input.agent?.trim()) {
+      // Optional owner-exempt workflow launch using a template ID/name.
+      const templatesService = requireTemplatesService()
+      const live = templatesService.getLiveTemplateRecord(input.template.trim())
+      const revision = live ? templatesService.getCurrentRevision(live.id) : null
+      if (!revision) {
+        throw new CliAgentRuntimeError(
+          'template_not_found',
+          `CLI Agent Template "${input.template.trim()}" was not found.`,
+        )
+      }
+      effectiveAgentId = revision.harnessId
+      effectiveCustomCommand = undefined
+      await validateAgentSelection(effectiveAgentId)
+      try {
+        templatePlan = await preflightTemplateRevision(revision, deps.templateResources ?? {})
+      } catch (error) {
+        throw mapPreflightError(error)
+      }
+    } else {
+      effectiveAgentId = typeof input.agent === 'string' ? input.agent : ''
+      effectiveCustomCommand = input.command
+    }
+
     const resolvedRepo = await resolveRepoTarget(input.repoPath)
-    const agentSelection = await validateAgentSelection(input.agent, input.command)
+    const agentSelection = await validateAgentSelection(effectiveAgentId, effectiveCustomCommand)
     const settings = await deps.app.getSettings()
     const [worktrees, branches] = await Promise.all([
       deps.git.worktrees(resolvedRepo.mainRepoPath).catch(() => [] as Worktree[]),
@@ -1115,7 +1489,10 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       .map((line) => line.trim())
       .filter(Boolean)
     const allowAllTools = Boolean(settings.agents?.configs?.[agentSelection.harnessId]?.allowAllTools)
-    const model = settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
+    const model = templatePlan
+      ? templatePlan.model
+      : settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
+    const reasoningEffort = templatePlan ? (templatePlan.reasoningEffort ?? undefined) : undefined
     const sessionName =
       validatedSessionName.value ??
       (rawTask ? cleanSessionTitle(rawTask) || undefined : undefined)
@@ -1138,6 +1515,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         setupCommands,
         allowAllTools,
         model: model ?? null,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(trustPaths ? { trustPaths: [...trustPaths] } : {}),
         ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
         ...(promptFile ? { promptFile } : {}),
@@ -1145,6 +1523,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         origin,
         ...(launchedByBotId !== null ? { launchedByBotId } : {}),
         managedWorktree: useNewWorktree,
+        ...(templatePlan ? { template: templatePlan.provenance } : {}),
       },
     }
 
@@ -1153,6 +1532,24 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (!cliAgentId) {
       deps.terminal.closeWithReason(handle.id, 'registration_failed', { broadcastExit: false })
       throw new CliAgentRuntimeError('operation_failed', 'Failed to register CLI agent session in opengit.sqlite.')
+    }
+
+    let artifacts: MaterializedTemplateArtifacts | null = null
+    if (templatePlan && (templatePlan.systemPromptAddition || templatePlan.skills.length > 0 || templatePlan.mcpServers.length > 0)) {
+      if (!deps.profileDataDir) {
+        deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          'Cannot materialize template session artifacts: profile data directory is not configured.',
+        )
+      }
+      try {
+        artifacts = materializeTemplateSessionArtifacts(deps.profileDataDir(), cliAgentId, templatePlan)
+      } catch (error) {
+        deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
+        cleanupSessionRuntimeDir(deps.profileDataDir(), cliAgentId)
+        throw mapPreflightError(error)
+      }
     }
 
     const startupCommand = buildSessionCommand(
@@ -1172,6 +1569,11 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         allowAllTools,
         trustPaths,
         model,
+        reasoningEffort,
+        ...(artifacts?.systemPromptFile ? { systemPromptFile: artifacts.systemPromptFile } : {}),
+        ...(artifacts?.skillsDir ? { skillsDir: artifacts.skillsDir } : {}),
+        ...(artifacts?.mcpConfigFile ? { mcpConfigFile: artifacts.mcpConfigFile } : {}),
+        ...(artifacts?.strictMcpConfig !== undefined ? { strictMcpConfig: artifacts.strictMcpConfig } : {}),
       },
     )
 
@@ -1225,6 +1627,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       } catch (error) {
         if (deps.terminal.isLive(handle.id)) {
           deps.terminal.closeWithReason(handle.id, 'startup_failed', { broadcastExit: false })
+        }
+        if (deps.profileDataDir) {
+          cleanupSessionRuntimeDir(deps.profileDataDir(), cliAgentId)
         }
         if (liveByAgentId.get(cliAgentId)?.terminalId === handle.id) {
           liveByAgentId.delete(cliAgentId)
@@ -1309,7 +1714,14 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult> {
+  async function sendMessage(
+    cliAgentId: string,
+    text: string,
+    caller: CliAgentCaller,
+  ): Promise<SendCliAgentMessageResult> {
+    if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
+    }
     const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
     if (!trimmedId) {
       throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
@@ -1325,6 +1737,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         cliAgentId: trimmedId,
       })
     }
+    assertBotAuthorizedForRecord(record, caller, 'send messages to')
 
     const binding = isLiveTerminal(trimmedId)
     const resumableInfo = isResumable(record)
@@ -1495,10 +1908,16 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     })
   }
 
-  async function resumeSession(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult> {
-    const origin: CliAgentLaunchOrigin = input.origin === 'bot' ? 'bot' : 'user'
-    const launchedByBotId = origin === 'bot' ? (input.launchedByBotId?.trim() || null) : null
-    enforceBotConcurrencyCap(origin, launchedByBotId)
+  async function resumeSession(input: ResumeCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult> {
+    if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
+    }
+    const callerOrigin: CliAgentLaunchOrigin = caller.kind === 'bot' ? 'bot' : 'user'
+    const callerBotId = caller.kind === 'bot' ? caller.botId.trim() : null
+    if (callerOrigin === 'bot' && !callerBotId) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted bot identity is required.')
+    }
+    enforceBotConcurrencyCap(callerOrigin, callerBotId)
 
     let harnessId: string
     let harnessSessionId: string
@@ -1520,6 +1939,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           cliAgentId: sourceId,
         })
       }
+      assertBotAuthorizedForRecord(record, caller, 'resume')
       if (record.endedAt === null && isLiveTerminal(sourceId)) {
         throw new CliAgentRuntimeError(
           'busy',
@@ -1547,6 +1967,12 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       sessionName = record.sessionName ?? undefined
       preferredAgentName = record.config?.agentName
     } else if (input.savedSession) {
+      if (caller.kind === 'bot') {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          'Bots must resume sessions by cliAgentId.',
+        )
+      }
       const saved = input.savedSession
       harnessId = saved.agentId
       harnessSessionId = saved.sessionId.trim()
@@ -1602,6 +2028,33 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       throw new CliAgentRuntimeError('not_resumable', `Agent "${harnessId}" does not support resuming sessions.`)
     }
 
+    // Preflight frozen template revision BEFORE opening PTY or mutating session state (FR-5, FR-10).
+    let frozenTemplatePlan: PreflightedTemplatePlan | null = null
+    const existingTemplateProv = targetRecord?.config?.template ?? null
+    if (existingTemplateProv) {
+      const templatesService = requireTemplatesService()
+      const frozenRevision = templatesService.getRevisionById(existingTemplateProv.revisionId)
+      if (!frozenRevision) {
+        throw new CliAgentRuntimeError(
+          'not_resumable',
+          `Cannot resume session "${targetRecord!.id}": frozen template revision "${existingTemplateProv.revisionId}" is missing.`,
+          { cliAgentId: targetRecord!.id, revisionId: existingTemplateProv.revisionId },
+        )
+      }
+      try {
+        frozenTemplatePlan = await preflightTemplateRevision(frozenRevision, deps.templateResources ?? {})
+      } catch (error) {
+        throw mapPreflightError(error)
+      }
+    }
+
+    // Owner resume of a bot-launched templated session preserves original origin/launchedByBotId/provenance (FR-5/FR-10).
+    const preserveBotProvenance = Boolean(existingTemplateProv && targetRecord?.config?.origin === 'bot')
+    const effectiveOrigin: CliAgentLaunchOrigin = preserveBotProvenance ? 'bot' : callerOrigin
+    const effectiveLaunchedByBotId: string | null = preserveBotProvenance
+      ? (targetRecord?.config?.launchedByBotId ?? null)
+      : callerBotId
+
     // Refresh canonical repo/worktree/branch info when cwd is a git checkout.
     const inspected = await deps.repos.inspect(cwd).catch(() => null)
     if (inspected) {
@@ -1621,6 +2074,12 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const allowAllTools = Boolean(settings.agents?.configs?.[known.id]?.allowAllTools)
     const displayName = preferredAgentName || known.name
     const resumedStatus = resumedAgentStatus()
+    const effectiveModel = frozenTemplatePlan
+      ? frozenTemplatePlan.model
+      : (targetRecord?.config?.model ?? undefined)
+    const effectiveReasoningEffort = frozenTemplatePlan
+      ? (frozenTemplatePlan.reasoningEffort ?? undefined)
+      : (targetRecord?.config?.reasoningEffort ?? undefined)
 
     const openOptions: TerminalAgentOpenOptions = {
       ...(known.hooks ? { hooks: known.hooks } : {}),
@@ -1638,14 +2097,16 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         agentName: displayName,
         setupCommands: [],
         allowAllTools,
-        model: null,
+        model: effectiveModel ?? null,
+        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         trustPaths: [...trustPaths],
         resumed: true,
-        origin,
-        ...(launchedByBotId !== null ? { launchedByBotId } : {}),
+        origin: effectiveOrigin,
+        ...(effectiveLaunchedByBotId !== null ? { launchedByBotId: effectiveLaunchedByBotId } : {}),
         ...(typeof targetRecord?.config?.managedWorktree === 'boolean'
           ? { managedWorktree: targetRecord.config.managedWorktree }
           : {}),
+        ...(frozenTemplatePlan ? { template: frozenTemplatePlan.provenance } : {}),
       },
     }
 
@@ -1657,13 +2118,43 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       throw new CliAgentRuntimeError('operation_failed', 'Failed to register resumed CLI agent session.')
     }
 
+    let artifacts: MaterializedTemplateArtifacts | null = null
+    if (
+      frozenTemplatePlan &&
+      (frozenTemplatePlan.systemPromptAddition ||
+        frozenTemplatePlan.skills.length > 0 ||
+        frozenTemplatePlan.mcpServers.length > 0)
+    ) {
+      if (!deps.profileDataDir) {
+        deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          'Cannot materialize template session artifacts on resume: profile data directory is not configured.',
+        )
+      }
+      try {
+        artifacts = materializeTemplateSessionArtifacts(deps.profileDataDir(), cliAgentId, frozenTemplatePlan)
+      } catch (error) {
+        deps.terminal.closeWithReason(handle.id, 'artifact_materialization_failed', { broadcastExit: false })
+        cleanupSessionRuntimeDir(deps.profileDataDir(), cliAgentId)
+        throw mapPreflightError(error)
+      }
+    }
+
     const resumeCommand = buildResumeSessionCommand(known.id, harnessSessionId, handle.agentStatus?.settings, {
       allowAllTools,
       trustPaths,
       platform,
+      model: effectiveModel,
+      reasoningEffort: effectiveReasoningEffort,
+      ...(artifacts?.systemPromptFile ? { systemPromptFile: artifacts.systemPromptFile } : {}),
+      ...(artifacts?.skillsDir ? { skillsDir: artifacts.skillsDir } : {}),
+      ...(artifacts?.mcpConfigFile ? { mcpConfigFile: artifacts.mcpConfigFile } : {}),
+      ...(artifacts?.strictMcpConfig !== undefined ? { strictMcpConfig: artifacts.strictMcpConfig } : {}),
     })
     if (!resumeCommand) {
       deps.terminal.closeWithReason(handle.id, 'resume_command_failed', { broadcastExit: false })
+      if (deps.profileDataDir) cleanupSessionRuntimeDir(deps.profileDataDir(), cliAgentId)
       throw new CliAgentRuntimeError('not_resumable', `Could not construct resume command for "${known.name}".`)
     }
 
@@ -1682,8 +2173,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       harnessSessionId,
       ...(known.hooks ? { hooks: known.hooks } : {}),
       ...(handle.agentStatus?.settings ? { agentStatusSettings: handle.agentStatus.settings } : {}),
-      origin,
-      launchedByBotId,
+      origin: effectiveOrigin,
+      launchedByBotId: effectiveLaunchedByBotId,
       resumed: true,
       liveActivity: null,
       liveDetail: 'Starting shell…',
@@ -1714,6 +2205,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     } catch (error) {
       if (deps.terminal.isLive(handle.id)) {
         deps.terminal.closeWithReason(handle.id, 'startup_failed', { broadcastExit: false })
+      }
+      if (deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), cliAgentId)
       }
       if (liveByAgentId.get(cliAgentId)?.terminalId === handle.id) {
         liveByAgentId.delete(cliAgentId)
@@ -1826,8 +2320,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       harnessSessionId: record?.harnessSessionId ?? harnessSessionId,
       status: derived ? derived.status : messageSent ? 'working' : 'idle',
       activity: derived ? derived.activity : record?.activity ?? resumedStatus.detail,
-      origin,
-      launchedByBotId,
+      origin: effectiveOrigin,
+      launchedByBotId: effectiveLaunchedByBotId,
       resumed: true,
       previousCliAgentId,
       messageSent,
@@ -1837,7 +2331,14 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function stopSession(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult> {
+  async function stopSession(
+    cliAgentId: string,
+    options: StopCliAgentOptions | undefined,
+    caller: CliAgentCaller,
+  ): Promise<StopCliAgentResult> {
+    if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
+    }
     const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
     if (!trimmedId) {
       throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
@@ -1866,6 +2367,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         cliAgentId: trimmedId,
       })
     }
+    assertBotAuthorizedForRecord(record, caller, 'stop')
 
     const reason = options?.reason?.trim() || 'stopped'
 
@@ -1882,6 +2384,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         suppressedSaveTerminals.add(binding.terminalId)
       }
       deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
+      if (deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), trimmedId)
+      }
       if (liveByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
         liveByAgentId.delete(trimmedId)
       }
@@ -2005,6 +2510,12 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         return finishWithSkippedCleanup(skipReason, skipMessage, record.worktreePath)
       }
       throw error
+    }
+
+    // For bot callers, verify ownership and active template assignment for EVERY live and resumable
+    // session in the target worktree BEFORE stopping any process or mutating Git/files (even with force: true).
+    if (caller.kind === 'bot') {
+      await assertBotAuthorizedForWorktreeSessions(plan.resolvedRepo.mainRepoPath, plan.targetPath, caller)
     }
 
     // If preflight guards refuse without force: true, do NOT stop the agent or mutate anything.
@@ -2616,6 +3127,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     for (const binding of liveAgentsToClose) {
       suppressedSaveTerminals.add(binding.terminalId)
       deps.terminal.closeWithReason(binding.terminalId, 'worktree_removed', { broadcastExit: true })
+      if (deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), binding.cliAgentId)
+      }
       liveByAgentId.delete(binding.cliAgentId)
       liveByTerminalId.delete(binding.terminalId)
       closedCliAgentIds.push(binding.cliAgentId)
@@ -2770,15 +3284,27 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult> {
+  async function removeWorktree(
+    input: RemoveCliWorktreeInput,
+    caller: CliAgentCaller,
+  ): Promise<RemoveCliWorktreeResult> {
+    if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
+      throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
+    }
     const plan = await inspectWorktreeCleanupPlan({
       repoPath: input.repoPath,
       worktreePath: input.worktreePath,
       deleteBranch: Boolean(input.deleteBranch),
       deleteRemoteBranches: input.deleteRemoteBranches,
       force: Boolean(input.force),
-      enforceAllGuards: input.origin === 'bot',
+      enforceAllGuards: caller.kind === 'bot',
     })
+
+    // Verify ownership & active template assignment for EVERY live and resumable session in this worktree
+    // BEFORE checking force or stopping any process / mutating files or Git state (FR-4, TR-3).
+    if (caller.kind === 'bot') {
+      await assertBotAuthorizedForWorktreeSessions(plan.resolvedRepo.mainRepoPath, plan.targetPath, caller)
+    }
 
     if (plan.refused) {
       return {
@@ -2854,6 +3380,12 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     stopSession,
     waitSession,
     removeWorktree,
+    listAllowedTemplatesForCaller,
+    authorizeSessionForCaller,
+    sweepOrphanedSessionArtifacts() {
+      if (!deps.profileDataDir) return { removed: [], failed: [] }
+      return sweepOrphanedSessionRuntimeDirs(deps.profileDataDir(), new Set(liveByAgentId.keys()))
+    },
     listLive(): CliAgentLaunchEvent[] {
       const out: CliAgentLaunchEvent[] = []
       for (const [agentId, binding] of [...liveByAgentId.entries()]) {

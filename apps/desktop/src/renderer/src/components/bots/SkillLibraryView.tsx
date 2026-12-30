@@ -795,12 +795,18 @@ export function SkillLibraryView({
       impact && impact.effectiveBots.length > 0
         ? ` (${impact.effectiveBots.map((b) => b.name).join(', ')})`
         : ''
+    const templateNames = impact?.cliAgentTemplateNames ?? []
+    const templateWarning =
+      templateNames.length > 0
+        ? ` Warning: Referenced by ${templateNames.length} CLI Agent ${templateNames.length === 1 ? 'Template' : 'Templates'} (${templateNames.join(', ')}), which will fail launch/resume preflight until updated.`
+        : ''
+    const baseDescription =
+      count > 0
+        ? `This skill is currently included in ${count} ${count === 1 ? 'bot' : 'bots'}${botListStr}. Deleting it will permanently remove the library skill and its profile attachments, detach it from all included bots, and refresh their AGENTS.md. Existing bot-local copies will not be affected.`
+        : 'This will permanently delete the library skill and its profile attachments. Existing bot-local copies will not be affected.'
     const confirmed = await confirm({
       title: `Delete library skill "${skill.name}"?`,
-      description:
-        count > 0
-          ? `This skill is currently included in ${count} ${count === 1 ? 'bot' : 'bots'}${botListStr}. Deleting it will permanently remove the library skill and its profile attachments, detach it from all included bots, and refresh their AGENTS.md. Existing bot-local copies will not be affected.`
-          : 'This will permanently delete the library skill and its profile attachments. Existing bot-local copies will not be affected.',
+      description: `${baseDescription}${templateWarning}`,
       confirmLabel: 'Delete library skill',
       danger: true,
     })

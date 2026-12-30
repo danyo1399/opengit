@@ -6,6 +6,7 @@
  */
 import type { AgentActivity, AgentHooks } from './agentStatus'
 import { CUSTOM_AGENT, findAgentById, normalizeSessionName, type SessionAttachment } from './agents'
+import type { CliAgentTemplateProvenance } from './cliAgentTemplates'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
 
 export const CLI_AGENT_STREAM_KIND = 'cli_agent'
@@ -36,6 +37,8 @@ export interface CliAgentLaunchConfig {
   launchCommand: string | null
   /** Model override passed at launch, or `null` when using the agent's own default model. */
   model: string | null
+  /** Optional reasoning/thinking effort passed at launch, or `null` when using harness default. */
+  reasoningEffort?: string | null
   /** True when the agent used its own default model rather than a model override. */
   usesDefaultModel: boolean
   /** Whether allow-all-tools mode was enabled at launch. */
@@ -64,6 +67,8 @@ export interface CliAgentLaunchConfig {
   launchedByBotId?: string | null
   /** True when the session created and owns its managed linked worktree; false when run in an existing checkout. */
   managedWorktree?: boolean
+  /** Immutable redacted CLI Agent Template provenance snapshot when launched from a template. */
+  template?: CliAgentTemplateProvenance | null
 }
 
 export type CliAgentMessageRole = 'user' | 'assistant' | 'tool'
@@ -463,6 +468,7 @@ export interface BuildCliAgentLaunchConfigInput {
   customCommand?: string | null
   launchCommand?: string | null
   model?: string | null
+  reasoningEffort?: string | null
   allowAllTools?: boolean
   setupCommands?: readonly string[]
   trustPaths?: readonly string[]
@@ -476,6 +482,59 @@ export interface BuildCliAgentLaunchConfigInput {
   origin?: CliAgentLaunchOrigin
   launchedByBotId?: string | null
   managedWorktree?: boolean
+  template?: CliAgentTemplateProvenance | null
+}
+
+function normalizeTemplateProvenance(raw: unknown): CliAgentTemplateProvenance | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const templateId = typeof obj.templateId === 'string' && obj.templateId.trim() ? obj.templateId.trim() : ''
+  const revisionId = typeof obj.revisionId === 'string' && obj.revisionId.trim() ? obj.revisionId.trim() : ''
+  const harnessId = typeof obj.harnessId === 'string' && obj.harnessId.trim() ? obj.harnessId.trim() : ''
+  const model = typeof obj.model === 'string' && obj.model.trim() ? redactCliConfigText(obj.model.trim()) : ''
+  if (!templateId || !revisionId || !harnessId || !model) return null
+  const templateName =
+    typeof obj.templateName === 'string' && obj.templateName.trim() ? obj.templateName.trim() : templateId
+  const revision = typeof obj.revision === 'number' && Number.isInteger(obj.revision) && obj.revision > 0 ? obj.revision : 1
+  const effectiveConfigHash =
+    typeof obj.effectiveConfigHash === 'string' && obj.effectiveConfigHash.trim() ? obj.effectiveConfigHash.trim() : ''
+  const reasoningEffort =
+    typeof obj.reasoningEffort === 'string' && obj.reasoningEffort.trim() ? obj.reasoningEffort.trim() : null
+  const systemPromptHash =
+    typeof obj.systemPromptHash === 'string' && obj.systemPromptHash.trim() ? obj.systemPromptHash.trim() : null
+  const systemPromptBytes =
+    typeof obj.systemPromptBytes === 'number' && Number.isFinite(obj.systemPromptBytes) && obj.systemPromptBytes >= 0
+      ? Math.trunc(obj.systemPromptBytes)
+      : 0
+  const skills = Array.isArray(obj.skills)
+    ? obj.skills
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+        .map((item) => {
+          const id = typeof item.id === 'number' && Number.isInteger(item.id) && item.id > 0 ? item.id : 0
+          const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : ''
+          const fingerprint = typeof item.fingerprint === 'string' && item.fingerprint.trim() ? item.fingerprint.trim() : ''
+          if (!id || !name) return null
+          return { id, name, fingerprint }
+        })
+        .filter((item): item is { id: number; name: string; fingerprint: string } => item !== null)
+    : []
+  const mcpServerNames = Array.isArray(obj.mcpServerNames)
+    ? [...new Set(obj.mcpServerNames.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))]
+    : []
+  return {
+    templateId,
+    templateName,
+    revisionId,
+    revision,
+    effectiveConfigHash,
+    harnessId,
+    model,
+    reasoningEffort,
+    systemPromptHash,
+    systemPromptBytes,
+    skills,
+    mcpServerNames,
+  }
 }
 
 /** Construct a normalized, secret-redacted `CliAgentLaunchConfig` snapshot at agent launch time. */
@@ -491,6 +550,10 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     known?.name ||
     (parsedCustom.customCommand ? attachmentFileName(parsedCustom.customCommand) : harnessId)
   const model = typeof input.model === 'string' && input.model.trim() ? redactCliConfigText(input.model.trim()) : null
+  const reasoningEffort =
+    typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()
+      ? input.reasoningEffort.trim()
+      : null
   const setupCommands = (input.setupCommands ?? [])
     .map((line) => line.trim())
     .filter(Boolean)
@@ -523,6 +586,7 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
       : origin === 'bot'
         ? null
         : undefined
+  const template = normalizeTemplateProvenance(input.template)
 
   return {
     harnessId,
@@ -531,6 +595,7 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     customArgs: parsedCustom.customArgs,
     launchCommand: rawLaunchCommand,
     model,
+    ...(reasoningEffort !== null ? { reasoningEffort } : {}),
     usesDefaultModel: model === null,
     allowAllTools: Boolean(input.allowAllTools),
     setupCommands,
@@ -545,6 +610,7 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     ...(origin ? { origin } : {}),
     ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
     ...(typeof input.managedWorktree === 'boolean' ? { managedWorktree: input.managedWorktree } : {}),
+    ...(template ? { template } : {}),
   }
 }
 
@@ -598,6 +664,11 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
       : obj.launchedByBotId === null
         ? null
         : undefined
+  const reasoningEffort =
+    typeof obj.reasoningEffort === 'string' && obj.reasoningEffort.trim()
+      ? obj.reasoningEffort.trim()
+      : undefined
+  const template = normalizeTemplateProvenance(obj.template)
 
   return {
     harnessId,
@@ -607,6 +678,7 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
     launchCommand:
       typeof obj.launchCommand === 'string' && obj.launchCommand.trim() ? redactCliConfigText(obj.launchCommand.trim()) : null,
     model,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     usesDefaultModel,
     allowAllTools: Boolean(obj.allowAllTools),
     setupCommands,
@@ -622,14 +694,16 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
     ...(origin ? { origin } : {}),
     ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
     ...(typeof obj.managedWorktree === 'boolean' ? { managedWorktree: obj.managedWorktree } : {}),
+    ...(template ? { template } : {}),
   }
 }
 
 /**
  * Merge an existing session's frozen launch configuration with a resumed launch's configuration,
  * preserving initial launch details that resume does not re-specify (such as original model,
- * setup commands, attachments, and custom command) while recording the latest resumed launch
- * command, permissions, trust paths, hooks, origin, and `resumed: true`.
+ * reasoning effort, template provenance, setup commands, attachments, and custom command).
+ * When an owner resumes a bot-launched templated session, preserves original `origin: 'bot'`,
+ * `launchedByBotId`, and frozen `template` provenance (FR-5 / FR-10).
  */
 export function mergeCliAgentResumedConfig(
   existing: CliAgentLaunchConfig | null,
@@ -641,10 +715,17 @@ export function mergeCliAgentResumedConfig(
   if (!existing) {
     return normalizeCliAgentLaunchConfig({ ...resumed, resumed: true })
   }
-  const mergedModel = resumed.model ?? existing.model
-  const mergedOrigin = resumed.origin ?? existing.origin
-  const mergedLaunchedByBotId =
-    resumed.origin === 'bot'
+  const existingTemplate = existing.template ?? null
+  const mergedTemplate = existingTemplate ?? resumed.template ?? null
+  const mergedModel = existingTemplate ? existingTemplate.model : (resumed.model ?? existing.model)
+  const mergedReasoningEffort = existingTemplate
+    ? existingTemplate.reasoningEffort
+    : (resumed.reasoningEffort ?? existing.reasoningEffort ?? null)
+  const preserveBotProvenance = Boolean(existingTemplate && existing.origin === 'bot')
+  const mergedOrigin = preserveBotProvenance ? existing.origin : (resumed.origin ?? existing.origin)
+  const mergedLaunchedByBotId = preserveBotProvenance
+    ? existing.launchedByBotId
+    : resumed.origin === 'bot'
       ? (resumed.launchedByBotId ?? null)
       : resumed.origin === 'user'
         ? undefined
@@ -659,6 +740,7 @@ export function mergeCliAgentResumedConfig(
     customArgs: resumed.customArgs.length > 0 ? resumed.customArgs : existing.customArgs,
     launchCommand: resumed.launchCommand ?? existing.launchCommand,
     model: mergedModel,
+    ...(mergedReasoningEffort !== null ? { reasoningEffort: mergedReasoningEffort } : {}),
     usesDefaultModel: mergedModel === null,
     allowAllTools: resumed.allowAllTools,
     setupCommands: resumed.setupCommands.length > 0 ? resumed.setupCommands : existing.setupCommands,
@@ -673,6 +755,7 @@ export function mergeCliAgentResumedConfig(
     ...(mergedOrigin ? { origin: mergedOrigin } : {}),
     ...(mergedLaunchedByBotId !== undefined ? { launchedByBotId: mergedLaunchedByBotId } : {}),
     ...(typeof mergedManagedWorktree === 'boolean' ? { managedWorktree: mergedManagedWorktree } : {}),
+    ...(mergedTemplate ? { template: mergedTemplate } : {}),
   })
 }
 
@@ -723,9 +806,11 @@ export interface WorktreeRemovedEvent {
 export interface StartCliAgentInput {
   /** Target repository path or alias. */
   repoPath: string
-  /** Known agent id from `AGENTS`, or `'custom'`. */
-  agent: string
-  /** Custom command when `agent === 'custom'` (`{task}` placeholder supported). */
+  /** Known agent id from `AGENTS`, or `'custom'` (owner-only; rejected for bot callers). */
+  agent?: string
+  /** Assigned CLI Agent Template ID or unique name (required for bot callers). */
+  template?: string
+  /** Custom command when `agent === 'custom'` (`{task}` placeholder supported; owner-only). */
   command?: string
   /** Initial prompt/task (may be empty for interactive start). */
   task?: string

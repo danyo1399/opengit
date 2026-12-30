@@ -16,7 +16,6 @@
  * - `remove_cli_worktree`: remove a linked CLI agent worktree (and optionally branches) with safety guards.
  */
 import {
-  AGENTS,
   CUSTOM_AGENT,
   MAX_SESSION_NAME_LENGTH,
   findAgentById,
@@ -43,10 +42,13 @@ import {
   DEFAULT_WAIT_TIMEOUT_SECONDS,
   MAX_WAIT_TIMEOUT_SECONDS,
   deriveRuntimeSessionState,
+  resolveCliAgentCallerFromToolContext,
+  type CliAgentCaller,
   type CliAgentRuntime,
 } from './cliAgentRuntime'
 
 export const CLI_AGENT_READ_TOOL_NAMES: readonly string[] = [
+  'list_cli_agent_templates',
   'list_cli_agents',
   'get_cli_agent',
   'read_cli_agent_messages',
@@ -65,6 +67,19 @@ export const CLI_AGENT_BOT_TOOL_NAMES: readonly string[] = [
   ...CLI_AGENT_READ_TOOL_NAMES,
   ...CLI_AGENT_MUTATING_TOOL_NAMES,
 ]
+
+const ALLOWED_BOT_START_PARAM_KEYS: ReadonlySet<string> = new Set([
+  'repoPath',
+  'template',
+  'task',
+  'prompt',
+  'sessionName',
+  'worktreePath',
+  'cwd',
+  'baseBranch',
+  'newBranch',
+  'baseCommit',
+])
 
 const MAX_OUTPUT_BYTES = 24_576
 const MAX_OUTPUT_LINES = 300
@@ -171,6 +186,7 @@ function sanitizeLaunchConfigForTool(config: CliAgentLaunchConfig | null): Recor
     customArgs: config.customArgs.map(sanitizeText),
     launchCommand: config.launchCommand ? sanitizeText(config.launchCommand) : null,
     model: config.model ? sanitizeText(config.model) : null,
+    ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}),
     usesDefaultModel: config.usesDefaultModel,
     allowAllTools: config.allowAllTools,
     setupCommands: config.setupCommands.map(sanitizeText),
@@ -188,6 +204,29 @@ function sanitizeLaunchConfigForTool(config: CliAgentLaunchConfig | null): Recor
     ...(config.origin ? { origin: config.origin } : {}),
     ...(config.launchedByBotId !== undefined ? { launchedByBotId: config.launchedByBotId } : {}),
     ...(typeof config.managedWorktree === 'boolean' ? { managedWorktree: config.managedWorktree } : {}),
+    ...(config.template
+      ? {
+          template: {
+            templateId: config.template.templateId,
+            templateName: config.template.templateName,
+            revisionId: config.template.revisionId,
+            revision: config.template.revision,
+            effectiveConfigHash: config.template.effectiveConfigHash,
+            harnessId: config.template.harnessId,
+            model: sanitizeText(config.template.model),
+            reasoningEffort: config.template.reasoningEffort,
+            hasSystemPromptAddition: config.template.systemPromptBytes > 0,
+            systemPromptHash: config.template.systemPromptHash,
+            systemPromptBytes: config.template.systemPromptBytes,
+            skills: config.template.skills.map((s) => ({
+              id: s.id,
+              name: s.name,
+              fingerprint: s.fingerprint,
+            })),
+            mcpServerNames: [...config.template.mcpServerNames],
+          },
+        }
+      : {}),
   }
 }
 
@@ -275,16 +314,96 @@ function summarizeRecord(record: CliAgentRecord, runtime: CliAgentRuntime): Reco
     exitReason: normalized.exitReason,
     origin: cliAgentOriginOf(normalized),
     launchedByBotId: cliAgentLaunchedByBotIdOf(normalized),
+    ...(normalized.config?.template
+      ? {
+          templateId: normalized.config.template.templateId,
+          templateName: normalized.config.template.templateName,
+          templateRevision: normalized.config.template.revision,
+        }
+      : {}),
   }
 }
 
-/** Build the 9 managed CLI agent tools in category `'cli-agents'`. */
+/** Build the 10 managed CLI agent tools in category `'cli-agents'`. */
 export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): BotTool[] {
   const { cliAgents, runtime } = options
 
   // -------------------------------------------------------------------------
   // Read-only tools (`readOnlySafe: true`, `mutating: false`)
   // -------------------------------------------------------------------------
+
+  const listCliAgentTemplatesTool: BotTool = {
+    name: 'list_cli_agent_templates',
+    label: 'List CLI agent templates',
+    category: 'cli-agents',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List the CLI Agent Templates currently assigned to this bot for launching managed CLI agents',
+    description:
+      'List the CLI Agent Templates currently assigned to this bot (the only configurations you are allowed to launch with start_cli_agent). Returns each template’s immutable ID, name, guidance (about), harness, model, reasoning effort, availability, and safe capability counts (never prompt text, skill contents, MCP configs/secrets, or local paths).',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('list_cli_agent_templates', args),
+    async handler(ctx: BotToolContext) {
+      if (ctx.signal?.aborted) return abortedResult()
+      let caller: CliAgentCaller
+      try {
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+      try {
+        const templates = await runtime.listAllowedTemplatesForCaller(caller)
+        if (templates.length === 0) {
+          return {
+            text: 'No CLI Agent Templates are currently assigned to this bot. Ask the owner to create a template in Preferences › CLI Agent Templates and assign it in Edit bot (or enable "Assign to all bots").',
+            details: { templates: [], count: 0 },
+          }
+        }
+        const lines: string[] = [
+          `Assigned CLI Agent Templates (${templates.length}):`,
+          ...templates.map((t) => {
+            const effortPart = t.reasoningEffort ? `, effort=${t.reasoningEffort}` : ''
+            const caps: string[] = []
+            if (t.hasSystemPromptAddition) caps.push('prompt')
+            if (t.skillCount > 0) caps.push(`${t.skillCount} skill${t.skillCount === 1 ? '' : 's'}`)
+            if (t.mcpServerCount > 0) caps.push(`${t.mcpServerCount} MCP`)
+            const capPart = caps.length > 0 ? ` [${caps.join(', ')}]` : ''
+            const availPart = t.harnessAvailable ? '' : ' (harness not installed)'
+            const aboutPart = t.about ? ` — ${sanitizeText(t.about)}` : ''
+            return `- ${t.name} (id: ${t.id}) | ${t.harnessName} (${t.harnessId}) | model=${sanitizeText(t.model)}${effortPart}${capPart}${availPart}${aboutPart}`
+          }),
+        ]
+        const { text } = truncateText(lines.join('\n'))
+        return {
+          text,
+          details: {
+            templates: templates.map((t) => ({
+              id: t.id,
+              name: t.name,
+              about: sanitizeText(t.about),
+              harnessId: t.harnessId,
+              harnessName: t.harnessName,
+              harnessAvailable: t.harnessAvailable,
+              model: sanitizeText(t.model),
+              reasoningEffort: t.reasoningEffort,
+              hasSystemPromptAddition: t.hasSystemPromptAddition,
+              skillCount: t.skillCount,
+              mcpServerCount: t.mcpServerCount,
+            })),
+            count: templates.length,
+          },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+    },
+  }
 
   const listCliAgentsTool: BotTool = {
     name: 'list_cli_agents',
@@ -294,9 +413,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List managed CLI agent sessions (live or historical) and installed CLI agents available to start',
+    promptSnippet: 'List managed CLI agent sessions (live or historical); use list_cli_agent_templates to discover launchable templates',
     description:
-      'List managed CLI agent sessions in this profile with optional filters (repoPath, worktreePath, status, liveOnly, includeEnded, search) and pagination (limit/offset). Also returns availableAgents (installed known CLI harnesses) so you know which agents can be launched with start_cli_agent.',
+      'List managed CLI agent sessions in this profile with optional filters (repoPath, worktreePath, status, liveOnly, includeEnded, search) and pagination (limit/offset). To discover which CLI Agent Templates you are allowed to launch with start_cli_agent, call list_cli_agent_templates (raw harness IDs in availableAgents cannot be launched directly by bots).',
     parameters: {
       type: 'object',
       properties: {
@@ -377,8 +496,8 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       lines.push(
         '',
         availableAgents.length > 0
-          ? `Available installed agents: ${availableAgents.map((a) => `${a.id} (${a.name})`).join(', ')}`
-          : 'Available installed agents: none detected (custom command still supported).',
+          ? `Installed harnesses (informational only; use list_cli_agent_templates to discover templates assignable to start_cli_agent): ${availableAgents.map((a) => `${a.id} (${a.name})`).join(', ')}`
+          : 'Installed harnesses: none detected. Call list_cli_agent_templates to view assigned CLI Agent Templates.',
       )
 
       const { text } = truncateText(lines.join('\n'))
@@ -469,10 +588,13 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           : []),
       ]
       if (sanitizedConfig) {
+        const tpl = sanitizedConfig.template as Record<string, unknown> | undefined
         lines.push(
           '',
           'Frozen launch config:',
+          ...(tpl ? [`- template: ${String(tpl.templateName)} (id: ${String(tpl.templateId)}, rev ${String(tpl.revision)})`] : []),
           `- model: ${sanitizedConfig.model ?? '(agent default)'}`,
+          ...(sanitizedConfig.reasoningEffort ? [`- reasoningEffort: ${String(sanitizedConfig.reasoningEffort)}`] : []),
           `- allowAllTools: ${sanitizedConfig.allowAllTools ? 'true' : 'false'}`,
           `- resumed: ${sanitizedConfig.resumed ? 'true' : 'false'}`,
           ...(sanitizedConfig.customCommand ? [`- customCommand: ${sanitizedConfig.customCommand}`] : []),
@@ -791,20 +913,17 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout (optional sessionName; waits for shell-ready launch)',
+    promptSnippet:
+      'Start a managed CLI agent from an assigned CLI Agent Template in a new worktree (default) or existing checkout (optional sessionName)',
     description:
-      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Waits for shell readiness and writes the launch command before returning (failing clearly with cliAgentId/terminalId if the shell exits before launch). Pass optional sessionName for a clear single-line display name (otherwise derived from task). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
+      'Launch a managed CLI coding agent from one of your assigned CLI Agent Templates (discoverable via list_cli_agent_templates; pass the template ID or unique name in `template`). Raw harness IDs, custom commands, and per-call model/effort/prompt/skill/MCP/allowAllTools overrides are not allowed for bots. Waits for shell readiness and writes the launch command before returning. Pass optional sessionName for a clear single-line display name (otherwise derived from task). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout without switching its branch.',
     parameters: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: 'Repository path or alias.' },
-        agent: {
+        template: {
           type: 'string',
-          description: `Known agent id (${AGENTS.map((a) => a.id).join(', ')}) or "${CUSTOM_AGENT}".`,
-        },
-        command: {
-          type: 'string',
-          description: 'Custom command when agent is "custom" (supports {task} placeholder or trailing task).',
+          description: 'Assigned CLI Agent Template ID (preferred) or unique name from list_cli_agent_templates.',
         },
         task: { type: 'string', description: 'Optional initial task/prompt (omit or empty to start interactively).' },
         prompt: { type: 'string', description: 'Alias for task.' },
@@ -831,7 +950,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           description: 'Optional base commit SHA for new-worktree mode.',
         },
       },
-      required: ['repoPath', 'agent'],
+      required: ['repoPath', 'template'],
       additionalProperties: false,
     },
     summarize: (args) => toolSummary('start_cli_agent', args),
@@ -839,7 +958,23 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       if (ctx.signal?.aborted) return abortedResult()
       const params = asRecord(args)
 
-      if ('model' in params || 'allowAllTools' in params) {
+      let caller: CliAgentCaller
+      try {
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+
+      if (caller.kind === 'bot') {
+        for (const key of Object.keys(params)) {
+          if (!ALLOWED_BOT_START_PARAM_KEYS.has(key) && params[key] !== undefined) {
+            return errorResult(
+              `Parameter "${key}" is not allowed on start_cli_agent for bots. Choose an assigned CLI Agent Template via "template" (call list_cli_agent_templates to see your assigned templates).`,
+              { code: 'invalid_input', parameter: key },
+            )
+          }
+        }
+      } else if ('model' in params || 'allowAllTools' in params) {
         return errorResult(
           'Per-call model and allowAllTools overrides are not supported; CLI agents inherit user Preferences automatically.',
           { code: 'invalid_input' },
@@ -847,9 +982,19 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       }
 
       const repoPath = stringParam(params.repoPath)
-      const agent = stringParam(params.agent)
+      const template = stringParam(params.template)
+      const agent = caller.kind === 'owner' ? stringParam(params.agent) : undefined
       if (!repoPath) return errorResult('repoPath is required.', { code: 'invalid_input' })
-      if (!agent) return errorResult('agent is required.', { code: 'invalid_input' })
+      if (caller.kind === 'bot' && !template) {
+        return errorResult(
+          'template is required. Call list_cli_agent_templates to see the CLI Agent Templates assigned to this bot.',
+          { code: 'invalid_input' },
+          repoPath,
+        )
+      }
+      if (caller.kind === 'owner' && !template && !agent) {
+        return errorResult('template or agent is required.', { code: 'invalid_input' }, repoPath)
+      }
 
       if (params.sessionName !== undefined && params.sessionName !== null && typeof params.sessionName !== 'string') {
         return errorResult('sessionName must be a string.', { code: 'invalid_input' }, repoPath)
@@ -863,7 +1008,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         )
       }
 
-      const command = stringParam(params.command)
+      const command = caller.kind === 'owner' ? stringParam(params.command) : undefined
       const task = typeof params.task === 'string' ? params.task : typeof params.prompt === 'string' ? params.prompt : undefined
       const sessionName = validatedSessionName.value
       const worktreePath = stringParam(params.worktreePath) ?? stringParam(params.cwd)
@@ -872,23 +1017,27 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const baseCommit = stringParam(params.baseCommit)
 
       try {
-        const result = await runtime.startSession({
-          repoPath,
-          agent,
-          ...(command ? { command } : {}),
-          ...(task !== undefined ? { task } : {}),
-          ...(sessionName ? { sessionName } : {}),
-          ...(worktreePath ? { worktreePath } : {}),
-          ...(baseBranch ? { baseBranch } : {}),
-          ...(newBranch ? { newBranch } : {}),
-          ...(baseCommit ? { baseCommit } : {}),
-          origin: 'bot',
-          launchedByBotId: ctx.botId || null,
-        })
+        const result = await runtime.startSession(
+          {
+            repoPath,
+            ...(template ? { template } : {}),
+            ...(agent ? { agent } : {}),
+            ...(command ? { command } : {}),
+            ...(task !== undefined ? { task } : {}),
+            ...(sessionName ? { sessionName } : {}),
+            ...(worktreePath ? { worktreePath } : {}),
+            ...(baseBranch ? { baseBranch } : {}),
+            ...(newBranch ? { newBranch } : {}),
+            ...(baseCommit ? { baseCommit } : {}),
+          },
+          caller,
+        )
 
         const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
+        const tpl = result.config?.template ?? null
         const lines: string[] = [
           `Started ${result.agentName} (${result.harnessId})`,
+          ...(tpl ? [`Template: ${tpl.templateName} (id: ${tpl.templateId}, rev ${tpl.revision})`] : []),
           `cliAgentId: ${result.cliAgentId}`,
           `terminalId: ${result.terminalId}`,
           `Repository: ${result.repoPath}`,
@@ -902,12 +1051,19 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         return {
           text: lines.join('\n'),
           repoPath: result.repoPath,
-          activityDetail: `${result.agentName} in ${result.cwd}${result.branch ? ` (${result.branch})` : ''}`,
+          activityDetail: `${result.agentName}${tpl ? ` [${tpl.templateName}]` : ''} in ${result.cwd}${result.branch ? ` (${result.branch})` : ''}`,
           details: {
             cliAgentId: result.cliAgentId,
             terminalId: result.terminalId,
             harnessId: result.harnessId,
             agentName: result.agentName,
+            ...(tpl
+              ? {
+                  templateId: tpl.templateId,
+                  templateName: tpl.templateName,
+                  templateRevision: tpl.revision,
+                }
+              : {}),
             repoPath: result.repoPath,
             worktreePath: result.worktreePath,
             cwd: result.cwd,
@@ -955,9 +1111,16 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
       if (!text.trim()) return errorResult('text must be a non-empty string.', { code: 'invalid_input' })
 
+      let caller: CliAgentCaller
+      try {
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+
       const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
       try {
-        const result = await runtime.sendMessage(cliAgentId, text)
+        const result = await runtime.sendMessage(cliAgentId, text, caller)
         return {
           text: `Sent follow-up prompt to CLI agent ${result.cliAgentId} (status: ${result.status}${result.activity ? `, activity: ${sanitizeText(result.activity)}` : ''}). Use watch_cli_agent to be woken automatically when it finishes (or wait_cli_agent for a short wait) and read_cli_agent_messages to inspect output.`,
           repoPath: existing?.repoPath ?? null,
@@ -1001,14 +1164,22 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
       const message = typeof params.message === 'string' && params.message.trim() ? params.message : undefined
 
+      let caller: CliAgentCaller
+      try {
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+
       const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
       try {
-        const result = await runtime.resumeSession({
-          cliAgentId,
-          ...(message ? { message } : {}),
-          origin: 'bot',
-          launchedByBotId: ctx.botId || null,
-        })
+        const result = await runtime.resumeSession(
+          {
+            cliAgentId,
+            ...(message ? { message } : {}),
+          },
+          caller,
+        )
         const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
         const lines: string[] = [
           `Resumed ${result.agentName} (${result.harnessId})`,
@@ -1116,15 +1287,25 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         return errorResult('force: true requires removeWorktree: true.', { code: 'invalid_input' })
       }
 
+      let caller: CliAgentCaller
+      try {
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+
       const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
       try {
-        const result = await runtime.stopSession(cliAgentId, {
-          reason: 'stopped',
-          ...(removeWorktree ? { removeWorktree: true } : {}),
-          ...(params.deleteBranch !== undefined ? { deleteBranch: params.deleteBranch } : {}),
-          ...(params.force !== undefined ? { force: params.force } : {}),
-          origin: 'bot',
-        })
+        const result = await runtime.stopSession(
+          cliAgentId,
+          {
+            reason: 'stopped',
+            ...(removeWorktree ? { removeWorktree: true } : {}),
+            ...(params.deleteBranch !== undefined ? { deleteBranch: params.deleteBranch } : {}),
+            ...(params.force !== undefined ? { force: params.force } : {}),
+          },
+          caller,
+        )
 
         // 1. Preflight guard refusal (agent was NOT stopped).
         if (result.refused && result.guard) {
@@ -1312,15 +1493,24 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           .filter(Boolean)
       }
 
+      let caller: CliAgentCaller
       try {
-        const result = await runtime.removeWorktree({
-          repoPath,
-          worktreePath,
-          deleteBranch,
-          ...(deleteRemoteBranches ? { deleteRemoteBranches } : {}),
-          force,
-          origin: 'bot',
-        })
+        caller = resolveCliAgentCallerFromToolContext(ctx)
+      } catch (error) {
+        return runtimeErrorResult(error, repoPath)
+      }
+
+      try {
+        const result = await runtime.removeWorktree(
+          {
+            repoPath,
+            worktreePath,
+            deleteBranch,
+            ...(deleteRemoteBranches ? { deleteRemoteBranches } : {}),
+            force,
+          },
+          caller,
+        )
 
         if (result.refused && result.guard) {
           const reasonList = result.guard.reasons.map((r) => `- ${r}`).join('\n')
@@ -1371,6 +1561,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
   }
 
   return [
+    listCliAgentTemplatesTool,
     listCliAgentsTool,
     getCliAgentTool,
     readCliAgentMessagesTool,
@@ -1383,7 +1574,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
   ]
 }
 
-/** Register all 9 `cli-agents` tools into `registry`. */
+/** Register all 10 `cli-agents` tools into `registry`. */
 export function registerCliAgentBotTools(
   registry: BotToolRegistry,
   options: CreateCliAgentBotToolsOptions,

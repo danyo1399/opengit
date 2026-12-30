@@ -33,6 +33,7 @@ import {
   type BotToolContext,
 } from '../src/main/botToolRegistry'
 import { createCliAgentsService } from '../src/main/cliAgents'
+import { createCliAgentTemplatesService } from '../src/main/cliAgentTemplates'
 import {
   createCliAgentRuntime,
   DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -304,8 +305,36 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
     getRepoPins: () => repoPins.getAll(),
   }
 
+  const botsMap = new Map<string, { botId: string; botName: string; homeDir: string }>([
+    ['bot-alpha', { botId: 'bot-alpha', botName: 'Alpha', homeDir: path.join(dataDir, 'bots', 'bot-alpha') }],
+    ['bot-beta', { botId: 'bot-beta', botName: 'Beta', homeDir: path.join(dataDir, 'bots', 'bot-beta') }],
+  ])
+
+  const templates = createCliAgentTemplatesService({
+    sharedDb,
+    eventBus,
+    listBots: () => [...botsMap.values()].map((b) => ({ id: b.botId, name: b.botName })),
+    listAvailableAgents: () => app.listAgents(),
+    now,
+  })
+  await templates.api.create({
+    name: 'Claude Watch Template',
+    about: 'Default Claude template for watch tests',
+    harnessId: 'claude',
+    model: 'sonnet',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Codex Watch Template',
+    about: 'Default Codex template for watch tests',
+    harnessId: 'codex',
+    model: 'gpt-5',
+    assignToAllBots: true,
+  })
+
   const runtime = createCliAgentRuntime({
     cliAgents,
+    templates,
     terminal,
     repos,
     git,
@@ -323,11 +352,6 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
       teardownGraceMs: 0,
     },
   })
-
-  const botsMap = new Map<string, { botId: string; botName: string; homeDir: string }>([
-    ['bot-alpha', { botId: 'bot-alpha', botName: 'Alpha', homeDir: path.join(dataDir, 'bots', 'bot-alpha') }],
-    ['bot-beta', { botId: 'bot-beta', botName: 'Beta', homeDir: path.join(dataDir, 'bots', 'bot-beta') }],
-  ])
 
   const deliveredWakes: Array<{ botId: string; items: CliAgentWatchWakeItem[] }> = []
   const deliverWake =
@@ -426,11 +450,11 @@ describe('opengit.sqlite v11 -> v12 -> v13 migration for cli_agent_watches', () 
       .run('existing-stream', CLI_AGENT_STREAM_KIND, 1000)
     raw.close()
 
-    // Upgrade to current schema (v13).
+    // Upgrade to current schema (v14).
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(13)
-    expect(upgraded.getSchemaVersion()).toBe(13)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(14)
+    expect(upgraded.getSchemaVersion()).toBe(14)
 
     // Pre-existing v11 row survived intact.
     const stream = upgraded.rawDb
@@ -521,7 +545,7 @@ describe('opengit.sqlite v11 -> v12 -> v13 migration for cli_agent_watches', () 
 
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(13)
+    expect(upgraded.getSchemaVersion()).toBe(14)
 
     const existing = upgraded.rawDb
       .prepare('SELECT id, until_condition, status FROM cli_agent_watches ORDER BY id ASC')
@@ -692,14 +716,24 @@ describe('watch_cli_agent tool registration, validation, policy, audit, and guid
 describe('watch_cli_agent state evaluation across all until modes', () => {
   it('default watch (attention) ignores boot-time SessionStart/ready, fires on waiting as well as completion/failure/exit, while turn_complete stays strict on waiting', async () => {
     const h = await setupWatchHarness()
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Implement feature X',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Implement feature X',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    const betaLaunched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Implement feature Y',
+      },
+      { kind: 'bot', botId: 'bot-beta' },
+    )
 
     // Register watch without `until` -> defaults to 'attention'.
     const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
@@ -713,10 +747,19 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     expect(regDetails.expiresAt).toBeTruthy()
     expect(h.watches.hasArmedTimeoutTimer()).toBe(true)
 
-    // Register a strict turn_complete watch from a second bot on the SAME agent!
-    const strictReg = await h.exec(
+    // Cross-bot watch on Alpha's session is denied under template ownership enforcement.
+    const crossBotWatch = await h.exec(
       'watch_cli_agent',
       { cliAgentId: launched.cliAgentId, until: 'turn_complete' },
+      'bot-beta',
+      'Beta',
+    )
+    expect(crossBotWatch.isError).toBe(true)
+
+    // Beta registers a strict turn_complete watch on its own session.
+    const strictReg = await h.exec(
+      'watch_cli_agent',
+      { cliAgentId: betaLaunched.cliAgentId, until: 'turn_complete' },
       'bot-beta',
       'Beta',
     )
@@ -726,6 +769,11 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'ready', detail: 'Session started', at: h.now() },
       sessionId: 'sess-1',
+      rawNote: { hook_event_name: 'SessionStart', source: 'startup' },
+    })
+    h.cliAgents.handleHookNote(betaLaunched.terminalId, {
+      status: { activity: 'ready', detail: 'Session started', at: h.now() },
+      sessionId: 'sess-2',
       rawNote: { hook_event_name: 'SessionStart', source: 'startup' },
     })
     await new Promise((r) => setTimeout(r, 40))
@@ -738,15 +786,23 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
       status: { activity: 'working', detail: 'Working on Implement feature X', at: h.now() },
       rawNote: { hook_event_name: 'UserPromptSubmit' },
     })
+    h.cliAgents.handleHookNote(betaLaunched.terminalId, {
+      status: { activity: 'working', detail: 'Working on Implement feature Y', at: h.now() },
+      rawNote: { hook_event_name: 'UserPromptSubmit' },
+    })
     await new Promise((r) => setTimeout(r, 40))
     expect(h.deliveredWakes).toHaveLength(0)
 
-    // Agent enters `waiting` for approval:
+    // Both sessions enter `waiting` for approval:
     // - Alpha's default `attention` watch MUST fire with outcome: 'waiting'!
     // - Beta's strict `turn_complete` watch MUST stay active (does NOT fire on waiting)!
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'waiting', detail: 'Needs your permission: Running bash rm -rf /tmp/x', at: h.now() },
       rawNote: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/x' } },
+    })
+    h.cliAgents.handleHookNote(betaLaunched.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs your permission: Running bash rm -rf /tmp/y', at: h.now() },
+      rawNote: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/y' } },
     })
     await waitForCondition(() => h.deliveredWakes.length === 1)
     expect(h.deliveredWakes[0].botId).toBe('bot-alpha')
@@ -779,8 +835,8 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     expect(immWaiting.text).not.toContain('rm -rf /tmp/x')
     expect(h.watches.listWatches({ botId: 'bot-alpha' })).toHaveLength(0)
 
-    // Now agent finishes the turn -> Beta's strict `turn_complete` watch fires with outcome: 'completed'!
-    h.cliAgents.handleHookNote(launched.terminalId, {
+    // Now Beta's session finishes the turn -> Beta's strict `turn_complete` watch fires with outcome: 'completed'!
+    h.cliAgents.handleHookNote(betaLaunched.terminalId, {
       status: { activity: 'done', detail: 'Finished feature X', at: h.now() },
       rawNote: { hook_event_name: 'Stop', last_assistant_message: 'Done implementing feature X' },
     })
@@ -791,7 +847,7 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
 
     const doneWake = h.deliveredWakes[1].items[0]
     expect(doneWake.watchId).toBe(strictWatchId)
-    expect(doneWake.cliAgentId).toBe(launched.cliAgentId)
+    expect(doneWake.cliAgentId).toBe(betaLaunched.cliAgentId)
     expect(doneWake.timedOut).toBe(false)
     expect(doneWake.outcome).toBe('completed')
     expect(doneWake.lifecycle).toBe('idle')
@@ -811,14 +867,15 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
 
   it('returns matched: true immediately without creating a lingering watch or self-waking when already satisfied', async () => {
     const h = await setupWatchHarness()
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: '', // Interactive no-task launch
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: '', // Interactive no-task launch
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
 
     // Interactive session reaches ready -> already idle for turn_complete.
     h.cliAgents.handleHookNote(launched.terminalId, {
@@ -861,14 +918,15 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
 
   it('supports waiting, ended, and status_change transitions accurately', async () => {
     const h = await setupWatchHarness()
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Run migration',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Run migration',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'working', detail: 'Working', at: h.now() },
       rawNote: { hook_event_name: 'UserPromptSubmit' },
@@ -926,14 +984,15 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
 
   it('resolves non-hook harness turn_complete when transcript records agent_turn_completed', async () => {
     const h = await setupWatchHarness()
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'codex',
-      task: 'Analyze code',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Codex Watch Template',
+        task: 'Analyze code',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
 
     const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
     expect((reg.details as { matched: boolean }).matched).toBe(false)
@@ -967,16 +1026,26 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
 })
 
 describe('watch replacement, multi-bot isolation, cancellation, timeout, retention, and sanitization', () => {
-  it('replaces prior active watch for same (botId, cliAgentId), allows multiple bots on same agent, enforces ownership on list/cancel, and never wakes on cancel', async () => {
+  it('replaces prior active watch for same (botId, cliAgentId), enforces bot ownership on watch/list/cancel, and never wakes on cancel', async () => {
     const h = await setupWatchHarness()
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Long task',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Long task',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    const betaLaunched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Beta long task',
+      },
+      { kind: 'bot', botId: 'bot-beta' },
+    )
 
     // Alpha registers W1, then replaces with W2.
     const w1Res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'turn_complete' }, 'bot-alpha')
@@ -986,8 +1055,16 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
     expect(w2Details.replacedWatchId).toBe(w1Id)
     expect(h.watches.getWatch(w1Id)?.status).toBe('cancelled')
 
-    // Beta ALSO registers W3 on the SAME CLI agent!
-    const w3Res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'ended' }, 'bot-beta', 'Beta')
+    // Beta cannot watch Alpha's session, and registers W3 on its own session instead.
+    const deniedCrossWatch = await h.exec(
+      'watch_cli_agent',
+      { cliAgentId: launched.cliAgentId, until: 'ended' },
+      'bot-beta',
+      'Beta',
+    )
+    expect(deniedCrossWatch.isError).toBe(true)
+
+    const w3Res = await h.exec('watch_cli_agent', { cliAgentId: betaLaunched.cliAgentId, until: 'ended' }, 'bot-beta', 'Beta')
     const w3Id = (w3Res.details as { watchId: string }).watchId
     expect((w3Res.details as { replacedWatchId?: string }).replacedWatchId).toBeUndefined()
 
@@ -1015,8 +1092,9 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
     expect(cancel2.isError).toBeFalsy()
     expect((cancel2.details as { cancelled: boolean; alreadyTerminal: boolean }).alreadyTerminal).toBe(true)
 
-    // Now agent exits: ONLY Beta's W3 wakes; Alpha receives ZERO wakes (W1 replaced, W2 cancelled)!
+    // Both agents exit: ONLY Beta's W3 wakes; Alpha receives ZERO wakes (W1 replaced, W2 cancelled)!
     h.simulateTermExit(launched.terminalId, 0, 'done')
+    h.simulateTermExit(betaLaunched.terminalId, 0, 'done')
     await waitForCondition(() => h.deliveredWakes.length === 1)
     expect(h.deliveredWakes[0].botId).toBe('bot-beta')
     expect(h.deliveredWakes[0].items[0].watchId).toBe(w3Id)
@@ -1041,19 +1119,29 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
       homeDir: path.join(h.dataDir, 'bots', 'bot-nomodel'),
     })
 
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Slow task',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Slow task',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    const nomodelLaunched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'No-model slow task',
+      },
+      { kind: 'bot', botId: 'bot-nomodel' },
+    )
 
     // Timeout wake with injectable clock.
     const reg = await h.watches.registerWatch({
       botId: 'bot-nomodel',
-      cliAgentId: launched.cliAgentId,
+      cliAgentId: nomodelLaunched.cliAgentId,
       until: 'turn_complete',
       timeoutSeconds: 10,
     })
@@ -1100,14 +1188,15 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
 
   it('fires real timeout timer automatically with timedOut: true and fires turn_complete on failed turns', async () => {
     const h = await setupWatchHarness({ useRealClock: true, coalesceWindowMs: 0 })
-    const a1 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Never finishes',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const a1 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Never finishes',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
     const reg = await h.watches.registerWatch({
       botId: 'bot-alpha',
       cliAgentId: a1.cliAgentId,
@@ -1125,14 +1214,15 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
     expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
 
     // Failed turn (`StopFailure` / `failed` activity) triggers `turn_complete` wake immediately.
-    const a2 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Failing task',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const a2 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Failing task',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
     const reg2 = await h.exec('watch_cli_agent', { cliAgentId: a2.cliAgentId, until: 'turn_complete' }, 'bot-alpha')
     expect((reg2.details as { matched: boolean }).matched).toBe(false)
 
@@ -1161,22 +1251,24 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
 
   it('sanitizes ANSI escapes, redacts secrets, bounds wake payloads, and coalesces simultaneous watches for the same bot', async () => {
     const h = await setupWatchHarness({ useRealClock: true, coalesceWindowMs: 40 })
-    const a1 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Deploy with GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop \x1b[31mRED\x1b[0m',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
-    const a2 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Second job',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const a1 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Deploy with GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop \x1b[31mRED\x1b[0m',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    const a2 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Second job',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
 
     // Store a message containing ANSI + secret + very long text on a1.
     const store = h.sharedDb.get()!
@@ -2060,14 +2152,15 @@ describe('teardown grace and registration race resilience', () => {
 describe('text-only wake payload filtering, truncation/redaction, and outcome-specific guidance', () => {
   it('excludes tool_call, tool_result, tool names, command lines, diffs, and mixed recent excerpts from wakes while keeping read_cli_agent_messages unchanged', async () => {
     const h = await setupWatchHarness({ useRealClock: true })
-    const launched = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Inspect and fix bug',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Inspect and fix bug',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
 
     const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
     expect((reg.details as { matched: boolean; until: string }).matched).toBe(false)
@@ -2352,14 +2445,15 @@ describe('reliable wake delivery under enqueue failure injection', () => {
     }) as typeof h.queues.push
 
     // Case 1: Condition match (`attention` -> `waiting`) fails twice, watch stays active, then succeeds on retry!
-    const a1 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Needs permission',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const a1 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Needs permission',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
     const reg1 = await h.exec('watch_cli_agent', { cliAgentId: a1.cliAgentId })
     const watchId1 = (reg1.details as { watchId: string }).watchId
 
@@ -2383,14 +2477,15 @@ describe('reliable wake delivery under enqueue failure injection', () => {
 
     // Case 2: Timeout enqueue failure leaves watch active, then retry delivers timeout wake!
     remainingFailures = 1
-    const a2 = await h.runtime.startSession({
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      agent: 'claude',
-      task: 'Slow task',
-      origin: 'bot',
-      launchedByBotId: 'bot-alpha',
-    })
+    const a2 = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Slow task',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
     const reg2 = await h.watches.registerWatch({
       botId: 'bot-alpha',
       cliAgentId: a2.cliAgentId,

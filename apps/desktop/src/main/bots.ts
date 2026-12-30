@@ -116,6 +116,7 @@ import {
   isBotInboxItem,
   isBuiltinBotGroupId,
   isDirectBotReplyOrigin,
+  isSkillScriptFilename,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   isValidBotGroupId,
@@ -329,6 +330,8 @@ import {
   type PendingStaleSkillNotice,
 } from './effectiveSkills'
 import type { SkillSourceKind } from '../shared/skillLibrary'
+import type { CliAgentTemplatesService } from './cliAgentTemplates'
+import type { ManagedSkillAttachmentSource } from './cliAgentTemplateArtifacts'
 import { createSkillLibraryService, type SkillLibraryService } from './skillLibraryService'
 import { registerSkillScriptBotTools } from './botSkillScripts'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
@@ -652,6 +655,11 @@ export interface CreateBotsApiOptions {
     getActiveTasksSummary(botId: string): BotActiveTasksSummary
     notifyBotTasksChanged(botId: string, reason: string): void
   } | null
+  /** Optional CLI Agent Templates service accessor for read-only bot summary projection and Skill Library delete impact. */
+  getCliAgentTemplatesService?: () => Pick<
+    CliAgentTemplatesService,
+    'listEffectiveTemplatesForBotSync' | 'findTemplatesUsingLibrarySkill'
+  > | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <
     K extends
@@ -857,6 +865,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   cancelQueuedRoutinePrompts: (botId: string, routineId: string) => void
   /** Access the underlying `BotsDb` handle (initializing it lazily if needed, returning `null` in degraded mode). */
   getDb: () => BotsDb | null
+  /** Whether `bots.sqlite` is currently in degraded mode. */
+  isDegraded: () => boolean
+  /** Load one managed Skill Library skill and its profile attachments for CLI Agent Template preflight/materialization. */
+  loadManagedLibrarySkillForTemplate: (skillId: number) => {
+    id: number
+    name: string
+    description: string
+    content: string
+    attachments: ManagedSkillAttachmentSource[]
+  } | null
   /** Trigger a fresh `bots:list` broadcast (e.g. when unified active-task indicators change). */
   broadcastList: () => void
   /** Read live session target execution state for wait-task status projection. */
@@ -2446,6 +2464,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ? buildChannelSummaryForOwner(record.id, channelContext?.allRecords, channelContext?.channelMetaMap)
         : null
     const activeTasks = activeTasksSummaryForBot(record.id)
+    const templatesSvc = options.getCliAgentTemplatesService?.()
+    const cliAgentTemplates = templatesSvc ? templatesSvc.listEffectiveTemplatesForBotSync(record.id) : undefined
     return {
       id: record.id,
       name: record.name,
@@ -2499,6 +2519,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(queueBlockedReason ? { queueBlockedReason } : {}),
       ...(channel ? { channel } : {}),
       ...(activeTasks.activeCount > 0 ? { activeTasks } : {}),
+      ...(cliAgentTemplates !== undefined ? { cliAgentTemplates } : {}),
     }
   }
 
@@ -14156,6 +14177,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         runBackgroundExtraction(botId, attRecord)
       }
     },
+    getCliAgentTemplateSkillImpact: (skillId) =>
+      options.getCliAgentTemplatesService?.()?.findTemplatesUsingLibrarySkill(skillId) ?? [],
   })
 
   const startupRefresh = skillLibraryService
@@ -14198,6 +14221,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     hasPendingRoutineRun,
     cancelQueuedRoutinePrompts,
     getDb: () => tryEnsureDb(),
+    isDegraded: () => Boolean(degradedState),
+    loadManagedLibrarySkillForTemplate: (skillId: number) => {
+      if (degradedState) return null
+      const store = tryEnsureDb()
+      if (!store) return null
+      const row = store.skillLibrary.getProfileSkill(skillId)
+      if (!row) return null
+      const attachments = store.skillLibrary.listProfileAttachments(row.id).map((att) => ({
+        id: att.id,
+        originalName: att.originalName,
+        storedPath: att.storedPath,
+        sizeBytes: att.sizeBytes,
+        contentHash: att.contentHash,
+        isScript: isSkillScriptFilename(att.originalName),
+      }))
+      return {
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        content: row.content,
+        attachments,
+      }
+    },
     broadcastList,
     getLiveTargetState(botId: string): {
       busy: boolean

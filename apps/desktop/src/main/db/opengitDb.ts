@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 13
+export const OPENGIT_SCHEMA_VERSION = 14
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -507,6 +507,67 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_cli_agent_watches_terminal_prune
           ON cli_agent_watches(status, updated_at ASC)
           WHERE status != 'active';
+      `)
+    },
+  },
+  {
+    version: 14,
+    description: 'Create cli_agent_templates, cli_agent_template_revisions, and bot_cli_agent_templates tables',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cli_agent_templates (
+          id                      TEXT PRIMARY KEY,
+          name                    TEXT NOT NULL,
+          normalized_name         TEXT NOT NULL,
+          about                   TEXT NOT NULL DEFAULT '',
+          harness_id              TEXT NOT NULL,
+          model                   TEXT NOT NULL,
+          reasoning_effort        TEXT,
+          system_prompt_addition  TEXT,
+          skill_ids_json          TEXT NOT NULL DEFAULT '[]',
+          mcp_server_names_json   TEXT NOT NULL DEFAULT '[]',
+          assign_to_all_bots      INTEGER NOT NULL DEFAULT 0 CHECK (assign_to_all_bots IN (0, 1)),
+          current_revision        INTEGER NOT NULL DEFAULT 1,
+          created_at              INTEGER NOT NULL,
+          updated_at              INTEGER NOT NULL,
+          deleted_at              INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cli_agent_templates_live_name
+          ON cli_agent_templates(normalized_name)
+          WHERE deleted_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_templates_live_updated
+          ON cli_agent_templates(updated_at DESC, name ASC)
+          WHERE deleted_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS cli_agent_template_revisions (
+          id                      TEXT PRIMARY KEY,
+          template_id             TEXT NOT NULL REFERENCES cli_agent_templates(id),
+          revision                INTEGER NOT NULL,
+          name                    TEXT NOT NULL,
+          about                   TEXT NOT NULL DEFAULT '',
+          harness_id              TEXT NOT NULL,
+          model                   TEXT NOT NULL,
+          reasoning_effort        TEXT,
+          system_prompt_addition  TEXT,
+          skill_ids_json          TEXT NOT NULL DEFAULT '[]',
+          mcp_server_names_json   TEXT NOT NULL DEFAULT '[]',
+          effective_config_hash   TEXT NOT NULL,
+          created_at              INTEGER NOT NULL,
+          UNIQUE (template_id, revision)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_template_revisions_template
+          ON cli_agent_template_revisions(template_id, revision DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_cli_agent_templates (
+          bot_id       TEXT NOT NULL,
+          template_id  TEXT NOT NULL REFERENCES cli_agent_templates(id) ON DELETE CASCADE,
+          mode         TEXT NOT NULL CHECK (mode IN ('include', 'exclude')),
+          created_at   INTEGER NOT NULL,
+          updated_at   INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, template_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_cli_agent_templates_template
+          ON bot_cli_agent_templates(template_id, mode);
       `)
     },
   },

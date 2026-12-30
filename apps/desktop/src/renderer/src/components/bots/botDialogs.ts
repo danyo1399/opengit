@@ -16,8 +16,12 @@ import {
   type BotKnowledgeItem,
   type BotSummary,
 } from '@shared/bots'
+import {
+  type BotCliAgentTemplateAssignmentItem,
+  type CliAgentTemplateBotAssignmentState,
+} from '@shared/cliAgentTemplates'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
-import { errorMessage } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
 import { useMcp } from '@renderer/state/mcpStore'
 import { toast } from '@renderer/state/uiStore'
@@ -25,6 +29,7 @@ import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
 import { BotBackendSection } from './BotBackendSection'
+import { BotCliAgentTemplatesSection } from './BotCliAgentTemplatesSection'
 import { BotIdField } from './BotIdField'
 
 function buildModelOptions(
@@ -73,6 +78,13 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   const defaultSelected = mcpServersList
     .filter((server) => server.enabled && server.defaultForNewBots)
     .map((server) => server.name)
+  const templateItems: BotCliAgentTemplateAssignmentItem[] =
+    (await api.cliAgentTemplates?.listBotAssignments?.(null).catch(() => [])) ?? []
+  const templateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
+  for (const item of templateItems) {
+    templateOverrides[item.templateId] = 'inherit'
+  }
+  let templateRev = 0
 
   const suggested = pickNextBotAvatarDefaults(bots)
   let appearanceDraft: BotAppearanceDraft = {
@@ -126,25 +138,39 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
       },
     ],
     after: (form) => {
+      void form.values._templateRev
       const backend: BotBackendKind = form.values.backend === 'cli-agent' ? 'cli-agent' : 'pi'
       const selected = parseSelectedMcpServers(form.values.mcpServers, defaultSelected)
-      return createElement(BotBackendSection, {
-        mode: 'create',
-        backend,
-        harnessId: backend === 'cli-agent' ? 'antigravity' : null,
-        cliModel: String(form.values.cliModel ?? ''),
-        cliReasoningEffort: String(form.values.cliReasoningEffort ?? ''),
-        piModelValue: String(form.values.model ?? ''),
-        piModelOptions,
-        cliHarnesses,
-        mcpServers: mcpServersList,
-        selectedMcpServers: selected,
-        onBackendChange: (next) => form.setValue('backend', next),
-        onCliModelChange: (next) => form.setValue('cliModel', next),
-        onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
-        onPiModelChange: (next) => form.setValue('model', next),
-        onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
-      })
+      return createElement(
+        'div',
+        { className: 'og-bot-dialog-sections' },
+        createElement(BotBackendSection, {
+          mode: 'create',
+          backend,
+          harnessId: backend === 'cli-agent' ? 'antigravity' : null,
+          cliModel: String(form.values.cliModel ?? ''),
+          cliReasoningEffort: String(form.values.cliReasoningEffort ?? ''),
+          piModelValue: String(form.values.model ?? ''),
+          piModelOptions,
+          cliHarnesses,
+          mcpServers: mcpServersList,
+          selectedMcpServers: selected,
+          onBackendChange: (next) => form.setValue('backend', next),
+          onCliModelChange: (next) => form.setValue('cliModel', next),
+          onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
+          onPiModelChange: (next) => form.setValue('model', next),
+          onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+        }),
+        createElement(BotCliAgentTemplatesSection, {
+          items: templateItems,
+          overrides: templateOverrides,
+          onChange: (templateId, mode) => {
+            templateOverrides[templateId] = mode
+            templateRev++
+            form.setValue('_templateRev', String(templateRev))
+          },
+        }),
+      )
     },
     validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
@@ -179,6 +205,17 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         avatarColor: appearanceDraft.avatarColor,
         avatarEmoji: appearanceDraft.avatarEmoji,
       })
+
+      const nonInheritOverrides = Object.entries(templateOverrides)
+        .filter(([, mode]) => mode !== 'inherit')
+        .map(([templateId, mode]) => ({ templateId, mode }))
+      if (nonInheritOverrides.length > 0 && api.cliAgentTemplates?.setBotOverrides) {
+        try {
+          await api.cliAgentTemplates.setBotOverrides(created.id, nonInheritOverrides)
+        } catch (cause) {
+          toast('error', 'Template assignments could not be saved', errorMessage(cause))
+        }
+      }
 
       if (appearanceDraft.mode === 'image' && appearanceDraft.pendingImageFile) {
         try {
@@ -216,6 +253,15 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const initialSelected = [...(bot.mcpServers ?? [])]
+  const templateItems: BotCliAgentTemplateAssignmentItem[] =
+    (await api.cliAgentTemplates?.listBotAssignments?.(bot.id).catch(() => [])) ?? []
+  const initialTemplateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
+  const templateOverrides: Record<string, CliAgentTemplateBotAssignmentState> = {}
+  for (const item of templateItems) {
+    initialTemplateOverrides[item.templateId] = item.mode
+    templateOverrides[item.templateId] = item.mode
+  }
+  let templateRev = 0
   const isCli = bot.backend === 'cli-agent'
   const piModelOptions = buildModelOptions(models, defaultModel, bot.model)
   const initialPiModel = bot.model ? modelRefKey(bot.model) : ''
@@ -276,29 +322,43 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
       },
     ],
     after: (form) => {
+      void form.values._templateRev
       const selected = parseSelectedMcpServers(form.values.mcpServers, initialSelected)
       const piModelVal = form.values.model !== undefined ? String(form.values.model) : initialPiModel
       const cliModelVal = form.values.cliModel !== undefined ? String(form.values.cliModel) : initialCliModel
       const cliEffortVal =
         form.values.cliReasoningEffort !== undefined ? String(form.values.cliReasoningEffort) : initialCliEffort
-      return createElement(BotBackendSection, {
-        mode: 'edit',
-        backend: bot.backend ?? 'pi',
-        harnessId: bot.cliHarnessId ?? null,
-        cliModel: cliModelVal,
-        cliReasoningEffort: cliEffortVal,
-        piModelValue: piModelVal,
-        piModelOptions,
-        cliHarnesses,
-        mcpServers: mcpServersList,
-        selectedMcpServers: selected,
-        parentBotName,
-        inheritedSectionName,
-        onCliModelChange: (next) => form.setValue('cliModel', next),
-        onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
-        onPiModelChange: (next) => form.setValue('model', next),
-        onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
-      })
+      return createElement(
+        'div',
+        { className: 'og-bot-dialog-sections' },
+        createElement(BotBackendSection, {
+          mode: 'edit',
+          backend: bot.backend ?? 'pi',
+          harnessId: bot.cliHarnessId ?? null,
+          cliModel: cliModelVal,
+          cliReasoningEffort: cliEffortVal,
+          piModelValue: piModelVal,
+          piModelOptions,
+          cliHarnesses,
+          mcpServers: mcpServersList,
+          selectedMcpServers: selected,
+          parentBotName,
+          inheritedSectionName,
+          onCliModelChange: (next) => form.setValue('cliModel', next),
+          onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
+          onPiModelChange: (next) => form.setValue('model', next),
+          onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+        }),
+        createElement(BotCliAgentTemplatesSection, {
+          items: templateItems,
+          overrides: templateOverrides,
+          onChange: (templateId, mode) => {
+            templateOverrides[templateId] = mode
+            templateRev++
+            form.setValue('_templateRev', String(templateRev))
+          },
+        }),
+      )
     },
     validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
@@ -336,6 +396,13 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         avatarColor: appearanceDraft.avatarColor,
         avatarEmoji: appearanceDraft.avatarEmoji,
       })
+
+      const changedOverrides = Object.entries(templateOverrides)
+        .filter(([templateId, mode]) => initialTemplateOverrides[templateId] !== mode)
+        .map(([templateId, mode]) => ({ templateId, mode }))
+      if (changedOverrides.length > 0 && api.cliAgentTemplates?.setBotOverrides) {
+        await api.cliAgentTemplates.setBotOverrides(bot.id, changedOverrides)
+      }
 
       const shouldUploadImage = appearanceDraft.mode === 'image' && Boolean(appearanceDraft.pendingImageFile)
       const shouldRemoveImage =

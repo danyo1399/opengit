@@ -754,6 +754,35 @@ export function BotFormDialog({
             </>
           )}
 
+          {bot && (
+            <div className="rw-field" data-testid="remote-bot-cli-agent-templates">
+              <span className="rw-field__label">CLI Agent Templates (read-only)</span>
+              {bot.cliAgentTemplates && bot.cliAgentTemplates.length > 0 ? (
+                <div className="rw-readonly-templates">
+                  {bot.cliAgentTemplates.map((tpl) => (
+                    <div
+                      key={tpl.id}
+                      className="rw-readonly-template-row"
+                      data-testid={`remote-bot-template-${tpl.id}`}
+                    >
+                      <span className="rw-readonly-template-row__name">{tpl.name}</span>
+                      <span className="rw-readonly-template-row__meta">
+                        {tpl.harnessName} · {tpl.model}
+                        {tpl.reasoningEffort ? ` · ${tpl.reasoningEffort}` : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rw-field__hint">No CLI Agent Templates assigned to this bot.</div>
+              )}
+              <div className="rw-field__hint">
+                CLI Agent Templates and bot assignments are managed in Desktop OpenGit (Preferences › CLI Agent
+                Templates and Edit bot).
+              </div>
+            </div>
+          )}
+
           {error && (
             <div className="rw-form-error" role="alert" data-testid="bot-dialog-error">
               {error}

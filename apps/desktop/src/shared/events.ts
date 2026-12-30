@@ -106,6 +106,7 @@ export interface EventMap {
   'agent.status': AppEvents['agent:status']
   'cliAgent.events': AppEvents['events:batch']
   'cliAgent.launched': AppEvents['cli_agent:launched']
+  'cliAgentTemplates.changed': AppEvents['cli_agent_templates:changed']
   'savedAgentSessions.changed': AppEvents['agent:savedSessions']
   'worktree.removed': AppEvents['worktree:removed']
 

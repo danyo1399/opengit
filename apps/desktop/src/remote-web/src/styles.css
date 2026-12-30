@@ -6466,3 +6466,31 @@ body,
     padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   }
 }
+
+/* Read-only CLI Agent Templates summary in Remote Web bot dialogs */
+.rw-readonly-templates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rw-readonly-template-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--rw-border, var(--border));
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.rw-readonly-template-row__name {
+  font-weight: 600;
+}
+
+.rw-readonly-template-row__meta {
+  font-size: 12px;
+  opacity: 0.78;
+}

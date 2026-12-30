@@ -1799,6 +1799,8 @@ export function toolSummary(tool: string, args: unknown): string {
       if (search) parts.push(`"${search}"`)
       return parts.join(' · ')
     }
+    case 'list_cli_agent_templates':
+      return 'assigned'
     case 'list_cli_agents': {
       const parts: string[] = []
       const repo = text('repoPath').trim()
@@ -1849,14 +1851,14 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'cancel_cli_agent_watch':
       return text('watchId').trim()
     case 'start_cli_agent': {
-      const agent = text('agent').trim()
+      const targetRef = text('template').trim() || text('agent').trim()
       const repo = text('repoPath').trim()
       const repoLabel = repo ? repo.split(/[\\/]/).pop() || repo : ''
       const target = text('newBranch').trim() || (text('worktreePath').trim() ? text('worktreePath').trim().split(/[\\/]/).pop() || '' : '')
       const sessionName = normalizeSessionName(text('sessionName'))
       const task = (text('task') || text('prompt')).replace(/\s+/g, ' ').trim()
       const snippet = task.length > 80 ? `${task.slice(0, 79).trimEnd()}…` : task
-      return [agent, repoLabel, target, sessionName, snippet].filter(Boolean).join(' · ')
+      return [targetRef, repoLabel, target, sessionName, snippet].filter(Boolean).join(' · ')
     }
     case 'send_cli_agent_message': {
       const id = text('cliAgentId').trim()

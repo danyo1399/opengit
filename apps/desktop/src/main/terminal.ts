@@ -555,6 +555,8 @@ export function captureLaunchConfigForTerminal(
         allowAllTools: launch.allowAllTools,
         trustPaths: launch.trustPaths,
         platform,
+        model: launch.model ?? undefined,
+        reasoningEffort: launch.reasoningEffort ?? undefined,
       })
     } else if (launch || harnessId !== 'custom') {
       launchCommand = buildSessionCommand(
@@ -574,6 +576,7 @@ export function captureLaunchConfigForTerminal(
           allowAllTools: launch?.allowAllTools,
           trustPaths: launch?.trustPaths,
           model: launch?.model ?? undefined,
+          reasoningEffort: launch?.reasoningEffort ?? undefined,
         },
       )
     }
@@ -585,6 +588,7 @@ export function captureLaunchConfigForTerminal(
     customCommand: launch?.customCommand ?? null,
     launchCommand,
     model: launch?.model ?? null,
+    reasoningEffort: launch?.reasoningEffort ?? null,
     allowAllTools: launch?.allowAllTools,
     setupCommands: launch?.setupCommands,
     trustPaths: launch?.trustPaths,
@@ -598,6 +602,7 @@ export function captureLaunchConfigForTerminal(
     ...(launch?.origin ? { origin: launch.origin } : {}),
     ...(launch?.launchedByBotId !== undefined ? { launchedByBotId: launch.launchedByBotId } : {}),
     ...(typeof launch?.managedWorktree === 'boolean' ? { managedWorktree: launch.managedWorktree } : {}),
+    ...(launch?.template !== undefined ? { template: launch.template } : {}),
   })
 }
 

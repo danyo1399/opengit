@@ -417,6 +417,9 @@ export interface LibrarySkillDeleteImpact {
   effectiveBotCount: number
   effectiveBots: Array<{ id: string; name: string; via: 'explicit' | 'inherited' }>
   attachmentCount: number
+  /** Active CLI Agent Templates referencing this managed library skill (fail preflight if deleted). */
+  cliAgentTemplateCount?: number
+  cliAgentTemplateNames?: string[]
 }
 
 export interface DeleteLibrarySkillResult {

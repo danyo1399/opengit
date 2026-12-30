@@ -8,7 +8,9 @@ import { MAX_SESSION_NAME_LENGTH } from '../src/shared/agents'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import type { AppSettings, RepoInfo } from '../src/shared/types'
 import { createCliAgentsService } from '../src/main/cliAgents'
-import { computeWorktreeFolder, createCliAgentRuntime } from '../src/main/cliAgentRuntime'
+import { createCliAgentTemplatesService } from '../src/main/cliAgentTemplates'
+import { computeWorktreeFolder, createCliAgentRuntime, type CliAgentCaller } from '../src/main/cliAgentRuntime'
+import { createSharedOpengitDb } from '../src/main/db/opengitDb'
 import { createEventBus } from '../src/main/events'
 import { createGitApi } from '../src/main/git'
 import { createRepoPinsStore } from '../src/main/repoPins'
@@ -251,8 +253,12 @@ async function createRuntimeHarness(options?: {
 }) {
   const dataDir = await makeTempDir('opengit-runtime-data-')
   const repo = options?.repoDir ? { dir: options.repoDir, remoteDir: '' } : await createGitRepo()
-  const eventBus = createEventBus()
-  const cliAgents = createCliAgentsService({ dataDir: () => dataDir, eventBus })
+  const sharedDb = createSharedOpengitDb({
+    filePath: () => path.join(dataDir, 'opengit.sqlite'),
+  })
+  sharedDb.open()
+  const eventBus = createEventBus({ sharedDb })
+  const cliAgents = createCliAgentsService({ dataDir: () => dataDir, sharedDb, eventBus })
   cliAgents.open()
   const terminal = createFakeTerminalController(cliAgents, { deferRunWhenReady: options?.deferRunWhenReady })
   const repos = new RepoManager(() => undefined)
@@ -327,8 +333,44 @@ async function createRuntimeHarness(options?: {
     },
   }
 
+  const templates = createCliAgentTemplatesService({
+    sharedDb,
+    eventBus,
+    listBots: () => [],
+    listAvailableAgents: () => app.listAgents(),
+  })
+  await templates.api.create({
+    name: 'Claude Runtime Template',
+    about: 'Default Claude runtime template',
+    harnessId: 'claude',
+    model: 'sonnet',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Codex Runtime Template',
+    about: 'Default Codex runtime template',
+    harnessId: 'codex',
+    model: 'gpt-5',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Antigravity Runtime Template',
+    about: 'Default Antigravity runtime template',
+    harnessId: 'antigravity',
+    model: 'gemini-3-pro',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Pi Runtime Template',
+    about: 'Default Pi runtime template',
+    harnessId: 'pi',
+    model: 'claude-sonnet-4',
+    assignToAllBots: true,
+  })
+
   const runtime = createCliAgentRuntime({
     cliAgents,
+    templates,
     terminal,
     repos,
     git,
@@ -354,6 +396,7 @@ async function createRuntimeHarness(options?: {
     cliAgents.shutdown()
     repos.close()
     eventBus.dispose()
+    sharedDb.close()
   })
 
   return {
@@ -516,14 +559,16 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       launchedEvents.push(payload)
     })
 
-    const started = await h.runtime.startSession({
-      repoPath: 'my-demo', // resolve via repository alias!
-      agent: 'claude',
-      task: 'Implement feature X',
-      newBranch: 'feat/feature-x',
-      origin: 'bot',
-      launchedByBotId: 'bot-1',
-    })
+    const botCaller: CliAgentCaller = { kind: 'bot', botId: 'bot-1' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: 'my-demo', // resolve via repository alias!
+        template: 'Claude Runtime Template',
+        task: 'Implement feature X',
+        newBranch: 'feat/feature-x',
+      },
+      botCaller,
+    )
 
     expect(started.harnessId).toBe('claude')
     expect(started.branch).toBe('feat/feature-x')
@@ -562,40 +607,45 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // Collision & invalid branch failures.
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        agent: 'claude',
-        newBranch: 'feat/feature-x',
-        origin: 'bot',
-        launchedByBotId: 'bot-1',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          template: 'Claude Runtime Template',
+          newBranch: 'feat/feature-x',
+        },
+        botCaller,
+      ),
     ).rejects.toMatchObject({ code: 'branch_conflict' })
 
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        agent: 'claude',
-        newBranch: 'bad..branch',
-        origin: 'bot',
-        launchedByBotId: 'bot-1',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          template: 'Claude Runtime Template',
+          newBranch: 'bad..branch',
+        },
+        botCaller,
+      ),
     ).rejects.toMatchObject({ code: 'invalid_input' })
   })
 
   it('supports existing checkout mode on main and linked worktree, rejects external paths and silent branch switches, and supports custom commands with {task}', async () => {
     const h = await createRuntimeHarness()
     const outsideDir = await makeTempDir('opengit-outside-')
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
+    const botCaller: CliAgentCaller = { kind: 'bot', botId: 'bot-1' }
 
-    // Launch in main checkout with custom command & {task}.
-    const mainRun = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'custom',
-      command: 'my-cli --prompt {task} --token=ghp_123456789012345678901234',
-      task: 'Audit repo',
-      origin: 'bot',
-      launchedByBotId: 'bot-1',
-    })
+    // Owner launch in main checkout with custom command & {task}.
+    const mainRun = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'custom',
+        command: 'my-cli --prompt {task} --token=ghp_123456789012345678901234',
+        task: 'Audit repo',
+      },
+      ownerCaller,
+    )
     expect(mainRun.worktreePath).toBeNull()
     expect(mainRun.cwd).toBe(h.repo.dir)
     expect(mainRun.branch).toBe('main')
@@ -605,93 +655,105 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // Reject external path outside repo.
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        worktreePath: outsideDir,
-        agent: 'claude',
-        origin: 'bot',
-        launchedByBotId: 'bot-1',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: outsideDir,
+          template: 'Claude Runtime Template',
+        },
+        botCaller,
+      ),
     ).rejects.toMatchObject({ code: 'path_outside_repo' })
 
     // Reject silent branch switching on existing checkout when baseBranch != current branch.
     gitSync(h.repo.dir, ['branch', 'other-branch'])
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        worktreePath: h.repo.dir,
-        baseBranch: 'other-branch',
-        agent: 'claude',
-        origin: 'bot',
-        launchedByBotId: 'bot-1',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          baseBranch: 'other-branch',
+          template: 'Claude Runtime Template',
+        },
+        botCaller,
+      ),
     ).rejects.toMatchObject({ code: 'invalid_input' })
 
     // Reject uninstalled known agent.
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        worktreePath: h.repo.dir,
-        agent: 'pi',
-        origin: 'bot',
-        launchedByBotId: 'bot-1',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          template: 'Pi Runtime Template',
+        },
+        botCaller,
+      ),
     ).rejects.toMatchObject({ code: 'agent_unavailable' })
   })
 
   it('enforces per-bot concurrency cap while exempting UI launches', async () => {
     const h = await createRuntimeHarness({ maxConcurrentPerBot: 2 })
+    const botCap: CliAgentCaller = { kind: 'bot', botId: 'bot-cap' }
 
-    await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      origin: 'bot',
-      launchedByBotId: 'bot-cap',
-    })
-    await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'codex',
-      origin: 'bot',
-      launchedByBotId: 'bot-cap',
-    })
+    await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+      },
+      botCap,
+    )
+    await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Codex Runtime Template',
+      },
+      botCap,
+    )
 
     // 3rd bot session blocked.
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        worktreePath: h.repo.dir,
-        agent: 'claude',
-        origin: 'bot',
-        launchedByBotId: 'bot-cap',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          template: 'Claude Runtime Template',
+        },
+        botCap,
+      ),
     ).rejects.toMatchObject({ code: 'concurrency_limit' })
 
     // Human UI launch is exempt!
-    const uiSession = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      origin: 'user',
-    })
+    const uiSession = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'claude',
+        origin: 'user',
+      },
+      { kind: 'owner' },
+    )
     expect(uiSession.origin).toBe('user')
   })
 
   it('handles sendMessage guards (working/waiting/ended), follow-up prompt, stop idempotency, main-side saved-session persistence, and resume with optional initial message', async () => {
     const h = await createRuntimeHarness()
+    const botFlow: CliAgentCaller = { kind: 'bot', botId: 'bot-flow' }
 
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Initial task',
-      origin: 'bot',
-      launchedByBotId: 'bot-flow',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Initial task',
+      },
+      botFlow,
+    )
 
     // Initially working -> sendMessage rejected.
-    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up', botFlow)).rejects.toMatchObject({
       code: 'busy',
     })
 
@@ -701,7 +763,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       agentName: 'Claude Code',
       sessionId: 'claude-sess-123',
     })
-    await expect(h.runtime.sendMessage(started.cliAgentId, 'Approve')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Approve', botFlow)).rejects.toMatchObject({
       code: 'waiting',
     })
 
@@ -711,24 +773,24 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       agentName: 'Claude Code',
       sessionId: 'claude-sess-123',
     })
-    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Commit your changes\nand push')
+    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Commit your changes\nand push', botFlow)
     expect(sent.accepted).toBe(true)
     const termWrites = h.terminal.sessions.get(started.terminalId)!.writes
     expect(termWrites.slice(-2)).toEqual(['\x1b[200~Commit your changes\nand push\x1b[201~', '\r'])
 
     // Stop session -> closes PTY, emits agent_exited, persists saved paused session main-side!
-    const stopped = await h.runtime.stopSession(started.cliAgentId)
+    const stopped = await h.runtime.stopSession(started.cliAgentId, undefined, botFlow)
     expect(stopped.stopped).toBe(true)
     expect(stopped.alreadyEnded).toBe(false)
     expect(stopped.resumable).toBe(true)
 
     // Idempotent second stop.
-    const stoppedAgain = await h.runtime.stopSession(started.cliAgentId)
+    const stoppedAgain = await h.runtime.stopSession(started.cliAgentId, undefined, botFlow)
     expect(stoppedAgain.alreadyEnded).toBe(true)
     expect(stoppedAgain.stopped).toBe(false)
 
     // Send on ended session rejected with resumable hint.
-    await expect(h.runtime.sendMessage(started.cliAgentId, 'More work')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'More work', botFlow)).rejects.toMatchObject({
       code: 'ended',
       details: expect.objectContaining({ resumable: true }),
     })
@@ -746,12 +808,13 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     const messagesBeforeResume = await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)
     expect(messagesBeforeResume.messages).toHaveLength(1)
 
-    const resumed = await h.runtime.resumeSession({
-      cliAgentId: started.cliAgentId,
-      message: 'Please summarize what you changed',
-      origin: 'bot',
-      launchedByBotId: 'bot-flow',
-    })
+    const resumed = await h.runtime.resumeSession(
+      {
+        cliAgentId: started.cliAgentId,
+        message: 'Please summarize what you changed',
+      },
+      botFlow,
+    )
     expect(resumed.cliAgentId).toBe(started.cliAgentId)
     expect(resumed.previousCliAgentId).toBe(started.cliAgentId)
     expect(resumed.resumed).toBe(true)
@@ -781,11 +844,11 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // Resuming an already-live session rejects.
     await expect(
-      h.runtime.resumeSession({ cliAgentId: resumed.cliAgentId, origin: 'bot', launchedByBotId: 'bot-flow' }),
+      h.runtime.resumeSession({ cliAgentId: resumed.cliAgentId }, botFlow),
     ).rejects.toMatchObject({ code: 'busy' })
 
     // Stopping again marks the same record ended and re-persists paused session; resuming a second time still keeps one row!
-    const stopped2 = await h.runtime.stopSession(started.cliAgentId)
+    const stopped2 = await h.runtime.stopSession(started.cliAgentId, undefined, botFlow)
     expect(stopped2.stopped).toBe(true)
     expect(stopped2.resumable).toBe(true)
     const endedAgain = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
@@ -793,41 +856,49 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(endedAgain?.exitReason).toBe('stopped')
     expect(await h.savedSessions.list()).toHaveLength(1)
 
-    const resumedAgain = await h.runtime.resumeSession({
-      cliAgentId: started.cliAgentId,
-      origin: 'bot',
-      launchedByBotId: 'bot-flow',
-    })
+    const resumedAgain = await h.runtime.resumeSession(
+      {
+        cliAgentId: started.cliAgentId,
+      },
+      botFlow,
+    )
     expect(resumedAgain.cliAgentId).toBe(started.cliAgentId)
     expect(await h.cliAgents.cliAgentsApi.list()).toHaveLength(1)
   })
 
   it('resolves existing ended record when resuming from a savedSession descriptor and only creates a new record on legacy fallback', async () => {
     const h = await createRuntimeHarness()
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
 
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Original task before pause',
-      sessionName: 'Paused work',
-      origin: 'user',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'claude',
+        task: 'Original task before pause',
+        sessionName: 'Paused work',
+        origin: 'user',
+      },
+      ownerCaller,
+    )
     h.cliAgents.handleHookNote(started.terminalId, {
       status: { activity: 'ready', detail: 'Ready', at: Date.now() },
       agentName: 'Claude Code',
       sessionId: 'claude-saved-99',
     })
-    await h.runtime.stopSession(started.cliAgentId)
+    await h.runtime.stopSession(started.cliAgentId, undefined, ownerCaller)
 
     const savedList = await h.savedSessions.list()
     expect(savedList).toHaveLength(1)
 
     // Resume via savedSession descriptor (no cliAgentId supplied) -> must locate and reopen the existing record!
-    const resumedFromSaved = await h.runtime.resumeSession({
-      savedSession: { ...savedList[0], sessionName: 'Renamed while paused' },
-      origin: 'user',
-    })
+    const resumedFromSaved = await h.runtime.resumeSession(
+      {
+        savedSession: { ...savedList[0], sessionName: 'Renamed while paused' },
+        origin: 'user',
+      },
+      ownerCaller,
+    )
     expect(resumedFromSaved.cliAgentId).toBe(started.cliAgentId)
     expect(resumedFromSaved.previousCliAgentId).toBe(started.cliAgentId)
     expect(resumedFromSaved.sessionName).toBe('Renamed while paused')
@@ -836,23 +907,26 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // Resuming the same savedSession again while live rejects with busy.
     await expect(
-      h.runtime.resumeSession({ savedSession: savedList[0], origin: 'user' }),
+      h.runtime.resumeSession({ savedSession: savedList[0], origin: 'user' }, ownerCaller),
     ).rejects.toMatchObject({ code: 'busy' })
 
     // Legacy savedSession descriptor with no matching cli_agents row creates one new record.
-    const legacyResumed = await h.runtime.resumeSession({
-      savedSession: {
-        id: 'legacy-term-1',
-        repoPath: h.repo.dir,
-        cwd: h.repo.dir,
-        agentId: 'claude',
-        agentName: 'Claude Code',
-        sessionId: 'claude-legacy-untracked',
-        task: 'Legacy session task',
-        sessionName: 'Legacy session',
+    const legacyResumed = await h.runtime.resumeSession(
+      {
+        savedSession: {
+          id: 'legacy-term-1',
+          repoPath: h.repo.dir,
+          cwd: h.repo.dir,
+          agentId: 'claude',
+          agentName: 'Claude Code',
+          sessionId: 'claude-legacy-untracked',
+          task: 'Legacy session task',
+          sessionName: 'Legacy session',
+        },
+        origin: 'user',
       },
-      origin: 'user',
-    })
+      ownerCaller,
+    )
     expect(legacyResumed.cliAgentId).not.toBe(started.cliAgentId)
     expect(legacyResumed.previousCliAgentId).toBeNull()
     expect(legacyResumed.resumed).toBe(true)
@@ -861,26 +935,31 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
   it('enforces removeWorktree safety guards (main checkout, dirty, unmerged, running agents/chats) and cleans up everything with force while preserving history', async () => {
     const h = await createRuntimeHarness()
+    const botClean: CliAgentCaller = { kind: 'bot', botId: 'bot-clean' }
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
 
     // Reject removing main checkout.
     await expect(
-      h.runtime.removeWorktree({
-        repoPath: h.repo.dir,
-        worktreePath: h.repo.dir,
-        force: true,
-        origin: 'bot',
-      }),
+      h.runtime.removeWorktree(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          force: true,
+        },
+        botClean,
+      ),
     ).rejects.toMatchObject({ code: 'main_checkout_rejected' })
 
     // Start a CLI agent in a new worktree.
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Work in feature wt',
-      newBranch: 'feat/cleanup-test',
-      origin: 'bot',
-      launchedByBotId: 'bot-clean',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Work in feature wt',
+        newBranch: 'feat/cleanup-test',
+      },
+      botClean,
+    )
     const wtPath = started.worktreePath!
 
     // Pin the worktree and add a saved paused session and a running built-in chat in it.
@@ -906,13 +985,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     await fs.writeFile(path.join(wtPath, 'dirty.txt'), 'uncommitted\n')
 
     // Without force: refused with dirty, unmerged, runningCliAgents, and runningAgentChats!
-    const refused = await h.runtime.removeWorktree({
-      repoPath: h.repo.dir,
-      worktreePath: wtPath,
-      deleteBranch: true,
-      force: false,
-      origin: 'bot',
-    })
+    const refused = await h.runtime.removeWorktree(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: wtPath,
+        deleteBranch: true,
+        force: false,
+      },
+      ownerCaller,
+    )
     expect(refused.removed).toBe(false)
     expect(refused.refused).toBe(true)
     expect(refused.guard?.dirty).toBe(true)
@@ -927,14 +1008,16 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       worktreeRemovedEvents.push(payload)
     })
 
-    const removed = await h.runtime.removeWorktree({
-      repoPath: h.repo.dir,
-      worktreePath: wtPath,
-      deleteBranch: true,
-      deleteRemoteBranches: ['origin/feat/cleanup-test'],
-      force: true,
-      origin: 'bot',
-    })
+    const removed = await h.runtime.removeWorktree(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: wtPath,
+        deleteBranch: true,
+        deleteRemoteBranches: ['origin/feat/cleanup-test'],
+        force: true,
+      },
+      ownerCaller,
+    )
 
     expect(removed.removed).toBe(true)
     expect(removed.deletedBranch).toBe('feat/cleanup-test')
@@ -980,16 +1063,18 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
   it('waitSession returns a single coherent ended/idle snapshot when a live working session stops during wait, teardown, or timeout', async () => {
     const h = await createRuntimeHarness()
+    const botWait: CliAgentCaller = { kind: 'bot', botId: 'bot-wait' }
 
     // 1. Live working session stopped via stopSession while waitSession(idle_or_ended) waits.
-    const s1 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Long running task',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s1 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Long running task',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s1.terminalId, {
       status: { activity: 'working', detail: 'Editing files', at: Date.now() },
       agentName: 'Claude Code',
@@ -998,7 +1083,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     let stopPromise: Promise<unknown> | null = null
     setTimeout(() => {
-      stopPromise = h.runtime.stopSession(s1.cliAgentId, { reason: 'stopped' })
+      stopPromise = h.runtime.stopSession(s1.cliAgentId, { reason: 'stopped' }, botWait)
     }, 15)
 
     const waitedStop = await h.runtime.waitSession(s1.cliAgentId, {
@@ -1017,14 +1102,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(waitedStop.resumable).toBe(true)
 
     // 2. Live working session closed via terminal.api.close while waitSession waits.
-    const s2 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Terminal close task',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s2 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Terminal close task',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s2.terminalId, {
       status: { activity: 'working', detail: 'Running tests', at: Date.now() },
       agentName: 'Claude Code',
@@ -1048,14 +1134,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // 3. Timeout around stop: session stops during syncAgentTranscript after timeout fires ->
     // returns post-stop snapshot with timedOut: true and changed: true (never stale working/liveActivity).
-    const s3 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Timeout race task',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s3 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Timeout race task',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s3.terminalId, {
       status: { activity: 'working', detail: 'Compiling', at: Date.now() },
       agentName: 'Claude Code',
@@ -1067,7 +1154,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     const syncSpy = vi.spyOn(h.cliAgents, 'syncAgentTranscript').mockImplementation(async (agentId, opts) => {
       if (stopDuringSync && agentId === s3.cliAgentId) {
         stopDuringSync = false
-        await h.runtime.stopSession(s3.cliAgentId, { reason: 'stopped_at_timeout' })
+        await h.runtime.stopSession(s3.cliAgentId, { reason: 'stopped_at_timeout' }, botWait)
       }
       return origSync(agentId, opts)
     })
@@ -1089,14 +1176,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     }
 
     // 4a. Terminal teardown race (!live before agent_exited commits, then exit commits shortly after).
-    const s4 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Teardown race with exit commit',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s4 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Teardown race with exit commit',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s4.terminalId, {
       status: { activity: 'working', detail: 'Step 1', at: Date.now() },
       agentName: 'Claude Code',
@@ -1129,14 +1217,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(waitedTeardownCommit.exitReason).toBe('sigterm')
 
     // 4b. Terminal teardown where !live happens and agent_exited NEVER commits -> still cannot return working.
-    const s5 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Orphaned teardown without exit commit',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s5 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Orphaned teardown without exit commit',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s5.terminalId, {
       status: { activity: 'working', detail: 'Busy', at: Date.now() },
       agentName: 'Claude Code',
@@ -1163,14 +1252,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // 5. Preserve existing semantics: idle_or_ended waits while live session is waiting for approval,
     // and status_change wakes on first activity change.
-    const s6 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Preserve semantics',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const s6 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Preserve semantics',
+      },
+      botWait,
+    )
     h.cliAgents.handleHookNote(s6.terminalId, {
       status: { activity: 'waiting', detail: 'Needs approval', at: Date.now() },
       agentName: 'Claude Code',
@@ -1211,14 +1301,15 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     await fs.mkdir(logsDir, { recursive: true })
     const transcriptFull = path.join(logsDir, 'transcript_full.jsonl')
 
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Check runtime wait results',
-      origin: 'bot',
-      launchedByBotId: 'bot-wait',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Check runtime wait results',
+      },
+      { kind: 'bot', botId: 'bot-wait' },
+    )
 
     await fs.writeFile(
       transcriptFull,
@@ -1266,16 +1357,20 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     })
 
     // 1. Over-length sessionName is rejected BEFORE creating any worktree or branch.
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
     const worktreesBefore = gitSync(h.repo.dir, ['worktree', 'list'])
     await expect(
-      h.runtime.startSession({
-        repoPath: h.repo.dir,
-        agent: 'claude',
-        newBranch: 'feat/should-not-exist',
-        sessionName: 'x'.repeat(MAX_SESSION_NAME_LENGTH + 1),
-        task: 'Do work',
-        origin: 'user',
-      }),
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          agent: 'claude',
+          newBranch: 'feat/should-not-exist',
+          sessionName: 'x'.repeat(MAX_SESSION_NAME_LENGTH + 1),
+          task: 'Do work',
+          origin: 'user',
+        },
+        ownerCaller,
+      ),
     ).rejects.toMatchObject({
       code: 'invalid_input',
       message: `Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`,
@@ -1284,14 +1379,17 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
     // 2. Custom sessionName with line breaks / control chars / surrounding whitespace is normalized,
     // passed via --name to harnesses supporting nameFlag (claude), persisted in record + frozen config + launch event.
-    const named = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      worktreePath: h.repo.dir,
-      sessionName: '  Auth\r\nAudit\t\x07Session  ',
-      task: 'Investigate OAuth token refresh flow',
-      origin: 'user',
-    })
+    const named = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        agent: 'claude',
+        worktreePath: h.repo.dir,
+        sessionName: '  Auth\r\nAudit\t\x07Session  ',
+        task: 'Investigate OAuth token refresh flow',
+        origin: 'user',
+      },
+      ownerCaller,
+    )
     expect(named.sessionName).toBe('Auth Audit Session')
     expect(named.config?.sessionName).toBe('Auth Audit Session')
     expect(named.config?.launchCommand).toContain("--name 'Auth Audit Session'")
@@ -1306,38 +1404,42 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       sessionId: 'claude-named-1',
       rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-named-1' },
     })
-    await h.runtime.stopSession(named.cliAgentId)
+    await h.runtime.stopSession(named.cliAgentId, undefined, ownerCaller)
     const saved = await h.savedSessions.list()
     expect(saved.find((s) => s.sessionId === 'claude-named-1')?.sessionName).toBe('Auth Audit Session')
 
-    const resumed = await h.runtime.resumeSession({ cliAgentId: named.cliAgentId, origin: 'user' })
+    const resumed = await h.runtime.resumeSession({ cliAgentId: named.cliAgentId, origin: 'user' }, ownerCaller)
     expect(resumed.cliAgentId).toBe(named.cliAgentId)
     expect(resumed.sessionName).toBe('Auth Audit Session')
     expect(resumed.config?.sessionName).toBe('Auth Audit Session')
     expect(launchedEvents.filter((e) => e.cliAgentId === named.cliAgentId).at(-1)?.sessionName).toBe('Auth Audit Session')
-    await h.runtime.stopSession(resumed.cliAgentId)
+    await h.runtime.stopSession(resumed.cliAgentId, undefined, ownerCaller)
 
     // 4. Blank / control-only sessionName falls back to task-derived cleanSessionTitle (or null when task is empty).
-    const blankWithTask = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'codex',
-      worktreePath: h.repo.dir,
-      sessionName: '   \n\t\x07  ',
-      task: 'Fix webhook retries\nMore details here',
-      origin: 'bot',
-      launchedByBotId: 'bot-1',
-    })
+    const blankWithTask = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Codex Runtime Template',
+        worktreePath: h.repo.dir,
+        sessionName: '   \n\t\x07  ',
+        task: 'Fix webhook retries\nMore details here',
+      },
+      { kind: 'bot', botId: 'bot-1' },
+    )
     expect(blankWithTask.sessionName).toBe('Fix webhook retries')
     expect(blankWithTask.config?.sessionName).toBe('Fix webhook retries')
     // Codex does not define nameFlag so --name is not passed.
     expect(h.terminal.sessions.get(blankWithTask.terminalId)?.startupCommands[0] ?? '').not.toContain('--name')
 
-    const omittedNoTask = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'pi',
-      worktreePath: h.repo.dir,
-      origin: 'user',
-    })
+    const omittedNoTask = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        agent: 'pi',
+        worktreePath: h.repo.dir,
+        origin: 'user',
+      },
+      ownerCaller,
+    )
     expect(omittedNoTask.sessionName).toBeNull()
     expect(omittedNoTask.config?.sessionName).toBeNull()
     expect(h.terminal.sessions.get(omittedNoTask.terminalId)?.startupCommands[0] ?? '').not.toContain('--name')
@@ -1363,16 +1465,18 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     })
 
     // 1. Delayed PTY output: startSession must NOT resolve until PTY emits output + settle writes startupCommand.
+    const botStartup: CliAgentCaller = { kind: 'bot', botId: 'bot-startup' }
     let resolved = false
     const startPromise = h.runtime
-      .startSession({
-        repoPath: h.repo.dir,
-        worktreePath: h.repo.dir,
-        agent: 'claude',
-        task: 'Wait for shell output',
-        origin: 'bot',
-        launchedByBotId: 'bot-startup',
-      })
+      .startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          template: 'Claude Runtime Template',
+          task: 'Wait for shell output',
+        },
+        botStartup,
+      )
       .then((res) => {
         resolved = true
         return res
@@ -1397,7 +1501,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     // and sendMessage rejects with code 'starting'.
     const preWriteRecord = await h.cliAgents.cliAgentsApi.get(inFlightAgentId)
     expect(preWriteRecord?.status).toBe('idle')
-    await expect(h.runtime.sendMessage(inFlightAgentId, 'Too early')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(inFlightAgentId, 'Too early', botStartup)).rejects.toMatchObject({
       code: 'starting',
       details: expect.objectContaining({
         cliAgentId: inFlightAgentId,
@@ -1419,27 +1523,29 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
 
     // 2. Silent shell fallback: no output arrives -> waits for fallbackMs + settleMs before writing and resolving.
     const t0 = Date.now()
-    const fallbackStarted = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Silent shell fallback task',
-      origin: 'bot',
-      launchedByBotId: 'bot-startup',
-    })
+    const fallbackStarted = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Silent shell fallback task',
+      },
+      botStartup,
+    )
     const elapsed = Date.now() - t0
     expect(elapsed).toBeGreaterThanOrEqual(70)
     expect(h.terminal.sessions.get(fallbackStarted.terminalId)?.startupCommands).toHaveLength(1)
 
     // 3. Shell exits before startup command is written -> clear startup error including cliAgentId, terminalId, exit details.
-    const exitStartPromise = h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Shell exits before command',
-      origin: 'bot',
-      launchedByBotId: 'bot-startup',
-    })
+    const exitStartPromise = h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Shell exits before command',
+      },
+      botStartup,
+    )
     await waitUntil(() =>
       [...h.terminal.sessions.keys()].some((id) => id !== started.terminalId && id !== fallbackStarted.terminalId),
     )
@@ -1462,16 +1568,18 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
 
   it('prevents waitSession(idle_or_ended) from resolving on boot-time SessionStart ready, resolves after working -> done, times out while working, and resolves promptly on pre-working auth failure or exit', async () => {
     const h = await createRuntimeHarness({ installedAgents: ['claude', 'antigravity'] })
+    const bot152: CliAgentCaller = { kind: 'bot', botId: 'bot-152' }
 
     // 1. Hook sequence: SessionStart ready -> PreInvocation working -> Stop done
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'antigravity',
-      task: 'Implement feature 152',
-      origin: 'bot',
-      launchedByBotId: 'bot-152',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Implement feature 152',
+      },
+      bot152,
+    )
 
     // Fire SessionStart ready BEFORE task starts: waitSession(idle_or_ended) must NOT resolve!
     h.cliAgents.handleHookNote(started.terminalId, {
@@ -1482,7 +1590,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     })
 
     // sendMessage must STILL reject because initial task has not completed yet.
-    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up too soon')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up too soon', bot152)).rejects.toMatchObject({
       code: 'busy',
       details: expect.objectContaining({ pendingInitialTask: true }),
     })
@@ -1532,7 +1640,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(waitedIdleAgain.lifecycle).toBe('idle')
 
     // Follow-up sendMessage now succeeds and causes an immediate waitSession to wait for follow-up completion.
-    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Run tests now')
+    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Run tests now', bot152)
     expect(sent.accepted).toBe(true)
     expect(sent.status).toBe('working')
 
@@ -1560,14 +1668,15 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(followUpDone.liveActivity).toBe('done')
 
     // 2. Startup/auth failure hook BEFORE working (e.g. oauth_org_not_allowed) resolves promptly!
-    const authFail = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'antigravity',
-      task: 'Task hitting auth failure',
-      origin: 'bot',
-      launchedByBotId: 'bot-152',
-    })
+    const authFail = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Task hitting auth failure',
+      },
+      bot152,
+    )
     setTimeout(() => {
       h.cliAgents.handleHookNote(authFail.terminalId, {
         status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
@@ -1605,14 +1714,15 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     })
 
     // 3. Process exit before working resolves promptly as ended with exitCode!
-    const crashStart = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Process crashes on boot',
-      origin: 'bot',
-      launchedByBotId: 'bot-152',
-    })
+    const crashStart = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Process crashes on boot',
+      },
+      bot152,
+    )
     setTimeout(() => {
       h.terminal.simulateExit(crashStart.terminalId, 1, 'auth_failed')
     }, 20)
@@ -1628,21 +1738,24 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
 
   it('handles interactive no-task launch, status_change startup wakeups, resume-with-message readiness gating, and non-hook transcript turn_completed', async () => {
     const h = await createRuntimeHarness({ installedAgents: ['claude', 'codex'] })
+    const botInteractive: CliAgentCaller = { kind: 'bot', botId: 'bot-interactive' }
+    const botResume: CliAgentCaller = { kind: 'bot', botId: 'bot-resume' }
 
     // 1. Interactive launch without a task: rejects sendMessage while booting, wakes status_change,
     // resolves idle_or_ended on SessionStart ready, and accepts sendMessage afterwards.
-    const interactive = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      origin: 'bot',
-      launchedByBotId: 'bot-interactive',
-    })
+    const interactive = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+      },
+      botInteractive,
+    )
     expect(h.runtime.getLiveInfo(interactive.cliAgentId)).toMatchObject({
       startupState: 'booting',
       pendingTurn: false,
     })
-    await expect(h.runtime.sendMessage(interactive.cliAgentId, 'Hello early')).rejects.toMatchObject({
+    await expect(h.runtime.sendMessage(interactive.cliAgentId, 'Hello early', botInteractive)).rejects.toMatchObject({
       code: 'starting',
       details: expect.objectContaining({ lifecycle: 'starting', startupState: 'booting' }),
     })
@@ -1676,38 +1789,40 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(interactiveIdle.liveActivity).toBe('ready')
 
     // sendMessage now succeeds!
-    const sentInteractive = await h.runtime.sendMessage(interactive.cliAgentId, 'Start auditing')
+    const sentInteractive = await h.runtime.sendMessage(interactive.cliAgentId, 'Start auditing', botInteractive)
     expect(sentInteractive.accepted).toBe(true)
     expect(sentInteractive.status).toBe('working')
 
     // 2. Resume with initial message waits for real SessionStart ready hook before writing message!
-    await h.runtime.stopSession(interactive.cliAgentId)
+    await h.runtime.stopSession(interactive.cliAgentId, undefined, botInteractive)
     const hResume = await createRuntimeHarness({
       installedAgents: ['claude'],
       timings: { resumeMessageReadyTimeoutMs: 2_000, resumeMessageFallbackDelayMs: 500 },
     })
-    const baseSess = await hResume.runtime.startSession({
-      repoPath: hResume.repo.dir,
-      worktreePath: hResume.repo.dir,
-      agent: 'claude',
-      origin: 'bot',
-      launchedByBotId: 'bot-resume',
-    })
+    const baseSess = await hResume.runtime.startSession(
+      {
+        repoPath: hResume.repo.dir,
+        worktreePath: hResume.repo.dir,
+        template: 'Claude Runtime Template',
+      },
+      botResume,
+    )
     hResume.cliAgents.handleHookNote(baseSess.terminalId, {
       status: { activity: 'ready', detail: 'Ready', at: Date.now() },
       agentName: 'Claude Code',
       sessionId: 'claude-resume-ready',
     })
-    await hResume.runtime.stopSession(baseSess.cliAgentId)
+    await hResume.runtime.stopSession(baseSess.cliAgentId, undefined, botResume)
 
     let resumeResolved = false
     const resumePromise = hResume.runtime
-      .resumeSession({
-        cliAgentId: baseSess.cliAgentId,
-        message: 'Deliver only after ready',
-        origin: 'bot',
-        launchedByBotId: 'bot-resume',
-      })
+      .resumeSession(
+        {
+          cliAgentId: baseSess.cliAgentId,
+          message: 'Deliver only after ready',
+        },
+        botResume,
+      )
       .then((res) => {
         resumeResolved = true
         return res
@@ -1738,7 +1853,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
 
     // Immediate waitSession(idle_or_ended) must NOT false-resolve before the resumed follow-up turn finishes,
     // and sendMessage must reject as busy while the resumed follow-up turn is pending.
-    await expect(hResume.runtime.sendMessage(baseSess.cliAgentId, 'Concurrent follow-up')).rejects.toMatchObject({
+    await expect(hResume.runtime.sendMessage(baseSess.cliAgentId, 'Concurrent follow-up', botResume)).rejects.toMatchObject({
       code: 'busy',
     })
     const waitWhileResumedTurnPending = await hResume.runtime.waitSession(baseSess.cliAgentId, {
@@ -1786,14 +1901,15 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
         payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run codex check' }] },
       })}\n`,
     )
-    const codexStart = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'codex',
-      task: 'Run codex check',
-      origin: 'bot',
-      launchedByBotId: 'bot-codex',
-    })
+    const codexStart = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Codex Runtime Template',
+        task: 'Run codex check',
+      },
+      { kind: 'bot', botId: 'bot-codex' },
+    )
     // Register transcript path with a metadata-only hook note (no status field -> simulates non-hook transcript capture).
     h.cliAgents.handleHookNote(codexStart.terminalId, {
       agentName: 'Codex',
@@ -1924,22 +2040,24 @@ describe('Renderer UI adoption of bot-launched sessions', () => {
 describe('stopSession optional managed worktree cleanup (issue #184)', () => {
   it('keeps stop-only default unchanged and cleans up a clean merged managed worktree + local branch while leaving remote branch untouched and preserving history', async () => {
     const h = await createRuntimeHarness()
+    const botClean: CliAgentCaller = { kind: 'bot', botId: 'bot-clean' }
 
     // 1. Stop-only default preserves worktree, branch, saved session, and resumability.
-    const sStopOnly = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Stop only work',
-      newBranch: 'feat/stop-only-keep',
-      origin: 'bot',
-      launchedByBotId: 'bot-clean',
-    })
+    const sStopOnly = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Stop only work',
+        newBranch: 'feat/stop-only-keep',
+      },
+      botClean,
+    )
     h.cliAgents.handleHookNote(sStopOnly.terminalId, {
       status: { activity: 'ready', detail: 'Idle', at: Date.now() },
       agentName: 'Claude Code',
       sessionId: 'claude-stop-only',
     })
-    const stoppedOnly = await h.runtime.stopSession(sStopOnly.cliAgentId)
+    const stoppedOnly = await h.runtime.stopSession(sStopOnly.cliAgentId, undefined, botClean)
     expect(stoppedOnly).toMatchObject({
       cliAgentId: sStopOnly.cliAgentId,
       stopped: true,
@@ -1953,15 +2071,20 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     expect((await h.savedSessions.list()).some((s) => s.sessionId === 'claude-stop-only')).toBe(true)
 
     // Resuming preserves managedWorktree: true so stop+cleanup still works after resume!
-    const resumedStopOnly = await h.runtime.resumeSession({
-      cliAgentId: sStopOnly.cliAgentId,
-      origin: 'bot',
-      launchedByBotId: 'bot-clean',
-    })
+    const resumedStopOnly = await h.runtime.resumeSession(
+      {
+        cliAgentId: sStopOnly.cliAgentId,
+      },
+      botClean,
+    )
     expect(resumedStopOnly.config?.managedWorktree).toBe(true)
-    const cleanedAfterResume = await h.runtime.stopSession(resumedStopOnly.cliAgentId, {
-      removeWorktree: true,
-    })
+    const cleanedAfterResume = await h.runtime.stopSession(
+      resumedStopOnly.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botClean,
+    )
     expect(cleanedAfterResume).toMatchObject({
       stopped: true,
       alreadyEnded: false,
@@ -1975,14 +2098,15 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     expect(existsSync(sStopOnly.worktreePath!)).toBe(false)
 
     // 2. Clean merged worktree + pushed remote branch: removes worktree & local branch, leaves remote branch untouched!
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Implement merged feature',
-      newBranch: 'feat/merged-cleanup',
-      origin: 'bot',
-      launchedByBotId: 'bot-clean',
-    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Implement merged feature',
+        newBranch: 'feat/merged-cleanup',
+      },
+      botClean,
+    )
     const wtPath = started.worktreePath!
     h.cliAgents.handleHookNote(started.terminalId, {
       status: { activity: 'done', detail: 'Merged work done', at: Date.now() },
@@ -2010,10 +2134,13 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
       worktreeRemovedEvents.push(payload)
     })
 
-    const result = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      origin: 'bot',
-    })
+    const result = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botClean,
+    )
     expect(result).toMatchObject({
       cliAgentId: started.cliAgentId,
       stopped: true,
@@ -2053,14 +2180,16 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('removes worktree while keeping local branch when deleteBranch is false (even with unmerged commits)', async () => {
     const h = await createRuntimeHarness()
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Keep branch work',
-      newBranch: 'feat/keep-branch',
-      origin: 'bot',
-      launchedByBotId: 'bot-clean',
-    })
+    const botClean: CliAgentCaller = { kind: 'bot', botId: 'bot-clean' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Keep branch work',
+        newBranch: 'feat/keep-branch',
+      },
+      botClean,
+    )
     const wtPath = started.worktreePath!
 
     // Make an unmerged commit (clean working tree) — with deleteBranch: false, branch is preserved so no force needed!
@@ -2068,11 +2197,14 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     gitSync(wtPath, ['add', 'keep.txt'])
     gitSync(wtPath, ['commit', '-m', 'Unmerged commit on kept branch'])
 
-    const result = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      deleteBranch: false,
-      origin: 'bot',
-    })
+    const result = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+        deleteBranch: false,
+      },
+      botClean,
+    )
     expect(result).toMatchObject({
       stopped: true,
       alreadyEnded: false,
@@ -2090,24 +2222,29 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('preflights safety guards BEFORE stopping (dirty, locked, unmerged/unpushed, another agent, running chat) and leaves agent running & repo unmutated without force, then overrides with force: true', async () => {
     const h = await createRuntimeHarness()
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Guarded worktree',
-      newBranch: 'feat/guarded-stop',
-      origin: 'bot',
-      launchedByBotId: 'bot-guard',
-    })
+    const botGuard: CliAgentCaller = { kind: 'bot', botId: 'bot-guard' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Guarded worktree',
+        newBranch: 'feat/guarded-stop',
+      },
+      botGuard,
+    )
     const wtPath = started.worktreePath!
 
     // 1. Dirty / untracked file -> refused before stopping, agent stays live!
     const untrackedFile = path.join(wtPath, 'untracked.txt')
     await fs.writeFile(untrackedFile, 'wip\n')
 
-    const dirtyRefused = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      origin: 'bot',
-    })
+    const dirtyRefused = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botGuard,
+    )
     expect(dirtyRefused).toMatchObject({
       stopped: false,
       alreadyEnded: false,
@@ -2129,10 +2266,13 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     gitSync(wtPath, ['add', 'unmerged.txt'])
     gitSync(wtPath, ['commit', '-m', 'Unmerged commit'])
 
-    const unmergedRefused = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      origin: 'bot',
-    })
+    const unmergedRefused = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botGuard,
+    )
     expect(unmergedRefused.refused).toBe(true)
     expect(unmergedRefused.stopped).toBe(false)
     expect(unmergedRefused.guard?.unmerged).toBe(true)
@@ -2143,11 +2283,14 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
     // 3. Locked worktree -> refused even with deleteBranch: false, agent stays live!
     gitSync(h.repo.dir, ['worktree', 'lock', wtPath])
-    const lockedRefused = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      deleteBranch: false,
-      origin: 'bot',
-    })
+    const lockedRefused = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+        deleteBranch: false,
+      },
+      botGuard,
+    )
     expect(lockedRefused.refused).toBe(true)
     expect(lockedRefused.stopped).toBe(false)
     expect(lockedRefused.guard?.locked).toBe(true)
@@ -2155,21 +2298,25 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
     // 4. Target session excluded from running guard while ANOTHER live CLI agent and a running chat block cleanup!
     gitSync(h.repo.dir, ['worktree', 'unlock', wtPath])
-    const otherAgent = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: wtPath,
-      agent: 'codex',
-      task: 'Peer session in same worktree',
-      origin: 'bot',
-      launchedByBotId: 'bot-guard',
-    })
+    const otherAgent = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: wtPath,
+        template: 'Codex Runtime Template',
+        task: 'Peer session in same worktree',
+      },
+      botGuard,
+    )
     h.setRunningChats([{ id: 'chat-blocking', cwd: wtPath, busy: true }])
 
-    const peerRefused = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      deleteBranch: false,
-      origin: 'bot',
-    })
+    const peerRefused = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+        deleteBranch: false,
+      },
+      botGuard,
+    )
     expect(peerRefused.refused).toBe(true)
     expect(peerRefused.stopped).toBe(false)
     expect(peerRefused.guard?.runningCliAgents).toBe(1) // Only the OTHER agent!
@@ -2182,12 +2329,15 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     await fs.writeFile(path.join(wtPath, 'dirty-again.txt'), 'discard me\n')
     gitSync(h.repo.dir, ['worktree', 'lock', wtPath])
 
-    const forced = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      deleteBranch: true,
-      force: true,
-      origin: 'bot',
-    })
+    const forced = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+        deleteBranch: true,
+        force: true,
+      },
+      botGuard,
+    )
     expect(forced).toMatchObject({
       stopped: true,
       alreadyEnded: false,
@@ -2209,21 +2359,27 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('never removes main checkout, existing linked worktrees started via worktreePath, or unregistered paths (even with force: true)', async () => {
     const h = await createRuntimeHarness()
+    const botSafe: CliAgentCaller = { kind: 'bot', botId: 'bot-safe' }
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
 
     // 1. Main checkout session
-    const mainSession = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      task: 'Main checkout work',
-      origin: 'bot',
-      launchedByBotId: 'bot-safe',
-    })
-    const mainStopped = await h.runtime.stopSession(mainSession.cliAgentId, {
-      removeWorktree: true,
-      force: true,
-      origin: 'bot',
-    })
+    const mainSession = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Main checkout work',
+      },
+      botSafe,
+    )
+    const mainStopped = await h.runtime.stopSession(
+      mainSession.cliAgentId,
+      {
+        removeWorktree: true,
+        force: true,
+      },
+      botSafe,
+    )
     expect(mainStopped).toMatchObject({
       stopped: true,
       status: 'ended',
@@ -2237,21 +2393,25 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     // 2. Existing linked worktree passed via worktreePath (NOT created by this session)
     const existingWtPath = computeWorktreeFolder(h.repo.dir, 'feat/preexisting-wt')
     await h.git.addWorktree(h.repo.dir, { path: existingWtPath, newBranch: 'feat/preexisting-wt' })
-    const existingSession = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: existingWtPath,
-      agent: 'claude',
-      task: 'Run in existing worktree',
-      origin: 'bot',
-      launchedByBotId: 'bot-safe',
-    })
+    const existingSession = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: existingWtPath,
+        template: 'Claude Runtime Template',
+        task: 'Run in existing worktree',
+      },
+      botSafe,
+    )
     expect(existingSession.config?.managedWorktree).toBe(false)
 
-    const existingStopped = await h.runtime.stopSession(existingSession.cliAgentId, {
-      removeWorktree: true,
-      force: true,
-      origin: 'bot',
-    })
+    const existingStopped = await h.runtime.stopSession(
+      existingSession.cliAgentId,
+      {
+        removeWorktree: true,
+        force: true,
+      },
+      botSafe,
+    )
     expect(existingStopped).toMatchObject({
       stopped: true,
       status: 'ended',
@@ -2293,11 +2453,14 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
         managedWorktree: true,
       },
     })!
-    const unregStopped = await h.runtime.stopSession(registered.id, {
-      removeWorktree: true,
-      force: true,
-      origin: 'bot',
-    })
+    const unregStopped = await h.runtime.stopSession(
+      registered.id,
+      {
+        removeWorktree: true,
+        force: true,
+      },
+      ownerCaller,
+    )
     expect(unregStopped).toMatchObject({
       alreadyEnded: true,
       stopped: false,
@@ -2312,26 +2475,31 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('supports already-ended session cleanup and idempotent repeat calls', async () => {
     const h = await createRuntimeHarness()
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Already ended cleanup',
-      newBranch: 'feat/ended-cleanup',
-      origin: 'bot',
-      launchedByBotId: 'bot-idem',
-    })
+    const botIdem: CliAgentCaller = { kind: 'bot', botId: 'bot-idem' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Already ended cleanup',
+        newBranch: 'feat/ended-cleanup',
+      },
+      botIdem,
+    )
     const wtPath = started.worktreePath!
 
     // Stop-only first.
-    const firstStop = await h.runtime.stopSession(started.cliAgentId)
+    const firstStop = await h.runtime.stopSession(started.cliAgentId, undefined, botIdem)
     expect(firstStop.stopped).toBe(true)
     expect(existsSync(wtPath)).toBe(true)
 
     // Now stop with removeWorktree: true on the already-ended session -> cleans up worktree & branch!
-    const cleanupEnded = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      origin: 'bot',
-    })
+    const cleanupEnded = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botIdem,
+    )
     expect(cleanupEnded).toMatchObject({
       alreadyEnded: true,
       stopped: false,
@@ -2345,10 +2513,13 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     expect(existsSync(wtPath)).toBe(false)
 
     // Repeat call after worktree is gone -> idempotent cleanup-skipped result.
-    const repeat = await h.runtime.stopSession(started.cliAgentId, {
-      removeWorktree: true,
-      origin: 'bot',
-    })
+    const repeat = await h.runtime.stopSession(
+      started.cliAgentId,
+      {
+        removeWorktree: true,
+      },
+      botIdem,
+    )
     expect(repeat).toMatchObject({
       alreadyEnded: true,
       stopped: false,
@@ -2362,16 +2533,18 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('returns structured partial-success results on post-stop cleanup failure (both worktree removal failure and branch deletion failure)', async () => {
     const h = await createRuntimeHarness()
+    const botPartial: CliAgentCaller = { kind: 'bot', botId: 'bot-partial' }
 
     // Case 1: git.removeWorktree fails unexpectedly AFTER target process stopped.
-    const s1 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Partial failure wt',
-      newBranch: 'feat/partial-wt-fail',
-      origin: 'bot',
-      launchedByBotId: 'bot-partial',
-    })
+    const s1 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Partial failure wt',
+        newBranch: 'feat/partial-wt-fail',
+      },
+      botPartial,
+    )
     const wt1 = s1.worktreePath!
     h.cliAgents.handleHookNote(s1.terminalId, {
       status: { activity: 'ready', detail: 'Idle', at: Date.now() },
@@ -2381,10 +2554,13 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
     const removeSpy = vi.spyOn(h.git, 'removeWorktree').mockRejectedValueOnce(new Error('EACCES: directory busy'))
     try {
-      const partial1 = await h.runtime.stopSession(s1.cliAgentId, {
-        removeWorktree: true,
-        origin: 'bot',
-      })
+      const partial1 = await h.runtime.stopSession(
+        s1.cliAgentId,
+        {
+          removeWorktree: true,
+        },
+        botPartial,
+      )
       expect(partial1).toMatchObject({
         cliAgentId: s1.cliAgentId,
         stopped: true,
@@ -2410,22 +2586,26 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     }
 
     // Case 2: git.removeWorktree succeeds, but git.deleteBranch fails -> worktreeRemoved: true, branchDeleted: false, partialFailure: true!
-    const s2 = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      agent: 'claude',
-      task: 'Partial failure branch',
-      newBranch: 'feat/partial-branch-fail',
-      origin: 'bot',
-      launchedByBotId: 'bot-partial',
-    })
+    const s2 = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        template: 'Claude Runtime Template',
+        task: 'Partial failure branch',
+        newBranch: 'feat/partial-branch-fail',
+      },
+      botPartial,
+    )
     const wt2 = s2.worktreePath!
     const deleteBranchSpy = vi.spyOn(h.git, 'deleteBranch').mockRejectedValueOnce(new Error('branch locked by reflog'))
     try {
-      const partial2 = await h.runtime.stopSession(s2.cliAgentId, {
-        removeWorktree: true,
-        deleteBranch: true,
-        origin: 'bot',
-      })
+      const partial2 = await h.runtime.stopSession(
+        s2.cliAgentId,
+        {
+          removeWorktree: true,
+          deleteBranch: true,
+        },
+        botPartial,
+      )
       expect(partial2).toMatchObject({
         cliAgentId: s2.cliAgentId,
         stopped: true,
@@ -2447,21 +2627,23 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
 
   it('rejects invalid stopSession option combinations clearly', async () => {
     const h = await createRuntimeHarness()
-    const started = await h.runtime.startSession({
-      repoPath: h.repo.dir,
-      worktreePath: h.repo.dir,
-      agent: 'claude',
-      origin: 'bot',
-      launchedByBotId: 'bot-val',
-    })
+    const botVal: CliAgentCaller = { kind: 'bot', botId: 'bot-val' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: 'Claude Runtime Template',
+      },
+      botVal,
+    )
     await expect(
-      h.runtime.stopSession(started.cliAgentId, { deleteBranch: true }),
+      h.runtime.stopSession(started.cliAgentId, { deleteBranch: true }, botVal),
     ).rejects.toMatchObject({ code: 'invalid_input' })
     await expect(
-      h.runtime.stopSession(started.cliAgentId, { force: true }),
+      h.runtime.stopSession(started.cliAgentId, { force: true }, botVal),
     ).rejects.toMatchObject({ code: 'invalid_input' })
     await expect(
-      h.runtime.stopSession(started.cliAgentId, { removeWorktree: 'yes' as unknown as boolean }),
+      h.runtime.stopSession(started.cliAgentId, { removeWorktree: 'yes' as unknown as boolean }, botVal),
     ).rejects.toMatchObject({ code: 'invalid_input' })
     // Session was never stopped by invalid calls.
     expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)

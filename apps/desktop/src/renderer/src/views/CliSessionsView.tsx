@@ -314,6 +314,30 @@ export const CliSessionConfigSection = memo(function CliSessionConfigSection({
                     {cfg.model ? cfg.model : 'Agent default'}
                   </span>
                 </div>
+                {cfg.reasoningEffort && (
+                  <div className="og-cli-sessions__meta-item">
+                    <span className="og-cli-sessions__meta-label">Reasoning effort</span>
+                    <span className="og-cli-sessions__meta-value mono" data-testid="cli-session-config-effort">
+                      {cfg.reasoningEffort}
+                    </span>
+                  </div>
+                )}
+                {cfg.template && (
+                  <div className="og-cli-sessions__meta-item">
+                    <span className="og-cli-sessions__meta-label">CLI Agent Template</span>
+                    <span className="og-cli-sessions__meta-value" data-testid="cli-session-config-template">
+                      {cfg.template.templateName}{' '}
+                      <span className="mono og-faint">(rev {cfg.template.revision})</span>
+                      {cfg.template.systemPromptBytes > 0 ? ' · prompt' : ''}
+                      {cfg.template.skills.length > 0
+                        ? ` · skills: ${cfg.template.skills.map((s) => s.name).join(', ')}`
+                        : ''}
+                      {cfg.template.mcpServerNames.length > 0
+                        ? ` · MCP: ${cfg.template.mcpServerNames.join(', ')}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
                 <div className="og-cli-sessions__meta-item">
                   <span className="og-cli-sessions__meta-label">Allow all tools</span>
                   <span className="og-cli-sessions__meta-value" data-testid="cli-session-config-allow-all">

@@ -46,6 +46,7 @@ import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfil
 import { checkForUpdatesNow, latestReleaseUrl, openLatestRelease, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
+import { CliAgentTemplatesPreferences } from '@renderer/panels/CliAgentTemplatesPreferences'
 import { McpPreferences } from '@renderer/panels/McpPreferences'
 import { NotificationPreferences } from '@renderer/panels/NotificationPreferences'
 import { PromptsPreferences } from '@renderer/panels/PromptsPreferences'
@@ -54,7 +55,7 @@ import { SecretsPreferences } from '@renderer/panels/SecretsPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'notifications' | 'remote-access' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'cli-agent-templates' | 'bots' | 'notifications' | 'remote-access' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 export const PREFERENCES_NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -76,6 +77,7 @@ export const PREFERENCES_NAV: { id: SectionId; label: string; repo?: boolean }[]
   { id: 'ssh', label: 'SSH' },
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
+  { id: 'cli-agent-templates', label: 'CLI Agent Templates' },
   { id: 'bots', label: 'Bots' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'remote-access', label: 'Remote Access' },
@@ -3317,6 +3319,9 @@ export function PreferencesView() {
         break
       case 'agents':
         content = <AgentsSection repoPath={repoPath} />
+        break
+      case 'cli-agent-templates':
+        content = <CliAgentTemplatesPreferences />
         break
       case 'bots':
         content = <BotsSection />

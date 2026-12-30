@@ -27,6 +27,7 @@ import { normalizeUserContextSettings } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
 import type { BotChannelSummary } from './botChannels'
 import type { BotActiveTasksSummary } from './botTasks'
+import type { BotAssignedCliAgentTemplateSummary } from './cliAgentTemplates'
 
 export {
   activeTasksSummaryEqual,
@@ -1884,6 +1885,8 @@ export interface BotSummary {
   channel?: BotChannelSummary | null
   /** Active non-terminal tasks summary for list/header waiting indicators. */
   activeTasks?: BotActiveTasksSummary | null
+  /** Read-only summaries of CLI Agent Templates effectively assigned to this bot (sanitized, safe for UI/Remote Web). */
+  cliAgentTemplates?: BotAssignedCliAgentTemplateSummary[]
 }
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60

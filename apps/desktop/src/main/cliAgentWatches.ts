@@ -45,8 +45,14 @@ import type { CliAgentTurnCompletionRecord, CliAgentTurnStatus } from '../shared
 import { generateUuidV7 } from '../shared/uuid'
 import type { DeliverBackgroundWakeOutcome } from './botBackgroundJobs'
 import type { BotTool, BotToolContext, BotToolRegistry, BotToolResult } from './botToolRegistry'
-import type { CliAgentRuntime, CliAgentRuntimeSnapshot } from './cliAgentRuntime'
+import {
+  resolveCliAgentCallerFromToolContext,
+  type CliAgentCaller,
+  type CliAgentRuntime,
+  type CliAgentRuntimeSnapshot,
+} from './cliAgentRuntime'
 import type { CliAgentsService } from './cliAgents'
+import type { TemplateAssignmentRevocation } from './cliAgentTemplates'
 import type { SharedOpengitDb } from './db/opengitDb'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 import { logger } from './log'
@@ -95,7 +101,8 @@ export interface CreateCliAgentWatchServiceOptions {
   sharedDb: SharedOpengitDb
   queues: QueuesService
   cliAgents: Pick<CliAgentsService, 'cliAgentsApi' | 'isRecordingEnabled' | 'getSyncStateInfo' | 'syncAgentTranscript'>
-  runtime: Pick<CliAgentRuntime, 'getSessionSnapshot' | 'onSessionChange'>
+  runtime: Pick<CliAgentRuntime, 'getSessionSnapshot' | 'onSessionChange'> &
+    Partial<Pick<CliAgentRuntime, 'authorizeSessionForCaller'>>
   /** Resolve bot metadata (`botName`, `homeDir`) for a `botId`, or `null` if unknown/deleted. */
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   /** Deliver one or more coalesced watch wakes to a bot via the durable inbox wake path. */
@@ -157,7 +164,7 @@ export type WatchRegistrationResult =
     }
   | {
       ok: false
-      code: 'invalid_input' | 'not_found' | 'ended' | 'degraded'
+      code: 'invalid_input' | 'not_found' | 'ended' | 'degraded' | 'access_denied'
       message: string
     }
 
@@ -182,7 +189,9 @@ export interface CliAgentWatchService {
   /** Phase 2: attach runtime listeners, reconcile persisted active watches on startup, arm timers, and prune terminal rows. */
   start(): Promise<void>
   /** Register a durable one-shot watch (or return `matched: true` immediately if already satisfied). */
-  registerWatch(input: WatchRegistrationInput): Promise<WatchRegistrationResult>
+  registerWatch(input: WatchRegistrationInput, caller?: CliAgentCaller): Promise<WatchRegistrationResult>
+  /** Immediately cancel active watches for affected `(botId, templateId)` pairs when template assignment is revoked. */
+  cancelWatchesForTemplateRevocation(revocations: readonly TemplateAssignmentRevocation[]): number
   /** List watches owned by `botId` (active only by default; include recent terminal when `includeExpired: true`). */
   listWatches(options: {
     botId: string
@@ -1547,8 +1556,16 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     }
   }
 
-  async function registerWatch(input: WatchRegistrationInput): Promise<WatchRegistrationResult> {
-    const botId = typeof input.botId === 'string' ? input.botId.trim() : ''
+  async function registerWatch(
+    input: WatchRegistrationInput,
+    caller?: CliAgentCaller,
+  ): Promise<WatchRegistrationResult> {
+    const effectiveCaller: CliAgentCaller =
+      caller ?? (typeof input.botId === 'string' && input.botId.trim() ? { kind: 'bot', botId: input.botId.trim() } : { kind: 'bot', botId: '' })
+    const botId =
+      effectiveCaller.kind === 'bot'
+        ? effectiveCaller.botId.trim()
+        : (typeof input.botId === 'string' ? input.botId.trim() : '')
     const cliAgentId = typeof input.cliAgentId === 'string' ? input.cliAgentId.trim() : ''
     if (!botId) {
       return { ok: false, code: 'invalid_input', message: 'watch_cli_agent requires a bot context.' }
@@ -1582,6 +1599,25 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     const db = getRawDb()
     if (!db) {
       return { ok: false, code: 'degraded', message: 'opengit database is unavailable (degraded mode).' }
+    }
+
+    // Enforce trusted bot ownership + active template assignment before registering a watch (FR-4).
+    if (effectiveCaller.kind === 'bot' && options.runtime.authorizeSessionForCaller) {
+      const auth = await options.runtime.authorizeSessionForCaller(cliAgentId, effectiveCaller, 'watch')
+      if (!auth.ok) {
+        return {
+          ok: false,
+          code:
+            auth.code === 'not_found'
+              ? 'not_found'
+              : auth.code === 'degraded'
+                ? 'degraded'
+                : auth.code === 'invalid_input'
+                  ? 'invalid_input'
+                  : 'access_denied',
+          message: auth.message,
+        }
+      }
     }
 
     // Flush non-hook transcript updates before evaluating initial snapshot so already-completed turns match immediately.
@@ -1941,6 +1977,83 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     return cancelled
   }
 
+  function cancelWatchesForTemplateRevocation(revocations: readonly TemplateAssignmentRevocation[]): number {
+    if (!revocations.length) return 0
+    const db = getRawDb()
+    if (!db) return 0
+
+    const revokedPairs = new Set<string>()
+    const affectedBots = new Set<string>()
+    for (const r of revocations) {
+      const botId = r.botId?.trim()
+      const templateId = r.templateId?.trim()
+      if (!botId || !templateId) continue
+      revokedPairs.add(`${botId}\0${templateId}`)
+      affectedBots.add(botId)
+    }
+    if (revokedPairs.size === 0) return 0
+
+    const ts = now()
+    const cancelledByBot = new Map<string, string[]>()
+
+    withTransaction(
+      db,
+      () => {
+        const activeRows = db
+          .prepare(
+            `SELECT w.id AS watch_id, w.bot_id AS bot_id, a.config_json AS config_json
+             FROM cli_agent_watches w
+             LEFT JOIN cli_agents a ON a.id = w.cli_agent_id
+             WHERE w.status = 'active'`,
+          )
+          .all()
+        for (const row of activeRows) {
+          const botId = String(row.bot_id ?? '')
+          if (!affectedBots.has(botId)) continue
+          let templateId: string | null = null
+          if (typeof row.config_json === 'string' && row.config_json.trim()) {
+            try {
+              const parsed = JSON.parse(row.config_json) as { template?: { templateId?: unknown } }
+              if (typeof parsed?.template?.templateId === 'string') {
+                templateId = parsed.template.templateId.trim()
+              }
+            } catch {
+              // Ignore malformed JSON.
+            }
+          }
+          if (!templateId || !revokedPairs.has(`${botId}\0${templateId}`)) continue
+          const watchId = String(row.watch_id)
+          db.prepare(
+            `UPDATE cli_agent_watches
+             SET status = 'cancelled',
+                 updated_at = ?,
+                 fire_reason = 'template_unassigned'
+             WHERE id = ? AND status = 'active'`,
+          ).run(ts, watchId)
+          enqueueRetryState.delete(watchId)
+          const list = cancelledByBot.get(botId) ?? []
+          list.push(watchId)
+          cancelledByBot.set(botId, list)
+        }
+      },
+      'IMMEDIATE',
+    )
+
+    let totalCancelled = 0
+    for (const [botId, watchIds] of cancelledByBot.entries()) {
+      totalCancelled += watchIds.length
+      for (const watchId of watchIds) {
+        notifyWatchChange(botId, watchId)
+      }
+    }
+    if (totalCancelled > 0) {
+      scheduleEnqueueRetry()
+      scheduleNextTimeout()
+      syncNonHookPollTimer()
+    }
+    return totalCancelled
+  }
+
   function createTools(): BotTool[] {
     const watchCliAgentTool: BotTool = {
       name: 'watch_cli_agent',
@@ -2020,12 +2133,22 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
           timeoutSeconds = floored
         }
 
-        const outcome = await registerWatch({
-          botId: ctx.botId,
-          cliAgentId,
-          until,
-          timeoutSeconds,
-        })
+        let caller: CliAgentCaller
+        try {
+          caller = resolveCliAgentCallerFromToolContext(ctx)
+        } catch (error) {
+          return errorResult(error instanceof Error ? error.message : String(error), { code: 'access_denied', cliAgentId })
+        }
+
+        const outcome = await registerWatch(
+          {
+            botId: caller.kind === 'bot' ? caller.botId : ctx.botId,
+            cliAgentId,
+            until,
+            timeoutSeconds,
+          },
+          caller,
+        )
         if (!outcome.ok) {
           return errorResult(outcome.message, { code: outcome.code, cliAgentId })
         }
@@ -2315,6 +2438,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     registerTools,
     start,
     registerWatch,
+    cancelWatchesForTemplateRevocation,
     listWatches,
     cancelWatch,
     getWatch,

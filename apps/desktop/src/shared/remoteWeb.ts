@@ -625,6 +625,7 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     queueBlockedReason,
     channel,
     activeTasks,
+    cliAgentTemplates,
     ...rest
   } = bot
   const safeChannel = channel
@@ -634,10 +635,26 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
       }
     : channel
   const safeActiveTasks = activeTasks ? sanitizeBotActiveTasksSummaryForWeb(activeTasks) : activeTasks
+  const safeCliAgentTemplates = Array.isArray(cliAgentTemplates)
+    ? cliAgentTemplates.map((t) => ({
+        id: t.id,
+        name: t.name,
+        about: stripLocalPathsFromText(t.about),
+        harnessId: t.harnessId,
+        harnessName: t.harnessName,
+        harnessAvailable: Boolean(t.harnessAvailable),
+        model: t.model,
+        reasoningEffort: t.reasoningEffort ?? null,
+        hasSystemPromptAddition: Boolean(t.hasSystemPromptAddition),
+        skillCount: Number(t.skillCount ?? 0),
+        mcpServerCount: Number(t.mcpServerCount ?? 0),
+      }))
+    : undefined
   return {
     ...rest,
     ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
     ...(safeActiveTasks !== undefined ? { activeTasks: safeActiveTasks } : {}),
+    ...(safeCliAgentTemplates !== undefined ? { cliAgentTemplates: safeCliAgentTemplates } : {}),
     ...(cliHarnessUnavailableReason !== undefined
       ? {
           cliHarnessUnavailableReason: cliHarnessUnavailableReason

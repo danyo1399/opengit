@@ -87,6 +87,8 @@ export type ToolActor =
       authorKind: WorkflowAuthorKind
       authorBotId?: string | null
       runAsBotId?: string | null
+      /** Originating bot that invoked `run_workflow` (e.g. root bot running a direct sub-bot's workflow). */
+      triggerActorBotId?: string | null
     }
   | {
       kind: 'user'

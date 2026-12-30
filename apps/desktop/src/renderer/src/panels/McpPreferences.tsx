@@ -19,17 +19,21 @@ import {
   X,
 } from 'lucide-react'
 import {
+  findPiCommandSyntaxInMcpConfig,
+} from '@shared/cliAgentTemplates'
+import {
   describeMcpServerTransport,
   isHttpMcpServerConfig,
   isStdioMcpServerConfig,
   sanitizeMcpServerConfigForPi,
+  serverUsesOAuth,
   validateMcpServerName,
   type McpOAuthClientRegistration,
   type McpServerConfig,
   type McpServerRecord,
   type McpTransportType,
 } from '@shared/mcp'
-import { errorMessage } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
 import { SecretPlaceholderInput } from '@renderer/components/secrets/SecretPlaceholderInput'
 import { useMcp } from '@renderer/state/mcpStore'
 import { useSecrets } from '@renderer/state/secretsStore'
@@ -440,17 +444,42 @@ function McpServerEditorModal({
       setError(nameErr)
       return
     }
-    let rawConfig: Record<string, unknown>
+    let parsedConfig: McpServerConfig
     try {
       if (state.mode === 'json') {
         const parsed = JSON.parse(state.rawJson) as unknown
-        rawConfig = sanitizeMcpServerConfigForPi(parsed) as Record<string, unknown>
+        parsedConfig = sanitizeMcpServerConfigForPi(parsed)
       } else {
-        rawConfig = sanitizeMcpServerConfigForPi(buildConfigFromForm(state)) as Record<string, unknown>
+        parsedConfig = sanitizeMcpServerConfigForPi(buildConfigFromForm(state))
       }
     } catch (cause) {
       setError(errorMessage(cause))
       return
+    }
+    const rawConfig = parsedConfig as Record<string, unknown>
+
+    if (editing) {
+      const impacted = await api.cliAgentTemplates.getMcpServerImpact(editing.name).catch(() => [])
+      if (impacted.length > 0) {
+        const renamed = editing.name !== state.name.trim()
+        const disabled = parsedConfig.enabled === false
+        const usesOAuthNow = isHttpMcpServerConfig(parsedConfig) && (serverUsesOAuth(parsedConfig) || Boolean(parsedConfig.oauth))
+        const usesPiCmdNow = findPiCommandSyntaxInMcpConfig(parsedConfig).length > 0
+        if (renamed || disabled || usesOAuthNow || usesPiCmdNow) {
+          const issues: string[] = []
+          if (renamed) issues.push(`renaming "${editing.name}" to "${state.name.trim()}"`)
+          if (disabled) issues.push('disabling this server')
+          if (usesOAuthNow) issues.push('using OAuth authentication')
+          if (usesPiCmdNow) issues.push('using Pi "!command" value syntax')
+          const confirmed = await confirm({
+            title: `Update MCP server "${editing.name}"?`,
+            description: `Warning: This server is referenced by CLI Agent ${impacted.length === 1 ? 'Template' : 'Templates'} (${impacted.map((t) => t.name).join(', ')}). Saving changes (${issues.join(', ')}) will cause those templates to fail launch/resume preflight until updated.`,
+            confirmLabel: 'Save anyway',
+            danger: true,
+          })
+          if (!confirmed) return
+        }
+      }
     }
 
     setBusy(true)
@@ -887,6 +916,18 @@ export function McpPreferences() {
   }, [])
 
   const handleToggleEnabled = async (server: McpServerRecord, enabled: boolean) => {
+    if (!enabled) {
+      const impacted = await api.cliAgentTemplates.getMcpServerImpact(server.name).catch(() => [])
+      if (impacted.length > 0) {
+        const confirmed = await confirm({
+          title: `Disable MCP server "${server.name}"?`,
+          description: `Warning: Referenced by CLI Agent ${impacted.length === 1 ? 'Template' : 'Templates'} (${impacted.map((t) => t.name).join(', ')}). Disabling this server will cause those templates to fail launch/resume preflight until updated or re-enabled.`,
+          confirmLabel: 'Disable server',
+          danger: true,
+        })
+        if (!confirmed) return
+      }
+    }
     try {
       await useMcp.getState().setEnabled(server, enabled)
     } catch (cause) {
@@ -950,10 +991,14 @@ export function McpPreferences() {
   }
 
   const handleDelete = async (server: McpServerRecord) => {
+    const impacted = await api.cliAgentTemplates.getMcpServerImpact(server.name).catch(() => [])
+    const templateWarning =
+      impacted.length > 0
+        ? ` Warning: Referenced by CLI Agent ${impacted.length === 1 ? 'Template' : 'Templates'} (${impacted.map((t) => t.name).join(', ')}), which will fail launch/resume preflight until updated.`
+        : ''
     const confirmed = await confirm({
       title: `Delete MCP server "${server.name}"?`,
-      description:
-        'This removes the server from this profile’s mcp.json. Bots currently using it will reload without its tools.',
+      description: `This removes the server from this profile’s mcp.json. Bots currently using it will reload without its tools.${templateWarning}`,
       confirmLabel: 'Delete server',
       danger: true,
     })

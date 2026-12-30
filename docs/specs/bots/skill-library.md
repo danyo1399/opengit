@@ -3,7 +3,7 @@ status: implemented
 tags: ["#bots", "#skills", "#knowledge", "#attachments", "#tools", "#profiles", "#sqlite", "#security"]
 created: 2026-12-29
 updated: 2026-12-30
-related: [docs/specs/bots/bots.md, docs/specs/bots/dedicated-bots-window.md, docs/specs/bots/message-attachments.md, docs/specs/bots/metrics-dashboard.md, docs/specs/app/remote-web.md, docs/specs/app/sqlite-migrations.md]
+related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-templates.md, docs/specs/bots/dedicated-bots-window.md, docs/specs/bots/message-attachments.md, docs/specs/bots/metrics-dashboard.md, docs/specs/app/remote-web.md, docs/specs/app/sqlite-migrations.md]
 ---
 
 # Profile-level Skill Library, Include in all bots, and External Skill Sources

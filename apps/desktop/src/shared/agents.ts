@@ -4,9 +4,60 @@
  * the interface to write the command that starts one.
  */
 import { agentStatusArgs, type AgentHooks } from './agentStatus'
+import type { McpTransportType } from './mcp'
 export interface SessionAttachment {
   path: string
   image: boolean
+}
+
+export type SystemPromptAppendMechanism =
+  | 'claude-append-file'
+  | 'pi-append-file'
+  | 'opencode-instructions-file'
+
+export type SessionSkillsMechanism =
+  | 'claude-plugin-dir'
+  | 'pi-skill-dir'
+  | 'opencode-skills-paths'
+
+export type SessionMcpMechanism = 'claude-strict-mcp-config'
+
+/**
+ * Shared single-source capability declaration for CLI agent templates (FR-6, FR-7, FR-8, FR-9).
+ * Drives Preferences template UI, validation, runtime preflight, harness adapters, and tests.
+ */
+export interface AgentTemplateCapabilities {
+  model: {
+    supported: true
+    required: true
+    placeholder?: string
+  }
+  reasoningEffort: {
+    supported: boolean
+    values?: readonly string[]
+    flag?: string
+    /** Codex-style `-c <key>="<value>"` config override key when no standalone flag exists. */
+    configKey?: string
+    reason?: string
+  }
+  systemPromptAddition: {
+    supported: boolean
+    mechanism?: SystemPromptAppendMechanism
+    reason?: string
+  }
+  skills: {
+    supported: boolean
+    mechanism?: SessionSkillsMechanism
+    reason?: string
+  }
+  mcp: {
+    supported: boolean
+    /** Must be true for MCP to be enabled in v1 (Resolved Decision #3). */
+    strictIsolation: boolean
+    supportedTransports?: readonly McpTransportType[]
+    mechanism?: SessionMcpMechanism
+    reason?: string
+  }
 }
 
 export interface AgentLaunchOptions {
@@ -20,10 +71,18 @@ export interface AgentLaunchOptions {
   allowAllTools?: boolean
   /** Resolved workspace paths to pre-trust via CLI flags where supported (e.g. Antigravity CLI, Codex). */
   trustPaths?: readonly string[]
-  /** Model identifier passed when starting a new session; omitted to use the agent's own default. */
+  /** Model identifier passed when starting or resuming a session; omitted to use the agent's own default. */
   model?: string
-  /** Reasoning/thinking effort passed when starting a session; omitted when blank or unsupported. */
+  /** Reasoning/thinking effort passed when starting or resuming a session; omitted when blank or unsupported. */
   reasoningEffort?: string
+  /** Session-scoped 0600 file containing supplemental system prompt instructions to append natively. */
+  systemPromptFile?: string
+  /** Session-scoped directory containing materialized managed skills (or Claude plugin dir). */
+  skillsDir?: string
+  /** Session-scoped 0600 MCP config file (used with strict global-MCP exclusion where supported). */
+  mcpConfigFile?: string
+  /** Pass strict MCP exclusion flag alongside `mcpConfigFile` (e.g. Claude `--strict-mcp-config`). */
+  strictMcpConfig?: boolean
 }
 
 export interface AgentDef {
@@ -53,19 +112,118 @@ export interface AgentDef {
   modelFlag?: string
   /** Example placeholder shown for the default model input in Preferences. */
   modelPlaceholder?: string
-  /** CLI flag to select reasoning/thinking effort on startup or resume (e.g. `--effort`). */
+  /** CLI flag to select reasoning/thinking effort on startup or resume (e.g. `--effort`, `--thinking`). */
   reasoningEffortFlag?: string
-  /** Supported reasoning/thinking effort values accepted by `reasoningEffortFlag`. */
+  /** Supported reasoning/thinking effort values accepted by `reasoningEffortFlag` or config key. */
   reasoningEffortValues?: readonly string[]
+  /** Verified per-harness template capability matrix. */
+  templateCapabilities: AgentTemplateCapabilities
 }
 
 // Each line is how the agent's own command line takes a starting task, checked
 // against `--help` where the agent was at hand to run it. `hooks` is where the agent's own hooks reference
 // says it can be told to run a command at the moments of its session.
 export const AGENTS: readonly AgentDef[] = [
-  { id: 'claude', name: 'Claude Code', command: 'claude', resumeArgs: ['--resume'], hooks: 'claude', attachMode: 'prompt-paths', addDirFlag: '--add-dir', nameFlag: '--name', allowAllToolsArgs: ['--dangerously-skip-permissions'], modelFlag: '--model', modelPlaceholder: 'e.g. sonnet or claude-sonnet-4-5' },
-  { id: 'cursor', name: 'Cursor', command: 'cursor-agent', resumeArgs: ['--resume'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--force'], modelFlag: '--model', modelPlaceholder: 'e.g. sonnet-4-thinking or gpt-5' },
-  { id: 'codex', name: 'Codex', command: 'codex', resumeArgs: ['resume'], attachMode: 'codex-image', allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'], modelFlag: '--model', modelPlaceholder: 'e.g. gpt-5.3-codex' },
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    command: 'claude',
+    resumeArgs: ['--resume'],
+    hooks: 'claude',
+    attachMode: 'prompt-paths',
+    addDirFlag: '--add-dir',
+    nameFlag: '--name',
+    allowAllToolsArgs: ['--dangerously-skip-permissions'],
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. sonnet or claude-sonnet-4-5',
+    reasoningEffortFlag: '--effort',
+    reasoningEffortValues: ['low', 'medium', 'high', 'xhigh', 'max'],
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. sonnet or claude-sonnet-4-5' },
+      reasoningEffort: {
+        supported: true,
+        values: ['low', 'medium', 'high', 'xhigh', 'max'],
+        flag: '--effort',
+      },
+      systemPromptAddition: {
+        supported: true,
+        mechanism: 'claude-append-file',
+      },
+      skills: {
+        supported: true,
+        mechanism: 'claude-plugin-dir',
+      },
+      mcp: {
+        supported: true,
+        strictIsolation: true,
+        supportedTransports: ['stdio', 'http'],
+        mechanism: 'claude-strict-mcp-config',
+      },
+    },
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor',
+    command: 'cursor-agent',
+    resumeArgs: ['--resume'],
+    attachMode: 'prompt-paths',
+    addDirFlag: '--add-dir',
+    allowAllToolsArgs: ['--force'],
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. sonnet-4-thinking or gpt-5',
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. sonnet-4-thinking or gpt-5' },
+      reasoningEffort: {
+        supported: false,
+        reason: 'Cursor selects reasoning via parameterized model identifiers rather than a separate effort flag.',
+      },
+      systemPromptAddition: {
+        supported: false,
+        reason: 'Cursor CLI does not provide a verified native file-based system prompt append flag.',
+      },
+      skills: {
+        supported: false,
+        reason: 'Cursor CLI does not provide a verified per-session managed skill directory flag.',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'Cursor CLI does not support strict per-session MCP isolation excluding global user MCP servers.',
+      },
+    },
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    command: 'codex',
+    resumeArgs: ['resume'],
+    attachMode: 'codex-image',
+    allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'],
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. gpt-5.3-codex',
+    reasoningEffortValues: ['low', 'medium', 'high', 'xhigh'],
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. gpt-5.3-codex' },
+      reasoningEffort: {
+        supported: true,
+        values: ['low', 'medium', 'high', 'xhigh'],
+        configKey: 'model_reasoning_effort',
+      },
+      systemPromptAddition: {
+        supported: false,
+        reason: 'Codex CLI has no verified file-based native system prompt append flag (file overrides replace base instructions and inline -c exposes prompt text in argv).',
+      },
+      skills: {
+        supported: false,
+        reason: 'Codex CLI does not provide a verified out-of-repo per-session skill directory flag.',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'Codex CLI merges -c overrides additively with global ~/.codex/config.toml and cannot strictly exclude global user MCP servers without replacing CODEX_HOME.',
+      },
+    },
+  },
   // Antigravity CLI takes an initial interactive prompt with --prompt-interactive (`-p`/`--prompt` is headless).
   {
     id: 'antigravity',
@@ -81,13 +239,133 @@ export const AGENTS: readonly AgentDef[] = [
     modelPlaceholder: 'e.g. gemini-2.5-pro',
     reasoningEffortFlag: '--effort',
     reasoningEffortValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. gemini-2.5-pro' },
+      reasoningEffort: {
+        supported: true,
+        values: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+        flag: '--effort',
+      },
+      systemPromptAddition: {
+        supported: false,
+        reason: 'Antigravity CLI has no verified out-of-repo per-session system prompt append flag; worktree .agents/plugins/ staging is prohibited.',
+      },
+      skills: {
+        supported: false,
+        reason: 'Antigravity CLI has no verified out-of-repo per-session skill loading mechanism; worktree .agents/plugins/ staging is prohibited.',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'Antigravity CLI has no verified out-of-repo strict per-session MCP isolation mechanism; worktree .agents/plugins/ staging is prohibited.',
+      },
+    },
   },
   // pi's command line: `pi [options] [messages...]`, interactive unless `--print`.
-  { id: 'pi', name: 'pi', command: 'pi', resumeArgs: ['--session-id'], hooks: 'pi', attachMode: 'at-args', nameFlag: '--name', allowAllToolsNote: 'pi already executes all tool calls without prompting.', modelFlag: '--model', modelPlaceholder: 'e.g. openai/gpt-4o or sonnet:high' },
+  {
+    id: 'pi',
+    name: 'pi',
+    command: 'pi',
+    resumeArgs: ['--session-id'],
+    hooks: 'pi',
+    attachMode: 'at-args',
+    nameFlag: '--name',
+    allowAllToolsNote: 'pi already executes all tool calls without prompting.',
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. openai/gpt-4o or sonnet:high',
+    reasoningEffortFlag: '--thinking',
+    reasoningEffortValues: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. openai/gpt-4o or sonnet:high' },
+      reasoningEffort: {
+        supported: true,
+        values: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+        flag: '--thinking',
+      },
+      systemPromptAddition: {
+        supported: true,
+        mechanism: 'pi-append-file',
+      },
+      skills: {
+        supported: true,
+        mechanism: 'pi-skill-dir',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'pi loads global ~/.pi/agent/mcp.json and has no standalone strict per-session MCP config flag that preserves user auth while excluding global MCP servers.',
+      },
+    },
+  },
   // The positional argument of the OpenCode CLI is a folder; the task goes in --prompt.
-  { id: 'opencode', name: 'OpenCode', command: 'opencode', options: ['--prompt'], resumeArgs: ['--session'], hooks: 'opencode', attachMode: 'prompt-paths', allowAllToolsArgs: ['--auto'], modelPlaceholder: 'e.g. anthropic/claude-sonnet-4-5' },
-  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot', options: ['-i'], resumeArgs: ['--resume'], attachMode: 'prompt-paths', allowAllToolsArgs: ['--allow-all-tools'], modelFlag: '--model', modelPlaceholder: 'e.g. claude-sonnet-4.5' },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    command: 'opencode',
+    options: ['--prompt'],
+    resumeArgs: ['--session'],
+    hooks: 'opencode',
+    attachMode: 'prompt-paths',
+    allowAllToolsArgs: ['--auto'],
+    modelPlaceholder: 'e.g. anthropic/claude-sonnet-4-5',
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. anthropic/claude-sonnet-4-5' },
+      reasoningEffort: {
+        supported: false,
+        reason: 'OpenCode CLI does not provide a separate reasoning effort flag.',
+      },
+      systemPromptAddition: {
+        supported: true,
+        mechanism: 'opencode-instructions-file',
+      },
+      skills: {
+        supported: true,
+        mechanism: 'opencode-skills-paths',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'OpenCode layers OPENCODE_CONFIG_CONTENT on top of global opencode.json and cannot strictly exclude global user MCP servers.',
+      },
+    },
+  },
+  {
+    id: 'copilot',
+    name: 'GitHub Copilot',
+    command: 'copilot',
+    options: ['-i'],
+    resumeArgs: ['--resume'],
+    attachMode: 'prompt-paths',
+    allowAllToolsArgs: ['--allow-all-tools'],
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. claude-sonnet-4.5',
+    templateCapabilities: {
+      model: { supported: true, required: true, placeholder: 'e.g. claude-sonnet-4.5' },
+      reasoningEffort: {
+        supported: false,
+        reason: 'GitHub Copilot CLI does not expose a verified reasoning effort flag.',
+      },
+      systemPromptAddition: {
+        supported: false,
+        reason: 'GitHub Copilot CLI does not expose a verified native file-based system prompt append flag.',
+      },
+      skills: {
+        supported: false,
+        reason: 'GitHub Copilot CLI does not expose a verified per-session managed skill directory flag.',
+      },
+      mcp: {
+        supported: false,
+        strictIsolation: false,
+        reason: 'GitHub Copilot CLI does not expose a verified strict per-session MCP isolation flag.',
+      },
+    },
+  },
 ]
+
+/** Return the template capabilities for a known agent id, or `null` when unknown / custom. */
+export function getAgentTemplateCapabilities(agentId: string): AgentTemplateCapabilities | null {
+  return findAgentById(agentId)?.templateCapabilities ?? null
+}
 
 /** Look up a known agent by its display name (as reported by `agentOfNote`). */
 export function findAgentByName(name: string): AgentDef | undefined {
@@ -123,13 +401,27 @@ export function buildSessionCommand(
     trustPaths?: readonly string[]
     model?: string
     reasoningEffort?: string
+    systemPromptFile?: string
+    skillsDir?: string
+    mcpConfigFile?: string
+    strictMcpConfig?: boolean
   },
 ): string {
   const task = session.task.trim()
   const agent = AGENTS.find((item) => item.id === session.agent)
   const model = options?.model?.trim() || undefined
   const reasoningEffort = options?.reasoningEffort?.trim() || undefined
-  const status = settings ? agentStatusArgs(agent?.hooks, settings, { model }) : { env: [], args: [] }
+  const systemPromptFile = options?.systemPromptFile?.trim() || undefined
+  const skillsDir = options?.skillsDir?.trim() || undefined
+  const mcpConfigFile = options?.mcpConfigFile?.trim() || undefined
+  const strictMcpConfig = Boolean(options?.strictMcpConfig)
+  const isOpenCodeWithSettings = agent?.hooks === 'opencode' && Boolean(settings)
+  const status = settings
+    ? agentStatusArgs(agent?.hooks, settings, {
+        model,
+        ...(isOpenCodeWithSettings ? { instructionsFile: systemPromptFile, skillsDir } : {}),
+      })
+    : { env: [], args: [] }
   const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
   const start = agent
     ? [...status.env, agentCommand(agent, task, status.args, {
@@ -140,9 +432,13 @@ export function buildSessionCommand(
         platform: options?.platform,
         allowAllTools: options?.allowAllTools,
         trustPaths: options?.trustPaths,
-        // OpenCode's model is already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
-        model: agent.hooks === 'opencode' && settings ? undefined : model,
+        // OpenCode's model, instructions, and skills are already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
+        model: isOpenCodeWithSettings ? undefined : model,
         reasoningEffort,
+        systemPromptFile: isOpenCodeWithSettings ? undefined : systemPromptFile,
+        skillsDir: isOpenCodeWithSettings ? undefined : skillsDir,
+        mcpConfigFile,
+        strictMcpConfig,
       })].join(' ')
     : hasPromptOrFiles
       ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
@@ -165,19 +461,39 @@ export function buildResumeSessionCommand(
     platform?: string
     model?: string
     reasoningEffort?: string
+    systemPromptFile?: string
+    skillsDir?: string
+    mcpConfigFile?: string
+    strictMcpConfig?: boolean
   },
 ): string | null {
   const agent = AGENTS.find((item) => item.id === agentId)
   if (!agent) return null
-  const status = settings ? agentStatusArgs(agent.hooks, settings) : { env: [], args: [] }
+  const model = options?.model?.trim() || undefined
+  const reasoningEffort = options?.reasoningEffort?.trim() || undefined
+  const systemPromptFile = options?.systemPromptFile?.trim() || undefined
+  const skillsDir = options?.skillsDir?.trim() || undefined
+  const mcpConfigFile = options?.mcpConfigFile?.trim() || undefined
+  const strictMcpConfig = Boolean(options?.strictMcpConfig)
+  const isOpenCodeWithSettings = agent.hooks === 'opencode' && Boolean(settings)
+  const status = settings
+    ? agentStatusArgs(agent.hooks, settings, {
+        model,
+        ...(isOpenCodeWithSettings ? { instructionsFile: systemPromptFile, skillsDir } : {}),
+      })
+    : { env: [], args: [] }
   return [
     ...status.env,
     agentResumeCommand(agent, sessionId, status.args, {
       allowAllTools: options?.allowAllTools,
       trustPaths: options?.trustPaths,
       platform: options?.platform,
-      model: options?.model,
-      reasoningEffort: options?.reasoningEffort,
+      model: isOpenCodeWithSettings ? undefined : model,
+      reasoningEffort,
+      systemPromptFile: isOpenCodeWithSettings ? undefined : systemPromptFile,
+      skillsDir: isOpenCodeWithSettings ? undefined : skillsDir,
+      mcpConfigFile,
+      strictMcpConfig,
     }),
   ].join(' ')
 }
@@ -254,29 +570,97 @@ export function agentTrustArgs(agentId: string, trustPaths: readonly string[], p
 }
 
 /**
+ * Build harness-specific CLI env and args for template/session configuration
+ * (model, reasoning effort, system prompt append file, skills dir, and strict MCP config).
+ */
+function buildAgentTemplateEnvAndArgs(
+  agent: AgentDef,
+  extra: readonly string[],
+  options: Pick<
+    AgentLaunchOptions,
+    'model' | 'reasoningEffort' | 'systemPromptFile' | 'skillsDir' | 'mcpConfigFile' | 'strictMcpConfig'
+  >,
+): { env: string[]; args: string[] } {
+  const env: string[] = []
+  const args: string[] = []
+
+  const trimmedModel = options.model?.trim() ?? ''
+  const trimmedEffort = options.reasoningEffort?.trim() ?? ''
+  const promptFile = options.systemPromptFile?.trim() ?? ''
+  const skillsDir = options.skillsDir?.trim() ?? ''
+  const mcpConfigFile = options.mcpConfigFile?.trim() ?? ''
+
+  if (agent.id === 'opencode') {
+    const ocConfig: {
+      model?: string
+      instructions?: string[]
+      skills?: { paths: string[] }
+    } = {}
+    if (trimmedModel) ocConfig.model = trimmedModel
+    if (promptFile && agent.templateCapabilities.systemPromptAddition.mechanism === 'opencode-instructions-file') {
+      ocConfig.instructions = [promptFile]
+    }
+    if (skillsDir && agent.templateCapabilities.skills.mechanism === 'opencode-skills-paths') {
+      ocConfig.skills = { paths: [skillsDir] }
+    }
+    if (Object.keys(ocConfig).length > 0) {
+      env.push(`OPENCODE_CONFIG_CONTENT=${shellQuote(JSON.stringify(ocConfig))}`)
+      if (!extra.includes('--standalone')) {
+        args.push('--standalone')
+      }
+    }
+  } else if (trimmedModel && agent.modelFlag) {
+    args.push(agent.modelFlag, shellQuote(trimmedModel))
+  }
+
+  if (trimmedEffort) {
+    if (agent.reasoningEffortFlag) {
+      args.push(agent.reasoningEffortFlag, shellQuote(trimmedEffort))
+    } else if (agent.templateCapabilities.reasoningEffort.configKey) {
+      const key = agent.templateCapabilities.reasoningEffort.configKey
+      args.push('-c', shellQuote(`${key}=${JSON.stringify(trimmedEffort)}`))
+    }
+  }
+
+  if (promptFile) {
+    const mech = agent.templateCapabilities.systemPromptAddition.mechanism
+    if (mech === 'claude-append-file') {
+      args.push('--append-system-prompt-file', shellQuote(promptFile))
+    } else if (mech === 'pi-append-file') {
+      args.push('--append-system-prompt', shellQuote(promptFile))
+    }
+  }
+
+  if (skillsDir) {
+    const mech = agent.templateCapabilities.skills.mechanism
+    if (mech === 'claude-plugin-dir') {
+      args.push('--plugin-dir', shellQuote(skillsDir))
+    } else if (mech === 'pi-skill-dir') {
+      args.push('--skill', shellQuote(skillsDir))
+    }
+  }
+
+  if (mcpConfigFile) {
+    const mech = agent.templateCapabilities.mcp.mechanism
+    if (mech === 'claude-strict-mcp-config') {
+      args.push('--mcp-config', shellQuote(mcpConfigFile))
+      if (options.strictMcpConfig !== false) {
+        args.push('--strict-mcp-config')
+      }
+    }
+  }
+
+  return { env, args }
+}
+
+/**
  * The command line, as typed in a shell, that starts `agent` on `task`; `extra` are more options, straight after the
  * command: before its own, which may be the one that takes the task.
  */
 export function agentCommand(agent: AgentDef, task: string, extra: readonly string[] = [], options: AgentLaunchOptions = {}): string {
   const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
-  const trimmedModel = options.model?.trim() ?? ''
-  const modelEnv =
-    trimmedModel && agent.id === 'opencode'
-      ? [`OPENCODE_CONFIG_CONTENT=${shellQuote(JSON.stringify({ model: trimmedModel }))}`]
-      : []
-  const modelArgs = trimmedModel
-    ? agent.modelFlag
-      ? [agent.modelFlag, shellQuote(trimmedModel)]
-      : agent.id === 'opencode' && !extra.includes('--standalone')
-        ? ['--standalone']
-        : []
-    : []
-  const trimmedEffort = options.reasoningEffort?.trim() ?? ''
-  const effortArgs =
-    trimmedEffort && agent.reasoningEffortFlag
-      ? [agent.reasoningEffortFlag, shellQuote(trimmedEffort)]
-      : []
+  const templateParts = buildAgentTemplateEnvAndArgs(agent, extra, options)
   const normalizedSessionName = options.sessionName ? normalizeSessionName(options.sessionName) : ''
   const nameArgs = normalizedSessionName && agent.nameFlag ? [agent.nameFlag, shellQuote(normalizedSessionName)] : []
   const attachments = options.attachments ?? []
@@ -307,13 +691,12 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
 
   if (!hasPrompt && atArgs.length === 0) {
     return [
-      ...modelEnv,
+      ...templateParts.env,
       agent.command,
       ...extra,
       ...trustArgs,
       ...permissionArgs,
-      ...modelArgs,
-      ...effortArgs,
+      ...templateParts.args,
       ...nameArgs,
       ...addDirArgs,
     ].join(' ')
@@ -323,18 +706,17 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
   const positionalAgent = !agent.options?.length
   const needsDoubleDash =
     positionalAgent &&
-    ((addDirArgs.length > 0 && agent.id === 'claude') ||
+    (((addDirArgs.length > 0 || Boolean(options.mcpConfigFile)) && agent.id === 'claude') ||
       (attachArgs.length > 0 && agent.id === 'codex') ||
       (hasPrompt && !options.promptFile && effectiveTask.trimStart().startsWith('-')))
 
   return [
-    ...modelEnv,
+    ...templateParts.env,
     agent.command,
     ...extra,
     ...trustArgs,
     ...permissionArgs,
-    ...modelArgs,
-    ...effortArgs,
+    ...templateParts.args,
     ...nameArgs,
     ...addDirArgs,
     ...attachArgs,
@@ -358,22 +740,22 @@ export function agentResumeCommand(
     platform?: string
     model?: string
     reasoningEffort?: string
+    systemPromptFile?: string
+    skillsDir?: string
+    mcpConfigFile?: string
+    strictMcpConfig?: boolean
   } = {},
 ): string {
   const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
-  const trimmedModel = options.model?.trim() ?? ''
-  const modelArgs = trimmedModel && agent.modelFlag ? [agent.modelFlag, shellQuote(trimmedModel)] : []
-  const trimmedEffort = options.reasoningEffort?.trim() ?? ''
-  const effortArgs =
-    trimmedEffort && agent.reasoningEffortFlag ? [agent.reasoningEffortFlag, shellQuote(trimmedEffort)] : []
+  const templateParts = buildAgentTemplateEnvAndArgs(agent, extra, options)
   return [
+    ...templateParts.env,
     agent.command,
     ...extra,
     ...trustArgs,
     ...permissionArgs,
-    ...modelArgs,
-    ...effortArgs,
+    ...templateParts.args,
     ...agent.resumeArgs,
     shellQuote(sessionId),
   ].join(' ')
