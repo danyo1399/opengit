@@ -385,6 +385,7 @@ function makeMockBots(homeDir: string) {
       throw new Error('not implemented')
     }),
     getMetricsTraceDetail: vi.fn(async () => null),
+    getExchangeCacheDiagnosis: vi.fn(async () => null),
     getToolsMetricsDashboard: vi.fn(async () => {
       throw new Error('not implemented')
     }),

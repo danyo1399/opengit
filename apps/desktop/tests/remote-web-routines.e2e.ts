@@ -354,6 +354,7 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
         throw new Error('not used')
       },
       getMetricsTraceDetail: async () => null,
+      getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },

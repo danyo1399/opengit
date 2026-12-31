@@ -15,7 +15,13 @@ import { pathKey, samePath } from '@renderer/util/paths'
 
 const NONE: ActivityEntry[] = []
 
-export type ActivityInspectorTab = 'request' | 'response' | 'raw'
+export type ActivityInspectorTab = 'request' | 'response' | 'raw' | 'cache'
+
+export interface OpenInspectorOptions {
+  initialTab?: ActivityInspectorTab
+  /** Allow opening pruned/metrics-only exchanges that are not present in the retained activity log. */
+  allowMetricsOnly?: boolean
+}
 
 export interface ActivityScrollState {
   scrollTop: number
@@ -101,7 +107,7 @@ export interface ActivityState extends ActivityViewStateFields {
   toggleErrorsOnly: () => void
   setExpandedId: (id: number | null) => void
   toggleExpandedId: (id: number) => void
-  openInspector: (exchangeId: string) => void
+  openInspector: (exchangeId: string, options?: OpenInspectorOptions) => void
   updateInspectorUi: (patch: Partial<ActivityInspectorUiState>) => void
   closeInspector: () => void
   setScrollState: (scrollKey: string, state: ActivityScrollState) => void
@@ -114,6 +120,7 @@ export interface ActivityState extends ActivityViewStateFields {
 }
 
 const clearGen = new Map<string, number>()
+const metricsOnlyInspectorIds = new Set<string>()
 
 export const activityLogKey = (scope: ActivityScope, repoPath?: string): string =>
   scope === 'application' ? 'application' : scope === 'bot' ? 'bot' : `repository:${repoPath ? pathKey(repoPath) : ''}`
@@ -236,6 +243,7 @@ export const useActivity = create<ActivityState>()((set, get) => ({
           }
           if (
             state.inspector.exchangeId &&
+            !metricsOnlyInspectorIds.has(state.inspector.exchangeId) &&
             !merged.some((entry) => entry.aiExchangeId === state.inspector.exchangeId)
           ) {
             patch.inspector = createDefaultInspectorState()
@@ -362,16 +370,34 @@ export const useActivity = create<ActivityState>()((set, get) => ({
   toggleExpandedId: (id) =>
     set((state) => ({ expandedId: state.expandedId === id ? null : id })),
 
-  openInspector: (exchangeId) =>
+  openInspector: (exchangeId, options) => {
+    if (options?.allowMetricsOnly) {
+      metricsOnlyInspectorIds.add(exchangeId)
+    } else {
+      metricsOnlyInspectorIds.delete(exchangeId)
+    }
     set((state) => {
-      if (state.inspector.exchangeId === exchangeId) return state
+      if (state.inspector.exchangeId === exchangeId) {
+        if (options?.initialTab && state.inspector.tab !== options.initialTab) {
+          return {
+            inspector: {
+              ...state.inspector,
+              tab: options.initialTab,
+              scrollTop: 0,
+            },
+          }
+        }
+        return state
+      }
       return {
         inspector: {
           ...createDefaultInspectorState(),
           exchangeId,
+          ...(options?.initialTab ? { tab: options.initialTab } : {}),
         },
       }
-    }),
+    })
+  },
 
   updateInspectorUi: (patch) =>
     set((state) => {
@@ -385,10 +411,12 @@ export const useActivity = create<ActivityState>()((set, get) => ({
       }
     }),
 
-  closeInspector: () =>
+  closeInspector: () => {
+    metricsOnlyInspectorIds.clear()
     set((state) =>
       state.inspector.exchangeId === null ? state : { inspector: createDefaultInspectorState() },
-    ),
+    )
+  },
 
   setScrollState: (scrollKey, scrollState) =>
     set((state) => {
@@ -418,6 +446,7 @@ export const useActivity = create<ActivityState>()((set, get) => ({
 
   reset: (profileId) => {
     bumpAllClearGens()
+    metricsOnlyInspectorIds.clear()
     set({
       profileId: profileId ?? DEFAULT_PROFILE.id,
       application: [],

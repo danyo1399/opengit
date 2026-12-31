@@ -423,7 +423,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 35
+export const BOTS_SCHEMA_VERSION = 36
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -3949,6 +3949,60 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
     up({ db }) {
       if (!hasColumn(db, 'bots', 'admin_access')) {
         db.exec('ALTER TABLE bots ADD COLUMN admin_access INTEGER NOT NULL DEFAULT 0;')
+      }
+    },
+  },
+  {
+    version: 36,
+    description:
+      'Add normalized input-cache metrics, dual-hash request fingerprints, comparable baseline lineage, cache-miss diagnosis/anomaly columns on bot_ai_exchange_metrics, and cache-reporting counters on bot_metrics_rollups',
+    up({ db }) {
+      const metricColumns: ReadonlyArray<[string, string]> = [
+        ['session_id', 'TEXT'],
+        ['prompt_input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_hit_rate', 'REAL'],
+        ['cache_usage_status', 'TEXT'],
+        ['cache_savings_usd', 'REAL'],
+        ['system_prompt_hash', 'TEXT'],
+        ['tools_hash', 'TEXT'],
+        ['conversation_prefix_hash', 'TEXT'],
+        ['conversation_post_response_hash', 'TEXT'],
+        ['is_new_session', 'INTEGER NOT NULL DEFAULT 0'],
+        ['after_compaction', 'INTEGER NOT NULL DEFAULT 0'],
+        ['previous_comparable_exchange_id', 'TEXT'],
+        ['elapsed_since_previous_ms', 'INTEGER'],
+        ['cache_diagnosis', 'TEXT'],
+        ['cache_diagnosis_factors_json', 'TEXT'],
+        ['is_cache_anomaly', 'INTEGER NOT NULL DEFAULT 0'],
+      ]
+      for (const [col, def] of metricColumns) {
+        if (!hasColumn(db, 'bot_ai_exchange_metrics', col)) {
+          db.exec(`ALTER TABLE bot_ai_exchange_metrics ADD COLUMN ${col} ${def};`)
+        }
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_comparable
+          ON bot_ai_exchange_metrics(bot_id, source, status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_cache_anomaly
+          ON bot_ai_exchange_metrics(is_cache_anomaly, created_at DESC);
+      `)
+
+      const rollupColumns: ReadonlyArray<[string, string]> = [
+        ['cache_reported_exchange_count', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_reported_prompt_input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_reported_read_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_reported_write_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_reported_uncached_input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_unavailable_exchange_count', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_estimated_exchange_count', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_savings_usd', 'REAL NOT NULL DEFAULT 0'],
+        ['cache_savings_count', 'INTEGER NOT NULL DEFAULT 0'],
+        ['cache_anomaly_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ]
+      for (const [col, def] of rollupColumns) {
+        if (!hasColumn(db, 'bot_metrics_rollups', col)) {
+          db.exec(`ALTER TABLE bot_metrics_rollups ADD COLUMN ${col} ${def};`)
+        }
       }
     },
   },

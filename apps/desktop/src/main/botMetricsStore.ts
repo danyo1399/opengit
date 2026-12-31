@@ -10,18 +10,31 @@ import {
   BOT_METRICS_MAX_ERROR_CHARS,
   BOT_METRICS_RAW_RETENTION_MS,
   BOT_METRICS_ROLLUP_RETENTION_MS,
+  classifyCacheDiagnosis,
+  compareComparableCacheState,
   computePercentile,
   computePreviousComparisonRange,
   extractCliAgentIdFromCauseRef,
   floorToDayBucket,
   floorToHourBucket,
   floorToTimeBucket,
+  isBotCacheDiagnosis,
+  isBotCacheUsageStatus,
   isBotRootTriggerKind,
   isBotTurnCauseKind,
+  isKnownCacheReportingProvider,
+  parseCacheDiagnosisFactors,
   resolveAutoTimeBucket,
+  resolveProviderCacheTtl,
   sanitizeCauseRef,
+  type BotCacheDiagnosis,
+  type BotCacheDiagnosisFactor,
+  type BotCacheUsageStatus,
+  type BotExchangeCacheComparableSummary,
+  type BotExchangeCacheDiagnosisDetail,
   type BotMetricCostSource,
   type BotMetricsBotLeaderboardRow,
+  type BotMetricsCacheAnomalyRow,
   type BotMetricsCauseBreakdownRow,
   type BotMetricsComparison,
   type BotMetricsDashboardData,
@@ -50,6 +63,8 @@ import {
   type BotToolsMetricsQuery,
   type BotTurnCauseKind,
   type BotTurnStatus,
+  type CacheBaselineSummary,
+  type CacheComparableSnapshot,
 } from '../shared/botMetrics'
 import {
   createBotToolSkillMetricsSubStore,
@@ -99,6 +114,7 @@ export interface RecordBotExchangeMetricInput {
   exchangeId: string
   botId: string
   botName: string
+  sessionId?: string | null
   traceId: string
   turnId: string
   parentTurnId: string | null
@@ -128,9 +144,24 @@ export interface RecordBotExchangeMetricInput {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  promptInputTokens?: number
   reasoningTokens: number
   totalTokens: number
   usageSource: BotMetricUsageSource
+  cacheUsageStatus?: BotCacheUsageStatus
+  cacheHitRate?: number | null
+  cacheSavingsUsd?: number | null
+  systemPromptHash?: string | null
+  toolsHash?: string | null
+  conversationPrefixHash?: string | null
+  conversationPostResponseHash?: string | null
+  isNewSession?: boolean
+  afterCompaction?: boolean
+  previousComparableExchangeId?: string | null
+  elapsedSincePreviousMs?: number | null
+  cacheDiagnosis?: BotCacheDiagnosis | null
+  cacheDiagnosisFactors?: readonly BotCacheDiagnosisFactor[] | null
+  isCacheAnomaly?: boolean
   inputCostUsd: number | null
   outputCostUsd: number | null
   cacheReadCostUsd: number | null
@@ -138,6 +169,12 @@ export interface RecordBotExchangeMetricInput {
   totalCostUsd: number | null
   costSource: BotMetricCostSource
   currency?: 'USD'
+}
+
+export interface ComparableCacheContext {
+  previous: CacheComparableSnapshot | null
+  recentBaseline: CacheBaselineSummary | null
+  previousSameModelReportedCache: boolean
 }
 
 export interface PruneBotMetricsOptions {
@@ -165,6 +202,14 @@ export interface BotMetricsStore {
   finishTurn(input: FinishBotTurnMetricInput): boolean
   markInterruptedTurns(nowMs?: number): number
   recordExchangeMetric(input: RecordBotExchangeMetricInput): { inserted: boolean }
+  getComparableCacheContext(input: {
+    botId: string
+    source: BotAiExchangeSource
+    provider?: string | null
+    model?: string | null
+    api?: string | null
+  }): ComparableCacheContext
+  getExchangeCacheDiagnosis(exchangeId: string): BotExchangeCacheDiagnosisDetail | null
   recordToolCallMetric(input: RecordBotToolCallMetricInput): { inserted: boolean }
   recordTurnOfferedTools(input: RecordTurnOfferedToolsInput): { insertedCount: number }
   recordSkillUsageMetric(input: RecordBotSkillUsageMetricInput): { inserted: boolean }
@@ -356,26 +401,63 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
   const stmtInsertExchangeIgnore = db.prepare(`
     INSERT OR IGNORE INTO bot_ai_exchange_metrics (
-      exchange_id, bot_id, bot_name, trace_id, turn_id, parent_turn_id, parent_bot_id,
+      exchange_id, bot_id, bot_name, session_id, trace_id, turn_id, parent_turn_id, parent_bot_id,
       cause_kind, trigger_kind, delegation_depth,
       source, provider, model, api, reasoning_level, status,
       created_at, completed_at, duration_ms, http_attempt_count, message_count, tool_count,
       error_category, error_message,
-      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
-      usage_source,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_input_tokens,
+      reasoning_tokens, total_tokens,
+      usage_source, cache_usage_status, cache_hit_rate, cache_savings_usd,
+      system_prompt_hash, tools_hash, conversation_prefix_hash, conversation_post_response_hash,
+      is_new_session, after_compaction, previous_comparable_exchange_id, elapsed_since_previous_ms,
+      cache_diagnosis, cache_diagnosis_factors_json, is_cache_anomaly,
       input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_write_cost_usd, total_cost_usd,
       cost_source, currency
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?,
-      ?, ?, ?, ?, ?, ?,
-      ?,
+      ?, ?, ?, ?, ?,
+      ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?
     )
+  `)
+
+  const stmtLatestComparable = db.prepare(`
+    SELECT *
+    FROM bot_ai_exchange_metrics
+    WHERE bot_id = ? AND source = ? AND status = 'ok'
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT 1
+  `)
+
+  const stmtRecentReportedComparable = db.prepare(`
+    SELECT cache_hit_rate, cache_read_tokens, cache_write_tokens, provider, model, api
+    FROM bot_ai_exchange_metrics
+    WHERE bot_id = ? AND source = ? AND status = 'ok'
+      AND cache_usage_status = 'reported'
+      AND cache_hit_rate IS NOT NULL
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT 6
+  `)
+
+  const stmtSameModelReportedCache = db.prepare(`
+    SELECT 1 AS found
+    FROM bot_ai_exchange_metrics
+    WHERE bot_id = ? AND source = ? AND status = 'ok'
+      AND COALESCE(provider, '') = ?
+      AND COALESCE(model, '') = ?
+      AND COALESCE(api, '') = ?
+      AND (cache_read_tokens > 0 OR cache_write_tokens > 0)
+    LIMIT 1
   `)
 
   const stmtAccumulateTurnFromExchange = db.prepare(`
@@ -426,7 +508,12 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
       estimated_usage_count, known_cost_usd,
       input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_write_cost_usd,
-      unknown_cost_count, updated_at
+      unknown_cost_count,
+      cache_reported_exchange_count, cache_reported_prompt_input_tokens,
+      cache_reported_read_tokens, cache_reported_write_tokens, cache_reported_uncached_input_tokens,
+      cache_unavailable_exchange_count, cache_estimated_exchange_count,
+      cache_savings_usd, cache_savings_count, cache_anomaly_count,
+      updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
@@ -435,7 +522,12 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       ?, ?, ?, ?, ?, ?,
       ?, ?,
       ?, ?, ?, ?,
-      ?, ?
+      ?,
+      ?, ?,
+      ?, ?, ?,
+      ?, ?,
+      ?, ?, ?,
+      ?
     )
     ON CONFLICT(
       granularity, bucket_start, bot_id, provider, model, api,
@@ -462,6 +554,16 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       cache_read_cost_usd = bot_metrics_rollups.cache_read_cost_usd + excluded.cache_read_cost_usd,
       cache_write_cost_usd = bot_metrics_rollups.cache_write_cost_usd + excluded.cache_write_cost_usd,
       unknown_cost_count = bot_metrics_rollups.unknown_cost_count + excluded.unknown_cost_count,
+      cache_reported_exchange_count = bot_metrics_rollups.cache_reported_exchange_count + excluded.cache_reported_exchange_count,
+      cache_reported_prompt_input_tokens = bot_metrics_rollups.cache_reported_prompt_input_tokens + excluded.cache_reported_prompt_input_tokens,
+      cache_reported_read_tokens = bot_metrics_rollups.cache_reported_read_tokens + excluded.cache_reported_read_tokens,
+      cache_reported_write_tokens = bot_metrics_rollups.cache_reported_write_tokens + excluded.cache_reported_write_tokens,
+      cache_reported_uncached_input_tokens = bot_metrics_rollups.cache_reported_uncached_input_tokens + excluded.cache_reported_uncached_input_tokens,
+      cache_unavailable_exchange_count = bot_metrics_rollups.cache_unavailable_exchange_count + excluded.cache_unavailable_exchange_count,
+      cache_estimated_exchange_count = bot_metrics_rollups.cache_estimated_exchange_count + excluded.cache_estimated_exchange_count,
+      cache_savings_usd = bot_metrics_rollups.cache_savings_usd + excluded.cache_savings_usd,
+      cache_savings_count = bot_metrics_rollups.cache_savings_count + excluded.cache_savings_count,
+      cache_anomaly_count = bot_metrics_rollups.cache_anomaly_count + excluded.cache_anomaly_count,
       updated_at = MAX(bot_metrics_rollups.updated_at, excluded.updated_at)
   `)
 
@@ -716,6 +818,176 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     return { rawFrom: fromMs, useRollupsBeforeRaw: false, rollupToExclusive: fromMs }
   }
 
+  // SQL expressions for cache-reporting denominator exclusion (supporting both v36+ and legacy pre-v36 rows).
+  const RAW_IS_REPORTED_SQL = `(e.cache_usage_status = 'reported' OR (e.cache_usage_status IS NULL AND e.usage_source = 'provider' AND (e.cache_read_tokens > 0 OR e.cache_write_tokens > 0)))`
+  const RAW_IS_ESTIMATED_SQL = `(e.cache_usage_status = 'estimated' OR (e.cache_usage_status IS NULL AND e.usage_source != 'provider'))`
+  const RAW_IS_UNAVAILABLE_SQL = `(e.cache_usage_status = 'unavailable' OR (e.cache_usage_status IS NULL AND e.usage_source = 'provider' AND e.cache_read_tokens = 0 AND e.cache_write_tokens = 0))`
+  const RAW_PROMPT_IN_SQL = `CASE WHEN e.prompt_input_tokens > 0 THEN e.prompt_input_tokens ELSE (e.input_tokens + e.cache_read_tokens + e.cache_write_tokens) END`
+
+  const ROLLUP_HAS_V36_CACHE_SQL = `(cache_reported_exchange_count + cache_unavailable_exchange_count + cache_estimated_exchange_count) > 0`
+  const ROLLUP_REPORTED_COUNT_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_reported_exchange_count WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN MAX(0, exchange_count - estimated_usage_count) ELSE 0 END`
+  const ROLLUP_ESTIMATED_COUNT_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_estimated_exchange_count ELSE estimated_usage_count END`
+  const ROLLUP_UNAVAILABLE_COUNT_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_unavailable_exchange_count WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN 0 ELSE MAX(0, exchange_count - estimated_usage_count) END`
+  const ROLLUP_REPORTED_PROMPT_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_reported_prompt_input_tokens WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN (input_tokens + cache_read_tokens + cache_write_tokens) ELSE 0 END`
+  const ROLLUP_REPORTED_READ_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_reported_read_tokens WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN cache_read_tokens ELSE 0 END`
+  const ROLLUP_REPORTED_WRITE_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_reported_write_tokens WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN cache_write_tokens ELSE 0 END`
+  const ROLLUP_REPORTED_UNCACHED_SQL = `CASE WHEN ${ROLLUP_HAS_V36_CACHE_SQL} THEN cache_reported_uncached_input_tokens WHEN (cache_read_tokens > 0 OR cache_write_tokens > 0) THEN input_tokens ELSE 0 END`
+
+  function rowToComparableSnapshot(row: Record<string, unknown>): CacheComparableSnapshot {
+    const inTok = num(row.input_tokens)
+    const crTok = num(row.cache_read_tokens)
+    const cwTok = num(row.cache_write_tokens)
+    const promptIn = num(row.prompt_input_tokens) > 0 ? num(row.prompt_input_tokens) : inTok + crTok + cwTok
+    const usageSource = normalizeUsageSource(row.usage_source)
+    const rawStatus = row.cache_usage_status
+    const cacheUsageStatus: BotCacheUsageStatus = isBotCacheUsageStatus(rawStatus)
+      ? rawStatus
+      : usageSource !== 'provider'
+        ? 'estimated'
+        : crTok > 0 || cwTok > 0
+          ? 'reported'
+          : 'unavailable'
+    const storedHit = nullableNum(row.cache_hit_rate)
+    const cacheHitRate =
+      storedHit !== null
+        ? storedHit
+        : cacheUsageStatus === 'reported' && promptIn > 0
+          ? crTok / promptIn
+          : null
+    return {
+      exchangeId: cleanStr(row.exchange_id),
+      sessionId: nullableStr(row.session_id),
+      provider: nullableStr(row.provider),
+      model: nullableStr(row.model),
+      api: nullableStr(row.api),
+      status: (row.status === 'error' || row.status === 'aborted' ? row.status : 'ok') as BotAiExchangeStatus,
+      createdAt: num(row.created_at),
+      completedAt: num(row.completed_at),
+      promptInputTokens: promptIn,
+      inputTokens: inTok,
+      cacheReadTokens: crTok,
+      cacheWriteTokens: cwTok,
+      cacheUsageStatus,
+      cacheHitRate,
+      systemPromptHash: nullableStr(row.system_prompt_hash),
+      toolsHash: nullableStr(row.tools_hash),
+      conversationPrefixHash: nullableStr(row.conversation_prefix_hash),
+      conversationPostResponseHash: nullableStr(row.conversation_post_response_hash),
+      isNewSession: num(row.is_new_session) !== 0,
+      afterCompaction: num(row.after_compaction) !== 0,
+      messageCount: num(row.message_count),
+    }
+  }
+
+  function rowToComparableSummary(row: Record<string, unknown>): BotExchangeCacheComparableSummary {
+    const inTok = num(row.input_tokens)
+    const crTok = num(row.cache_read_tokens)
+    const cwTok = num(row.cache_write_tokens)
+    const promptIn = num(row.prompt_input_tokens) > 0 ? num(row.prompt_input_tokens) : inTok + crTok + cwTok
+    const rawStatus = row.cache_usage_status
+    const cacheUsageStatus: BotCacheUsageStatus | null = isBotCacheUsageStatus(rawStatus) ? rawStatus : null
+    const storedHit = nullableNum(row.cache_hit_rate)
+    const cacheHitRate =
+      storedHit !== null
+        ? storedHit
+        : (cacheUsageStatus === 'reported' || (cacheUsageStatus === null && normalizeUsageSource(row.usage_source) === 'provider' && (crTok > 0 || cwTok > 0))) && promptIn > 0
+          ? crTok / promptIn
+          : null
+    return {
+      exchangeId: cleanStr(row.exchange_id),
+      botId: cleanStr(row.bot_id),
+      botName: cleanStr(row.resolved_bot_name) || cleanStr(row.bot_name) || cleanStr(row.bot_id),
+      sessionId: nullableStr(row.session_id),
+      traceId: cleanStr(row.trace_id),
+      turnId: cleanStr(row.turn_id),
+      source: (cleanStr(row.source) || 'chat') as BotAiExchangeSource,
+      provider: nullableStr(row.provider),
+      model: nullableStr(row.model),
+      api: nullableStr(row.api),
+      reasoningLevel: nullableStr(row.reasoning_level),
+      status: (row.status === 'error' || row.status === 'aborted' ? row.status : 'ok') as BotAiExchangeStatus,
+      createdAt: num(row.created_at),
+      completedAt: num(row.completed_at),
+      durationMs: num(row.duration_ms),
+      httpAttemptCount: num(row.http_attempt_count),
+      messageCount: num(row.message_count),
+      toolCount: num(row.tool_count),
+      errorCategory: nullableStr(row.error_category),
+      errorMessage: nullableStr(row.error_message),
+      inputTokens: inTok,
+      outputTokens: num(row.output_tokens),
+      cacheReadTokens: crTok,
+      cacheWriteTokens: cwTok,
+      reasoningTokens: num(row.reasoning_tokens),
+      totalTokens: num(row.total_tokens),
+      promptInputTokens: promptIn,
+      usageSource: normalizeUsageSource(row.usage_source),
+      cacheUsageStatus,
+      cacheHitRate,
+      cacheSavingsUsd: nullableNum(row.cache_savings_usd),
+      totalCostUsd: nullableNum(row.total_cost_usd),
+      costSource: normalizeCostSource(row.cost_source),
+      systemPromptHash: nullableStr(row.system_prompt_hash),
+      toolsHash: nullableStr(row.tools_hash),
+      conversationPrefixHash: nullableStr(row.conversation_prefix_hash),
+      conversationPostResponseHash: nullableStr(row.conversation_post_response_hash),
+      isNewSession: num(row.is_new_session) !== 0,
+      afterCompaction: num(row.after_compaction) !== 0,
+      hasRetainedExchange: num(row.has_retained_exchange) !== 0,
+    }
+  }
+
+  function queryComparableCacheContext(input: {
+    botId: string
+    source: BotAiExchangeSource
+    provider?: string | null
+    model?: string | null
+    api?: string | null
+  }): ComparableCacheContext {
+    const cleanSource = input.source || 'chat'
+    const prevRow = stmtLatestComparable.get(input.botId, cleanSource)
+    const previous = prevRow ? rowToComparableSnapshot(prevRow) : null
+
+    const recentRows = stmtRecentReportedComparable.all(input.botId, cleanSource)
+    let recentBaseline: CacheBaselineSummary | null = null
+    if (recentRows.length > 0) {
+      const rates = recentRows
+        .map((r) => nullableNum(r.cache_hit_rate))
+        .filter((v): v is number => v !== null)
+      if (rates.length > 0) {
+        if (rates.length >= 4) {
+          const hist = rates.slice(1)
+          const avg = hist.reduce((s, v) => s + v, 0) / hist.length
+          recentBaseline = {
+            sampleCount: hist.length,
+            avgHitRate: avg,
+            previousWasDegraded: avg - rates[0] >= 0.3,
+          }
+        } else {
+          const avg = rates.reduce((s, v) => s + v, 0) / rates.length
+          recentBaseline = {
+            sampleCount: rates.length,
+            avgHitRate: avg,
+            previousWasDegraded: false,
+          }
+        }
+      }
+    }
+
+    const prov = input.provider?.trim() || ''
+    const mod = input.model?.trim() || ''
+    const apiStr = input.api?.trim() || ''
+    const previousSameModelReportedCache = Boolean(
+      (prov || mod) && stmtSameModelReportedCache.get(input.botId, cleanSource, prov, mod, apiStr),
+    )
+
+    return {
+      previous,
+      recentBaseline,
+      previousSameModelReportedCache,
+    }
+  }
+
   function computeKpisForRange(filter: BotMetricsFilter): BotMetricsKpiSummary {
     const fromMs = Math.floor(filter.from)
     const toMs = Math.floor(filter.to)
@@ -749,6 +1021,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     let maxDelegationDepth = 0
     let cacheSavingsSum = 0
     let hasCacheSavingsSample = false
+    let cacheReportedRequestCount = 0
+    let cacheUnavailableRequestCount = 0
+    let cacheEstimatedRequestCount = 0
+    let cacheAnomalyCount = 0
+    let cacheReportedPromptInputTokens = 0
+    let cacheReportedReadTokens = 0
+    let cacheReportedWriteTokens = 0
+    let cacheReportedUncachedInputTokens = 0
     let usedRollups = false
 
     let turnCount = 0
@@ -789,7 +1069,17 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(CASE WHEN e.delegation_depth > 0 THEN e.total_tokens ELSE 0 END), 0) AS delegated_tokens,
              COALESCE(MAX(e.delegation_depth), 0) AS max_depth,
              COUNT(DISTINCT e.turn_id) AS turn_count,
-             COUNT(DISTINCT e.trace_id) AS trace_count
+             COUNT(DISTINCT e.trace_id) AS trace_count,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN 1 ELSE 0 END), 0) AS cache_reported_count,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_UNAVAILABLE_SQL} THEN 1 ELSE 0 END), 0) AS cache_unavailable_count,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_ESTIMATED_SQL} THEN 1 ELSE 0 END), 0) AS cache_estimated_count,
+             COALESCE(SUM(CASE WHEN e.is_cache_anomaly != 0 THEN 1 ELSE 0 END), 0) AS cache_anomaly_count,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN ${RAW_PROMPT_IN_SQL} ELSE 0 END), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN e.cache_read_tokens ELSE 0 END), 0) AS cache_reported_read,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN e.cache_write_tokens ELSE 0 END), 0) AS cache_reported_write,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN e.input_tokens ELSE 0 END), 0) AS cache_reported_uncached_in,
+             COALESCE(SUM(CASE WHEN e.cache_savings_usd IS NOT NULL AND e.cache_savings_usd > 0 THEN e.cache_savings_usd ELSE 0 END), 0) AS persisted_cache_savings_usd,
+             COALESCE(SUM(CASE WHEN e.cache_savings_usd IS NOT NULL AND e.cache_savings_usd > 0 THEN 1 ELSE 0 END), 0) AS persisted_cache_savings_count
            FROM bot_ai_exchange_metrics e
            WHERE ${clause}`,
         )
@@ -823,6 +1113,18 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         maxDelegationDepth = Math.max(maxDelegationDepth, num(agg.max_depth))
         turnCount += num(agg.turn_count)
         rootTraceCount += num(agg.trace_count)
+        cacheReportedRequestCount += num(agg.cache_reported_count)
+        cacheUnavailableRequestCount += num(agg.cache_unavailable_count)
+        cacheEstimatedRequestCount += num(agg.cache_estimated_count)
+        cacheAnomalyCount += num(agg.cache_anomaly_count)
+        cacheReportedPromptInputTokens += num(agg.cache_reported_prompt_in)
+        cacheReportedReadTokens += num(agg.cache_reported_read)
+        cacheReportedWriteTokens += num(agg.cache_reported_write)
+        cacheReportedUncachedInputTokens += num(agg.cache_reported_uncached_in)
+        if (num(agg.persisted_cache_savings_count) > 0) {
+          cacheSavingsSum += num(agg.persisted_cache_savings_usd)
+          hasCacheSavingsSample = true
+        }
 
         const durRows = db
           .prepare(`SELECT e.duration_ms FROM bot_ai_exchange_metrics e WHERE ${clause} ORDER BY e.duration_ms ASC`)
@@ -845,18 +1147,20 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           depthCount += num(turnAgg.matched_turns)
         }
 
-        const savingsRows = db
+        // Legacy fallback for pre-v36 rows where `cache_savings_usd` is NULL.
+        const legacySavingsRows = db
           .prepare(
             `SELECT e.input_tokens, e.cache_read_tokens, e.input_cost_usd, e.cache_read_cost_usd
              FROM bot_ai_exchange_metrics e
              WHERE ${clause}
+               AND e.cache_savings_usd IS NULL
                AND e.cache_read_tokens > 0
                AND e.input_tokens > 0
                AND e.input_cost_usd IS NOT NULL
                AND e.cache_read_cost_usd IS NOT NULL`,
           )
           .all(...params)
-        for (const r of savingsRows) {
+        for (const r of legacySavingsRows) {
           const inTok = num(r.input_tokens)
           const crTok = num(r.cache_read_tokens)
           const inCost = num(r.input_cost_usd)
@@ -901,7 +1205,17 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN unknown_cost_count ELSE 0 END), 0) AS delegated_unknown_cost_count,
              COALESCE(SUM(CASE WHEN delegation_depth = 0 THEN total_tokens ELSE 0 END), 0) AS direct_root_tokens,
              COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN total_tokens ELSE 0 END), 0) AS delegated_tokens,
-             COALESCE(MAX(delegation_depth), 0) AS max_depth
+             COALESCE(MAX(delegation_depth), 0) AS max_depth,
+             COALESCE(SUM(${ROLLUP_REPORTED_COUNT_SQL}), 0) AS cache_reported_count,
+             COALESCE(SUM(${ROLLUP_UNAVAILABLE_COUNT_SQL}), 0) AS cache_unavailable_count,
+             COALESCE(SUM(${ROLLUP_ESTIMATED_COUNT_SQL}), 0) AS cache_estimated_count,
+             COALESCE(SUM(${ROLLUP_REPORTED_PROMPT_SQL}), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(${ROLLUP_REPORTED_READ_SQL}), 0) AS cache_reported_read,
+             COALESCE(SUM(${ROLLUP_REPORTED_WRITE_SQL}), 0) AS cache_reported_write,
+             COALESCE(SUM(${ROLLUP_REPORTED_UNCACHED_SQL}), 0) AS cache_reported_uncached_in,
+             COALESCE(SUM(cache_savings_usd), 0) AS cache_savings_usd,
+             COALESCE(SUM(cache_savings_count), 0) AS cache_savings_count,
+             COALESCE(SUM(cache_anomaly_count), 0) AS cache_anomaly_count
            FROM bot_metrics_rollups
            WHERE ${clause}`,
         )
@@ -931,11 +1245,23 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         directRootTokens += num(rAgg.direct_root_tokens)
         delegatedTokens += num(rAgg.delegated_tokens)
         maxDelegationDepth = Math.max(maxDelegationDepth, num(rAgg.max_depth))
+        cacheReportedRequestCount += num(rAgg.cache_reported_count)
+        cacheUnavailableRequestCount += num(rAgg.cache_unavailable_count)
+        cacheEstimatedRequestCount += num(rAgg.cache_estimated_count)
+        cacheReportedPromptInputTokens += num(rAgg.cache_reported_prompt_in)
+        cacheReportedReadTokens += num(rAgg.cache_reported_read)
+        cacheReportedWriteTokens += num(rAgg.cache_reported_write)
+        cacheReportedUncachedInputTokens += num(rAgg.cache_reported_uncached_in)
+        cacheAnomalyCount += num(rAgg.cache_anomaly_count)
+        if (num(rAgg.cache_savings_count) > 0) {
+          cacheSavingsSum += num(rAgg.cache_savings_usd)
+          hasCacheSavingsSample = true
+        }
       }
     }
 
-    const totalPromptDenominator = inputTokens + cacheReadTokens + cacheWriteTokens
-    const cacheHitRate = totalPromptDenominator > 0 ? cacheReadTokens / totalPromptDenominator : null
+    const cacheHitRate =
+      cacheReportedPromptInputTokens > 0 ? cacheReportedReadTokens / cacheReportedPromptInputTokens : null
     const allCostUnknown = requestCount > 0 && unknownCostCount >= requestCount
     const costPerRequestUsd = requestCount > 0 && !allCostUnknown ? knownCostUsd / requestCount : null
     const costPerTurnUsd = turnCount > 0 && !allCostUnknown ? knownCostUsd / turnCount : null
@@ -972,6 +1298,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       rootTraceCount,
       cacheHitRate,
       cacheSavingsUsd: hasCacheSavingsSample ? cacheSavingsSum : null,
+      cacheReportedRequestCount,
+      cacheUnavailableRequestCount,
+      cacheEstimatedRequestCount,
+      cacheAnomalyCount,
+      cacheReportedPromptInputTokens,
+      cacheReportedReadTokens,
+      cacheReportedWriteTokens,
+      cacheReportedUncachedInputTokens,
       costPerRequestUsd,
       costPerTurnUsd,
       costPerRootTraceUsd,
@@ -1031,6 +1365,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         delegatedCostUsd: number
         directRootTokens: number
         delegatedTokens: number
+        cacheReportedRequestCount: number
+        cacheUnavailableRequestCount: number
+        cacheEstimatedRequestCount: number
+        cacheReportedPromptInputTokens: number
+        cacheReportedReadTokens: number
+        cacheReportedWriteTokens: number
+        cacheReportedUncachedInputTokens: number
+        cacheAnomalyCount: number
         segments: Map<string, BotMetricsTimeSeriesSegment>
       }
     >()
@@ -1048,6 +1390,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       totalTokens: number
       requestCount: number
       delegationDepth: number
+      cacheReportedRequestCount: number
+      cacheUnavailableRequestCount: number
+      cacheEstimatedRequestCount: number
+      cacheReportedPromptInputTokens: number
+      cacheReportedReadTokens: number
+      cacheReportedWriteTokens: number
+      cacheReportedUncachedInputTokens: number
+      cacheAnomalyCount: number
     }) => {
       const bStart = floorToTimeBucket(sample.at, resolvedBucket)
       let b = buckets.get(bStart)
@@ -1066,6 +1416,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           delegatedCostUsd: 0,
           directRootTokens: 0,
           delegatedTokens: 0,
+          cacheReportedRequestCount: 0,
+          cacheUnavailableRequestCount: 0,
+          cacheEstimatedRequestCount: 0,
+          cacheReportedPromptInputTokens: 0,
+          cacheReportedReadTokens: 0,
+          cacheReportedWriteTokens: 0,
+          cacheReportedUncachedInputTokens: 0,
+          cacheAnomalyCount: 0,
           segments: new Map(),
         }
         buckets.set(bStart, b)
@@ -1078,6 +1436,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       b.cacheWriteTokens += sample.cacheWriteTokens
       b.totalTokens += sample.totalTokens
       b.requestCount += sample.requestCount
+      b.cacheReportedRequestCount += sample.cacheReportedRequestCount
+      b.cacheUnavailableRequestCount += sample.cacheUnavailableRequestCount
+      b.cacheEstimatedRequestCount += sample.cacheEstimatedRequestCount
+      b.cacheReportedPromptInputTokens += sample.cacheReportedPromptInputTokens
+      b.cacheReportedReadTokens += sample.cacheReportedReadTokens
+      b.cacheReportedWriteTokens += sample.cacheReportedWriteTokens
+      b.cacheReportedUncachedInputTokens += sample.cacheReportedUncachedInputTokens
+      b.cacheAnomalyCount += sample.cacheAnomalyCount
       if (sample.delegationDepth === 0) {
         b.directRootCostUsd += sample.knownCostUsd
         b.directRootTokens += sample.totalTokens
@@ -1134,8 +1500,9 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           `SELECT
              e.created_at, e.bot_id, e.bot_name, b.name AS resolved_bot_name,
              e.provider, e.model, e.cause_kind, e.trigger_kind, e.delegation_depth,
-             e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens, e.total_tokens,
-             e.total_cost_usd, e.cost_source
+             e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
+             e.prompt_input_tokens, e.total_tokens, e.usage_source, e.cache_usage_status,
+             e.is_cache_anomaly, e.total_cost_usd, e.cost_source
            FROM bot_ai_exchange_metrics e
            LEFT JOIN bots b ON b.id = e.bot_id
            WHERE ${clause}
@@ -1145,19 +1512,39 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       for (const row of rows) {
         const seg = segmentOf(row)
         const cost = nullableNum(row.total_cost_usd) ?? 0
+        const inTok = num(row.input_tokens)
+        const crTok = num(row.cache_read_tokens)
+        const cwTok = num(row.cache_write_tokens)
+        const promptIn = num(row.prompt_input_tokens) > 0 ? num(row.prompt_input_tokens) : inTok + crTok + cwTok
+        const status = isBotCacheUsageStatus(row.cache_usage_status)
+          ? row.cache_usage_status
+          : normalizeUsageSource(row.usage_source) !== 'provider'
+            ? 'estimated'
+            : crTok > 0 || cwTok > 0
+              ? 'reported'
+              : 'unavailable'
+        const isReported = status === 'reported'
         addSample({
           at: num(row.created_at),
           segKey: seg.key,
           segLabel: seg.label,
           knownCostUsd: cost,
           unknownCostCount: row.cost_source === 'unknown' ? 1 : 0,
-          inputTokens: num(row.input_tokens),
+          inputTokens: inTok,
           outputTokens: num(row.output_tokens),
-          cacheReadTokens: num(row.cache_read_tokens),
-          cacheWriteTokens: num(row.cache_write_tokens),
+          cacheReadTokens: crTok,
+          cacheWriteTokens: cwTok,
           totalTokens: num(row.total_tokens),
           requestCount: 1,
           delegationDepth: num(row.delegation_depth),
+          cacheReportedRequestCount: isReported ? 1 : 0,
+          cacheUnavailableRequestCount: status === 'unavailable' ? 1 : 0,
+          cacheEstimatedRequestCount: status === 'estimated' ? 1 : 0,
+          cacheReportedPromptInputTokens: isReported ? promptIn : 0,
+          cacheReportedReadTokens: isReported ? crTok : 0,
+          cacheReportedWriteTokens: isReported ? cwTok : 0,
+          cacheReportedUncachedInputTokens: isReported ? inTok : 0,
+          cacheAnomalyCount: num(row.is_cache_anomaly) !== 0 ? 1 : 0,
         })
       }
     }
@@ -1171,7 +1558,13 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              r.bucket_start, r.bot_id, r.bot_name, b.name AS resolved_bot_name,
              r.provider, r.model, r.cause_kind, r.trigger_kind, r.delegation_depth,
              r.exchange_count, r.input_tokens, r.output_tokens, r.cache_read_tokens,
-             r.cache_write_tokens, r.total_tokens, r.known_cost_usd, r.unknown_cost_count
+             r.cache_write_tokens, r.total_tokens, r.known_cost_usd, r.unknown_cost_count,
+             r.estimated_usage_count,
+             r.cache_reported_exchange_count, r.cache_reported_prompt_input_tokens,
+             r.cache_reported_read_tokens, r.cache_reported_write_tokens,
+             r.cache_reported_uncached_input_tokens,
+             r.cache_unavailable_exchange_count, r.cache_estimated_exchange_count,
+             r.cache_anomaly_count
            FROM bot_metrics_rollups r
            LEFT JOIN bots b ON b.id = r.bot_id
            WHERE ${clause}
@@ -1180,19 +1573,62 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         .all(...params)
       for (const row of rows) {
         const seg = segmentOf(row)
+        const hasV36 =
+          num(row.cache_reported_exchange_count) +
+            num(row.cache_unavailable_exchange_count) +
+            num(row.cache_estimated_exchange_count) >
+          0
+        const inTok = num(row.input_tokens)
+        const crTok = num(row.cache_read_tokens)
+        const cwTok = num(row.cache_write_tokens)
+        const exCount = num(row.exchange_count)
+        const estCount = num(row.estimated_usage_count)
+        const legacyReported = !hasV36 && (crTok > 0 || cwTok > 0)
         addSample({
           at: num(row.bucket_start),
           segKey: seg.key,
           segLabel: seg.label,
           knownCostUsd: num(row.known_cost_usd),
           unknownCostCount: num(row.unknown_cost_count),
-          inputTokens: num(row.input_tokens),
+          inputTokens: inTok,
           outputTokens: num(row.output_tokens),
-          cacheReadTokens: num(row.cache_read_tokens),
-          cacheWriteTokens: num(row.cache_write_tokens),
+          cacheReadTokens: crTok,
+          cacheWriteTokens: cwTok,
           totalTokens: num(row.total_tokens),
-          requestCount: num(row.exchange_count),
+          requestCount: exCount,
           delegationDepth: num(row.delegation_depth),
+          cacheReportedRequestCount: hasV36
+            ? num(row.cache_reported_exchange_count)
+            : legacyReported
+              ? Math.max(0, exCount - estCount)
+              : 0,
+          cacheUnavailableRequestCount: hasV36
+            ? num(row.cache_unavailable_exchange_count)
+            : legacyReported
+              ? 0
+              : Math.max(0, exCount - estCount),
+          cacheEstimatedRequestCount: hasV36 ? num(row.cache_estimated_exchange_count) : estCount,
+          cacheReportedPromptInputTokens: hasV36
+            ? num(row.cache_reported_prompt_input_tokens)
+            : legacyReported
+              ? inTok + crTok + cwTok
+              : 0,
+          cacheReportedReadTokens: hasV36
+            ? num(row.cache_reported_read_tokens)
+            : legacyReported
+              ? crTok
+              : 0,
+          cacheReportedWriteTokens: hasV36
+            ? num(row.cache_reported_write_tokens)
+            : legacyReported
+              ? cwTok
+              : 0,
+          cacheReportedUncachedInputTokens: hasV36
+            ? num(row.cache_reported_uncached_input_tokens)
+            : legacyReported
+              ? inTok
+              : 0,
+          cacheAnomalyCount: num(row.cache_anomaly_count),
         })
       }
     }
@@ -1213,6 +1649,18 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         delegatedCostUsd: b.delegatedCostUsd,
         directRootTokens: b.directRootTokens,
         delegatedTokens: b.delegatedTokens,
+        cacheReportedRequestCount: b.cacheReportedRequestCount,
+        cacheUnavailableRequestCount: b.cacheUnavailableRequestCount,
+        cacheEstimatedRequestCount: b.cacheEstimatedRequestCount,
+        cacheReportedPromptInputTokens: b.cacheReportedPromptInputTokens,
+        cacheReportedReadTokens: b.cacheReportedReadTokens,
+        cacheReportedWriteTokens: b.cacheReportedWriteTokens,
+        cacheReportedUncachedInputTokens: b.cacheReportedUncachedInputTokens,
+        cacheHitRate:
+          b.cacheReportedPromptInputTokens > 0
+            ? b.cacheReportedReadTokens / b.cacheReportedPromptInputTokens
+            : null,
+        cacheAnomalyCount: b.cacheAnomalyCount,
         segments: [...b.segments.values()].sort(
           (a, c) => c.knownCostUsd - a.knownCostUsd || c.totalTokens - a.totalTokens || a.label.localeCompare(c.label),
         ),
@@ -1238,9 +1686,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         delegatedKnownCostUsd: number
         delegatedRequestCount: number
         delegatedUnknownCostCount: number
-        inputTokens: number
-        cacheReadTokens: number
-        cacheWriteTokens: number
+        cacheReportedPromptInputTokens: number
+        cacheReportedReadTokens: number
+        cacheReportedRequestCount: number
+        cacheAnomalyCount: number
         durationSum: number
         errorCount: number
         estimatedUsageCount: number
@@ -1262,9 +1711,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           delegatedKnownCostUsd: 0,
           delegatedRequestCount: 0,
           delegatedUnknownCostCount: 0,
-          inputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
+          cacheReportedPromptInputTokens: 0,
+          cacheReportedReadTokens: 0,
+          cacheReportedRequestCount: 0,
+          cacheAnomalyCount: 0,
           durationSum: 0,
           errorCount: 0,
           estimatedUsageCount: 0,
@@ -1286,9 +1736,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COUNT(*) AS request_count,
              COUNT(DISTINCT e.turn_id) AS turn_count,
              COALESCE(SUM(e.total_tokens), 0) AS total_tokens,
-             COALESCE(SUM(e.input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(e.cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(e.cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN ${RAW_PROMPT_IN_SQL} ELSE 0 END), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN e.cache_read_tokens ELSE 0 END), 0) AS cache_reported_read,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN 1 ELSE 0 END), 0) AS cache_reported_count,
+             COALESCE(SUM(CASE WHEN e.is_cache_anomaly != 0 THEN 1 ELSE 0 END), 0) AS cache_anomaly_count,
              COALESCE(SUM(CASE WHEN e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS known_cost_usd,
              COALESCE(SUM(CASE WHEN e.cost_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_cost_count,
              COALESCE(SUM(e.duration_ms), 0) AS duration_sum,
@@ -1310,9 +1761,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         entry.directTokens += num(row.total_tokens)
         entry.directKnownCostUsd += num(row.known_cost_usd)
         entry.directUnknownCostCount += num(row.unknown_cost_count)
-        entry.inputTokens += num(row.input_tokens)
-        entry.cacheReadTokens += num(row.cache_read_tokens)
-        entry.cacheWriteTokens += num(row.cache_write_tokens)
+        entry.cacheReportedPromptInputTokens += num(row.cache_reported_prompt_in)
+        entry.cacheReportedReadTokens += num(row.cache_reported_read)
+        entry.cacheReportedRequestCount += num(row.cache_reported_count)
+        entry.cacheAnomalyCount += num(row.cache_anomaly_count)
         entry.durationSum += num(row.duration_sum)
         entry.errorCount += num(row.error_count)
         entry.estimatedUsageCount += num(row.estimated_usage_count)
@@ -1394,9 +1846,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(NULLIF(b.name, ''), NULLIF(r.bot_name, ''), r.bot_id) AS resolved_name,
              COALESCE(SUM(r.exchange_count), 0) AS request_count,
              COALESCE(SUM(r.total_tokens), 0) AS total_tokens,
-             COALESCE(SUM(r.input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(r.cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(r.cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(${ROLLUP_REPORTED_PROMPT_SQL.replace(/\b(cache_|exchange_count|estimated_usage_count|input_tokens)/g, 'r.$1')}), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(${ROLLUP_REPORTED_READ_SQL.replace(/\b(cache_|exchange_count|estimated_usage_count|input_tokens)/g, 'r.$1')}), 0) AS cache_reported_read,
+             COALESCE(SUM(${ROLLUP_REPORTED_COUNT_SQL.replace(/\b(cache_|exchange_count|estimated_usage_count|input_tokens)/g, 'r.$1')}), 0) AS cache_reported_count,
+             COALESCE(SUM(r.cache_anomaly_count), 0) AS cache_anomaly_count,
              COALESCE(SUM(r.known_cost_usd), 0) AS known_cost_usd,
              COALESCE(SUM(r.unknown_cost_count), 0) AS unknown_cost_count,
              COALESCE(SUM(r.duration_ms_sum), 0) AS duration_sum,
@@ -1416,9 +1869,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         entry.directTokens += num(row.total_tokens)
         entry.directKnownCostUsd += num(row.known_cost_usd)
         entry.directUnknownCostCount += num(row.unknown_cost_count)
-        entry.inputTokens += num(row.input_tokens)
-        entry.cacheReadTokens += num(row.cache_read_tokens)
-        entry.cacheWriteTokens += num(row.cache_write_tokens)
+        entry.cacheReportedPromptInputTokens += num(row.cache_reported_prompt_in)
+        entry.cacheReportedReadTokens += num(row.cache_reported_read)
+        entry.cacheReportedRequestCount += num(row.cache_reported_count)
+        entry.cacheAnomalyCount += num(row.cache_anomaly_count)
         entry.durationSum += num(row.duration_sum)
         entry.errorCount += num(row.error_count)
         entry.estimatedUsageCount += num(row.estimated_usage_count)
@@ -1427,7 +1881,6 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
     return [...byBot.values()]
       .map((entry): BotMetricsBotLeaderboardRow => {
-        const promptDenom = entry.inputTokens + entry.cacheReadTokens + entry.cacheWriteTokens
         return {
           botId: entry.botId,
           botName: entry.botName,
@@ -1444,7 +1897,12 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           inclusiveKnownCostUsd: entry.directKnownCostUsd + entry.delegatedKnownCostUsd,
           inclusiveRequestCount: entry.requestCount + entry.delegatedRequestCount,
           inclusiveUnknownCostCount: entry.directUnknownCostCount + entry.delegatedUnknownCostCount,
-          cacheHitRate: promptDenom > 0 ? entry.cacheReadTokens / promptDenom : null,
+          cacheHitRate:
+            entry.cacheReportedPromptInputTokens > 0
+              ? entry.cacheReportedReadTokens / entry.cacheReportedPromptInputTokens
+              : null,
+          cacheReportedRequestCount: entry.cacheReportedRequestCount,
+          cacheAnomalyCount: entry.cacheAnomalyCount,
           avgLatencyMs: entry.requestCount > 0 ? entry.durationSum / entry.requestCount : null,
           errorRate: entry.requestCount > 0 ? entry.errorCount / entry.requestCount : null,
           estimatedUsageCount: entry.estimatedUsageCount,
@@ -1476,6 +1934,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         outputTokens: number
         cacheReadTokens: number
         cacheWriteTokens: number
+        cacheReportedPromptInputTokens: number
+        cacheReportedReadTokens: number
+        cacheReportedRequestCount: number
+        cacheAnomalyCount: number
         knownCostUsd: number
         unknownCostCount: number
         durationSum: number
@@ -1484,7 +1946,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       }
     >()
 
-    const addRow = (row: Record<string, unknown>, isRollup: boolean) => {
+    const addRow = (row: Record<string, unknown>, _isRollup: boolean) => {
       const provider = cleanStr(row.provider) || 'unknown'
       const model = cleanStr(row.model) || 'unknown'
       const api = cleanStr(row.api) || ''
@@ -1501,6 +1963,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           outputTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
+          cacheReportedPromptInputTokens: 0,
+          cacheReportedReadTokens: 0,
+          cacheReportedRequestCount: 0,
+          cacheAnomalyCount: 0,
           knownCostUsd: 0,
           unknownCostCount: 0,
           durationSum: 0,
@@ -1509,12 +1975,16 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         }
         byKey.set(key, entry)
       }
-      entry.requestCount += num(isRollup ? row.request_count : row.request_count)
+      entry.requestCount += num(row.request_count)
       entry.totalTokens += num(row.total_tokens)
       entry.inputTokens += num(row.input_tokens)
       entry.outputTokens += num(row.output_tokens)
       entry.cacheReadTokens += num(row.cache_read_tokens)
       entry.cacheWriteTokens += num(row.cache_write_tokens)
+      entry.cacheReportedPromptInputTokens += num(row.cache_reported_prompt_in)
+      entry.cacheReportedReadTokens += num(row.cache_reported_read)
+      entry.cacheReportedRequestCount += num(row.cache_reported_count)
+      entry.cacheAnomalyCount += num(row.cache_anomaly_count)
       entry.knownCostUsd += num(row.known_cost_usd)
       entry.unknownCostCount += num(row.unknown_cost_count)
       entry.durationSum += num(row.duration_sum)
@@ -1536,6 +2006,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(e.output_tokens), 0) AS output_tokens,
              COALESCE(SUM(e.cache_read_tokens), 0) AS cache_read_tokens,
              COALESCE(SUM(e.cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN ${RAW_PROMPT_IN_SQL} ELSE 0 END), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN e.cache_read_tokens ELSE 0 END), 0) AS cache_reported_read,
+             COALESCE(SUM(CASE WHEN ${RAW_IS_REPORTED_SQL} THEN 1 ELSE 0 END), 0) AS cache_reported_count,
+             COALESCE(SUM(CASE WHEN e.is_cache_anomaly != 0 THEN 1 ELSE 0 END), 0) AS cache_anomaly_count,
              COALESCE(SUM(CASE WHEN e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS known_cost_usd,
              COALESCE(SUM(CASE WHEN e.cost_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_cost_count,
              COALESCE(SUM(e.duration_ms), 0) AS duration_sum,
@@ -1561,6 +2035,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(output_tokens), 0) AS output_tokens,
              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(${ROLLUP_REPORTED_PROMPT_SQL}), 0) AS cache_reported_prompt_in,
+             COALESCE(SUM(${ROLLUP_REPORTED_READ_SQL}), 0) AS cache_reported_read,
+             COALESCE(SUM(${ROLLUP_REPORTED_COUNT_SQL}), 0) AS cache_reported_count,
+             COALESCE(SUM(cache_anomaly_count), 0) AS cache_anomaly_count,
              COALESCE(SUM(known_cost_usd), 0) AS known_cost_usd,
              COALESCE(SUM(unknown_cost_count), 0) AS unknown_cost_count,
              COALESCE(SUM(duration_ms_sum), 0) AS duration_sum,
@@ -1576,7 +2054,6 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
     return [...byKey.values()]
       .map((entry): BotMetricsModelLeaderboardRow => {
-        const promptDenom = entry.inputTokens + entry.cacheReadTokens + entry.cacheWriteTokens
         const allUnknown = entry.requestCount > 0 && entry.unknownCostCount >= entry.requestCount
         return {
           provider: entry.provider,
@@ -1587,11 +2064,17 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           inputTokens: entry.inputTokens,
           outputTokens: entry.outputTokens,
           cacheReadTokens: entry.cacheReadTokens,
+          cacheWriteTokens: entry.cacheWriteTokens,
           knownCostUsd: entry.knownCostUsd,
           unknownCostCount: entry.unknownCostCount,
           costPerRequestUsd: entry.requestCount > 0 && !allUnknown ? entry.knownCostUsd / entry.requestCount : null,
           tokensPerRequest: entry.requestCount > 0 ? entry.totalTokens / entry.requestCount : null,
-          cacheHitRate: promptDenom > 0 ? entry.cacheReadTokens / promptDenom : null,
+          cacheHitRate:
+            entry.cacheReportedPromptInputTokens > 0
+              ? entry.cacheReportedReadTokens / entry.cacheReportedPromptInputTokens
+              : null,
+          cacheReportedRequestCount: entry.cacheReportedRequestCount,
+          cacheAnomalyCount: entry.cacheAnomalyCount,
           avgLatencyMs: entry.requestCount > 0 ? entry.durationSum / entry.requestCount : null,
           errorRate: entry.requestCount > 0 ? entry.errorCount / entry.requestCount : null,
           estimatedUsageCount: entry.estimatedUsageCount,
@@ -1845,6 +2328,77 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       )
   }
 
+  function queryCacheAnomalies(filter: BotMetricsFilter, limit = 50): BotMetricsCacheAnomalyRow[] {
+    const fromMs = Math.floor(filter.from)
+    const toMs = Math.floor(filter.to)
+    const { clause, params } = buildExchangeWhere(filter, 'e', fromMs, toMs)
+    const rows = db
+      .prepare(
+        `SELECT
+           e.exchange_id,
+           e.bot_id,
+           COALESCE(NULLIF(b.name, ''), NULLIF(e.bot_name, ''), e.bot_id) AS resolved_bot_name,
+           e.trace_id,
+           e.turn_id,
+           e.source,
+           e.provider,
+           e.model,
+           e.api,
+           e.created_at,
+           e.prompt_input_tokens,
+           e.input_tokens,
+           e.cache_read_tokens,
+           e.cache_write_tokens,
+           e.cache_hit_rate,
+           e.previous_comparable_exchange_id,
+           prev.cache_hit_rate AS prev_cache_hit_rate,
+           e.elapsed_since_previous_ms,
+           e.cache_diagnosis,
+           e.cache_diagnosis_factors_json,
+           CASE WHEN ex.id IS NOT NULL THEN 1 ELSE 0 END AS has_retained_exchange
+         FROM bot_ai_exchange_metrics e
+         LEFT JOIN bots b ON b.id = e.bot_id
+         LEFT JOIN bot_ai_exchanges ex ON ex.id = e.exchange_id
+         LEFT JOIN bot_ai_exchange_metrics prev ON prev.exchange_id = e.previous_comparable_exchange_id
+         WHERE ${clause}
+           AND e.is_cache_anomaly != 0
+         ORDER BY e.created_at DESC, e.rowid DESC
+         LIMIT ?`,
+      )
+      .all(...params, Math.max(1, Math.min(200, Math.floor(limit))))
+
+    return rows.map((r): BotMetricsCacheAnomalyRow => {
+      const inTok = num(r.input_tokens)
+      const crTok = num(r.cache_read_tokens)
+      const cwTok = num(r.cache_write_tokens)
+      const promptIn = num(r.prompt_input_tokens) > 0 ? num(r.prompt_input_tokens) : inTok + crTok + cwTok
+      const diag = isBotCacheDiagnosis(r.cache_diagnosis) ? r.cache_diagnosis : null
+      return {
+        exchangeId: cleanStr(r.exchange_id),
+        botId: cleanStr(r.bot_id),
+        botName: cleanStr(r.resolved_bot_name) || cleanStr(r.bot_id),
+        traceId: cleanStr(r.trace_id),
+        turnId: cleanStr(r.turn_id),
+        source: (cleanStr(r.source) || 'chat') as BotAiExchangeSource,
+        provider: nullableStr(r.provider),
+        model: nullableStr(r.model),
+        api: nullableStr(r.api),
+        createdAt: num(r.created_at),
+        promptInputTokens: promptIn,
+        inputTokens: inTok,
+        cacheReadTokens: crTok,
+        cacheWriteTokens: cwTok,
+        cacheHitRate: nullableNum(r.cache_hit_rate),
+        previousComparableExchangeId: nullableStr(r.previous_comparable_exchange_id),
+        previousCacheHitRate: nullableNum(r.prev_cache_hit_rate),
+        elapsedSincePreviousMs: nullableNum(r.elapsed_since_previous_ms),
+        cacheDiagnosis: diag,
+        cacheDiagnosisFactors: parseCacheDiagnosisFactors(r.cache_diagnosis_factors_json),
+        hasRetainedExchange: num(r.has_retained_exchange) !== 0,
+      }
+    })
+  }
+
   function queryFilterOptions(): BotMetricsFilterOptions {
     const botsMap = new Map<string, string>()
     for (const r of db.prepare('SELECT id, name FROM bots ORDER BY name COLLATE NOCASE ASC').all()) {
@@ -1960,6 +2514,93 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       })
     },
 
+    getComparableCacheContext(input) {
+      return queryComparableCacheContext(input)
+    },
+
+    getExchangeCacheDiagnosis(exchangeId) {
+      const id = exchangeId.trim()
+      if (!id) return null
+      const row = db
+        .prepare(
+          `SELECT
+             e.*,
+             COALESCE(NULLIF(b.name, ''), NULLIF(e.bot_name, ''), e.bot_id) AS resolved_bot_name,
+             CASE WHEN ex.id IS NOT NULL THEN 1 ELSE 0 END AS has_retained_exchange
+           FROM bot_ai_exchange_metrics e
+           LEFT JOIN bots b ON b.id = e.bot_id
+           LEFT JOIN bot_ai_exchanges ex ON ex.id = e.exchange_id
+           WHERE e.exchange_id = ?`,
+        )
+        .get(id)
+      if (!row) return null
+
+      const exchange = rowToComparableSummary(row)
+      const prevId = nullableStr(row.previous_comparable_exchange_id)
+      let previousComparable: BotExchangeCacheComparableSummary | null = null
+      if (prevId) {
+        const prevRow = db
+          .prepare(
+            `SELECT
+               e.*,
+               COALESCE(NULLIF(b.name, ''), NULLIF(e.bot_name, ''), e.bot_id) AS resolved_bot_name,
+               CASE WHEN ex.id IS NOT NULL THEN 1 ELSE 0 END AS has_retained_exchange
+             FROM bot_ai_exchange_metrics e
+             LEFT JOIN bots b ON b.id = e.bot_id
+             LEFT JOIN bot_ai_exchanges ex ON ex.id = e.exchange_id
+             WHERE e.exchange_id = ?`,
+          )
+          .get(prevId)
+        if (prevRow) {
+          previousComparable = rowToComparableSummary(prevRow)
+        }
+      }
+
+      const ttlInfo = resolveProviderCacheTtl(exchange.provider, exchange.model, exchange.api)
+      const hashComparison = compareComparableCacheState(
+        {
+          sessionId: exchange.sessionId,
+          provider: exchange.provider,
+          model: exchange.model,
+          api: exchange.api,
+          systemPromptHash: exchange.systemPromptHash,
+          toolsHash: exchange.toolsHash,
+          conversationPrefixHash: exchange.conversationPrefixHash,
+          isNewSession: exchange.isNewSession,
+          afterCompaction: exchange.afterCompaction,
+        },
+        previousComparable
+          ? {
+              sessionId: previousComparable.sessionId,
+              provider: previousComparable.provider,
+              model: previousComparable.model,
+              api: previousComparable.api,
+              systemPromptHash: previousComparable.systemPromptHash,
+              toolsHash: previousComparable.toolsHash,
+              conversationPrefixHash: previousComparable.conversationPrefixHash,
+              conversationPostResponseHash: previousComparable.conversationPostResponseHash,
+            }
+          : null,
+      )
+      const storedDiag = isBotCacheDiagnosis(row.cache_diagnosis) ? row.cache_diagnosis : null
+      const factors = parseCacheDiagnosisFactors(row.cache_diagnosis_factors_json)
+      const isLegacyMetricRow = row.cache_usage_status === null
+
+      return {
+        exchange,
+        previousComparable,
+        previousComparableExchangeId: prevId,
+        elapsedSincePreviousMs: nullableNum(row.elapsed_since_previous_ms),
+        ttlHeuristicMs: ttlInfo.ttlMs,
+        ttlCaveat: ttlInfo.caveat,
+        cacheDiagnosis: storedDiag,
+        cacheDiagnosisFactors: factors,
+        isCacheAnomaly: num(row.is_cache_anomaly) !== 0,
+        hashComparison,
+        isLegacyMetricRow,
+      }
+    },
+
     recordExchangeMetric(input) {
       return withTransaction(db, () => {
         const createdAt = Math.floor(input.createdAt)
@@ -1970,15 +2611,119 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         const toolCount = Math.max(0, Math.floor(input.toolCount))
         const depth = Math.max(0, Math.floor(input.delegationDepth))
         const botName = input.botName.trim() || input.botId
+        const sessionId = input.sessionId?.trim() || null
         const parentTurnId = input.parentTurnId?.trim() || null
         const parentBotId = input.parentBotId?.trim() || null
         const errorMessage = sanitizeErrorMessage(input.errorMessage)
         const errorCategory = input.errorCategory?.trim() || null
+        const source = input.source || 'chat'
+        const provider = input.provider?.trim() || null
+        const model = input.model?.trim() || null
+        const apiStr = input.api?.trim() || null
+
+        const inTok = Math.max(0, Math.round(input.inputTokens))
+        const outTok = Math.max(0, Math.round(input.outputTokens))
+        const crTok = Math.max(0, Math.round(input.cacheReadTokens))
+        const cwTok = Math.max(0, Math.round(input.cacheWriteTokens))
+        const reasTok = Math.max(0, Math.round(input.reasoningTokens))
+        const totTok = Math.max(0, Math.round(input.totalTokens))
+        const promptInTok =
+          typeof input.promptInputTokens === 'number' && Number.isFinite(input.promptInputTokens) && input.promptInputTokens >= 0
+            ? Math.round(input.promptInputTokens)
+            : inTok + crTok + cwTok
+
+        // Resolve cacheUsageStatus, cacheHitRate, cacheSavingsUsd, and diagnosis if not pre-supplied.
+        const needsAutoDiagnosis = input.cacheDiagnosis === undefined && input.previousComparableExchangeId === undefined
+        const comparableCtx = needsAutoDiagnosis
+          ? queryComparableCacheContext({ botId: input.botId, source, provider, model, api: apiStr })
+          : null
+
+        const cacheUsageStatus: BotCacheUsageStatus =
+          input.cacheUsageStatus ??
+          (input.usageSource !== 'provider'
+            ? 'estimated'
+            : crTok > 0 ||
+                cwTok > 0 ||
+                isKnownCacheReportingProvider(provider, apiStr) ||
+                Boolean(comparableCtx?.previousSameModelReportedCache)
+              ? 'reported'
+              : 'unavailable')
+
+        const cacheHitRate: number | null =
+          input.cacheHitRate !== undefined
+            ? input.cacheHitRate
+            : cacheUsageStatus === 'reported' && promptInTok > 0
+              ? crTok / promptInTok
+              : null
+
+        let cacheSavingsUsd: number | null =
+          input.cacheSavingsUsd !== undefined ? input.cacheSavingsUsd : null
+        if (
+          input.cacheSavingsUsd === undefined &&
+          crTok > 0 &&
+          inTok > 0 &&
+          input.inputCostUsd !== null &&
+          input.cacheReadCostUsd !== null
+        ) {
+          const saved = (input.inputCostUsd / inTok) * crTok - input.cacheReadCostUsd
+          cacheSavingsUsd = saved > 0 ? saved : null
+        }
+
+        const systemPromptHash = input.systemPromptHash?.trim() || null
+        const toolsHash = input.toolsHash?.trim() || null
+        const conversationPrefixHash = input.conversationPrefixHash?.trim() || null
+        const conversationPostResponseHash = input.conversationPostResponseHash?.trim() || null
+        const isNewSession = Boolean(input.isNewSession)
+        const afterCompaction = Boolean(input.afterCompaction)
+
+        let previousComparableExchangeId = input.previousComparableExchangeId ?? null
+        let elapsedSincePreviousMs = input.elapsedSincePreviousMs ?? null
+        let cacheDiagnosis: BotCacheDiagnosis | null = input.cacheDiagnosis ?? null
+        let cacheDiagnosisFactors: readonly BotCacheDiagnosisFactor[] = input.cacheDiagnosisFactors ?? []
+        let isCacheAnomaly = Boolean(input.isCacheAnomaly)
+
+        if (needsAutoDiagnosis && comparableCtx) {
+          const diag = classifyCacheDiagnosis({
+            current: {
+              exchangeId: input.exchangeId,
+              sessionId,
+              provider,
+              model,
+              api: apiStr,
+              status: input.status,
+              createdAt,
+              completedAt,
+              promptInputTokens: promptInTok,
+              inputTokens: inTok,
+              cacheReadTokens: crTok,
+              cacheWriteTokens: cwTok,
+              cacheUsageStatus,
+              cacheHitRate,
+              systemPromptHash,
+              toolsHash,
+              conversationPrefixHash,
+              conversationPostResponseHash,
+              isNewSession,
+              afterCompaction,
+              messageCount,
+            },
+            previous: comparableCtx.previous,
+            recentBaseline: comparableCtx.recentBaseline,
+          })
+          previousComparableExchangeId = comparableCtx.previous?.exchangeId ?? null
+          elapsedSincePreviousMs = diag.elapsedSincePreviousMs
+          cacheDiagnosis = diag.cacheDiagnosis
+          cacheDiagnosisFactors = diag.cacheDiagnosisFactors
+          isCacheAnomaly = diag.isCacheAnomaly
+        }
+
+        const factorsJson = cacheDiagnosisFactors.length > 0 ? JSON.stringify(cacheDiagnosisFactors) : null
 
         const insertRes = stmtInsertExchangeIgnore.run(
           input.exchangeId,
           input.botId,
           botName,
+          sessionId,
           input.traceId,
           input.turnId,
           parentTurnId,
@@ -1986,10 +2731,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           input.causeKind,
           input.triggerKind,
           depth,
-          input.source || 'chat',
-          input.provider?.trim() || null,
-          input.model?.trim() || null,
-          input.api?.trim() || null,
+          source,
+          provider,
+          model,
+          apiStr,
           input.reasoningLevel?.trim() || null,
           input.status,
           createdAt,
@@ -2000,13 +2745,28 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           toolCount,
           errorCategory,
           errorMessage,
-          Math.max(0, Math.round(input.inputTokens)),
-          Math.max(0, Math.round(input.outputTokens)),
-          Math.max(0, Math.round(input.cacheReadTokens)),
-          Math.max(0, Math.round(input.cacheWriteTokens)),
-          Math.max(0, Math.round(input.reasoningTokens)),
-          Math.max(0, Math.round(input.totalTokens)),
+          inTok,
+          outTok,
+          crTok,
+          cwTok,
+          promptInTok,
+          reasTok,
+          totTok,
           input.usageSource,
+          cacheUsageStatus,
+          cacheHitRate,
+          cacheSavingsUsd,
+          systemPromptHash,
+          toolsHash,
+          conversationPrefixHash,
+          conversationPostResponseHash,
+          isNewSession ? 1 : 0,
+          afterCompaction ? 1 : 0,
+          previousComparableExchangeId,
+          elapsedSincePreviousMs,
+          cacheDiagnosis,
+          factorsJson,
+          isCacheAnomaly ? 1 : 0,
           input.inputCostUsd,
           input.outputCostUsd,
           input.cacheReadCostUsd,
@@ -2046,13 +2806,6 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         const knownCost = input.totalCostUsd ?? 0
         const unknownCostInc = input.costSource === 'unknown' ? 1 : 0
         const estUsageInc = input.usageSource !== 'provider' ? 1 : 0
-
-        const inTok = Math.max(0, Math.round(input.inputTokens))
-        const outTok = Math.max(0, Math.round(input.outputTokens))
-        const crTok = Math.max(0, Math.round(input.cacheReadTokens))
-        const cwTok = Math.max(0, Math.round(input.cacheWriteTokens))
-        const reasTok = Math.max(0, Math.round(input.reasoningTokens))
-        const totTok = Math.max(0, Math.round(input.totalTokens))
 
         stmtAccumulateTurnFromExchange.run(
           isError,
@@ -2098,16 +2851,19 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         const rollupDims = [
           input.botId,
           botName,
-          input.provider?.trim() || '',
-          input.model?.trim() || '',
-          input.api?.trim() || '',
+          provider || '',
+          model || '',
+          apiStr || '',
           input.reasoningLevel?.trim() || '',
-          input.source || 'chat',
+          source,
           input.triggerKind,
           input.causeKind,
           depth,
           parentBotId || '',
         ] as const
+
+        const isReported = cacheUsageStatus === 'reported'
+        const hasSavings = cacheSavingsUsd !== null && cacheSavingsUsd > 0
 
         const rollupVals = [
           isOk,
@@ -2129,6 +2885,16 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           input.cacheReadCostUsd ?? 0,
           input.cacheWriteCostUsd ?? 0,
           unknownCostInc,
+          isReported ? 1 : 0,
+          isReported ? promptInTok : 0,
+          isReported ? crTok : 0,
+          isReported ? cwTok : 0,
+          isReported ? inTok : 0,
+          cacheUsageStatus === 'unavailable' ? 1 : 0,
+          cacheUsageStatus === 'estimated' ? 1 : 0,
+          hasSavings ? cacheSavingsUsd! : 0,
+          hasSavings ? 1 : 0,
+          isCacheAnomaly ? 1 : 0,
           completedAt,
         ] as const
 
@@ -2215,6 +2981,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
             latencyP50Ms: computeDelta(kpis.latencyP50Ms, prevKpis.latencyP50Ms),
             errorRate: computeDelta(kpis.errorRate, prevKpis.errorRate),
             delegatedTokenShare: computeDelta(kpis.delegatedTokenShare, prevKpis.delegatedTokenShare),
+            cacheHitRate: computeDelta(kpis.cacheHitRate, prevKpis.cacheHitRate),
           },
         }
       }
@@ -2232,6 +2999,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         modelLeaderboard: queryModelLeaderboard(filter),
         causeBreakdown: queryCauseBreakdown(filter),
         edges: queryEdges(filter),
+        cacheAnomalies: queryCacheAnomalies(filter),
         filterOptions: queryFilterOptions(),
         generatedAt: nowMs,
       }
@@ -2377,6 +3145,12 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           outTok: number
           crTok: number
           cwTok: number
+          cacheReportedPromptIn: number
+          cacheReportedRead: number
+          cacheReportedCount: number
+          cacheAnomalyCount: number
+          cacheSavingsSum: number
+          hasCacheSavings: boolean
           knownCost: number
           unknownCount: number
           estCount: number
@@ -2386,6 +3160,23 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
       for (const r of exRows) {
         const tId = cleanStr(r.turn_id)
+        const inTok = num(r.input_tokens)
+        const crTok = num(r.cache_read_tokens)
+        const cwTok = num(r.cache_write_tokens)
+        const promptIn = num(r.prompt_input_tokens) > 0 ? num(r.prompt_input_tokens) : inTok + crTok + cwTok
+        const usageSource = normalizeUsageSource(r.usage_source)
+        const cacheUsageStatus: BotCacheUsageStatus | null = isBotCacheUsageStatus(r.cache_usage_status)
+          ? r.cache_usage_status
+          : null
+        const isReported =
+          cacheUsageStatus === 'reported' ||
+          (cacheUsageStatus === null && usageSource === 'provider' && (crTok > 0 || cwTok > 0))
+        const storedHit = nullableNum(r.cache_hit_rate)
+        const cacheHitRate = storedHit !== null ? storedHit : isReported && promptIn > 0 ? crTok / promptIn : null
+        const cacheSavingsUsd = nullableNum(r.cache_savings_usd)
+        const cacheDiagnosis = isBotCacheDiagnosis(r.cache_diagnosis) ? r.cache_diagnosis : null
+        const isCacheAnomaly = num(r.is_cache_anomaly) !== 0
+
         const ref: BotMetricsTurnExchangeRef = {
           exchangeId: cleanStr(r.exchange_id),
           source: (cleanStr(r.source) || 'chat') as BotAiExchangeSource,
@@ -2394,8 +3185,17 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           status: (r.status === 'error' || r.status === 'aborted' ? r.status : 'ok') as BotAiExchangeStatus,
           createdAt: num(r.created_at),
           durationMs: num(r.duration_ms),
+          inputTokens: inTok,
+          cacheReadTokens: crTok,
+          cacheWriteTokens: cwTok,
+          promptInputTokens: promptIn,
           totalTokens: num(r.total_tokens),
-          usageSource: normalizeUsageSource(r.usage_source),
+          usageSource,
+          cacheUsageStatus,
+          cacheHitRate,
+          cacheSavingsUsd,
+          cacheDiagnosis,
+          isCacheAnomaly,
           totalCostUsd: nullableNum(r.total_cost_usd),
           costSource: normalizeCostSource(r.cost_source),
           hasRetainedExchange: num(r.has_retained_exchange) !== 0,
@@ -2410,16 +3210,32 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           outTok: 0,
           crTok: 0,
           cwTok: 0,
+          cacheReportedPromptIn: 0,
+          cacheReportedRead: 0,
+          cacheReportedCount: 0,
+          cacheAnomalyCount: 0,
+          cacheSavingsSum: 0,
+          hasCacheSavings: false,
           knownCost: 0,
           unknownCount: 0,
           estCount: 0,
           errorCount: 0,
         }
         acc.tokens += num(r.total_tokens)
-        acc.inTok += num(r.input_tokens)
+        acc.inTok += inTok
         acc.outTok += num(r.output_tokens)
-        acc.crTok += num(r.cache_read_tokens)
-        acc.cwTok += num(r.cache_write_tokens)
+        acc.crTok += crTok
+        acc.cwTok += cwTok
+        if (isReported) {
+          acc.cacheReportedPromptIn += promptIn
+          acc.cacheReportedRead += crTok
+          acc.cacheReportedCount += 1
+        }
+        if (isCacheAnomaly) acc.cacheAnomalyCount += 1
+        if (cacheSavingsUsd !== null && cacheSavingsUsd > 0) {
+          acc.cacheSavingsSum += cacheSavingsUsd
+          acc.hasCacheSavings = true
+        }
         acc.knownCost += nullableNum(r.total_cost_usd) ?? 0
         if (r.cost_source === 'unknown') acc.unknownCount += 1
         if (r.usage_source !== 'provider') acc.estCount += 1
@@ -2462,6 +3278,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           directOutputTokens: dir?.outTok ?? 0,
           directCacheReadTokens: dir?.crTok ?? 0,
           directCacheWriteTokens: dir?.cwTok ?? 0,
+          directCacheHitRate:
+            dir && dir.cacheReportedPromptIn > 0 ? dir.cacheReportedRead / dir.cacheReportedPromptIn : null,
+          directCacheReportedExchangeCount: dir?.cacheReportedCount ?? 0,
+          directCacheAnomalyCount: dir?.cacheAnomalyCount ?? 0,
+          directCacheSavingsUsd: dir?.hasCacheSavings ? dir.cacheSavingsSum : null,
           directKnownCostUsd: dir?.knownCost ?? 0,
           directUnknownCostCount: dir?.unknownCount ?? 0,
           directEstimatedUsageCount: dir?.estCount ?? 0,

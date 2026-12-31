@@ -42,6 +42,7 @@ import {
   type BotAiExchangeSummary,
 } from '../shared/botAiExchanges'
 import {
+  classifyCacheDiagnosis,
   classifyMetricErrorCategory,
   classifyToolErrorCategory,
   createChildQueuedLineage,
@@ -55,6 +56,7 @@ import {
   parseSkillToolCallInput,
   resolveAutoTimeBucket,
   sanitizeCauseRef,
+  type BotExchangeCacheDiagnosisDetail,
   type BotMetricsDashboardData,
   type BotMetricsQuery,
   type BotMetricsTraceDetail,
@@ -240,6 +242,7 @@ import type {
   PreparedAttachments,
 } from './aiBackend'
 import type { KnownBotToolDescriptor, OfferedToolSnapshotItem } from './botMetricsStore'
+import { computeExchangeCacheFingerprints } from './botCacheFingerprints'
 import { prepareBotAiExchangeInsert } from './botAiTrace'
 import {
   BOTS_MIGRATIONS,
@@ -1191,6 +1194,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const idleDisposeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Anchor timestamp (epoch ms) for which automatic idle/resume compaction was already attempted per bot. */
   const compactionAttemptedAnchorByBot = new Map<string, number>()
+  /** One-shot session reset / post-compaction markers consumed on the bot's next recorded chat exchange. */
+  const pendingCacheMarkersByBot = new Map<string, { isNewSession?: boolean; afterCompaction?: boolean }>()
   const activeExtractions = new Map<string, AbortController>()
   const agentsMdLocks = new Map<string, Promise<void>>()
   const mediaRegistry = new BotMediaRegistry()
@@ -1924,11 +1929,83 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 capture.response && typeof capture.response === 'object' && !Array.isArray(capture.response)
                   ? (capture.response as Record<string, unknown>).usage
                   : null
+              const effectiveSource = capture.source || 'chat'
+              const effectiveProvider = capture.provider?.trim() || null
+              const effectiveModel = capture.model?.trim() || null
+              const effectiveApi = capture.api?.trim() || null
+              const comparableCtx = store.metrics.getComparableCacheContext({
+                botId,
+                source: effectiveSource,
+                provider: effectiveProvider,
+                model: effectiveModel,
+                api: effectiveApi,
+              })
               const normalized = normalizeExchangeUsageAndCost({
                 rawUsage,
                 requestEstTokens: sized.requestEstTokens,
                 responseEstTokens: sized.responseEstTokens,
                 modelPricing: capture.modelPricing ?? null,
+                provider: effectiveProvider,
+                api: effectiveApi,
+                previousSameModelReportedCache: comparableCtx.previousSameModelReportedCache,
+              })
+              // Compute content-free SHA-256 fingerprints strictly best-effort (even when recordAiExchanges is disabled).
+              let fingerprints = {
+                systemPromptHash: null as string | null,
+                toolsHash: null as string | null,
+                conversationPrefixHash: null as string | null,
+                conversationPostResponseHash: null as string | null,
+                hasLeadingCompactionSummary: false,
+                prefixMessageCount: 0,
+                requestMessageCount: 0,
+              }
+              try {
+                fingerprints = computeExchangeCacheFingerprints({
+                  providerPayload: capture.providerPayload,
+                  canonicalContext: capture.canonicalContext,
+                  response: capture.response,
+                })
+              } catch {
+                // Best-effort only.
+              }
+              const pendingMarkers = effectiveSource === 'chat' ? pendingCacheMarkersByBot.get(botId) : undefined
+              if (pendingMarkers && effectiveSource === 'chat') {
+                pendingCacheMarkersByBot.delete(botId)
+              }
+              const isNewSession = Boolean(pendingMarkers?.isNewSession)
+              const afterCompaction = Boolean(
+                pendingMarkers?.afterCompaction ||
+                  (fingerprints.hasLeadingCompactionSummary &&
+                    comparableCtx.previous !== null &&
+                    !comparableCtx.previous.afterCompaction &&
+                    fingerprints.prefixMessageCount <= 1),
+              )
+              const diag = classifyCacheDiagnosis({
+                current: {
+                  exchangeId,
+                  sessionId: effectiveSessionId,
+                  provider: effectiveProvider,
+                  model: effectiveModel,
+                  api: effectiveApi,
+                  status: capture.status,
+                  createdAt: capture.createdAt,
+                  completedAt: capture.completedAt,
+                  promptInputTokens: normalized.promptInputTokens,
+                  inputTokens: normalized.inputTokens,
+                  cacheReadTokens: normalized.cacheReadTokens,
+                  cacheWriteTokens: normalized.cacheWriteTokens,
+                  cacheUsageStatus: normalized.cacheUsageStatus,
+                  cacheHitRate: normalized.cacheHitRate,
+                  systemPromptHash: fingerprints.systemPromptHash,
+                  toolsHash: fingerprints.toolsHash,
+                  conversationPrefixHash: fingerprints.conversationPrefixHash,
+                  conversationPostResponseHash: fingerprints.conversationPostResponseHash,
+                  isNewSession,
+                  afterCompaction,
+                  messageCount: sized.messageCount,
+                },
+                previous: comparableCtx.previous,
+                recentBaseline: comparableCtx.recentBaseline,
               })
               const lastHttpStatus = capture.httpStatuses.at(-1)?.status ?? null
               const errorCategory = classifyMetricErrorCategory(capture.status, lastHttpStatus, capture.error)
@@ -1936,6 +2013,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 exchangeId,
                 botId,
                 botName,
+                sessionId: effectiveSessionId,
                 traceId: effectiveLineage.traceId,
                 turnId: effectiveLineage.turnId,
                 parentTurnId: effectiveLineage.parentTurnId,
@@ -1947,10 +2025,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 delegationDepth: effectiveLineage.delegationDepth,
                 rootBotId: effectiveLineage.rootBotId ?? botId,
                 rootBotName: effectiveLineage.rootBotName ?? botName,
-                source: capture.source || 'chat',
-                provider: capture.provider?.trim() || null,
-                model: capture.model?.trim() || null,
-                api: capture.api?.trim() || null,
+                source: effectiveSource,
+                provider: effectiveProvider,
+                model: effectiveModel,
+                api: effectiveApi,
                 reasoningLevel: capture.reasoningLevel?.trim() || null,
                 status: capture.status,
                 createdAt: capture.createdAt,
@@ -1965,9 +2043,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 outputTokens: normalized.outputTokens,
                 cacheReadTokens: normalized.cacheReadTokens,
                 cacheWriteTokens: normalized.cacheWriteTokens,
+                promptInputTokens: normalized.promptInputTokens,
                 reasoningTokens: normalized.reasoningTokens,
                 totalTokens: normalized.totalTokens,
                 usageSource: normalized.usageSource,
+                cacheUsageStatus: normalized.cacheUsageStatus,
+                cacheHitRate: normalized.cacheHitRate,
+                cacheSavingsUsd: normalized.cacheSavingsUsd,
+                systemPromptHash: fingerprints.systemPromptHash,
+                toolsHash: fingerprints.toolsHash,
+                conversationPrefixHash: fingerprints.conversationPrefixHash,
+                conversationPostResponseHash: fingerprints.conversationPostResponseHash,
+                isNewSession,
+                afterCompaction,
+                previousComparableExchangeId: comparableCtx.previous?.exchangeId ?? null,
+                elapsedSincePreviousMs: diag.elapsedSincePreviousMs,
+                cacheDiagnosis: diag.cacheDiagnosis,
+                cacheDiagnosisFactors: diag.cacheDiagnosisFactors,
+                isCacheAnomaly: diag.isCacheAnomaly,
                 inputCostUsd: normalized.inputCostUsd,
                 outputCostUsd: normalized.outputCostUsd,
                 cacheReadCostUsd: normalized.cacheReadCostUsd,
@@ -3070,6 +3163,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function clearLoadedSkillsAfterCompaction(session: LiveBotSession): void {
     session.pendingSkillNotices = []
+    pendingCacheMarkersByBot.set(session.botId, {
+      ...pendingCacheMarkersByBot.get(session.botId),
+      afterCompaction: true,
+    })
     try {
       tryEnsureDb()?.clearLoadedSkillsForBot(session.botId)
     } catch (error) {
@@ -12521,6 +12618,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           await fs.rm(homeDir, { recursive: true, force: true })
           if (!closed && db) store.deleteBot(botId)
           compactionAttemptedAnchorByBot.delete(botId)
+          pendingCacheMarkersByBot.delete(botId)
         })
 
         // Deleting an individual team member appends `bot.left` to its leader's team while retaining team history.
@@ -13347,6 +13445,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (!dbResult) {
           throw new Error('That bot no longer exists.')
         }
+        pendingCacheMarkersByBot.set(botId, { isNewSession: true })
 
         // Dispose or reset the live model session (Pi or CLI) after DB commit succeeds.
         let previousCliSessionId = dbResult.previousCliSessionId
@@ -14576,6 +14675,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             rootTraceCount: 0,
             cacheHitRate: null,
             cacheSavingsUsd: null,
+            cacheReportedRequestCount: 0,
+            cacheUnavailableRequestCount: 0,
+            cacheEstimatedRequestCount: 0,
+            cacheAnomalyCount: 0,
+            cacheReportedPromptInputTokens: 0,
+            cacheReportedReadTokens: 0,
+            cacheReportedWriteTokens: 0,
+            cacheReportedUncachedInputTokens: 0,
             costPerRequestUsd: null,
             costPerTurnUsd: null,
             costPerRootTraceUsd: null,
@@ -14613,6 +14720,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           modelLeaderboard: [],
           causeBreakdown: [],
           edges: [],
+          cacheAnomalies: [],
           filterOptions: {
             bots: [],
             providers: [],
@@ -14655,6 +14763,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = tryEnsureDb()
       if (!store) return null
       return store.metrics.getTraceDetail(traceId, opts)
+    },
+
+    async getExchangeCacheDiagnosis(exchangeId: string): Promise<BotExchangeCacheDiagnosisDetail | null> {
+      const store = tryEnsureDb()
+      if (!store) return null
+      return store.metrics.getExchangeCacheDiagnosis(exchangeId)
     },
 
     async getToolsMetricsDashboard(query: BotToolsMetricsQuery): Promise<BotToolsMetricsDashboardData> {
@@ -15367,6 +15481,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       for (const timer of idleDisposeTimers.values()) clearTimeout(timer)
       idleDisposeTimers.clear()
       compactionAttemptedAnchorByBot.clear()
+      pendingCacheMarkersByBot.clear()
       for (const controller of activeExtractions.values()) controller.abort()
       activeExtractions.clear()
       for (const pending of [...approvals.values()]) pending.resolve('deny')

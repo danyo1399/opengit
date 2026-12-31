@@ -32,6 +32,7 @@ import type {
   UpdateRoutinePatch,
 } from './routines'
 import type {
+  BotExchangeCacheDiagnosisDetail,
   BotMetricsDashboardData,
   BotMetricsQuery,
   BotMetricsTraceDetail,
@@ -1361,6 +1362,8 @@ export interface BotsApi {
     traceId: string,
     options?: { includeHelpers?: boolean },
   ): Promise<BotMetricsTraceDetail | null>
+  /** Fetch per-exchange input-cache metrics, fingerprints, diagnosis, and previous comparable baseline (works even when full payloads are pruned/unrecorded). */
+  getExchangeCacheDiagnosis(exchangeId: string): Promise<BotExchangeCacheDiagnosisDetail | null>
   /** Query aggregated per-tool usage, latency, outcomes, time series, and unused/offered-tool analytics. */
   getToolsMetricsDashboard(query: BotToolsMetricsQuery): Promise<BotToolsMetricsDashboardData>
   /** Query aggregated per-skill lookup, list_skills, script run, unresolved target, and never-used analytics. */

@@ -283,6 +283,7 @@ async function setupRemoteWebWorkflowsHarness() {
       throw new Error('not used')
     },
     getMetricsTraceDetail: async () => null,
+    getExchangeCacheDiagnosis: async () => null,
     getToolsMetricsDashboard: async () => {
       throw new Error('not used')
     },

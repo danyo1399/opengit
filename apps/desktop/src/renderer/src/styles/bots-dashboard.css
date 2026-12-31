@@ -700,6 +700,97 @@
   gap: 3px;
 }
 
+.og-bdash__inline-icon {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
+.og-bdash__cache-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.og-bdash__chart-subhead {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.og-bdash__chart-svg--compact {
+  height: 152px;
+}
+
+.og-bdash__cache-line {
+  fill: none;
+  stroke: var(--success);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.og-bdash__cache-dot {
+  fill: var(--success);
+  stroke: var(--bg-raised);
+  stroke-width: 1.5;
+}
+
+.og-bdash__cache-dot-anomaly {
+  fill: var(--danger-soft);
+  stroke: var(--danger);
+  stroke-width: 1.5;
+}
+
+.og-bdash__cache-na-band {
+  fill: var(--bg-hover);
+  stroke: var(--border-soft);
+  stroke-dasharray: 2 2;
+  opacity: 0.7;
+}
+
+.og-bdash__cache-na-text {
+  fill: var(--text-faint);
+  font-size: 9px;
+  font-family: var(--font-mono);
+}
+
+.og-bdash__cache-bar-read {
+  fill: var(--success);
+  background: var(--success);
+}
+
+.og-bdash__cache-bar-write {
+  fill: var(--accent);
+  background: var(--accent);
+}
+
+.og-bdash__cache-bar-uncached {
+  fill: var(--warning);
+  background: var(--warning);
+}
+
+.og-bdash__cache-bar-na {
+  fill: var(--border-soft);
+  background: var(--border-soft);
+  stroke: var(--text-faint);
+  stroke-width: 0.75;
+  stroke-dasharray: 2 2;
+}
+
+.og-bdash__anomalies-wrap {
+  max-height: 330px;
+  overflow-y: auto;
+}
+
+.og-bdash__link-btn--danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.og-bdash__link-btn--danger:hover {
+  background: var(--danger-soft);
+}
+
 @media (max-width: 960px) {
   .og-bdash__explorer {
     grid-template-columns: 1fr;

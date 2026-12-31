@@ -6,8 +6,16 @@
  * main-process services, Desktop renderer, and tests.
  */
 import type { BotAiExchangeSource, BotAiExchangeStatus } from './botAiExchanges'
+import {
+  isKnownCacheReportingProvider,
+  type BotCacheDiagnosis,
+  type BotCacheUsageStatus,
+  type BotMetricsCacheAnomalyRow,
+} from './botCacheMetrics'
 import { formatMcpToolLabel, isMcpToolName, parseMcpToolName } from './mcp'
 import { generateUuidV7 } from './uuid'
+
+export * from './botCacheMetrics'
 
 /** Default retention window for raw exchange/turn/trace metric rows (90 days). */
 export const BOT_METRICS_RAW_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000
@@ -296,12 +304,21 @@ export interface ModelPricingRates {
 
 export interface NormalizedExchangeUsageAndCost {
   inputTokens: number
+  /** Alias/clarity: uncached input tokens equals `inputTokens`. */
+  uncachedInputTokens: number
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /** Total prompt input tokens: `inputTokens + cacheReadTokens + cacheWriteTokens`. */
+  promptInputTokens: number
   reasoningTokens: number
   totalTokens: number
   usageSource: BotMetricUsageSource
+  cacheUsageStatus: BotCacheUsageStatus
+  /** `cacheReadTokens / promptInputTokens` when `cacheUsageStatus === 'reported'` and `promptInputTokens > 0`, else `null` (N/A). */
+  cacheHitRate: number | null
+  /** Estimated USD savings from cache reads compared to full uncached input price, including 100%-cached (`inputTokens === 0`) turns. */
+  cacheSavingsUsd: number | null
   inputCostUsd: number | null
   outputCostUsd: number | null
   cacheReadCostUsd: number | null
@@ -350,16 +367,36 @@ export function normalizeExchangeUsageAndCost(input: {
   requestEstTokens: number
   responseEstTokens: number
   modelPricing?: ModelPricingRates | null
+  provider?: string | null
+  api?: string | null
+  /** True when a prior comparable exchange on the exact same `(provider, model, api)` already reported cache metrics. */
+  previousSameModelReportedCache?: boolean
 }): NormalizedExchangeUsageAndCost {
   const rec =
     input.rawUsage && typeof input.rawUsage === 'object' && !Array.isArray(input.rawUsage)
       ? (input.rawUsage as Record<string, unknown>)
       : null
 
+  const promptDetails =
+    rec?.prompt_tokens_details && typeof rec.prompt_tokens_details === 'object' && !Array.isArray(rec.prompt_tokens_details)
+      ? (rec.prompt_tokens_details as Record<string, unknown>)
+      : null
+  const inputDetails =
+    rec?.input_tokens_details && typeof rec.input_tokens_details === 'object' && !Array.isArray(rec.input_tokens_details)
+      ? (rec.input_tokens_details as Record<string, unknown>)
+      : null
+
   const rawInput = rec ? nonNegInt(rec.input ?? rec.input_tokens ?? rec.prompt_tokens) : null
   const rawOutput = rec ? nonNegInt(rec.output ?? rec.output_tokens ?? rec.completion_tokens) : null
   const rawCacheRead = rec
-    ? nonNegInt(rec.cacheRead ?? rec.cache_read_input_tokens ?? rec.cached_tokens)
+    ? nonNegInt(
+        rec.cacheRead ??
+          rec.cache_read_input_tokens ??
+          rec.cached_tokens ??
+          rec.cachedContentTokenCount ??
+          promptDetails?.cached_tokens ??
+          inputDetails?.cached_tokens,
+      )
     : null
   const rawCacheWrite = rec
     ? nonNegInt(rec.cacheWrite ?? rec.cache_creation_input_tokens)
@@ -428,23 +465,101 @@ export function normalizeExchangeUsageAndCost(input: {
         ? nonNegFloat(rec.cost)
         : null
 
+  const promptInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens
+
+  const hasExplicitWireCacheField = Boolean(
+    rec &&
+      ('cache_read_input_tokens' in rec ||
+        'cache_creation_input_tokens' in rec ||
+        'cached_tokens' in rec ||
+        'cachedContentTokenCount' in rec ||
+        (promptDetails && 'cached_tokens' in promptDetails) ||
+        (inputDetails && 'cached_tokens' in inputDetails)),
+  )
+  const hasKnownCachePricing = Boolean(
+    input.modelPricing && ((nonNegFloat(input.modelPricing.cacheRead) ?? 0) > 0 || (nonNegFloat(input.modelPricing.cacheWrite) ?? 0) > 0),
+  )
+  const isZeroCostPiCustomStub = Boolean(
+    costObj &&
+      costObj.totalFromProvider !== true &&
+      (nonNegFloat(costObj.total) ?? 0) === 0 &&
+      (nonNegFloat(costObj.input) ?? 0) === 0 &&
+      (nonNegFloat(costObj.output) ?? 0) === 0 &&
+      (nonNegFloat(costObj.cacheRead) ?? 0) === 0 &&
+      (nonNegFloat(costObj.cacheWrite) ?? 0) === 0 &&
+      !hasKnownCachePricing,
+  )
+  const hasExplicitNumericCacheFields = Boolean(
+    rec &&
+      !isZeroCostPiCustomStub &&
+      (nonNegInt(rec.cacheRead) !== null || nonNegInt(rec.cacheWrite) !== null),
+  )
+
+  let cacheUsageStatus: BotCacheUsageStatus
+  if (usageSource !== 'provider') {
+    cacheUsageStatus = 'estimated'
+  } else if (
+    cacheReadTokens > 0 ||
+    cacheWriteTokens > 0 ||
+    hasKnownCachePricing ||
+    isKnownCacheReportingProvider(input.provider, input.api) ||
+    hasExplicitWireCacheField ||
+    hasExplicitNumericCacheFields ||
+    input.previousSameModelReportedCache === true
+  ) {
+    cacheUsageStatus = 'reported'
+  } else {
+    cacheUsageStatus = 'unavailable'
+  }
+
+  const cacheHitRate =
+    cacheUsageStatus === 'reported' && promptInputTokens > 0 ? cacheReadTokens / promptInputTokens : null
+
+  const computeCacheSavingsUsd = (
+    inCostUsd: number | null,
+    crCostUsd: number | null,
+  ): number | null => {
+    if (cacheReadTokens <= 0) return null
+    const pricingInput = nonNegFloat(input.modelPricing?.input)
+    if (pricingInput !== null && pricingInput > 0) {
+      const fullInputCostForCache = (pricingInput / 1_000_000) * cacheReadTokens
+      const pricingCacheRead = nonNegFloat(input.modelPricing?.cacheRead) ?? 0
+      const actualCacheReadCost = crCostUsd ?? (pricingCacheRead / 1_000_000) * cacheReadTokens
+      const saved = fullInputCostForCache - actualCacheReadCost
+      return saved > 0 ? saved : 0
+    }
+    if (inputTokens > 0 && inCostUsd !== null && crCostUsd !== null) {
+      const fullInputCostForCache = (inCostUsd / inputTokens) * cacheReadTokens
+      const saved = fullInputCostForCache - crCostUsd
+      return saved > 0 ? saved : null
+    }
+    return null
+  }
+
   if (providerExplicitTotal !== null) {
     const cIn = costObj ? nonNegFloat(costObj.input) : null
     const cOut = costObj ? nonNegFloat(costObj.output) : null
     const cCr = costObj ? nonNegFloat(costObj.cacheRead) : null
     const cCw = costObj ? nonNegFloat(costObj.cacheWrite) : null
     const hasNonZeroBreakdown = (cIn ?? 0) > 0 || (cOut ?? 0) > 0 || (cCr ?? 0) > 0 || (cCw ?? 0) > 0
+    const resolvedIn = hasNonZeroBreakdown ? cIn : null
+    const resolvedCr = hasNonZeroBreakdown ? cCr : null
     return {
       inputTokens,
+      uncachedInputTokens: inputTokens,
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens,
+      promptInputTokens,
       reasoningTokens,
       totalTokens,
       usageSource,
-      inputCostUsd: hasNonZeroBreakdown ? cIn : null,
+      cacheUsageStatus,
+      cacheHitRate,
+      cacheSavingsUsd: computeCacheSavingsUsd(resolvedIn, resolvedCr),
+      inputCostUsd: resolvedIn,
       outputCostUsd: hasNonZeroBreakdown ? cOut : null,
-      cacheReadCostUsd: hasNonZeroBreakdown ? cCr : null,
+      cacheReadCostUsd: resolvedCr,
       cacheWriteCostUsd: hasNonZeroBreakdown ? cCw : null,
       totalCostUsd: providerExplicitTotal,
       costSource: 'provider',
@@ -463,12 +578,17 @@ export function normalizeExchangeUsageAndCost(input: {
       const cCw = nonNegFloat(costObj?.cacheWrite) ?? (input.modelPricing.cacheWrite / 1_000_000) * cacheWriteTokens
       return {
         inputTokens,
+        uncachedInputTokens: inputTokens,
         outputTokens,
         cacheReadTokens,
         cacheWriteTokens,
+        promptInputTokens,
         reasoningTokens,
         totalTokens,
         usageSource,
+        cacheUsageStatus,
+        cacheHitRate,
+        cacheSavingsUsd: computeCacheSavingsUsd(cIn, cCr),
         inputCostUsd: cIn,
         outputCostUsd: cOut,
         cacheReadCostUsd: cCr,
@@ -484,12 +604,17 @@ export function normalizeExchangeUsageAndCost(input: {
     const cCw = (input.modelPricing.cacheWrite / 1_000_000) * cacheWriteTokens
     return {
       inputTokens,
+      uncachedInputTokens: inputTokens,
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens,
+      promptInputTokens,
       reasoningTokens,
       totalTokens,
       usageSource,
+      cacheUsageStatus,
+      cacheHitRate,
+      cacheSavingsUsd: computeCacheSavingsUsd(cIn, cCr),
       inputCostUsd: cIn,
       outputCostUsd: cOut,
       cacheReadCostUsd: cCr,
@@ -502,12 +627,17 @@ export function normalizeExchangeUsageAndCost(input: {
 
   return {
     inputTokens,
+    uncachedInputTokens: inputTokens,
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
+    promptInputTokens,
     reasoningTokens,
     totalTokens,
     usageSource,
+    cacheUsageStatus,
+    cacheHitRate,
+    cacheSavingsUsd: null,
     inputCostUsd: null,
     outputCostUsd: null,
     cacheReadCostUsd: null,
@@ -686,10 +816,26 @@ export interface BotMetricsKpiSummary {
   requestCount: number
   turnCount: number
   rootTraceCount: number
-  /** Cache read tokens / (input + cacheRead + cacheWrite). `null` when denominator is 0. */
+  /** Cache read tokens / prompt input tokens across cache-reporting requests only. `null` (N/A) when denominator is 0. */
   cacheHitRate: number | null
-  /** Estimated USD savings from cache reads compared to full input price, when known. */
+  /** Estimated USD savings from cache reads compared to full input price, when known (including 100%-cached turns). */
   cacheSavingsUsd: number | null
+  /** Count of exchanges with `cacheUsageStatus === 'reported'`. */
+  cacheReportedRequestCount: number
+  /** Count of exchanges with `cacheUsageStatus === 'unavailable'`. */
+  cacheUnavailableRequestCount: number
+  /** Count of exchanges with `cacheUsageStatus === 'estimated'`. */
+  cacheEstimatedRequestCount: number
+  /** Count of exchanges flagged as cache anomalies (`isCacheAnomaly === true`). */
+  cacheAnomalyCount: number
+  /** Prompt input tokens across cache-reporting requests only (denominator of `cacheHitRate`). */
+  cacheReportedPromptInputTokens: number
+  /** Cache-read tokens across cache-reporting requests only. */
+  cacheReportedReadTokens: number
+  /** Cache-write tokens across cache-reporting requests only. */
+  cacheReportedWriteTokens: number
+  /** Uncached input tokens across cache-reporting requests only. */
+  cacheReportedUncachedInputTokens: number
   costPerRequestUsd: number | null
   costPerTurnUsd: number | null
   costPerRootTraceUsd: number | null
@@ -747,6 +893,7 @@ export interface BotMetricsComparison {
     latencyP50Ms: BotMetricsDelta
     errorRate: BotMetricsDelta
     delegatedTokenShare: BotMetricsDelta
+    cacheHitRate: BotMetricsDelta
   }
 }
 
@@ -773,6 +920,15 @@ export interface BotMetricsTimeSeriesBucket {
   delegatedCostUsd: number
   directRootTokens: number
   delegatedTokens: number
+  cacheReportedRequestCount: number
+  cacheUnavailableRequestCount: number
+  cacheEstimatedRequestCount: number
+  cacheReportedPromptInputTokens: number
+  cacheReportedReadTokens: number
+  cacheReportedWriteTokens: number
+  cacheReportedUncachedInputTokens: number
+  cacheHitRate: number | null
+  cacheAnomalyCount: number
   segments: BotMetricsTimeSeriesSegment[]
 }
 
@@ -796,6 +952,8 @@ export interface BotMetricsBotLeaderboardRow {
   inclusiveRequestCount: number
   inclusiveUnknownCostCount: number
   cacheHitRate: number | null
+  cacheReportedRequestCount: number
+  cacheAnomalyCount: number
   avgLatencyMs: number | null
   errorRate: number | null
   estimatedUsageCount: number
@@ -810,11 +968,14 @@ export interface BotMetricsModelLeaderboardRow {
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
+  cacheWriteTokens: number
   knownCostUsd: number
   unknownCostCount: number
   costPerRequestUsd: number | null
   tokensPerRequest: number | null
   cacheHitRate: number | null
+  cacheReportedRequestCount: number
+  cacheAnomalyCount: number
   avgLatencyMs: number | null
   errorRate: number | null
   estimatedUsageCount: number
@@ -869,6 +1030,7 @@ export interface BotMetricsDashboardData {
   modelLeaderboard: BotMetricsModelLeaderboardRow[]
   causeBreakdown: BotMetricsCauseBreakdownRow[]
   edges: BotMetricsEdgeRow[]
+  cacheAnomalies: BotMetricsCacheAnomalyRow[]
   filterOptions: BotMetricsFilterOptions
   generatedAt: number
 }
@@ -920,8 +1082,17 @@ export interface BotMetricsTurnExchangeRef {
   status: BotAiExchangeStatus
   createdAt: number
   durationMs: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  promptInputTokens: number
   totalTokens: number
   usageSource: BotMetricUsageSource
+  cacheUsageStatus: BotCacheUsageStatus | null
+  cacheHitRate: number | null
+  cacheSavingsUsd: number | null
+  cacheDiagnosis: BotCacheDiagnosis | null
+  isCacheAnomaly: boolean
   totalCostUsd: number | null
   costSource: BotMetricCostSource
   /** True when full payload is still retained in `bot_ai_exchanges` for inspector drill-down. */
@@ -956,6 +1127,10 @@ export interface BotMetricsTurnNode {
   directOutputTokens: number
   directCacheReadTokens: number
   directCacheWriteTokens: number
+  directCacheHitRate: number | null
+  directCacheReportedExchangeCount: number
+  directCacheAnomalyCount: number
+  directCacheSavingsUsd: number | null
   directKnownCostUsd: number
   directUnknownCostCount: number
   directEstimatedUsageCount: number

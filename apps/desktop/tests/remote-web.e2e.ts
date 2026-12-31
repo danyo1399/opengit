@@ -649,6 +649,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -958,6 +959,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -1415,6 +1417,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -1833,6 +1836,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -2382,6 +2386,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -2857,6 +2862,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -3474,6 +3480,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not implemented')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -4912,6 +4919,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not used')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },
@@ -5668,6 +5676,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           throw new Error('not used')
         },
         getMetricsTraceDetail: async () => null,
+        getExchangeCacheDiagnosis: async () => null,
       getToolsMetricsDashboard: async () => {
         throw new Error('not used')
       },

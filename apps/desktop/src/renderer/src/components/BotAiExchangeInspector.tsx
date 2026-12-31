@@ -30,10 +30,10 @@ import {
   X,
 } from 'lucide-react'
 import {
-  buildExchangeDownloadJson,
-  exchangeDownloadFilename,
   formatAiExchangeSourceLabel,
   formatElidedImageBytes,
+  buildExchangeDownloadJson,
+  exchangeDownloadFilename,
   parseExchangeForInspector,
   safeFormatJson,
   type BotAiExchangeDetail,
@@ -45,12 +45,19 @@ import {
   type InspectorSystemSection,
   type InspectorToolDeclaration,
 } from '@shared/botAiExchanges'
+import {
+  formatCacheHitRate,
+  formatTokenCount,
+  formatUsdCost,
+  type BotExchangeCacheDiagnosisDetail,
+} from '@shared/botMetrics'
+import { BotAiExchangeCachePanel } from '@renderer/components/BotAiExchangeCachePanel'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { fullDateTime } from '@renderer/util/format'
 
-export type InspectorTab = 'request' | 'response' | 'raw'
+export type InspectorTab = 'request' | 'response' | 'cache' | 'raw'
 
 export interface InspectorUiState {
   tab: InspectorTab
@@ -217,6 +224,11 @@ function CollapsibleCard({
 
 export interface BotAiExchangeInspectorContentProps {
   detail: BotAiExchangeDetail
+  cacheDiagnosis?: BotExchangeCacheDiagnosisDetail | null
+  cacheDiagnosisLoading?: boolean
+  previousComparableDetail?: BotAiExchangeDetail | null
+  previousComparableLoading?: boolean
+  onNavigateExchange?: (exchangeId: string) => void
   initialTab?: InspectorTab
   initialSearch?: string
   initialEarlierContextExpanded?: boolean
@@ -232,6 +244,11 @@ export interface BotAiExchangeInspectorContentProps {
 /** Pure inspectable body (also directly renderable in unit tests). */
 export function BotAiExchangeInspectorContent({
   detail,
+  cacheDiagnosis = null,
+  cacheDiagnosisLoading = false,
+  previousComparableDetail = null,
+  previousComparableLoading = false,
+  onNavigateExchange,
   initialTab = 'request',
   initialSearch = '',
   initialEarlierContextExpanded = false,
@@ -376,6 +393,9 @@ export function BotAiExchangeInspectorContent({
 
   const searchSummary = useMemo(() => {
     if (!queryLower) return { total: 0, newMsgMatches: 0, earlierMsgMatches: 0 }
+    if (tab === 'cache') {
+      return { total: 0, newMsgMatches: 0, earlierMsgMatches: 0 }
+    }
     if (tab === 'raw') {
       return {
         total:
@@ -950,6 +970,7 @@ export function BotAiExchangeInspectorContent({
           options={[
             { value: 'request', label: 'Request' },
             { value: 'response', label: 'Response' },
+            { value: 'cache', label: cacheDiagnosis?.isCacheAnomaly ? 'Cache (!)' : 'Cache' },
             { value: 'raw', label: 'Raw JSON' },
           ]}
         />
@@ -1348,6 +1369,17 @@ export function BotAiExchangeInspectorContent({
           </div>
         )}
 
+        {tab === 'cache' && (
+          <BotAiExchangeCachePanel
+            diagnosis={cacheDiagnosis}
+            diagnosisLoading={cacheDiagnosisLoading}
+            currentDetail={detail}
+            previousDetail={previousComparableDetail}
+            previousDetailLoading={previousComparableLoading}
+            onNavigateExchange={onNavigateExchange}
+          />
+        )}
+
         {tab === 'raw' && (
           <div className="og-ai-inspector__section-stack" data-testid="ai-inspector-raw">
             <CollapsibleCard
@@ -1404,30 +1436,148 @@ export function BotAiExchangeInspectorContent({
   )
 }
 
+/** Degraded metrics-only view when full request/response payloads were pruned or unrecorded. */
+export function BotAiExchangeMetricsOnlyContent({
+  diagnosis,
+  onNavigateExchange,
+  onClose,
+}: {
+  diagnosis: BotExchangeCacheDiagnosisDetail
+  onNavigateExchange?: (exchangeId: string) => void
+  onClose?: () => void
+}) {
+  const ex = diagnosis.exchange
+  const modelSummary =
+    ex.provider && ex.model ? `${ex.provider}/${ex.model}` : ex.model || ex.provider || '—'
+  return (
+    <div className="og-ai-inspector" data-testid="ai-exchange-inspector-degraded">
+      <div className="og-ai-inspector__header">
+        <div className="og-ai-inspector__title-row">
+          <h2 className="og-ai-inspector__title">AI Request Inspector</h2>
+          <span className="og-ai-inspector__pill" data-testid="ai-inspector-source">
+            {formatAiExchangeSourceLabel(ex.source)}
+          </span>
+          <span
+            className={cx(
+              'og-ai-inspector__pill',
+              ex.status === 'ok' && 'og-ai-inspector__pill--ok',
+              ex.status === 'error' && 'og-ai-inspector__pill--error',
+              ex.status === 'aborted' && 'og-ai-inspector__pill--warn',
+            )}
+            data-testid="ai-inspector-status"
+          >
+            {ex.status}
+          </span>
+          <span className="og-ai-inspector__pill og-ai-inspector__pill--warn" data-testid="ai-inspector-metrics-only-pill">
+            Metrics only
+          </span>
+        </div>
+        <div className="og-ai-inspector__actions">
+          {onClose && (
+            <IconButton
+              icon={X}
+              size="sm"
+              label="Close inspector"
+              tip="Close (Esc)"
+              onClick={onClose}
+              data-testid="ai-inspector-close"
+            />
+          )}
+        </div>
+      </div>
+
+      <div className="og-ai-cache__degraded-banner" data-testid="ai-inspector-degraded-banner">
+        Full request and response payloads are not stored for this exchange (they may have been pruned or full capture was disabled). Showing persisted usage &amp; cache diagnosis metrics.
+      </div>
+
+      <div className="og-ai-inspector__overview" data-testid="ai-inspector-overview">
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Bot</span>
+          <span className="og-ai-inspector__stat-value">{ex.botName || ex.botId}</span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Time</span>
+          <span className="og-ai-inspector__stat-value mono">{fullDateTime(ex.createdAt)}</span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Model</span>
+          <span className="og-ai-inspector__stat-value mono">{modelSummary}</span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">API / Reasoning</span>
+          <span className="og-ai-inspector__stat-value mono">
+            {ex.api || '—'} · {ex.reasoningLevel || 'off'}
+          </span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Duration</span>
+          <span className="og-ai-inspector__stat-value mono">{Math.max(0, Math.round(ex.durationMs))} ms</span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Messages / Tools</span>
+          <span className="og-ai-inspector__stat-value mono">
+            {ex.messageCount} msgs · {ex.toolCount} tools
+          </span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Tokens / Cache hit</span>
+          <span className="og-ai-inspector__stat-value mono">
+            {formatTokenCount(ex.totalTokens)} tok · {formatCacheHitRate(ex.cacheHitRate)}
+          </span>
+        </div>
+        <div className="og-ai-inspector__stat">
+          <span className="og-ai-inspector__stat-label">Cost</span>
+          <span className="og-ai-inspector__stat-value mono">
+            {ex.totalCostUsd !== null ? formatUsdCost(ex.totalCostUsd) : 'Unknown'}
+          </span>
+        </div>
+      </div>
+
+      <div className="og-ai-inspector__body">
+        <BotAiExchangeCachePanel
+          diagnosis={diagnosis}
+          currentDetail={null}
+          previousDetail={null}
+          onNavigateExchange={onNavigateExchange}
+        />
+      </div>
+    </div>
+  )
+}
+
 /** Modal/drawer host that lazily fetches one exchange by id and handles Escape/backdrop dismissal. */
 export function BotAiExchangeInspectorModal({
   exchangeId,
   loadExchange,
+  loadCacheDiagnosis,
   uiState,
   onUiStateChange,
+  onNavigateExchange,
   onMissing,
   onCopyText,
   onClose,
 }: {
   exchangeId: string
   loadExchange: (exchangeId: string) => Promise<BotAiExchangeDetail | null>
+  loadCacheDiagnosis?: (exchangeId: string) => Promise<BotExchangeCacheDiagnosisDetail | null>
   uiState?: InspectorUiState
   onUiStateChange?: (patch: Partial<InspectorUiState>) => void
+  onNavigateExchange?: (exchangeId: string) => void
   /** Optional handler invoked when the exchange no longer exists (e.g. close gracefully when restoring). */
   onMissing?: () => void
   onCopyText?: (text: string, label: string) => void
   onClose: () => void
 }) {
   const [detail, setDetail] = useState<BotAiExchangeDetail | null>(null)
+  const [cacheDiagnosis, setCacheDiagnosis] = useState<BotExchangeCacheDiagnosisDetail | null>(null)
+  const [previousDetail, setPreviousDetail] = useState<BotAiExchangeDetail | null>(null)
+  const [previousDetailLoading, setPreviousDetailLoading] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const loadExchangeRef = useRef(loadExchange)
   loadExchangeRef.current = loadExchange
+  const loadCacheDiagnosisRef = useRef(loadCacheDiagnosis)
+  loadCacheDiagnosisRef.current = loadCacheDiagnosis
   const onMissingRef = useRef(onMissing)
   onMissingRef.current = onMissing
   const onCloseRef = useRef(onClose)
@@ -1438,18 +1588,26 @@ export function BotAiExchangeInspectorModal({
     setLoading(true)
     setLoadError(null)
     setDetail(null)
-    loadExchangeRef
-      .current(exchangeId)
-      .then((result) => {
+    setCacheDiagnosis(null)
+    setPreviousDetail(null)
+    setPreviousDetailLoading(false)
+
+    const diagPromise = loadCacheDiagnosisRef.current
+      ? loadCacheDiagnosisRef.current(exchangeId).catch(() => null)
+      : Promise.resolve(null)
+
+    Promise.all([loadExchangeRef.current(exchangeId), diagPromise])
+      .then(([exResult, diagResult]) => {
         if (cancelled) return
-        if (!result) {
+        if (!exResult && !diagResult) {
           if (onMissingRef.current) {
             onMissingRef.current()
             return
           }
           setLoadError('This AI exchange is no longer stored (it may have been pruned or cleared).')
         } else {
-          setDetail(result)
+          setDetail(exResult)
+          setCacheDiagnosis(diagResult)
         }
         setLoading(false)
       })
@@ -1462,6 +1620,36 @@ export function BotAiExchangeInspectorModal({
       cancelled = true
     }
   }, [exchangeId])
+
+  // Lazily load previous comparable exchange payload for side-by-side diffs when both payloads are retained.
+  const prevComparableId =
+    detail && cacheDiagnosis?.previousComparable?.hasRetainedExchange
+      ? cacheDiagnosis.previousComparableExchangeId
+      : null
+  useEffect(() => {
+    if (!prevComparableId) {
+      setPreviousDetail(null)
+      setPreviousDetailLoading(false)
+      return
+    }
+    let cancelled = false
+    setPreviousDetailLoading(true)
+    loadExchangeRef
+      .current(prevComparableId)
+      .then((res) => {
+        if (cancelled) return
+        setPreviousDetail(res)
+        setPreviousDetailLoading(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setPreviousDetail(null)
+        setPreviousDetailLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [prevComparableId])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -1501,9 +1689,21 @@ export function BotAiExchangeInspectorModal({
           <BotAiExchangeInspectorContent
             key={detail.id}
             detail={detail}
+            cacheDiagnosis={cacheDiagnosis}
+            previousComparableDetail={previousDetail}
+            previousComparableLoading={previousDetailLoading}
+            onNavigateExchange={onNavigateExchange}
             uiState={uiState}
             onUiStateChange={onUiStateChange}
             onCopyText={onCopyText}
+            onClose={onClose}
+          />
+        )}
+        {!loading && !detail && cacheDiagnosis && (
+          <BotAiExchangeMetricsOnlyContent
+            key={cacheDiagnosis.exchange.exchangeId}
+            diagnosis={cacheDiagnosis}
+            onNavigateExchange={onNavigateExchange}
             onClose={onClose}
           />
         )}

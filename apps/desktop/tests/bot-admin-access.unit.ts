@@ -158,8 +158,8 @@ describe('Bot admin access — schema migration, authorization, workflow exclusi
 
     const db = openBotsDb(dbPath)
     try {
-      expect(BOTS_SCHEMA_VERSION).toBe(35)
-      expect(db.getSchemaVersion()).toBe(35)
+      expect(BOTS_SCHEMA_VERSION).toBe(36)
+      expect(db.getSchemaVersion()).toBe(36)
       const existing = db.getBot('existing-bot')
       expect(existing).not.toBeNull()
       expect(existing!.adminAccess).toBe(false)

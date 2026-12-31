@@ -648,4 +648,226 @@ describe('Bots AI usage/cost metrics and Bots Dashboard E2E', () => {
     await page.getByTestId('bots-dashboard-view').waitFor({ timeout: 15_000 })
     await page.getByTestId('bots-dashboard-degraded').waitFor({ timeout: 15_000 })
   }, 60_000)
+
+  test('renders Cache Health charts, Model Leaderboard Cache column, Cache Anomalies drill-down, side-by-side diffs, and degraded metrics-only inspector', async () => {
+    let reqSeq = 0
+    const server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'stand-in', object: 'model' }] }))
+          return
+        }
+        reqSeq++
+        const body = JSON.parse(raw) as StandInTurn
+        const messages = body.messages ?? []
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+        const lastUserText = JSON.stringify(lastUser?.content ?? '')
+
+        let replyText = `CACHE_REPLY_${reqSeq}`
+        let usage: Record<string, unknown> = {
+          prompt_tokens: 1_000,
+          completion_tokens: 50,
+          total_tokens: 1_050,
+          prompt_tokens_details: { cached_tokens: 0 },
+        }
+
+        if (lastUserText.includes('CACHE_TURN_1_WARM')) {
+          replyText = 'CACHE_TURN_1_DONE'
+          usage = {
+            prompt_tokens: 1_000,
+            completion_tokens: 50,
+            total_tokens: 1_050,
+            prompt_tokens_details: { cached_tokens: 800 },
+          }
+        } else if (lastUserText.includes('CACHE_TURN_2_HIT')) {
+          replyText = 'CACHE_TURN_2_DONE'
+          usage = {
+            prompt_tokens: 1_200,
+            completion_tokens: 50,
+            total_tokens: 1_250,
+            prompt_tokens_details: { cached_tokens: 1_000 },
+          }
+        } else if (lastUserText.includes('CACHE_TURN_3_ANOMALY_MISS')) {
+          replyText = 'CACHE_TURN_3_DONE'
+          // Stable prefix, same model, within TTL, cached_tokens drops to 0 -> provider_cache_miss_with_stable_prefix anomaly!
+          usage = {
+            prompt_tokens: 1_400,
+            completion_tokens: 50,
+            total_tokens: 1_450,
+            prompt_tokens_details: { cached_tokens: 0 },
+          }
+        } else if (lastUserText.includes('CACHE_TURN_4_SYS_CHANGED')) {
+          replyText = 'CACHE_TURN_4_DONE'
+          usage = {
+            prompt_tokens: 1_600,
+            completion_tokens: 50,
+            total_tokens: 1_650,
+            prompt_tokens_details: { cached_tokens: 0 },
+          }
+        } else if (lastUserText.includes('CACHE_TURN_5_METRICS_ONLY')) {
+          replyText = 'CACHE_TURN_5_DONE'
+          usage = {
+            prompt_tokens: 1_800,
+            completion_tokens: 50,
+            total_tokens: 1_850,
+            prompt_tokens_details: { cached_tokens: 1_200 },
+          }
+        }
+
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          [
+            `data: ${JSON.stringify({
+              id: `chatcmpl-cache-e2e-${reqSeq}`,
+              model: 'stand-in',
+              choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: `chatcmpl-cache-e2e-${reqSeq}`,
+              model: 'stand-in',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              usage,
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cache-obs-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir })
+    const { page, electron } = app
+
+    const cspErrors: string[] = []
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /content security policy|csp|refused to apply inline style/i.test(msg.text())) {
+        cspErrors.push(msg.text())
+      }
+    })
+
+    await configureAi(page, `http://127.0.0.1:${addr.port}`)
+
+    // Create bot and execute Turns 1 -> 2 (hit) -> 3 (provider miss anomaly)
+    const created = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [{ name: 'CacheObsBot', about: 'INITIAL_SYSTEM_ABOUT_V1' }]),
+    )) as { ok: boolean; value?: { id: string } }
+    expect(created.ok).toBe(true)
+    const botId = created.value!.id
+
+    await page.evaluate((id) => window.opengit.invoke('bots.prompt', [id, 'CACHE_TURN_1_WARM']), botId)
+    await waitForBotSettledWithText(page, botId, 'CACHE_TURN_1_DONE')
+
+    await page.evaluate((id) => window.opengit.invoke('bots.prompt', [id, 'CACHE_TURN_2_HIT']), botId)
+    await waitForBotSettledWithText(page, botId, 'CACHE_TURN_2_DONE')
+
+    await page.evaluate((id) => window.opengit.invoke('bots.prompt', [id, 'CACHE_TURN_3_ANOMALY_MISS']), botId)
+    await waitForBotSettledWithText(page, botId, 'CACHE_TURN_3_DONE')
+
+    // Turn 4: update bot's About (mutates AGENTS.md / system prompt) -> system_prompt_changed with side-by-side diff
+    await page.evaluate(
+      (id) => window.opengit.invoke('bots.update', [id, { about: 'UPDATED_SYSTEM_ABOUT_V2_DIFF_MARKER' }]),
+      botId,
+    )
+    await page.evaluate((id) => window.opengit.invoke('bots.prompt', [id, 'CACHE_TURN_4_SYS_CHANGED']), botId)
+    await waitForBotSettledWithText(page, botId, 'CACHE_TURN_4_DONE')
+
+    // Turn 5: turn full AI exchange capture OFF while keeping metrics ON -> degraded metrics-only exchange
+    const settingsRes = (await page.evaluate(() =>
+      window.opengit.invoke('app.updateSettings', [{ bots: { recordAiExchanges: false, recordAiMetrics: true } }]),
+    )) as { ok: boolean }
+    expect(settingsRes.ok).toBe(true)
+    await page.evaluate((id) => window.opengit.invoke('bots.prompt', [id, 'CACHE_TURN_5_METRICS_ONLY']), botId)
+    await waitForBotSettledWithText(page, botId, 'CACHE_TURN_5_DONE')
+
+    // Open Bots Dashboard via View menu
+    await electron.evaluate(({ Menu, BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      Menu.getApplicationMenu()!
+        .getMenuItemById('view')!
+        .submenu!.items.find((item) => item.label === 'Bots Dashboard')!
+        .click(undefined as never, win, win.webContents)
+    })
+    await page.getByTestId('bots-dashboard-view').waitFor({ timeout: 15_000 })
+
+    // Verify Cache Health charts, Model Leaderboard Cache column, and Cache Anomalies list
+    await page.getByTestId('bots-dashboard-cache-health').waitFor({ timeout: 10_000 })
+    await page.getByTestId('bots-dashboard-cache-hit-chart').waitFor()
+    await page.getByTestId('bots-dashboard-cache-breakdown-chart').waitFor()
+    expect(await page.getByTestId('model-leaderboard-cache').first().innerText()).toMatch(/%/)
+    expect(await page.getByTestId('cache-anomalies-count').innerText()).toContain('1 flagged')
+
+    const anomalyRow = page.getByTestId('cache-anomaly-row').first()
+    expect(await anomalyRow.innerText()).toContain('CacheObsBot')
+    expect(await anomalyRow.innerText()).toContain('Provider cache miss (stable prefix)')
+
+    // Verify zero inline styles & zero CSP errors in Bots Dashboard
+    const dashboardInlineStyles = await page.locator('[data-testid="bots-dashboard-view"] [style]').count()
+    expect(dashboardInlineStyles).toBe(0)
+
+    // Drill down from Cache Anomalies into Inspector Cache panel
+    await anomalyRow.getByTestId('cache-anomaly-inspect').click()
+    await page.getByTestId('ai-exchange-inspector').waitFor({ timeout: 15_000 })
+    await page.getByTestId('ai-inspector-cache-panel').waitFor({ timeout: 10_000 })
+    expect(await page.getByTestId('ai-inspector-cache-diagnosis-label').innerText()).toContain(
+      'Provider cache miss (stable prefix)',
+    )
+    await page.getByTestId('ai-inspector-cache-anomaly-pill').waitFor()
+    expect(await page.getByTestId('cache-hash-row-system').getAttribute('data-status')).toBe('match')
+    expect(await page.getByTestId('cache-hash-row-tools').getAttribute('data-status')).toBe('match')
+    expect(await page.getByTestId('cache-hash-row-prefix').getAttribute('data-status')).toBe('match')
+
+    // Direct navigation to previous comparable exchange (Turn 2)
+    await page.getByTestId('ai-inspector-open-previous-comparable').click()
+    await expect
+      .poll(() => page.getByTestId('ai-inspector-cache-diagnosis-label').innerText())
+      .toContain('Healthy cache hit')
+
+    // Close inspector and return to Bots Dashboard
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.getByTestId('ai-exchange-inspector').count()).toBe(0)
+    await page.getByRole('tab', { name: 'Bots Dashboard' }).click()
+    await page.getByTestId('bots-dashboard-view').waitFor()
+
+    // Causation Explorer: inspect Turn 5 (metrics-only, newest trace at top!) -> Degraded metrics-only inspector!
+    const traceRows = page.getByTestId('bots-dashboard-trace-row')
+    await expect.poll(() => traceRows.count()).toBeGreaterThanOrEqual(5)
+    await traceRows.nth(0).click()
+    await expect
+      .poll(() => page.getByTestId('turn-inspect-exchange').first().innerText())
+      .toContain('metrics only')
+    await page.getByTestId('turn-cache-badge').first().waitFor()
+    await page.getByTestId('turn-inspect-exchange').first().click()
+    await page.getByTestId('ai-exchange-inspector-degraded').waitFor({ timeout: 15_000 })
+    await page.getByTestId('ai-inspector-metrics-only-pill').waitFor()
+    await page.getByTestId('ai-inspector-degraded-banner').waitFor()
+    await page.getByTestId('ai-inspector-cache-diffs-unavailable').waitFor()
+
+    // Navigate from degraded Turn 5 back to retained Turn 4 -> side-by-side system prompt diff!
+    await page.getByTestId('ai-inspector-open-previous-comparable').click()
+    await page.getByTestId('ai-exchange-inspector').waitFor({ timeout: 15_000 })
+    await expect
+      .poll(() => page.getByTestId('ai-inspector-cache-diagnosis-label').innerText())
+      .toContain('System prompt changed')
+    expect(await page.getByTestId('cache-hash-row-system').getAttribute('data-status')).toBe('changed')
+    const sysDiffCard = page.getByTestId('cache-diff-system')
+    await sysDiffCard.waitFor()
+    expect(await sysDiffCard.innerText()).toContain('INITIAL_SYSTEM_ABOUT_V1')
+    expect(await sysDiffCard.innerText()).toContain('UPDATED_SYSTEM_ABOUT_V2_DIFF_MARKER')
+
+    // Verify zero inline styles in inspector & zero CSP errors across the entire flow
+    const inspectorInlineStyles = await page.locator('[data-testid="ai-exchange-inspector"] [style]').count()
+    expect(inspectorInlineStyles).toBe(0)
+    expect(cspErrors).toEqual([])
+  }, 120_000)
 })

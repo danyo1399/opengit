@@ -200,8 +200,8 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
 
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(35)
-    expect(db.getSchemaVersion()).toBe(35)
+    expect(BOTS_SCHEMA_VERSION).toBe(36)
+    expect(db.getSchemaVersion()).toBe(36)
     expect(db.getBot('bot-aaaaaaaaaa')?.name).toBe('Legacy Bot')
 
     const verify = openSqliteConnection(dbPath)
@@ -539,7 +539,8 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
     expect(dash.kpis.retryRate).toBeCloseTo(0.5, 4)
     expect(dash.kpis.latencyP50Ms).toBe(400)
     expect(dash.kpis.latencyP95Ms).toBe(1_000)
-    expect(dash.kpis.cacheHitRate).toBeCloseTo(500 / 2_100, 4)
+    // ex-child-1 uses estimated usage and is excluded from cache hit-rate denominator (only ex-root-1 reported: 500 / 1500)
+    expect(dash.kpis.cacheHitRate).toBeCloseTo(500 / 1_500, 4)
     expect(dash.kpis.cacheSavingsUsd).toBeGreaterThan(0)
     expect(dash.kpis.toolCallCount).toBe(2)
     expect(dash.kpis.avgFanOut).toBeCloseTo(1, 4)

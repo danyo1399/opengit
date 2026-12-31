@@ -26,6 +26,7 @@ import '../styles/activity.css'
 const NONE: ActivityEntry[] = []
 const clock = (at: number): string => new Date(at).toLocaleTimeString('en-GB', { hour12: false })
 const loadAiExchange = (exchangeId: string) => api.bots.getAiExchange(exchangeId)
+const loadExchangeCacheDiagnosis = (exchangeId: string) => api.bots.getExchangeCacheDiagnosis(exchangeId)
 const copyInspectorText = (text: string, label: string) => void copyText(text, label)
 
 export function ActivityView() {
@@ -377,8 +378,13 @@ export function ActivityView() {
         <BotAiExchangeInspectorModal
           exchangeId={inspectExchangeId}
           loadExchange={loadAiExchange}
+          loadCacheDiagnosis={loadExchangeCacheDiagnosis}
           uiState={inspector}
           onUiStateChange={updateInspectorUi}
+          onNavigateExchange={(targetExchangeId) => {
+            restoredInspectorIdRef.current = null
+            openInspector(targetExchangeId, { initialTab: 'cache', allowMetricsOnly: true })
+          }}
           onMissing={restoredInspectorIdRef.current === inspectExchangeId ? closeInspector : undefined}
           onCopyText={copyInspectorText}
           onClose={() => {
