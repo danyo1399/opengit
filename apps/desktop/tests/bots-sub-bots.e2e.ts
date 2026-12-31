@@ -253,12 +253,12 @@ describe('Bots: sub-bots and monitoring', () => {
       db.close()
     }
 
-    // Sub-bot is hidden from main Bots list and visible inside Lead Bot's Team sub-view.
+    // Sub-bot is hidden from main Bots list and visible inside Lead Bot's Members sub-view.
     await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).waitFor()
     expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${childId}"]`).count()).toBe(0)
     await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).hover()
-    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).getByTestId('bot-row-team-btn').click()
-    await botsPage.getByTestId('bot-team-view').waitFor()
+    await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).getByTestId('bot-row-members-btn').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
     const childParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${childId}"]`)
     await childParticipant.waitFor()
     expect(await childParticipant.textContent()).toContain('Docs Worker')

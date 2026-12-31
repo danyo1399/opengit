@@ -270,8 +270,8 @@ describe('Remote Web multiline textarea >=120px minimum height', () => {
 
       // 4. Edit team member (sub-bot) on Desktop, Mobile (390x844), and OSK-constrained short viewport (390x420)
       await longRow.getByTestId('bot-row-menu-btn').click()
-      await page.getByTestId('bot-context-team').click()
-      await page.getByTestId('bot-team-view').waitFor()
+      await page.getByTestId('bot-context-members').click()
+      await page.getByTestId('bot-members-view').waitFor()
       await page
         .locator(`[data-testid="bot-team-participant"][data-bot-id="${subBot.id}"]`)
         .getByTestId('team-member-open')

@@ -559,6 +559,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
 
         const inlineToggleIds = [
           'bot-team-toggle',
+          'bot-members-toggle',
           'bot-attachments-toggle',
           'bot-knowledge-toggle',
           'bot-routines-toggle',
@@ -735,6 +736,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         expect(await deskPage.getByTestId('bot-back').isVisible()).toBe(false)
         for (const id of [
           'bot-team-toggle',
+          'bot-members-toggle',
           'bot-attachments-toggle',
           'bot-knowledge-toggle',
           'bot-routines-toggle',
@@ -769,15 +771,16 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => deskPage.getByTestId('bot-attachments-toggle').isVisible()).toBe(false)
         await expect.poll(() => deskPage.getByTestId('bot-menu-activity-dot').isVisible()).toBe(true)
 
-        // Back to 1280x800 and open sub-bot via Team -> Back button visible on wide desktop for sub-bots
+        // Back to 1280x800 and open sub-bot via Members -> Back button visible on wide desktop for sub-bots
         await deskPage.setViewportSize({ width: 1280, height: 800 })
-        await expect.poll(() => deskPage.getByTestId('bot-team-toggle').isVisible()).toBe(true)
-        await deskPage.getByTestId('bot-team-toggle').click()
+        await expect.poll(() => deskPage.getByTestId('bot-members-toggle').isVisible()).toBe(true)
+        await deskPage.getByTestId('bot-members-toggle').click()
         await deskPage.locator('[data-testid="bot-team-participant"][data-bot-id="bot-sub"] [data-testid="team-member-open"]').click()
         await expect.poll(() => deskPage.getByTestId('bot-chat-title').textContent()).toBe('Release Sub-bot')
         expect(await deskPage.getByTestId('bot-back').isVisible()).toBe(true)
         expect(await deskPage.getByTestId('bot-subbot-banner').isVisible()).toBe(true)
         expect(await deskPage.getByTestId('bot-team-toggle').count()).toBe(0)
+        expect(await deskPage.getByTestId('bot-members-toggle').count()).toBe(0)
 
         expect(deskErrors.consoleErrors).toEqual([])
         expect(deskErrors.pageErrors).toEqual([])
@@ -883,7 +886,17 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => harness.reasoningChanges.length).toBe(1)
         expect(harness.reasoningChanges[0]).toEqual({ botId: 'bot-pi', effort: 'medium' })
 
-        // Verify .rw-controls-bar is hidden on EVERY non-chat sub-view
+        // Verify .rw-controls-bar is hidden on EVERY non-chat sub-view (including Members -> Team -> Chat)
+        await page.getByTestId('bot-menu').click()
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+        await page.getByTestId('bot-menu-members').click()
+        await expect.poll(() => page.getByTestId('bot-members-view').isVisible()).toBe(true)
+        expect(await page.getByTestId('bot-controls-bar').count(), 'controls hidden on bot-members-view').toBe(0)
+        await page.getByTestId('bot-members-back').click()
+        await expect.poll(() => page.getByTestId('bot-team-view').isVisible()).toBe(true)
+        await page.getByTestId('bot-team-back').click()
+        await expect.poll(() => page.getByTestId('bot-controls-bar').isVisible()).toBe(true)
+
         for (const [menuId, viewId, backId] of [
           ['bot-menu-team', 'bot-team-view', 'bot-team-back'],
           ['bot-menu-attachments', 'bot-attachments-view', 'bot-attachments-back'],
@@ -1052,7 +1065,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
 
         expect(sheetMetrics.groupOrder[0]).toBeLessThan(sheetMetrics.groupOrder[1]!)
         expect(sheetMetrics.groupOrder[1]).toBeLessThan(sheetMetrics.groupOrder[2]!)
-        expect(sheetMetrics.tileBoxes.length).toBe(7)
+        expect(sheetMetrics.tileBoxes.length).toBe(8)
         // First two tiles sit side by side in 2-column grid
         expect(Math.abs(sheetMetrics.tileBoxes[0]!.y - sheetMetrics.tileBoxes[1]!.y)).toBeLessThanOrEqual(1)
         expect(sheetMetrics.tileBoxes[1]!.x).toBeGreaterThan(sheetMetrics.tileBoxes[0]!.x + 40)
@@ -1134,13 +1147,14 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => page.getByTestId('confirm-dialog').isVisible()).toBe(true)
         await page.getByTestId('confirm-cancel').click()
 
-        // Sub-bot exclusions: open sub-bot via Team and verify Team/Pin/Move hidden
+        // Sub-bot exclusions: open sub-bot via Members and verify Team/Members/Pin/Move hidden
         await page.getByTestId('bot-menu').click()
-        await page.getByTestId('bot-menu-team').click()
+        await page.getByTestId('bot-menu-members').click()
         await page.locator('[data-testid="bot-team-participant"][data-bot-id="bot-sub"] [data-testid="team-member-open"]').click()
         await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Worker Sub-bot')
         await page.getByTestId('bot-menu').click()
         expect(await page.getByTestId('bot-menu-team').count()).toBe(0)
+        expect(await page.getByTestId('bot-menu-members').count()).toBe(0)
         expect(await page.getByTestId('bot-menu-pin').count()).toBe(0)
         expect(await page.getByTestId('bot-menu-move-section').count()).toBe(0)
         expect(await page.getByTestId('bot-edit').textContent()).toContain('Edit team member')
@@ -1150,6 +1164,8 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         // Busy-bot guards: Compact & New conversation disabled while bot is busy; Views & Device remain active
         await page.getByTestId('bot-back').click()
         await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Open Git Product Owner')
+        await expect.poll(() => page.getByTestId('bot-members-view').isVisible()).toBe(true)
+        await page.getByTestId('bot-members-back').click()
         await expect.poll(() => page.getByTestId('bot-team-view').isVisible()).toBe(true)
         await page.getByTestId('bot-team-back').click()
         await expect.poll(() => page.getByTestId('bot-controls-bar').isVisible()).toBe(true)

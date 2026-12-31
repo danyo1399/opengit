@@ -5558,10 +5558,12 @@ body,
   flex: none;
 }
 
-.rw-team {
+.rw-team,
+.rw-members {
   display: flex;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   flex-direction: column;
   overflow: hidden;
 }
@@ -5573,6 +5575,20 @@ body,
   background: var(--bg-panel);
   max-height: 240px;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+
+.rw-members__body {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  border-bottom: none;
+  background: transparent;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .rw-team__roster-head {
@@ -5640,9 +5656,13 @@ body,
 
 @media (max-width: 767px), (hover: none), (pointer: coarse) {
   .rw-team__roster-toggle {
-    min-height: 38px;
-    padding: 6px 12px;
+    min-height: 44px;
+    padding: 8px 14px;
     font-size: var(--font-size-sm);
+  }
+
+  .rw-team__participant-btn {
+    min-height: 44px;
   }
 }
 
@@ -5663,10 +5683,12 @@ body,
 
 .rw-team__participant {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   border-radius: 8px;
   padding: 4px 6px;
+  min-width: 0;
 }
 
 .rw-team__participant:hover:not(.rw-team__participant--left) {
@@ -5679,7 +5701,7 @@ body,
 
 .rw-team__participant-btn {
   display: flex;
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
   align-items: center;
   gap: 8px;
@@ -5771,6 +5793,7 @@ body,
   flex: none;
   align-items: center;
   gap: 2px;
+  margin-left: auto;
 }
 
 .rw-team__toolbar {

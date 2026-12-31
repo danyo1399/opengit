@@ -804,13 +804,14 @@ describe('botStore', () => {
     await useBots.getState().openBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(sub.id)
 
-    // 1. Deleting the currently open sub-bot navigates back to parent's team.
+    // 1. Deleting the currently open sub-bot navigates back to parent's members view.
     await useBots.getState().deleteBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(parent.id)
+    expect(useBots.getState().pendingSubView).toBe('members')
     expect(botsApiMock.open).toHaveBeenCalledWith(parent.id)
     expect(botsApiMock.getTeam).toHaveBeenCalledWith(parent.id, expect.anything())
 
-    // 2. External deletion (syncBots dropping active sub-bot) recovers to parent's team with notice toast.
+    // 2. External deletion (syncBots dropping active sub-bot) recovers to parent's members view with notice toast.
     useBots.getState().syncBots({ bots: [parent, sub] })
     await useBots.getState().openBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(sub.id)
@@ -818,6 +819,7 @@ describe('botStore', () => {
 
     useBots.getState().syncBots({ bots: [parent] })
     expect(useBots.getState().activeBotId).toBe(parent.id)
+    expect(useBots.getState().pendingSubView).toBe('members')
     expect(toastMock).toHaveBeenCalledWith(
       'info',
       'Team member removed',

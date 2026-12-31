@@ -512,9 +512,9 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       })
       expect(overflowCheck).toEqual({ bubbleFitsRow: true, preScrollable: true })
 
-      // 7. Open Team view -> click Analyst participant to open read-only transcript drawer (#179)
-      await botsPage.getByTestId('bot-team-toggle').click()
-      await botsPage.getByTestId('bot-team-view').waitFor()
+      // 7. Open Members view -> click Analyst participant to open read-only transcript drawer (#179)
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
       const analystParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
       await analystParticipant.waitFor()
       await analystParticipant.locator('button.og-bots__team-participant-btn').click()

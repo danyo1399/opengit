@@ -497,9 +497,9 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
       expect(copied).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
     })
 
-    // 4. Read-only Team participant transcript drawer: Full view & Copy work read-only, Escape keeps drawer open!
-    await botsPage2.getByTestId('bot-team-toggle').click()
-    await botsPage2.getByTestId('bot-team-view').waitFor()
+    // 4. Read-only Members participant transcript drawer: Full view & Copy work read-only, Escape keeps drawer open!
+    await botsPage2.getByTestId('bot-members-toggle').click()
+    await botsPage2.getByTestId('bot-members-view').waitFor()
     await botsPage2
       .locator(`[data-testid="bot-team-participant"][data-bot-id="${subBotId}"] button.og-bots__team-participant-btn`)
       .click()

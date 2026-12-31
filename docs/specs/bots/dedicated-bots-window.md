@@ -48,7 +48,7 @@ This specification moves the interactive Desktop Bots UI into a dedicated, singl
   - At widths `< 768 px` (narrow layout), collapse to a single-column list ↔ conversation/sub-view navigation flow with a Back action so the composer and attached CLI terminals remain usable.
 - **FR-8** — In wide layout with no bot selected, the right detail pane must render an empty detail placeholder while keeping the bot list visible; the application must not auto-select the most recent bot.
 - **FR-9** — Opening **Skill Library** in wide layout must render it in the right detail pane while keeping the bot list visible; in narrow layout, Skill Library must render full-width with a Back action.
-- **FR-10** — The interactive Bots workspace must omit the legacy side-panel close button in favor of standard OS window controls while preserving all Bots sub-views and dialogs (chat, Team, team member details, attachments, Knowledge, routines, workflows, tasks, CLI terminal attachment, Skill Library, and bot create/edit dialogs including the read-only Bot ID and copy control).
+- **FR-10** — The interactive Bots workspace must omit the legacy side-panel close button in favor of standard OS window controls while preserving all Bots sub-views and dialogs (chat, Team messages, dedicated Members roster, team member details, attachments, Knowledge, routines, workflows, tasks, CLI terminal attachment, Skill Library, and bot create/edit dialogs including the read-only Bot ID and copy control).
 
 ### Entry points and removal of repository-scoped presentation
 
@@ -63,7 +63,7 @@ This specification moves the interactive Desktop Bots UI into a dedicated, singl
 
 - **FR-14** — Activating primary-window destinations from the Bots window (Preferences with preserved section, repository path, and sub-tab arguments; Bots Dashboard; Activity log; Background jobs; Workflows; and CLI Sessions with preserved CLI agent identifier) must focus or recreate the primary window, wait for readiness, and open the requested destination with all arguments intact.
 - **FR-15** — Window-local menu and keyboard commands (such as close, select-all, undo/redo, find, and zoom) must dispatch strictly to the focused window without broadcasting duplicate actions to unfocused windows.
-- **FR-16** — Pressing `Cmd/Ctrl+W` in the Bots window must dismiss an active overlay first (context/dropdown menu, dialog, image lightbox, Team drawer, pins popover, or transcript search bar); when no overlay is active, `Cmd/Ctrl+W` must close the Bots window.
+- **FR-16** — Pressing `Cmd/Ctrl+W` in the Bots window must dismiss an active overlay first (context/dropdown menu, dialog, image lightbox, Members participant transcript drawer, pins popover, or transcript search bar); when no overlay is active, `Cmd/Ctrl+W` must close the Bots window.
 - **FR-17** — Theme and zoom changes initiated from either window must trigger a single profile-wide settings update whose broadcast synchronizes both windows identically.
 - **FR-18** — Native open/save file dialogs invoked from either window (including bot attachments, avatars, and Skill Library file/folder pickers) must be parented to the invoking window rather than unconditionally attached to the primary window.
 

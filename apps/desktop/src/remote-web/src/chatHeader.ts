@@ -14,6 +14,7 @@ export const REMOTE_CHAT_NARROW_CONTAINER_MAX_PX = 560
 export type RemoteBotSubView =
   | 'chat'
   | 'team'
+  | 'members'
   | 'attachments'
   | 'knowledge'
   | 'routines'
@@ -41,7 +42,7 @@ export const REMOTE_COMPACT_REASONING_LABELS: Readonly<Record<AiReasoningEffort,
 }
 
 /**
- * Determine whether the open-bot header should collapse its 6 inline sub-view
+ * Determine whether the open-bot header should collapse its inline sub-view
  * icon buttons into the `⋮` overflow sheet.
  */
 export function isChatHeaderCollapsed(viewportWidth: number, chatPaneWidth: number | null): boolean {

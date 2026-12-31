@@ -39,6 +39,7 @@ import {
   Hourglass,
   ListTodo,
   LoaderCircle,
+  MessagesSquare,
   Minimize2,
   Paperclip,
   Pencil,
@@ -136,6 +137,7 @@ import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
+import { BotMembersView } from './BotMembersView'
 import { BotTeamView } from './BotTeamView'
 import { BotKnowledgeView } from './BotKnowledgeView'
 import { SkillLibraryView } from './SkillLibraryView'
@@ -515,8 +517,13 @@ export function BotListView({
         ? [
             {
               label: 'Open team',
-              icon: <Users />,
+              icon: <MessagesSquare />,
               onSelect: () => void openBot(bot.id, { subView: 'team' }),
+            },
+            {
+              label: 'Members',
+              icon: <Users />,
+              onSelect: () => void openBot(bot.id, { subView: 'members' }),
             },
             {
               label: bot.pinned ? 'Unpin from top' : 'Pin to top',
@@ -767,7 +774,7 @@ export function BotListView({
         <div className="og-bots__row-hover-actions">
           {!isSubBot && (
             <IconButton
-              icon={Users}
+              icon={MessagesSquare}
               label={`Open ${bot.name} team`}
               tip={memberCount > 0 ? `Open team (${memberCount} ${memberCount === 1 ? 'team member' : 'team members'})` : 'Open team'}
               size="sm"
@@ -775,6 +782,19 @@ export function BotListView({
               onClick={(event) => {
                 event.stopPropagation()
                 void openBot(bot.id, { subView: 'team' })
+              }}
+            />
+          )}
+          {!isSubBot && (
+            <IconButton
+              icon={Users}
+              label={`Open ${bot.name} members`}
+              tip={memberCount > 0 ? `Members (${memberCount} ${memberCount === 1 ? 'team member' : 'team members'})` : 'Open members'}
+              size="sm"
+              data-testid="bot-row-members-btn"
+              onClick={(event) => {
+                event.stopPropagation()
+                void openBot(bot.id, { subView: 'members' })
               }}
             />
           )}
@@ -1240,7 +1260,7 @@ function BotChatView({
   useEffect(() => {
     onActiveSubViewChange?.(activeSubView)
   }, [activeSubView, onActiveSubViewChange])
-  const prevSubViewRef = useRef<'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
+  const prevSubViewRef = useRef<BotSubView>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -1259,20 +1279,7 @@ function BotChatView({
   } = useTranscriptAutoScroll(scrollerRef)
 
   const switchSubView = useCallback(
-    (
-      next:
-        | 'chat'
-        | 'team'
-        | 'attachments'
-        | 'knowledge'
-        | 'routines'
-        | 'workflows'
-        | 'tasks'
-        | 'terminal'
-        | ((
-            prev: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal',
-          ) => 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'),
-    ) => {
+    (next: BotSubView | ((prev: BotSubView) => BotSubView)) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
       if (prev === 'chat' && target !== 'chat') {
@@ -1349,7 +1356,7 @@ function BotChatView({
     const requested = consumePendingSubView()
     const initialView =
       requested &&
-      (requested !== 'team' || bot.parentBotId === null) &&
+      ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null) &&
       (requested !== 'terminal' || bot.backend === 'cli-agent')
         ? requested
         : 'chat'
@@ -1395,7 +1402,7 @@ function BotChatView({
     const requested = consumePendingSubView()
     if (
       requested &&
-      (requested !== 'team' || bot.parentBotId === null) &&
+      ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null) &&
       (requested !== 'terminal' || bot.backend === 'cli-agent')
     ) {
       switchSubView(requested)
@@ -2022,7 +2029,7 @@ function BotChatView({
   }, [isSubBot, parentBot?.groupId, groups])
   const handleBackNavigation = useCallback(() => {
     if (isSubBot && parentBot) {
-      void openBot(parentBot.id, { subView: 'team' })
+      void openBot(parentBot.id, { subView: 'members' })
       return
     }
     showList()
@@ -2046,9 +2053,15 @@ function BotChatView({
         ? [
             {
               label: teamMemberCount > 0 ? `Team (${teamMemberCount})` : 'Team',
-              icon: <Users />,
+              icon: <MessagesSquare />,
               checked: activeSubView === 'team',
               onSelect: () => switchSubView((prev) => (prev === 'team' ? 'chat' : 'team')),
+            },
+            {
+              label: teamMemberCount > 0 ? `Members (${teamMemberCount})` : 'Members',
+              icon: <Users />,
+              checked: activeSubView === 'members',
+              onSelect: () => switchSubView((prev) => (prev === 'members' ? 'chat' : 'members')),
             },
           ]
         : []),
@@ -2218,8 +2231,8 @@ function BotChatView({
         {(isSubBot || !isWide) && (
           <IconButton
             icon={ArrowLeft}
-            label={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots'}
-            tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots list'}
+            label={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
+            tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots list'}
             size="sm"
             onClick={handleBackNavigation}
             data-testid="bot-back"
@@ -2278,7 +2291,7 @@ function BotChatView({
         {isRootBot && (
           <span className="og-bots__header-team-wrap">
             <IconButton
-              icon={Users}
+              icon={MessagesSquare}
               label={teamMemberCount > 0 ? `Team (${teamMemberCount})` : 'Team'}
               tip={
                 teamMemberCount > 0
@@ -2300,6 +2313,22 @@ function BotChatView({
               />
             )}
           </span>
+        )}
+        {isRootBot && (
+          <IconButton
+            icon={Users}
+            label={teamMemberCount > 0 ? `Members (${teamMemberCount})` : 'Members'}
+            tip={
+              teamMemberCount > 0
+                ? `Members (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'})`
+                : 'View team members'
+            }
+            size="sm"
+            active={activeSubView === 'members'}
+            aria-pressed={activeSubView === 'members'}
+            onClick={() => switchSubView((prev) => (prev === 'members' ? 'chat' : 'members'))}
+            data-testid="bot-members-toggle"
+          />
         )}
         <IconButton
           icon={Paperclip}
@@ -2394,7 +2423,7 @@ function BotChatView({
             type="button"
             className="og-bots__subbot-parent-btn"
             data-testid="bot-subbot-parent-badge"
-            title={parentBot ? `Back to ${parentBot.name}’s team` : 'Team'}
+            title={parentBot ? `Back to ${parentBot.name}’s members` : 'Members'}
             onClick={handleBackNavigation}
           >
             <Users className="og-bots__subbot-bar-icon" aria-hidden />
@@ -2555,6 +2584,8 @@ function BotChatView({
         />
       ) : activeSubView === 'team' && isRootBot ? (
         <BotTeamView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'members' && isRootBot ? (
+        <BotMembersView bot={bot} onBack={() => switchSubView('team')} />
       ) : activeSubView === 'attachments' ? (
         <BotAttachmentsView
           bot={bot}

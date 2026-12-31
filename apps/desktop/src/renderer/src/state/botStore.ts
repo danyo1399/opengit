@@ -4,6 +4,7 @@
  * message quotes.
  */
 import { create } from 'zustand'
+import type { BotSubView } from '@shared/botsWindow'
 import {
   applyAgentChatEvents,
   EMPTY_TRANSCRIPT,
@@ -153,8 +154,8 @@ export interface BotStoreState {
   teamLastViewedSeqById: Record<string, number>
   /** Timestamp of the most recent destructive New conversation clear per bot (for transient UI reset/empty state). */
   conversationClearedAtByBot: Record<string, number>
-  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team button or CLI terminal). */
-  pendingSubView: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
+  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team/Members buttons or CLI terminal). */
+  pendingSubView: BotSubView | null
   /** Profile-level Skill Library view state & cached payload. */
   skillLibraryOpen: boolean
   skillLibrarySelectedRef: { source: SharedSkillSourceKind; id: string } | null
@@ -172,9 +173,9 @@ export interface BotStoreState {
   hydrate: () => Promise<void>
   openBot: (
     botId: string,
-    options?: { subView?: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' },
+    options?: { subView?: BotSubView },
   ) => Promise<BotDetail | null>
-  consumePendingSubView: () => 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
+  consumePendingSubView: () => BotSubView | null
   loadTeam: (
     teamId: string,
     options?: BotTeamQueryOptions & { appendOlder?: boolean },
@@ -344,7 +345,7 @@ const INITIAL_STATE = {
   teamQueryById: {} as Record<string, { filter: BotTeamEventFilter; query: string }>,
   teamLastViewedSeqById: {} as Record<string, number>,
   conversationClearedAtByBot: {} as Record<string, number>,
-  pendingSubView: null as 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null,
+  pendingSubView: null as BotSubView | null,
   skillLibraryOpen: false,
   skillLibrarySelectedRef: null as { source: SharedSkillSourceKind; id: string } | null,
   skillLibrary: null as SkillLibraryListResult | null,
@@ -720,9 +721,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
           toast(
             'info',
             'Team member unavailable',
-            `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s team.`,
+            `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s members.`,
           )
-          void get().openBot(survivingParent.id, { subView: 'team' })
+          void get().openBot(survivingParent.id, { subView: 'members' })
           return null
         }
         set((state) => ({
@@ -1148,11 +1149,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
           const survivingParent = bots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
           if (survivingParent) {
             nextActiveBotId = survivingParent.id
-            nextPendingSubView = 'team'
+            nextPendingSubView = 'members'
             recoveredParentId = survivingParent.id
             recoveryToast = {
               title: 'Team member removed',
-              body: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s team.`,
+              body: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s members.`,
             }
           } else {
             nextActiveBotId = null
@@ -1313,7 +1314,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         toast('info', notice.title, notice.body)
       }
       if (recoveredParentId) {
-        void get().openBot(recoveredParentId, { subView: 'team' })
+        void get().openBot(recoveredParentId, { subView: 'members' })
       }
     },
 
@@ -1739,11 +1740,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId
               : state.activeBotId,
-          ...(returnParentId ? { pendingSubView: 'team' as const } : {}),
+          ...(returnParentId ? { pendingSubView: 'members' as const } : {}),
         }
       })
       if (returnParentId) {
-        void get().openBot(returnParentId, { subView: 'team' })
+        void get().openBot(returnParentId, { subView: 'members' })
         void get().loadTeam(returnParentId)
       }
     },

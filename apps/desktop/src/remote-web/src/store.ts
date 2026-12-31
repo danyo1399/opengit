@@ -5,6 +5,7 @@
  * theme preference, and toast notifications.
  */
 import { create } from 'zustand'
+import type { RemoteBotSubView } from './chatHeader'
 import {
   applyAgentChatEvents,
   EMPTY_TRANSCRIPT,
@@ -221,7 +222,7 @@ export interface RemoteBotsStore {
   skillInclusionsLoadedByBot: Record<string, boolean>
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
-  pendingSubView: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
+  pendingSubView: RemoteBotSubView | null
   tasksByBot: Record<string, BotTaskSummary[]>
   tasksLoadedByBot: Record<string, boolean>
   tasksLoadingByBot: Record<string, boolean>
@@ -252,10 +253,10 @@ export interface RemoteBotsStore {
     botId: string,
     options?: {
       pushHistory?: boolean
-      subView?: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
+      subView?: RemoteBotSubView
     },
   ) => Promise<RemoteWebBotDetailResponse | null>
-  consumePendingSubView: () => 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
+  consumePendingSubView: () => RemoteBotSubView | null
   loadTeam: (
     teamId: string,
     options?: BotTeamQueryOptions & { appendOlder?: boolean },
@@ -457,7 +458,7 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadedByBot: {} as Record<string, boolean>,
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
-  pendingSubView: null as 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null,
+  pendingSubView: null as RemoteBotSubView | null,
   tasksByBot: {} as Record<string, BotTaskSummary[]>,
   tasksLoadedByBot: {} as Record<string, boolean>,
   tasksLoadingByBot: {} as Record<string, boolean>,
@@ -864,12 +865,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       if (survivingParent) {
         return {
           nextActiveBotId: survivingParent.id,
-          nextPendingSubView: 'team',
+          nextPendingSubView: 'members',
           recoveredParentId: survivingParent.id,
           replaceUrlTarget: botUrlPath(survivingParent.id),
           recoveryToast: {
             title: 'Team member removed',
-            detail: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s team.`,
+            detail: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s members.`,
           },
         }
       }
@@ -905,7 +906,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       get().pushToast('info', removal.recoveryToast.title, removal.recoveryToast.detail)
     }
     if (removal.recoveredParentId) {
-      void get().openBot(removal.recoveredParentId, { pushHistory: false, subView: 'team' })
+      void get().openBot(removal.recoveredParentId, { pushHistory: false, subView: 'members' })
     }
   }
 
@@ -1678,13 +1679,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             get().pushToast(
               'info',
               'Team member unavailable',
-              `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s team.`,
+              `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s members.`,
             )
             const parentUrl = botUrlPath(survivingParent.id)
             if (window.location.pathname !== parentUrl) {
               window.history.replaceState({ botId: survivingParent.id }, '', parentUrl)
             }
-            void get().openBot(survivingParent.id, { pushHistory: false, subView: 'team' })
+            void get().openBot(survivingParent.id, { pushHistory: false, subView: 'members' })
             return null
           }
           set({ activeBotId: null, loadingBotId: null, error: null })
@@ -2407,7 +2408,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId
               : state.activeBotId,
-          ...(returnParentId ? { pendingSubView: 'team' as const } : {}),
+          ...(returnParentId ? { pendingSubView: 'members' as const } : {}),
         }
       })
       if (returnParentId) {
@@ -2415,7 +2416,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         if (window.location.pathname !== parentUrl) {
           window.history.replaceState({ botId: returnParentId }, '', parentUrl)
         }
-        void get().openBot(returnParentId, { pushHistory: false, subView: 'team' })
+        void get().openBot(returnParentId, { pushHistory: false, subView: 'members' })
         void get().loadTeam(returnParentId)
       } else if (activeWasDeleted && window.location.pathname !== '/') {
         window.history.replaceState(null, '', '/')

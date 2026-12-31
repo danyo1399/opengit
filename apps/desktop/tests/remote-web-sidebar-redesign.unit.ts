@@ -182,6 +182,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         degraded: false,
         onOpenChat: noop,
         onOpenTeam: noop,
+        onOpenMembers: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,
@@ -195,6 +196,8 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
     expect(html).toContain('data-testid="bot-row-context-menu"')
     expect(html).toContain('data-testid="bot-context-open"')
     expect(html).toContain('Team (2)')
+    expect(html).toContain('data-testid="bot-context-members"')
+    expect(html).toContain('Members (2)')
     expect(html).toContain('data-testid="bot-context-mark-read"')
     expect(html).toContain('Pin to top')
     expect(html).toContain('Move to section…')
@@ -224,6 +227,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         degraded: false,
         onOpenChat: noop,
         onOpenTeam: noop,
+        onOpenMembers: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,
@@ -235,6 +239,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
     )
 
     expect(subHtml).not.toContain('data-testid="bot-context-team"')
+    expect(subHtml).not.toContain('data-testid="bot-context-members"')
     expect(subHtml).not.toContain('data-testid="bot-context-mark-read"')
     expect(subHtml).not.toContain('data-testid="bot-context-pin"')
     expect(subHtml).not.toContain('data-testid="bot-context-move-section"')
@@ -250,6 +255,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         degraded: true,
         onOpenChat: noop,
         onOpenTeam: noop,
+        onOpenMembers: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,

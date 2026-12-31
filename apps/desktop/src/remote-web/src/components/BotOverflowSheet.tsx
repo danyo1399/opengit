@@ -21,6 +21,7 @@ import {
   FolderInput,
   ListTodo,
   LogOut,
+  MessagesSquare,
   Minimize2,
   Moon,
   Paperclip,
@@ -203,7 +204,7 @@ export function BotOverflowSheet({
                   }}
                 >
                   <span className="rw-overflow-tile__top">
-                    <Users className="rw-icon" aria-hidden />
+                    <MessagesSquare className="rw-icon" aria-hidden />
                     <span className="rw-overflow-tile__badges">
                       {teamLive && (
                         <span
@@ -225,6 +226,35 @@ export function BotOverflowSheet({
                     </span>
                   </span>
                   <span className="rw-overflow-tile__label">Team</span>
+                </button>
+              )}
+
+              {isRootBot && (
+                <button
+                  type="button"
+                  className={cx(
+                    'rw-overflow-tile',
+                    activeSubView === 'members' && 'rw-overflow-tile--active',
+                  )}
+                  aria-current={activeSubView === 'members' ? 'page' : undefined}
+                  aria-label={teamMemberCount > 0 ? `Members (${teamMemberCount})` : 'Members'}
+                  data-testid="bot-menu-members"
+                  data-active={activeSubView === 'members' ? 'true' : 'false'}
+                  data-count={String(teamMemberCount)}
+                  onClick={() => {
+                    onClose({ restoreFocus: false })
+                    onSelectSubView(activeSubView === 'members' ? 'chat' : 'members')
+                  }}
+                >
+                  <span className="rw-overflow-tile__top">
+                    <Users className="rw-icon" aria-hidden />
+                    <span className="rw-overflow-tile__badges">
+                      {teamMemberCount > 0 && (
+                        <span className="rw-overflow-tile__count">{teamMemberCount}</span>
+                      )}
+                    </span>
+                  </span>
+                  <span className="rw-overflow-tile__label">Members</span>
                 </button>
               )}
 

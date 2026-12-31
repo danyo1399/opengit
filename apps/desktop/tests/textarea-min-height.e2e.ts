@@ -313,8 +313,8 @@ describe('Multiline textarea >=120px minimum height (Desktop)', () => {
 
       // 3. Edit team member (sub-bot) dialog at constrained & narrow 360px window.
       await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${seeded.longId}"]`).click()
-      await botsPage.getByTestId('bot-team-toggle').click()
-      await botsPage.getByTestId('bot-team-view').waitFor()
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
       await botsPage
         .locator(`[data-testid="bot-team-participant"][data-bot-id="${seeded.subId}"]`)
         .getByTestId('team-member-open')

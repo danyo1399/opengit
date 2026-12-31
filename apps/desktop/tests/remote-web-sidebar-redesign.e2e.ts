@@ -1006,6 +1006,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         await alphaRow.getByTestId('bot-row-menu-btn').tap()
         await tabletPage.getByTestId('bot-row-context-menu').waitFor()
         expect(await tabletPage.getByTestId('bot-context-team').textContent()).toContain('(1)')
+        expect(await tabletPage.getByTestId('bot-context-members').textContent()).toContain('(1)')
         await tabletPage.getByTestId('bot-context-mark-read').tap()
         await expect.poll(() => alphaRow.getByTestId('bot-unread-badge').count()).toBe(0)
 

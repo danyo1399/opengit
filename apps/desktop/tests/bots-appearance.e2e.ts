@@ -370,9 +370,9 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     expect(new Set(allBots.map((b) => b.avatarColor)).size).toBe(9)
     expect(new Set(allBots.map((b) => b.avatarEmoji)).size).toBe(9)
 
-    // Open Squad Lead's Team sub-view and verify the participant roster renders 5 visually distinct avatars.
-    await botsPage.getByTestId('bot-team-toggle').click()
-    await botsPage.getByTestId('bot-team-view').waitFor()
+    // Open Squad Lead's Members sub-view and verify the participant roster renders 5 visually distinct avatars.
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
     const roster = botsPage.getByTestId('bot-team-participants')
     await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(5)
 

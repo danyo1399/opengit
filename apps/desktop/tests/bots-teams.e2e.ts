@@ -322,15 +322,47 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await ownerRow.waitFor()
     // Solo leader has zero members and no unseen activity -> list pill stays low-clutter (absent)
     expect(await ownerRow.getByTestId('bot-row-team-indicator').count()).toBe(0)
-    // Clicking solo leader and opening Team sub-view shows Team leader row + empty members state!
+    // Clicking solo leader -> Team sub-view is messages-only (zero roster/deleted-toggle/drawer DOM)
     await ownerRow.click()
     await botsPage.getByTestId('bot-team-toggle').click()
     await botsPage.getByTestId('bot-team-view').waitFor()
-    expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Team (1)')
+    expect(await botsPage.getByTestId('bot-team-participants').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-team-transcript-drawer').count()).toBe(0)
+    await botsPage.getByTestId('bot-team-back').click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Team Leader').waitFor()
+
+    // Solo leader Members view reachable from all 3 Desktop entry points:
+    // (a) Header toolbar toggle (`bot-members-toggle`), (b) top bot menu (`bot-menu`), (c) parent row (`bot-row-members-btn` + right-click context menu).
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Members (1)')
     expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Team leader')
+    expect(await botsPage.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
     await botsPage.getByTestId('bot-team-empty-members').waitFor()
     expect(await botsPage.getByTestId('bot-team-empty-members').textContent()).toContain('No team members yet')
+    // Back from Members returns to Team, and Back from Team returns to Chat (`Chat <- Team <- Members`).
+    await botsPage.getByTestId('bot-members-back').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
     await botsPage.getByTestId('bot-team-back').click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Team Leader').waitFor()
+
+    // Entry point (b): top bot menu (`bot-menu` -> Members)
+    await botsPage.getByTestId('bot-menu').click()
+    await botsPage.getByRole('menuitem', { name: /^Members$/ }).click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Team Leader').waitFor()
+
+    // Entry point (c): parent row hover action (`bot-row-members-btn`) and right-click context menu (`Members`)
+    await ownerRow.hover()
+    await ownerRow.getByTestId('bot-row-members-btn').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await ownerRow.click({ button: 'right' })
+    await botsPage.getByRole('menuitem', { name: /^Members$/ }).click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    await botsPage.getByTestId('bot-members-toggle').click()
 
     // Add 2 direct team members via IPC
     const createdAnalyst = (await page.evaluate(
@@ -420,21 +452,32 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
       checkDb.close()
     }
 
-    // 3. Open the Team sub-view from the root bot header button.
-    await botsPage.getByTestId('bot-team-toggle').click()
-    await botsPage.getByTestId('bot-team-view').waitFor()
-    expect(await botsPage.getByTestId('bot-team-readonly-badge').textContent()).toContain('Read-only')
+    // 3. Unseen Team activity dot is preserved when opening Members (never calls markTeamViewed), and cleared only when viewing Team.
+    await expect.poll(() => botsPage.getByTestId('bot-team-activity-dot').count()).toBe(1)
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    expect(await botsPage.getByTestId('bot-team-activity-dot').count()).toBe(1)
 
-    // Team roster lists Leader + Analyst + Scribe; Show deleted bots toggle is absent when no deleted bots exist.
+    // Members roster lists Leader + Analyst + Scribe; Show deleted bots toggle is absent when no deleted bots exist.
     const roster = botsPage.getByTestId('bot-team-participants')
     await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(3)
-    expect(await roster.textContent()).toContain('Team (3)')
+    expect(await roster.textContent()).toContain('Members (3)')
     expect(await roster.textContent()).toContain('Team leader')
     expect(await roster.textContent()).toContain('Team member')
     expect(await roster.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
     expect(await roster.textContent()).toContain('Team Leader')
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
+
+    // Navigating Back from Members opens the messages-only Team sub-view and clears the unseen activity dot.
+    await botsPage.getByTestId('bot-members-back').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    await expect.poll(() => botsPage.getByTestId('bot-team-activity-dot').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-team-readonly-badge').textContent()).toContain('Read-only')
+    // Team sub-view is messages-only: zero participant roster, deleted toggle, or transcript drawer DOM.
+    expect(await botsPage.getByTestId('bot-team-participants').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-team-transcript-drawer').count()).toBe(0)
 
     // Chronological event stream renders multi-mention post (@Analyst + @Scribe), reply context (#replyToSeq + preview),
     // zero-mention announcement (0 mention chips), and lifecycle-only bot.turn.settled.
@@ -484,7 +527,9 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await botsPage.getByTestId('bot-team-search').fill('')
     await expect.poll(() => stream.getByTestId('bot-team-event').count()).toBeGreaterThanOrEqual(5)
 
-    // 5. Clicking Analyst opens its individual read-only transcript drawer using the shared Bot chat row UI.
+    // 5. Switch to Members -> clicking Analyst opens its individual read-only transcript drawer using the shared Bot chat row UI.
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
     const analystParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${analystId}"]`)
     await analystParticipant.locator('button.og-bots__team-participant-btn').click()
     const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
@@ -509,11 +554,13 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(await drawer.getByTestId('bot-quote-btn').count()).toBe(0)
     expect(await drawer.getByTestId('bot-approval').count()).toBe(0)
     expect((await drawer.textContent()) ?? '').not.toContain('message_bot')
-    await drawer.getByTestId('bot-team-drawer-close').click()
+    // Pressing Escape closes the drawer without leaving the Members page!
+    await botsPage.keyboard.press('Escape')
     await expect.poll(() => botsPage.getByTestId('bot-team-transcript-drawer').count()).toBe(0)
+    expect(await botsPage.getByTestId('bot-members-view').isVisible()).toBe(true)
 
     // 6. Deleting an individual team member (Analyst) asks confirmation, removes its home, appends bot.left,
-    // hides Analyst from the roster by default behind the local "Show deleted bots" toggle, and retains team activity history.
+    // hides Analyst from the Members roster by default behind the local "Show deleted bots" toggle, and retains team activity history.
     await analystParticipant.getByTestId('team-member-delete').click()
     const subDeleteDialog = botsPage.getByRole('dialog')
     await subDeleteDialog.waitFor()
@@ -522,11 +569,10 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await subDeleteDialog.getByRole('button', { name: 'Delete team member' }).click()
 
     await expect.poll(() => existsSync(createdAnalyst.value.homeDir)).toBe(false)
-    await stream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor()
-    // Deleted team member is hidden by default; Team count stays live-only; toggle appears OFF with deleted count.
+    // Deleted team member is hidden by default; Members count stays live-only; toggle appears OFF with deleted count.
     await expect.poll(() => analystParticipant.count()).toBe(0)
     await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(2)
-    expect(await roster.textContent()).toContain('Team (2)')
+    expect(await roster.textContent()).toContain('Members (2)')
     const showDeletedToggle = roster.getByTestId('bot-team-show-deleted-toggle')
     await showDeletedToggle.waitFor()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
@@ -535,19 +581,26 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(desktopListId).toBeTruthy()
     expect(await roster.locator(`ul[id="${desktopListId}"]`).count()).toBe(1)
 
-    // Historical message, deleted mention indicator, and bot.left remain readable while toggle is OFF.
+    // Historical message, deleted mention indicator, and bot.left remain readable on the messages-only Team view.
+    await botsPage.getByTestId('bot-members-back').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    await stream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor()
     expect(await stream.textContent()).toContain('TEAM_TASK_TOKEN_77')
     expect(
       await multiMentionEvent
         .locator(`[data-testid="bot-team-mention"][data-bot-id="${analystId}"]`)
         .getAttribute('data-deleted'),
     ).toBe('true')
+    // Return to Members to exercise deleted-bots toggle & team-switch reset.
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
+    await showDeletedToggle.waitFor()
 
     // Toggling ON reveals Analyst appended after live participants as a disabled Left row without member actions.
     await showDeletedToggle.click()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
     expect(await showDeletedToggle.textContent()).toBe('Show deleted bots (1)')
-    expect(await roster.textContent()).toContain('Team (2)')
+    expect(await roster.textContent()).toContain('Members (2)')
     await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(3)
     await analystParticipant.waitFor()
     expect(await analystParticipant.getAttribute('data-status')).toBe('left')
@@ -579,10 +632,10 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
 
     const owner2Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${secondTeamSetup.owner2Id}"]`)
     await owner2Row.waitFor()
-    // Warm cache for Team B first, then switch back to A, turn toggle ON, and test cached A -> B -> A.
-    await owner2Row.getByTestId('bot-row-team-btn').click({ force: true })
+    // Warm cache for Team B Members first, then switch back to A, turn toggle ON, and test cached A -> B -> A.
+    await owner2Row.getByTestId('bot-row-members-btn').click({ force: true })
     await expect
-      .poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id'))
+      .poll(() => botsPage.getByTestId('bot-members-view').getAttribute('data-team-id'))
       .toBe(secondTeamSetup.owner2Id)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
@@ -590,40 +643,44 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     ).toBe(0)
 
     const owner1Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
-    await owner1Row.getByTestId('bot-row-team-btn').click({ force: true })
-    await expect.poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(ownerId)
+    await owner1Row.getByTestId('bot-row-members-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-members-view').getAttribute('data-team-id')).toBe(ownerId)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     await showDeletedToggle.click()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
     await analystParticipant.waitFor()
 
     // Direct switch Team A (ON) -> cached Team B -> Team A: both B and A start OFF.
-    await owner2Row.getByTestId('bot-row-team-btn').click({ force: true })
+    await owner2Row.getByTestId('bot-row-members-btn').click({ force: true })
     await expect
-      .poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id'))
+      .poll(() => botsPage.getByTestId('bot-members-view').getAttribute('data-team-id'))
       .toBe(secondTeamSetup.owner2Id)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
       await botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${secondTeamSetup.ghostSubId}"]`).count(),
     ).toBe(0)
 
-    await owner1Row.getByTestId('bot-row-team-btn').click({ force: true })
-    await expect.poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(ownerId)
+    await owner1Row.getByTestId('bot-row-members-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-members-view').getAttribute('data-team-id')).toBe(ownerId)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await analystParticipant.count()).toBe(0)
 
     // Clean up helper root bot before verifying final root deletion.
     await page.evaluate((id: string) => window.opengit.invoke('bots.delete', [id]), secondTeamSetup.owner2Id)
 
-    // Verify narrow dedicated Bots window (~390px) wraps roster header cleanly with zero horizontal overflow.
+    // Verify narrow dedicated Bots window (360px) wraps Members & Team cleanly with zero horizontal overflow.
     const botsBw = await electron.browserWindow(botsPage)
     const prevBounds = await botsBw.evaluate((w) => w.getBounds())
-    await botsBw.evaluate((w) => w.setSize(390, 720))
+    await botsBw.evaluate((w) => w.setSize(360, 720))
     await expect.poll(() => botsPage.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(420)
     await showDeletedToggle.click()
     await analystParticipant.waitFor()
-    const narrowOverflow = await botsPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
-    expect(narrowOverflow).toBeLessThanOrEqual(1)
+    const narrowMembersOverflow = await botsPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(narrowMembersOverflow).toBeLessThanOrEqual(1)
+    await botsPage.getByTestId('bot-members-back').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    const narrowTeamOverflow = await botsPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(narrowTeamOverflow).toBeLessThanOrEqual(1)
     await botsBw.evaluate((w, b) => w.setSize(b.width, b.height), prevBounds)
 
     // 7. Deleting the root leader asks confirmation explicitly stating how many team members (1 remaining: Scribe) will be deleted, and cascades deletion.
@@ -829,41 +886,58 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(await rwLive.getByTestId('bot-team-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
     expect(await rwLive.getByTestId('bot-team-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
 
+    // Team view is messages-only (zero roster/deleted-toggle DOM) while keeping participant-backed attribution & mentions.
+    expect(await page.getByTestId('bot-team-participants').count()).toBe(0)
+    expect(await page.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
+
+    // Switch to Members via inline header toggle (`bot-members-toggle`); also verify solo/owner-only bot reaches Members from header.
+    await page.getByTestId('bot-members-toggle').click()
+    await page.getByTestId('bot-members-view').waitFor()
+
     // Show deleted bots toggle is absent before any member is deleted on Remote Owner.
     const rwRoster = page.getByTestId('bot-team-participants')
     await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
-    expect(await rwRoster.textContent()).toContain('Team (3)')
+    expect(await rwRoster.textContent()).toContain('Members (3)')
     expect(await rwRoster.textContent()).toContain('Team leader')
     expect(await rwRoster.textContent()).toContain('Team member')
     expect(await rwRoster.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
 
-    // Delete sub1 via UI delete button in Remote Web roster.
+    // Delete sub1 via UI delete button in Remote Web Members roster.
     const rwSub1Row = rwRoster.locator(`[data-testid="bot-team-participant"][data-bot-id="${sub1.id}"]`)
     await rwSub1Row.getByTestId('team-member-delete').click()
     const rwDelDialog = page.getByTestId('confirm-dialog')
     await rwDelDialog.waitFor()
     await rwDelDialog.getByTestId('confirm-ok').click()
 
-    await rwStream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor({ timeout: 10_000 })
     // Deleted sub1 is hidden by default, live count is 2, toggle appears OFF with (1).
     await expect.poll(() => rwSub1Row.count()).toBe(0)
     await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(2)
-    expect(await rwRoster.textContent()).toContain('Team (2)')
+    expect(await rwRoster.textContent()).toContain('Members (2)')
     const rwToggle = rwRoster.getByTestId('bot-team-show-deleted-toggle')
     await rwToggle.waitFor()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await rwToggle.textContent()).toBe('Show deleted bots (1)')
-    // Historical messages, sanitized previews, and deleted mention chips remain visible while toggle is OFF.
+
+    // Navigating Back from Members returns to messages-only Team where bot.left, sanitized previews, and deleted mention chips remain readable.
+    await page.getByTestId('bot-members-back').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    await rwStream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor({ timeout: 10_000 })
     expect(await rwStream.textContent()).toContain('REMOTE_REPLY_BODY')
     expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
     expect(
       await rwMulti.locator(`[data-testid="bot-team-mention"][data-bot-id="${sub1.id}"]`).getAttribute('data-deleted'),
     ).toBe('true')
 
+    // Re-open Members via BotOverflowSheet (`bot-menu-members`) to exercise deleted toggle & concurrent deletion.
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-menu-members').click()
+    await page.getByTestId('bot-members-view').waitFor()
+    await rwToggle.waitFor()
+
     // Toggle ON reveals sub1 as a disabled Left row without action buttons.
     await rwToggle.click()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await rwRoster.textContent()).toContain('Team (2)')
+    expect(await rwRoster.textContent()).toContain('Members (2)')
     await rwSub1Row.waitFor()
     expect(await rwSub1Row.getAttribute('data-status')).toBe('left')
     expect(await rwSub1Row.locator('button.rw-team__participant-btn').isDisabled()).toBe(true)
@@ -875,7 +949,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await botsMgr.api.delete(sub2.id)
     await expect.poll(() => rwToggle.textContent(), { timeout: 10_000 }).toBe('Show deleted bots (2)')
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await rwRoster.textContent()).toContain('Team (1)')
+    expect(await rwRoster.textContent()).toContain('Members (1)')
     await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
     const revealedIds = await rwRoster
       .getByTestId('bot-team-participant')
@@ -889,14 +963,17 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('bot-team-empty-members').waitFor()
     expect(await page.getByTestId('bot-team-empty-members').textContent()).toContain('No team members yet')
 
-    // Toggling ON then switching teams (owner -> owner2 -> owner) resets toggle OFF on every switch.
+    // Solo/owner-only bot still exposes inline `bot-members-toggle` in the desktop header!
+    expect(await page.getByTestId('bot-members-toggle').isVisible()).toBe(true)
+
+    // Toggling ON then switching teams via BotRowActionMenu (`bot-context-members`: owner -> owner2 -> owner) resets toggle OFF on every switch.
     await rwToggle.click()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
     const owner2Row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner2.id}"]`)
     await owner2Row.getByTestId('bot-row-menu-btn').click()
     await page.getByTestId('bot-row-context-menu').waitFor()
-    await page.getByTestId('bot-context-team').click()
-    await expect.poll(() => page.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(owner2.id)
+    await page.getByTestId('bot-context-members').click()
+    await expect.poll(() => page.getByTestId('bot-members-view').getAttribute('data-team-id')).toBe(owner2.id)
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
       await rwRoster.locator(`[data-testid="bot-team-participant"][data-bot-id="${owner2Sub.id}"]`).count(),
@@ -904,23 +981,30 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
 
     await row.getByTestId('bot-row-menu-btn').click()
     await page.getByTestId('bot-row-context-menu').waitFor()
-    await page.getByTestId('bot-context-team').click()
-    await expect.poll(() => page.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(owner.id)
+    await page.getByTestId('bot-context-members').click()
+    await expect.poll(() => page.getByTestId('bot-members-view').getAttribute('data-team-id')).toBe(owner.id)
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await rwRoster.getByTestId('bot-team-participant').count()).toBe(1)
 
-    // Mobile viewport (390x844): verify touch-friendly toggle target height and zero horizontal overflow (OFF and ON).
+    // Mobile viewport (390x844): verify touch-friendly toggle target height (>=44px) and zero horizontal overflow on Members & Team (OFF and ON).
     await page.setViewportSize({ width: 390, height: 844 })
     await rwToggle.waitFor()
     const toggleBox = await rwToggle.boundingBox()
     expect(toggleBox).not.toBeNull()
-    expect(toggleBox!.height).toBeGreaterThanOrEqual(36)
+    expect(toggleBox!.height).toBeGreaterThanOrEqual(44)
     const mobileOverflowOff = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(mobileOverflowOff).toBeLessThanOrEqual(1)
     await rwToggle.click()
     await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
     const mobileOverflowOn = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(mobileOverflowOn).toBeLessThanOrEqual(1)
+    // Back from Members -> Team -> Chat on mobile
+    await page.getByTestId('bot-members-back').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    const mobileTeamOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(mobileTeamOverflow).toBeLessThanOrEqual(1)
+    await page.getByTestId('bot-team-back').click()
+    await page.getByTestId('bot-chat-title').getByText('Remote Owner').waitFor()
 
     expect(cspViolations).toEqual([])
     expect(pageErrors).toEqual([])
@@ -1152,12 +1236,12 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Open Leader chat -> verify root chat message is present, then switch to Team view.
+    // Open Leader chat -> verify root chat message is present, then switch to Members view.
     const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
     await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`).click()
     await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
-    await botsPage.getByTestId('bot-team-toggle').click()
-    await botsPage.getByTestId('bot-team-view').waitFor()
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
 
     // Click Research Sub to open the shared read-only transcript drawer.
     const workerParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${workerId}"]`)
@@ -1266,7 +1350,9 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await drawer.getByTestId('bot-team-drawer-empty').waitFor()
     expect(await drawer.getByTestId('bot-team-drawer-empty').textContent()).toContain('New conversation started')
 
-    // Verify returning to root bot chat preserved the root bot's own transcript untouched.
+    // Verify returning to root bot chat (Members -> Team -> Chat) preserved the root bot's own transcript untouched.
+    await botsPage.getByTestId('bot-members-back').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
     await botsPage.getByTestId('bot-team-back').click()
     await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
   })

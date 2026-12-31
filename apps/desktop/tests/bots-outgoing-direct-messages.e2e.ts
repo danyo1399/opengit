@@ -450,9 +450,9 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       expect(toolTexts.some((t) => t.includes('Standing constraint: check'))).toBe(false)
       expect(await botsPage.getByTestId('bot-message-outgoing').count()).toBe(1)
 
-      // 6. Open Team sub-view -> click Worker Sub -> read-only participant transcript drawer!
-      await botsPage.getByTestId('bot-team-toggle').click()
-      await botsPage.getByTestId('bot-team-view').waitFor()
+      // 6. Open Members sub-view -> click Worker Sub -> read-only participant transcript drawer!
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
       const subParticipantRow = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
       await subParticipantRow.waitFor()
       await subParticipantRow.click()
@@ -471,8 +471,10 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       const drawerToolTexts = await drawer.getByTestId('bot-tool').allTextContents()
       expect(drawerToolTexts.some((t) => t.includes('respond_to_message'))).toBe(false)
 
-      // Close drawer and return to chat view.
+      // Close drawer and return to chat view (Members -> Team -> Chat).
       await botsPage.getByTestId('bot-team-drawer-close').click()
+      await botsPage.getByTestId('bot-members-back').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
       await botsPage.getByTestId('bot-team-back').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
 

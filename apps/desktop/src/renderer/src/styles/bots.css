@@ -4251,10 +4251,12 @@
   pointer-events: none;
 }
 
-.og-bots__team {
+.og-bots__team,
+.og-bots__members {
   display: flex;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   flex-direction: column;
   overflow: hidden;
 }
@@ -4277,6 +4279,33 @@
   background: var(--bg-panel);
   max-height: 180px;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+
+.og-bots__members-roster {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  border-bottom: none;
+  background: transparent;
+  padding: 10px;
+}
+
+.og-bots__members-roster--compact {
+  flex: none;
+  max-height: 180px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  padding: 8px 10px;
+}
+
+.og-bots__members-drawer-pane {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .og-bots__team-roster-head {
@@ -4359,10 +4388,12 @@
 
 .og-bots__team-participant {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   border-radius: 6px;
   padding: 2px 4px;
+  min-width: 0;
 }
 
 .og-bots__team-participant:hover:not(.og-bots__team-participant--left) {
@@ -4379,7 +4410,7 @@
 
 .og-bots__team-participant-btn {
   display: flex;
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
   align-items: center;
   gap: 8px;
@@ -4555,6 +4586,7 @@
   flex: none;
   align-items: center;
   gap: 2px;
+  margin-left: auto;
 }
 
 .og-bots__team-toolbar {

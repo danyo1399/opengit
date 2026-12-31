@@ -406,15 +406,18 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
       }, ids.foreignSubId)) as { id: string; name: string } | undefined
       expect(foreignState?.name).toBe('Foreign Sub')
 
-      // Check Team view live update: renamed participant + bot.renamed event!
+      // Check Team view live update: bot.renamed event, and Members view live update: renamed participant!
       await botsPage.getByTestId('bot-team-toggle').click()
       await botsPage.getByTestId('bot-team-view').waitFor()
       await expect
-        .poll(async () => (await botsPage.getByTestId('bot-team-participants').textContent()) ?? '')
-        .toContain('Ops Specialist')
-      await expect
         .poll(() => botsPage.locator('[data-testid="bot-team-event"][data-event-type="bot.renamed"]').count())
         .toBeGreaterThanOrEqual(1)
+
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
+      await expect
+        .poll(async () => (await botsPage.getByTestId('bot-team-participants').textContent()) ?? '')
+        .toContain('Ops Specialist')
 
       // Open full sub-bot detail view (#185 UI) and verify all target-scoped mutations are live!
       const subParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${ids.subId}"]`)

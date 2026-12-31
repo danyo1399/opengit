@@ -251,7 +251,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     await vi.waitFor(() => {
       expect(useRemoteBots.getState().activeBotId).toBe(parent.id)
     })
-    expect(useRemoteBots.getState().pendingSubView).toBe('team')
+    expect(useRemoteBots.getState().pendingSubView).toBe('members')
     expect(historyState.pathname).toBe(`/b/${parent.id}`)
     expect(useRemoteBots.getState().toasts.some((t) => t.detail?.includes('Worker Sub'))).toBe(true)
     // Stale openBot(sub.id) was NOT called on reconnect; only parent channel was opened.

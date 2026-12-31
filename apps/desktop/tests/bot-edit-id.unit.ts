@@ -347,6 +347,7 @@ describe('Remote Web BotFormDialog & menu scope (#213)', () => {
         degraded: false,
         onOpenChat: () => {},
         onOpenTeam: () => {},
+        onOpenMembers: () => {},
         onMarkRead: () => {},
         onTogglePin: () => {},
         onMoveToSection: () => {},

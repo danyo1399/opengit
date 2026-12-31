@@ -45,6 +45,7 @@ import {
   KeyRound,
   ListTodo,
   LoaderCircle,
+  MessagesSquare,
   Paperclip,
   Pencil,
   Pin,
@@ -115,6 +116,7 @@ import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotOverflowSheet } from './components/BotOverflowSheet'
 import { BotRowActionMenu } from './components/BotRowActionMenu'
+import { MembersSubView } from './components/MembersSubView'
 import { TeamSubView } from './components/TeamSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
@@ -1529,6 +1531,7 @@ function BotListPanel({
           degraded={Boolean(degraded)}
           onOpenChat={(targetId) => void openBot(targetId)}
           onOpenTeam={(targetId) => void openBot(targetId, { subView: 'team' })}
+          onOpenMembers={(targetId) => void openBot(targetId, { subView: 'members' })}
           onMarkRead={(targetId) => void markRead(targetId)}
           onTogglePin={(target) => void setBotPinned(target.id, !target.pinned)}
           onMoveToSection={onMoveBotToSection}
@@ -1733,7 +1736,7 @@ function BotChatPanel({
   }, [isSubBot, parentBot?.groupId, groups])
   const handleBackNavigation = useCallback(() => {
     if (isSubBot && parentBot) {
-      void openBot(parentBot.id, { subView: 'team' })
+      void openBot(parentBot.id, { subView: 'members' })
       return
     }
     showList()
@@ -1817,7 +1820,9 @@ function BotChatPanel({
     jumpSeqRef.current++
     const requested = consumePendingSubView()
     const initialView =
-      requested && (requested !== 'team' || bot.parentBotId === null) ? requested : 'chat'
+      requested && ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null)
+        ? requested
+        : 'chat'
     activeSubViewRef.current = initialView
     setActiveSubView(initialView)
     if (highlightTimerRef.current !== null) {
@@ -1843,7 +1848,7 @@ function BotChatPanel({
   useEffect(() => {
     if (!pendingSubView) return
     const requested = consumePendingSubView()
-    if (requested && (requested !== 'team' || bot.parentBotId === null)) {
+    if (requested && ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null)) {
       if (requested !== 'chat') {
         setPinsOpen(false)
         setSearchOpen(false)
@@ -1944,7 +1949,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks') => {
+    (next: RemoteBotSubView) => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -2577,8 +2582,8 @@ function BotChatPanel({
         <button
           type="button"
           className={cx('rw-icon-btn', !isSubBot && 'rw-mobile-only')}
-          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots'}
-          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots'}
+          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
+          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
           data-testid="bot-back"
           onClick={handleBackNavigation}
         >
@@ -2615,7 +2620,7 @@ function BotChatPanel({
                   data-team-activity={hasTeamActivity ? 'true' : 'false'}
                   onClick={() => switchSubView(activeSubView === 'team' ? 'chat' : 'team')}
                 >
-                  <Users className="rw-icon" aria-hidden />
+                  <MessagesSquare className="rw-icon" aria-hidden />
                 </button>
                 {hasTeamActivity && (
                   <span
@@ -2625,6 +2630,27 @@ function BotChatPanel({
                   />
                 )}
               </span>
+            )}
+            {isRootBot && (
+              <button
+                type="button"
+                className={cx('rw-icon-btn', activeSubView === 'members' && 'rw-icon-btn--active')}
+                aria-label={
+                  teamMemberCount > 0
+                    ? `Members (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'})`
+                    : 'Members'
+                }
+                title={
+                  teamMemberCount > 0
+                    ? `Members (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'})`
+                    : 'Members'
+                }
+                aria-pressed={activeSubView === 'members'}
+                data-testid="bot-members-toggle"
+                onClick={() => switchSubView(activeSubView === 'members' ? 'chat' : 'members')}
+              >
+                <Users className="rw-icon" aria-hidden />
+              </button>
             )}
             <button
               type="button"
@@ -2881,6 +2907,11 @@ function BotChatPanel({
         <TeamSubView
           bot={bot}
           onBack={() => switchSubView('chat')}
+        />
+      ) : activeSubView === 'members' && isRootBot ? (
+        <MembersSubView
+          bot={bot}
+          onBack={() => switchSubView('team')}
           onNewConversation={onNewConversation}
           onDeleteBot={onDeleteBot}
         />

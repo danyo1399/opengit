@@ -367,9 +367,10 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     await expect.poll(async () => await channelRow.getAttribute('data-task-status'), { timeout: 10_000 }).toBe('cancelled')
     releaseChannelWorker()
 
-    // 3. Sub-bot detail Tasks view (#185) + background job + Team roster waiting indicator
+    // 3. Sub-bot detail Tasks view (#185) + background job + Members roster waiting indicator
     await botsPage.getByTestId('bot-tasks-back').click()
-    await botsPage.getByTestId('bot-team-toggle').click()
+    await botsPage.getByTestId('bot-members-toggle').click()
+    await botsPage.getByTestId('bot-members-view').waitFor()
     const subParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
     await subParticipant.waitFor({ state: 'visible' })
 
@@ -704,9 +705,10 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     await confirmModal.getByRole('button', { name: 'Cancel watch' }).click()
     await expect.poll(async () => await watchRow.getAttribute('data-task-status'), { timeout: 10_000 }).toBe('cancelled')
 
-    // 4. Open Team -> verify RW Sub waiting indicator in roster -> open RW Sub -> open sub-bot Tasks -> cancel!
+    // 4. Open Members -> verify RW Sub waiting indicator in roster -> open RW Sub -> open sub-bot Tasks -> cancel!
     await page.getByTestId('bot-tasks-back').click()
-    await page.getByTestId('bot-team-toggle').click()
+    await page.getByTestId('bot-members-toggle').click()
+    await page.getByTestId('bot-members-view').waitFor()
     const subRosterRow = page.locator(`[data-testid="bot-team-participant"][data-bot-id="${sub.id}"]`)
     await subRosterRow.waitFor({ state: 'visible' })
     await subRosterRow.getByTestId('team-participant-active-tasks').waitFor({ state: 'visible' })

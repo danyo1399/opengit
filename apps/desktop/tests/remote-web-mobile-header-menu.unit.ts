@@ -172,6 +172,15 @@ describe('remote-web composite bot-menu activity indicator', () => {
 
     expect(
       resolveBotHeaderActivity({
+        activeSubView: 'members',
+        activeTasksCount: 2,
+        hasTeamActivity: true,
+        headerCollapsed: true,
+      }),
+    ).toMatchObject({ tone: null, ariaLabel: 'Bot menu' })
+
+    expect(
+      resolveBotHeaderActivity({
         activeSubView: 'chat',
         activeTasksCount: 0,
         hasTeamActivity: false,
@@ -231,6 +240,7 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
     // Views tiles, counts, active state, live indicators
     expect(html).toContain('data-testid="bot-menu-team"')
     expect(html).toContain('data-testid="bot-menu-team-activity-dot"')
+    expect(html).toContain('data-testid="bot-menu-members"')
     expect(html).toContain('data-testid="bot-menu-tasks"')
     expect(html).toContain('data-testid="bot-menu-tasks-active-pill"')
     expect(html).toContain('2 active')
@@ -296,6 +306,7 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
     )
 
     expect(subHtml).not.toContain('data-testid="bot-menu-team"')
+    expect(subHtml).not.toContain('data-testid="bot-menu-members"')
     expect(subHtml).not.toContain('data-testid="bot-menu-pin"')
     expect(subHtml).not.toContain('data-testid="bot-menu-move-section"')
     expect(subHtml).not.toContain('data-testid="bot-menu-mark-read"')
