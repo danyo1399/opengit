@@ -23,7 +23,7 @@ import type {
 } from './agentChat'
 import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
 import type { BotRoutine } from './routines'
-import { normalizeUserContextSettings } from './userContext'
+import { normalizeUserContextSettings, sanitizeUserContextNameForPrompt } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
 import type { BotTeamSummary } from './botTeams'
 import type { BotActiveTasksSummary } from './botTasks'
@@ -4158,13 +4158,13 @@ export function parseMessageChain(raw: unknown): MessageChainMeta | undefined {
   return { chainId, hops, path }
 }
 
-/** Prefix an inbound bot- or system-origin prompt with explicit attribution for the model. */
+/** Prefix an inbound user-, bot-, or system-origin prompt with explicit attribution for the model. */
 export function formatOriginPrompt(
   text: string,
   origin?: MessageOrigin,
   chain?: MessageChainMeta,
   maxHops = DEFAULT_BOT_MESSAGE_MAX_HOPS,
-  options?: { messageId?: string | number },
+  options?: { messageId?: string | number; userName?: string },
 ): string {
   if (origin?.kind === 'bot') {
     const sender = origin.botName?.trim() || origin.botId
@@ -4219,7 +4219,11 @@ export function formatOriginPrompt(
         : ''
     return `[System message${label ? ` (${label})` : ''}${teamInfo}:]\n\n${text}`
   }
-  return text
+  const sanitizedUserName = sanitizeUserContextNameForPrompt(options?.userName)
+  const header = sanitizedUserName
+    ? `[Message from user "${sanitizedUserName}":]`
+    : '[Message from the user:]'
+  return text.trim() ? `${header}\n\n${text}` : header
 }
 
 export interface FormatQuotedPromptOptions {
@@ -4227,6 +4231,8 @@ export interface FormatQuotedPromptOptions {
   recipientBotId?: string
   /** Optional lookup for a bot's current display name by bot ID (falls back to snapshot then ID). */
   resolveBotName?: (botId: string) => string | undefined
+  /** Optional profile user display name for attributing quoted user-authored messages. */
+  userName?: string
 }
 
 /** Format a user or bot-origin prompt with an attached quoted message as explicit context for the model. */
@@ -4240,7 +4246,8 @@ export function formatQuotedPrompt(
 
   let who: string
   if (quote.author === 'user') {
-    who = 'the user'
+    const sanitizedUserName = sanitizeUserContextNameForPrompt(options?.userName)
+    who = sanitizedUserName ? `user "${sanitizedUserName}"` : 'the user'
   } else if (!quote.authorBotId || (options?.recipientBotId && quote.authorBotId === options.recipientBotId)) {
     who = 'you (the assistant)'
   } else {

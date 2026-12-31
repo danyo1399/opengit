@@ -811,7 +811,7 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'RUN_OWNER_HANDLES') {
+        if (sessionId === ownerId && message.includes('RUN_OWNER_HANDLES')) {
           // 1. Discovery & metadata
           toolResults.listPeers = await callTool('list_bots', { scope: 'peers' })
           toolResults.getBySlug = await callTool('get_bot', { botId: '@software-architect' })
@@ -1241,7 +1241,7 @@ describe('Team-scoped sub-bot visibility, operation-scoped handle metadata, non-
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === teamAPdId && message === 'START_216_FLOW') {
+        if (sessionId === teamAPdId && message.includes('START_216_FLOW')) {
           // 1. Discover peers + get_bot (accurate owner vs peer labeling & unambiguous @principal-developer)
           toolResults.subListPeers = await callTool('list_bots', { scope: 'peers' })
           toolResults.subListTeam = await callTool('list_bots', { scope: 'team' })
@@ -1301,7 +1301,7 @@ describe('Team-scoped sub-bot visibility, operation-scoped handle metadata, non-
         } else if (sessionId === teamAPdId && message.includes('FINAL_ANSWER_3_FROM_TEAM_B_OWNER')) {
           teamAPdTurnCount++
           // Optional direct reply settles silently without calling respond_to_message
-        } else if (sessionId === teamAOwnerId && message === 'TRIGGER_CHANNEL_FOR_SUB') {
+        } else if (sessionId === teamAOwnerId && message.includes('TRIGGER_CHANNEL_FOR_SUB')) {
           toolResults.ownerPostToQa = await callTool('post_team_message', {
             text: 'Hey @qa check status.',
           })
@@ -1316,7 +1316,7 @@ describe('Team-scoped sub-bot visibility, operation-scoped handle metadata, non-
           })
         } else if (sessionId === teamAPdId && message.includes('Checked with @principal-developer locally!')) {
           toolResults.pdRespondTeam = await callTool('respond_to_team_message', { noResponse: true })
-        } else if (sessionId === teamAOwnerId && message === 'CHECK_POST_RENAME') {
+        } else if (sessionId === teamAOwnerId && message.includes('CHECK_POST_RENAME')) {
           toolResults.ownerPeersAfterRename = await callTool('list_bots', { scope: 'peers' })
           toolResults.ownerTeamAfterRename = await callTool('list_bots', { scope: 'team' })
           toolResults.ownerGetOldSlug = await callTool('get_bot', { botId: '@principal-developer' })

@@ -644,7 +644,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     // Turn 1: initial turn without loaded skills -> no <turn-instructions> stale notice.
     await env.bots.prompt(bot.id, 'Hello')
     await waitFor(() => fakePi.turns.length === 1)
-    expect(fakePi.turns[0].message).toBe('Hello')
+    expect(fakePi.turns[0].message).toBe('[Message from the user:]\n\nHello')
     expect(fakePi.turns[0].message).not.toContain('<turn-instructions>')
 
     // Bot calls get_skill for self to load the library skill.
@@ -744,7 +744,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     // Turn 6: no further edits -> NO duplicate notice!
     await env.bots.prompt(bot.id, 'Follow-up')
     await waitFor(() => fakePi.turns.length === 6)
-    expect(fakePi.turns[5].message).toBe('Follow-up')
+    expect(fakePi.turns[5].message).toBe('[Message from the user:]\n\nFollow-up')
 
     // Attachment-only edit on library skill changes fingerprint -> triggers notice again!
     const attFile = path.join(env.dataDir, 'helper.sh')
@@ -773,7 +773,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     turnBehavior = 'normal'
     await env.bots.prompt(bot.id, 'After mid-turn refresh')
     await waitFor(() => fakePi.turns.length === 8)
-    expect(fakePi.turns[7].message).toBe('After mid-turn refresh')
+    expect(fakePi.turns[7].message).toBe('[Message from the user:]\n\nAfter mid-turn refresh')
 
     // Exclude library skill -> unavailable notice; failed turn retries, successful turn deletes load row!
     await env.bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'exclude')
@@ -800,7 +800,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'include')
     await env.bots.prompt(bot.id, 'After re-include')
     await waitFor(() => fakePi.turns.length === 11)
-    expect(fakePi.turns[10].message).toBe('After re-include')
+    expect(fakePi.turns[10].message).toBe('[Message from the user:]\n\nAfter re-include')
   })
 
   it('does not attach stale notices on steer delivery and picks them up on the next turn boundary', async () => {
@@ -856,7 +856,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.steerQueued(bot.id, queuedItem!.id)
     await new Promise((r) => setTimeout(r, 40))
     expect(fakePi.steerMessages).toHaveLength(1)
-    expect(fakePi.steerMessages[0].message).toBe('Steer note')
+    expect(fakePi.steerMessages[0].message).toBe('[Message from the user:]\n\nSteer note')
     expect(fakePi.steerMessages[0].message).not.toContain('Stale loaded skills')
 
     // Finish turn 1, then send turn 2 -> turn 2 picks up the stale notice cleanly!
@@ -937,7 +937,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after self add_skill')
     await waitFor(() => fakePi.turns.length === 3)
-    expect(fakePi.turns[2].message).toBe('Turn after self add_skill')
+    expect(fakePi.turns[2].message).toBe('[Message from the user:]\n\nTurn after self add_skill')
 
     // Owner edits child's local skill via add_skill(botId=child.id) -> leaves child's load row untouched -> child notified!
     const ownerUpdate = await ownerExec('add_skill', {
@@ -978,7 +978,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after self remove')
     await waitFor(() => fakePi.turns.length === 6)
-    expect(fakePi.turns[5].message).toBe('Turn after self remove')
+    expect(fakePi.turns[5].message).toBe('[Message from the user:]\n\nTurn after self remove')
   })
 })
 
@@ -1028,7 +1028,7 @@ describe('External skill sources: SKILL.md, manifest, disk-ahead cache refresh, 
 
     await env.bots.prompt(bot.id, 'Turn right after disk-ahead get_skill')
     await waitFor(() => fakePi.turns.length === 2)
-    expect(fakePi.turns[1].message).toBe('Turn right after disk-ahead get_skill')
+    expect(fakePi.turns[1].message).toBe('[Message from the user:]\n\nTurn right after disk-ahead get_skill')
 
     // 2. Verify turn-start stale detection is strictly DB-only (editing disk WITHOUT rescan does NOT scan disk on turn start).
     await fs.writeFile(
@@ -1159,7 +1159,7 @@ describe('Conversation lifecycle: New conversation, compaction (success vs faile
 
     await env.bots.prompt(bot.id, 'After manual compaction')
     await waitFor(() => fakePi.turns.length === 2)
-    expect(fakePi.turns[1].message).toBe('After manual compaction')
+    expect(fakePi.turns[1].message).toBe('[Message from the user:]\n\nAfter manual compaction')
 
     // 4. Pi auto-compaction (emitted while session.compacting === false) clears bot_loaded_skills on success, preserves on failure!
     await execTool('get_skill', { name: 'shared-guide' })
@@ -1190,7 +1190,7 @@ describe('Conversation lifecycle: New conversation, compaction (success vs faile
     // Next turn in cleared conversation produces NO stale notice.
     await env.bots.prompt(bot.id, 'Fresh conversation turn')
     await waitFor(() => fakePi.turns.length === 3)
-    expect(fakePi.turns[2].message).toBe('Fresh conversation turn')
+    expect(fakePi.turns[2].message).toBe('[Message from the user:]\n\nFresh conversation turn')
 
     // 6. Disabling include_in_all_bots produces unavailable notice for loaded inherited skill!
     const execToolAfterClear = fakePi.sessionToolExecutors.get(bot.id)!

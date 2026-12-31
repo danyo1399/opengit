@@ -203,8 +203,11 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
       [botId!, attachmentFile] as const,
     )
 
-    // Wait for the multi-step turn's final response to appear in the transcript
+    // Wait for the multi-step turn's final response to appear in the transcript and verify no wrapper leaks into UI bubbles
     await botsPage.getByTestId('bot-transcript').getByText('E2E_FULL_RESPONSE_END').waitFor({ timeout: 20_000 })
+    const transcriptText = await botsPage.getByTestId('bot-transcript').innerText()
+    expect(transcriptText).toContain('MULTI_STEP_INSPECTOR_TURN please check rules and summarize')
+    expect(transcriptText).not.toContain('[Message from ')
 
     // Open Activity log -> Bots scope
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
@@ -233,6 +236,9 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     expect(triggerStep1Text).toContain('User prompt')
     expect(triggerStep1Text).toContain('MULTI_STEP_INSPECTOR_TURN')
     expect(triggerStep1Text).toContain('Attachments manifest')
+    expect(triggerStep1Text).toContain('Origin wrapper')
+    expect(triggerStep1Text).not.toContain('[Message from ')
+    expect(await page.getByTestId('ai-inspector-trigger-origin').count()).toBe(0)
     expect(await page.getByTestId('ai-inspector-jump-trigger').innerText()).toContain('Jump to message #1')
     expect(await page.getByTestId('ai-inspector-new-badge').count()).toBe(1)
 
@@ -251,6 +257,9 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     expect(requestText).toContain('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
     expect(requestText).toContain('list_rules')
     expect(requestText).toContain('Attachments manifest')
+    expect(requestText).toContain('Origin wrapper')
+    expect(requestText).toContain('[Message from the user:]')
+    expect(requestText).toContain('User text')
     expect(requestText).toContain('E2E_ATTACHMENT_BODY_TOKEN: keep modules cohesive.')
 
     // Search inside inspector highlights matches

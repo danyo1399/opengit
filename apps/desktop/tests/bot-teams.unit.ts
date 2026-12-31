@@ -548,7 +548,7 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
       createFakeChannelBackend({
         onPrompt: async ({ sessionId, message, emit, callTool }) => {
           receivedPrompts.push({ sessionId, message })
-          if (message === 'MENTION_WORKER_A') {
+          if (message.includes('MENTION_WORKER_A')) {
             toolResults.mentionA = await callTool('post_team_message', {
               text: '@"Worker A" Please analyze module X',
             })
@@ -584,7 +584,7 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
           } else if (sessionId === workerBId && message.includes('Cross-check module X results')) {
             toolResults.workerBCatchUp = await callTool('read_team', { limit: 10 })
             await callTool('respond_to_team_message', { noResponse: true })
-          } else if (message === 'READ_AFTER_RESTART') {
+          } else if (message.includes('READ_AFTER_RESTART')) {
             toolResults.afterRestartRead = await callTool('read_team', {})
           }
           emit({ type: 'text', delta: `Handled by ${sessionId}` })
@@ -953,7 +953,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
     const fake = createFakeChannelBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         wokenBots.push(sessionId)
-        if (sessionId === ownerId && message === 'OWNER_TESTS') {
+        if (sessionId === ownerId && message.includes('OWNER_TESTS')) {
           // Leader calling message_bot targeting own team member -> allowed (no team events)
           toolResults.ownerMsgOwnSub = await callTool('message_bot', {
             botId: subAId,
@@ -978,7 +978,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
             botId: otherOwnerId,
             text: 'Hello top-level peer',
           })
-        } else if (sessionId === subAId && message === 'SUB_TESTS') {
+        } else if (sessionId === subAId && message.includes('SUB_TESTS')) {
           toolResults.subMsgOwner = await callTool('message_bot', {
             botId: ownerId,
             text: 'Sub trying message_bot to leader',
@@ -1145,7 +1145,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
 
     const fake = createFakeChannelBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'START_TASK') {
+        if (sessionId === ownerId && message.includes('START_TASK')) {
           const postRes = await callTool('post_team_message', {
             text: '@Worker Inspect deployment logs',
           })
@@ -1176,7 +1176,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (sessionId === ownerId && message === 'READ_AGAIN') {
+        if (sessionId === ownerId && message.includes('READ_AGAIN')) {
           ownerReadSecondPass = await callTool('read_team', {})
           emit({ type: 'text', delta: 'Checked again.' })
           emit({ type: 'message_end' })

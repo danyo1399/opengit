@@ -1232,8 +1232,12 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
     expect(formatOriginPrompt('Hello', botOrigin, chain, 5, { messageId: '42' })).toBe(
       '[Message from bot "Alpha" (id: bot-a, message #42, hop 1/5):]\n\nHello',
     )
-    expect(formatOriginPrompt('Hello user', { kind: 'user' }, undefined, 5, { messageId: '42' })).toBe('Hello user')
-    expect(formatOriginPrompt('Hello plain', undefined, undefined, 5, { messageId: '42' })).toBe('Hello plain')
+    expect(formatOriginPrompt('Hello user', { kind: 'user' }, undefined, 5, { messageId: '42' })).toBe(
+      '[Message from the user:]\n\nHello user',
+    )
+    expect(formatOriginPrompt('Hello plain', undefined, undefined, 5, { messageId: '42' })).toBe(
+      '[Message from the user:]\n\nHello plain',
+    )
   })
 
   it('delivers quoted message_bot replies with server-built quote metadata, accurate relative prompt attribution, and immediate reply via exposed recipient message ID', async () => {
@@ -1249,7 +1253,7 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === botAId && message === 'QUOTE_USER_MSG') {
+        if (sessionId === botAId && message.includes('QUOTE_USER_MSG')) {
           const res = await callTool('message_bot', {
             botId: botBId,
             text: 'Handling user request',
@@ -1261,7 +1265,7 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (sessionId === botAId && message === 'QUOTE_SELF_AND_C_AND_ATT') {
+        if (sessionId === botAId && message.includes('QUOTE_SELF_AND_C_AND_ATT')) {
           const r1 = await callTool('message_bot', {
             botId: botBId,
             text: 'Referencing my own reply',
@@ -1439,7 +1443,7 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === botAId && message === 'RUN_INVALID_QUOTES') {
+        if (sessionId === botAId && message.includes('RUN_INVALID_QUOTES')) {
           const cases: Array<[string, Record<string, unknown>]> = [
             ['null', { botId: botBId, text: 'hi', quotedMessageId: null }],
             ['empty-string', { botId: botBId, text: 'hi', quotedMessageId: '' }],
@@ -1467,7 +1471,7 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (sessionId === botAId && message === 'SEND_VALID_AFTER_FAILURES') {
+        if (sessionId === botAId && message.includes('SEND_VALID_AFTER_FAILURES')) {
           const res = await callTool('message_bot', { botId: botBId, text: 'No quote valid call' })
           results.push({ label: 'valid-no-quote', isError: Boolean(res.isError), text: res.text })
           emit({ type: 'text', delta: 'Sent valid call.' })
@@ -1571,8 +1575,9 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === botAId) {
-          await callTool('message_bot', { botId: botBId, text: message })
-          emit({ type: 'text', delta: `Sent: ${message}` })
+          const payload = message.replace(/^\[Message from the user:\]\n\n/, '')
+          await callTool('message_bot', { botId: botBId, text: payload })
+          emit({ type: 'text', delta: `Sent: ${payload}` })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
@@ -1626,11 +1631,18 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
     holdBeta = true
     await manager.api.prompt(botB.id, 'HOLD_USER_TURN')
     await waitFor(
-      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message === 'HOLD_USER_TURN'),
+      () =>
+        fake.promptCalls.some(
+          (c) => c.sessionId === botB.id && c.message === '[Message from the user:]\n\nHOLD_USER_TURN',
+        ),
       Boolean,
     )
-    // Verify user-origin prompt wrapper is completely untouched.
-    expect(fake.promptCalls.some((c) => c.sessionId === botB.id && c.message === 'HOLD_USER_TURN')).toBe(true)
+    // Verify user-origin prompt receives explicit user attribution wrapper (without message #id).
+    expect(
+      fake.promptCalls.some(
+        (c) => c.sessionId === botB.id && c.message === '[Message from the user:]\n\nHOLD_USER_TURN',
+      ),
+    ).toBe(true)
 
     // Enqueue two bot-origin messages while Beta is busy: one stays queued, one gets steered!
     await manager.api.prompt(botA.id, 'QUEUED_PAYLOAD')
@@ -1692,8 +1704,9 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool, stepIndex, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message.startsWith('SEND_DIRECT:')) {
-            const payload = message.slice('SEND_DIRECT:'.length)
+          const sendDirectMatch = /SEND_DIRECT:([\s\S]+)/.exec(message)
+          if (sendDirectMatch) {
+            const payload = sendDirectMatch[1]
             await callTool('message_bot', { botId: childId, text: payload })
             emit({ type: 'text', delta: 'Sent direct message to child.' })
             emit({ type: 'message_end' })
@@ -1708,7 +1721,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
             return 'completed'
           }
           // Calling respond_to_message on a normal user turn must return a clear error.
-          if (message === 'TRY_RESPOND_NO_OBLIGATION') {
+          if (message.includes('TRY_RESPOND_NO_OBLIGATION')) {
             const errRes = await callTool('respond_to_message', { text: 'Not pending' })
             expect(errRes.isError).toBe(true)
             expect(errRes.text).toMatch(/no pending direct bot message/i)
@@ -1842,7 +1855,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'START_EXCHANGE') {
+          if (message.includes('START_EXCHANGE')) {
             transcriptLog.push('parent:send-task')
             const r = await callTool('message_bot', { botId: subId, text: 'TASK: deploy release v2' })
             expect(r.isError).toBe(false)
@@ -1886,7 +1899,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
             emit({ type: 'message_end' })
             return 'completed'
           }
-          if (message === 'START_HOP_CAP') {
+          if (message.includes('START_HOP_CAP')) {
             await callTool('message_bot', { botId: subId, text: 'HOP_CAP_PING' })
             emit({ type: 'text', delta: 'Started hop cap test.' })
             emit({ type: 'message_end' })
@@ -2006,7 +2019,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'POST_CHANNEL_PING') {
+          if (message.includes('POST_CHANNEL_PING')) {
             await callTool('post_team_message', { text: '@"CI Monitor" Team check-in' })
             emit({ type: 'text', delta: 'Posted to team.' })
             emit({ type: 'message_end' })
@@ -2333,13 +2346,13 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool, stepIndex, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === ownerId) {
-          if (message === 'SEND_DIRECT') {
+          if (message.includes('SEND_DIRECT')) {
             await callTool('message_bot', { botId: subId, text: 'DIRECT_HELD_TASK' })
             emit({ type: 'text', delta: 'Sent direct task.' })
             emit({ type: 'message_end' })
             return 'completed'
           }
-          if (message === 'SEND_CHANNEL') {
+          if (message.includes('SEND_CHANNEL')) {
             await callTool('post_team_message', { text: '@"Sub Steer" CHANNEL_STEER_MSG' })
             emit({ type: 'text', delta: 'Sent team message.' })
             emit({ type: 'message_end' })
@@ -2599,7 +2612,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'RUN_CHECK') {
+          if (message.includes('RUN_CHECK')) {
             const res = await callTool('message_bot', { botId: subId, text: 'Check build status' })
             expect(res.isError).toBe(false)
             parentOutgoingMsgId = String((res.details as { outgoingMessageId?: string })?.outgoingMessageId ?? '')
@@ -2732,7 +2745,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'STEP_1_START') {
+          if (message.includes('STEP_1_START')) {
             await callTool('message_bot', { botId: subId, text: 'Initial audit' })
             emit({ type: 'text', delta: 'Started audit.' })
             emit({ type: 'message_end' })
@@ -2750,7 +2763,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
             emit({ type: 'message_end' })
             return 'completed'
           }
-          if (message === 'STEP_2_FOLLOWUP_REQUEST') {
+          if (message.includes('STEP_2_FOLLOWUP_REQUEST')) {
             // New follow-up requiring a guaranteed answer uses message_bot!
             const r = await callTool('message_bot', { botId: subId, text: 'REQUIRED_FOLLOWUP: run integration suite' })
             expect(r.isError).toBe(false)
@@ -2867,7 +2880,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'HOLD_PARENT_TURN') {
+          if (message.includes('HOLD_PARENT_TURN')) {
             parentHolding = true
             await parentHoldGate
             steeredReplyHandled = true
@@ -2884,7 +2897,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
             emit({ type: 'message_end' })
             return 'completed'
           }
-          if (message === 'KICK_SUB_1') {
+          if (message.includes('KICK_SUB_1')) {
             await callTool('message_bot', { botId: subId, text: 'TASK_FOR_STEERED_REPLY' })
             emit({ type: 'text', delta: 'Sent task 1.' })
             emit({ type: 'message_end' })
@@ -3234,7 +3247,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          if (message === 'START_BUDGET_TEST') {
+          if (message.includes('START_BUDGET_TEST')) {
             await callTool('message_bot', { botId: subId, text: 'PING_1' })
             emit({ type: 'text', delta: 'Sent PING_1.' })
             emit({ type: 'message_end' })

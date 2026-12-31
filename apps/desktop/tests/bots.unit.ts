@@ -32,6 +32,7 @@ import {
   defaultBotSettings,
   estimatePromptTokens,
   evaluateResumeCompaction,
+  formatOriginPrompt,
   formatQuotedPrompt,
   isValidBotId,
   makeQuoteExcerpt,
@@ -50,7 +51,7 @@ import {
   type BotCompactionResult,
   type MessageQuote,
 } from '../src/shared/bots'
-import { DEFAULT_BOTS_SETTINGS, DEFAULT_SETTINGS } from '../src/shared/settings'
+import { DEFAULT_BOTS_SETTINGS, DEFAULT_SETTINGS, sanitizeUserContextNameForPrompt } from '../src/shared/settings'
 import type { AiSettings, AppEvents } from '../src/shared/types'
 import type {
   AgentChatSessionEvent,
@@ -1353,7 +1354,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     expect(fake.createdSessions[0].sessionDir).toBeUndefined()
     expect(fake.createdSessions[0].noContextFiles).toBeUndefined()
-    expect(fake.receivedPrompts[0].message).toBe('Hello Reviewer!')
+    expect(fake.receivedPrompts[0].message).toBe('[Message from the user:]\n\nHello Reviewer!')
     expect(agentsMdRaw).toContain('## Conversation history and rules')
     expect(agentsMdRaw).toContain('## Attachments')
     expect(agentsMdRaw).toContain('## Bot-to-bot messaging')
@@ -1379,7 +1380,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     const quoteSettled = waitSettled()
     await manager.api.prompt(bot.id, 'Tell me more about that', { quote })
     await quoteSettled
-    expect(fake.receivedPrompts.at(-1)?.message).toContain('> Echo: Hello Reviewer!')
+    expect(fake.receivedPrompts.at(-1)?.message).toContain('> Hello Reviewer!')
     expect(fake.receivedPrompts.at(-1)?.message).toContain('Tell me more about that')
 
     const afterQuote = await manager.api.open(bot.id)
@@ -2739,7 +2740,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     await mgr2.api.prompt(bot.id, 'What timezone am I in?')
     await p7
 
-    expect(fake2.receivedPrompts[0].message).toBe('What timezone am I in?')
+    expect(fake2.receivedPrompts[0].message).toBe('[Message from the user:]\n\nWhat timezone am I in?')
     expect(fake2.receivedPrompts[0].message).not.toContain('## Rules')
 
     const listed = await mgr2.api.listRules(bot.id)
@@ -3120,7 +3121,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     await w2
 
     expect(fake.compactCalls).toHaveLength(1)
-    expect(fake.receivedPrompts.at(-1)?.message).toBe('Must still be answered')
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('[Message from the user:]\n\nMust still be answered')
     const detail1 = await mgrFake.api.open(bot1.id)
     expect(detail1.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Normal reply after failed compact'))).toBe(true)
 
@@ -3781,10 +3782,10 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
 
     const sQueued = waitSettled()
     await manager.api.prompt(hotBot.id, 'Arrived mid-proactive-compaction')
-    expect(fake.receivedPrompts.at(-1)?.message).toBe('Hot turn 3')
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('[Message from the user:]\n\nHot turn 3')
     proactiveGate.release?.({ summary: 'Done', tokensBefore: 25_000, estimatedTokensAfter: 4_000 })
     await sQueued
-    expect(fake.receivedPrompts.at(-1)?.message).toBe('Arrived mid-proactive-compaction')
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('[Message from the user:]\n\nArrived mid-proactive-compaction')
   })
 
   it('keeps bots with reasoningEffort: null isolated on ai.reasoningEffort instead of ai.chatReasoningEffort', async () => {
@@ -4499,7 +4500,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const req4LastUser = [...req4Messages].reverse().find((m) => m.role === 'user')
     const req4UserText = extractTextContent(req4LastUser?.content)
     expect(req4System).toBe(req2Text)
-    expect(req4UserText).toBe('Third check')
+    expect(req4UserText).toBe('[Message from the user:]\n\nThird check')
   })
 
   it('lazily migrates legacy bots per bot, preserves unrelated/orphan files, and falls back when migration fails', async () => {
@@ -5337,7 +5338,7 @@ describe('BotsApi queued message steering and removal', () => {
     const fake = createFakeBackend({
       onPrompt: async (message, emit) => {
         emitActive = emit
-        if (message === 'first') {
+        if (message === '[Message from the user:]\n\nfirst') {
           emit({ type: 'text', delta: 'Working on first' })
           await firstHold
         } else {
@@ -5367,7 +5368,7 @@ describe('BotsApi queued message steering and removal', () => {
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
-      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+      expect(fake.receivedPrompts.some((p) => p.message === '[Message from the user:]\n\nfirst')).toBe(true)
     })
 
     // Queue three follow-up messages while busy.
@@ -5375,7 +5376,7 @@ describe('BotsApi queued message steering and removal', () => {
     await manager.api.prompt(bot.id, 'q2', { quote: { messageId: '1', author: 'user', excerpt: 'first' } })
     await manager.api.prompt(bot.id, 'q3')
     expect(fake.steerCalls).toEqual([])
-    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first'])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\nfirst'])
 
     const queuedState = await manager.api.open(bot.id)
     expect(queuedState.transcript.queued?.map((q) => q.text)).toEqual(['q1', 'q2', 'q3'])
@@ -5418,12 +5419,17 @@ describe('BotsApi queued message steering and removal', () => {
     // Release first turn: q1 drains automatically with no extra settled event in between.
     releaseFirst()
     await s1
-    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first', 'q1'])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual([
+      '[Message from the user:]\n\nfirst',
+      '[Message from the user:]\n\nq1',
+    ])
     expect(events.filter((e) => e.type === 'settled')).toHaveLength(1)
     const finalTranscript = (await manager.api.open(bot.id)).transcript
     expect(finalTranscript.queued).toBeUndefined()
     expect(finalTranscript.items.filter((i) => i.kind === 'user').map((i) => i.text)).toEqual(['first', 'q2', 'q1'])
-    expect(finalTranscript.items.some((i) => i.kind === 'assistant' && i.text === 'Done: q1')).toBe(true)
+    expect(
+      finalTranscript.items.some((i) => i.kind === 'assistant' && i.text === 'Done: [Message from the user:]\n\nq1'),
+    ).toBe(true)
   })
 
   it('falls back to front-of-queue dispatch when the run settles before steer_delivered', async () => {
@@ -5436,7 +5442,7 @@ describe('BotsApi queued message steering and removal', () => {
 
     const fake = createFakeBackend({
       onPrompt: async (message, emit) => {
-        if (message === 'first') {
+        if (message === '[Message from the user:]\n\nfirst') {
           emit({ type: 'text', delta: 'First' })
           await firstHold
         } else {
@@ -5462,7 +5468,7 @@ describe('BotsApi queued message steering and removal', () => {
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
-      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+      expect(fake.receivedPrompts.some((p) => p.message === '[Message from the user:]\n\nfirst')).toBe(true)
     })
 
     await manager.api.prompt(bot.id, 'later')
@@ -5475,7 +5481,11 @@ describe('BotsApi queued message steering and removal', () => {
     await s1
 
     expect(fake.clearQueueCalls.length).toBeGreaterThanOrEqual(1)
-    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first', 'steer-me', 'later'])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual([
+      '[Message from the user:]\n\nfirst',
+      '[Message from the user:]\n\nsteer-me',
+      '[Message from the user:]\n\nlater',
+    ])
   })
 
   it('rolls back queued item state when handle.steer throws', async () => {
@@ -5486,7 +5496,7 @@ describe('BotsApi queued message steering and removal', () => {
     })
     const fake = createFakeBackend({
       onPrompt: async (message, emit) => {
-        if (message === 'first') await firstHold
+        if (message === '[Message from the user:]\n\nfirst') await firstHold
         emit({ type: 'text', delta: message })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -5502,7 +5512,7 @@ describe('BotsApi queued message steering and removal', () => {
     const bot = await manager.api.create({ name: 'Rollback Bot', about: '' })
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
-      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+      expect(fake.receivedPrompts.some((p) => p.message === '[Message from the user:]\n\nfirst')).toBe(true)
     })
 
     await manager.api.prompt(bot.id, 'q1')
@@ -5562,13 +5572,13 @@ describe('BotsApi queued message steering and removal', () => {
     const qId = (await manager.api.open(bot.id)).transcript.queued![0].id
     await manager.api.steerQueued(bot.id, qId)
     expect(fake.steerCalls).toEqual([])
-    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['initial'])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\ninitial'])
 
     await manager.api.removeQueued(bot.id, qId)
     expect((await manager.api.open(bot.id)).transcript.queued).toBeUndefined()
     compactGate.resolve?.({ summary: 'Done', tokensBefore: 110_000, estimatedTokensAfter: 10_000 })
     await new Promise((r) => setTimeout(r, 20))
-    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['initial'])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\ninitial'])
 
     // Verify abort clears both queuedPrompts and pendingSteers and calls clearQueue.
     const abortDataDir = await makeTempDir()
@@ -5578,7 +5588,7 @@ describe('BotsApi queued message steering and removal', () => {
     })
     const abortFake = createFakeBackend({
       onPrompt: async (message, emit) => {
-        if (message === 'hold') await hold
+        if (message === '[Message from the user:]\n\nhold') await hold
         emit({ type: 'text', delta: message })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -5590,7 +5600,7 @@ describe('BotsApi queued message steering and removal', () => {
     const abortBot = await abortMgr.api.create({ name: 'Abort Steer Bot', about: '' })
     await abortMgr.api.prompt(abortBot.id, 'hold')
     await vi.waitFor(() => {
-      expect(abortFake.receivedPrompts.some((p) => p.message === 'hold')).toBe(true)
+      expect(abortFake.receivedPrompts.some((p) => p.message === '[Message from the user:]\n\nhold')).toBe(true)
     })
     await abortMgr.api.prompt(abortBot.id, 's1')
     await abortMgr.api.prompt(abortBot.id, 'q2')
@@ -5604,7 +5614,7 @@ describe('BotsApi queued message steering and removal', () => {
 
     expect(abortFake.clearQueueCalls.length).toBeGreaterThanOrEqual(1)
     expect((await abortMgr.api.open(abortBot.id)).transcript.queued).toBeUndefined()
-    expect(abortFake.receivedPrompts.map((p) => p.message)).toEqual(['hold'])
+    expect(abortFake.receivedPrompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\nhold'])
   })
 })
 
@@ -6935,5 +6945,193 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     expect(db.searchAttachments('filter-bot', { from: tDay2Start, to: tDay2Noon }).map((a) => a.attachmentId)).toEqual([
       'att-day2',
     ])
+  })
+})
+
+describe('Direct human user prompt attribution (issue #232)', () => {
+  it('sanitizes profile user names for prompt headers and formats user/quote/non-user prompts deterministically', () => {
+    expect(sanitizeUserContextNameForPrompt('  Dan   Young  ')).toBe('Dan Young')
+    expect(sanitizeUserContextNameForPrompt('Dan "D" [NZ]')).toBe('Dan D NZ')
+    expect(sanitizeUserContextNameForPrompt('Ada\n\r\x00"Lovelace" [UK]')).toBe('Ada Lovelace UK')
+    expect(sanitizeUserContextNameForPrompt('"" [] \t\n')).toBe('')
+    expect(sanitizeUserContextNameForPrompt(undefined)).toBe('')
+    expect(sanitizeUserContextNameForPrompt("O'Connor")).toBe("O'Connor")
+    expect(sanitizeUserContextNameForPrompt('A'.repeat(140)).length).toBe(100)
+
+    // Both origin === undefined and origin === { kind: 'user' } receive user attribution.
+    expect(formatOriginPrompt('Hello', undefined, undefined, 5, { userName: 'Dan Young' })).toBe(
+      '[Message from user "Dan Young":]\n\nHello',
+    )
+    expect(formatOriginPrompt('Hello', { kind: 'user' }, undefined, 5, { userName: 'Dan Young' })).toBe(
+      '[Message from user "Dan Young":]\n\nHello',
+    )
+    expect(formatOriginPrompt('Hello', undefined, undefined, 5, { userName: 'Dan "D" [NZ]' })).toBe(
+      '[Message from user "Dan D NZ":]\n\nHello',
+    )
+
+    // Blank/unset or punctuation-only names fall back cleanly to [Message from the user:].
+    expect(formatOriginPrompt('Hello')).toBe('[Message from the user:]\n\nHello')
+    expect(formatOriginPrompt('Hello', { kind: 'user' }, undefined, 5, { userName: '   ' })).toBe(
+      '[Message from the user:]\n\nHello',
+    )
+    expect(formatOriginPrompt('Hello', undefined, undefined, 5, { userName: '"" []' })).toBe(
+      '[Message from the user:]\n\nHello',
+    )
+
+    // Attachment-only empty-text user prompts emit header-only without trailing blank lines.
+    expect(formatOriginPrompt('', undefined, undefined, 5, { userName: 'Dan Young' })).toBe(
+      '[Message from user "Dan Young":]',
+    )
+    expect(formatOriginPrompt('   ', { kind: 'user' })).toBe('[Message from the user:]')
+
+    // Quoted user messages include sanitized name when configured, fallback to "the user" when blank, and leave bot quotes unchanged.
+    const userQuote: MessageQuote = { messageId: '7', author: 'user', excerpt: 'Earlier note' }
+    expect(formatQuotedPrompt('Follow up', userQuote, { userName: 'Dan Young' })).toBe(
+      '[Replying to earlier message from user "Dan Young" (id: 7):]\n> Earlier note\n\nFollow up',
+    )
+    expect(formatQuotedPrompt('Follow up', userQuote, { userName: 'Dan "D" [NZ]' })).toBe(
+      '[Replying to earlier message from user "Dan D NZ" (id: 7):]\n> Earlier note\n\nFollow up',
+    )
+    expect(formatQuotedPrompt('Follow up', userQuote, { userName: '"" []' })).toBe(
+      '[Replying to earlier message from the user (id: 7):]\n> Earlier note\n\nFollow up',
+    )
+    expect(
+      formatQuotedPrompt('Cross-bot quote', { ...userQuote, sourceBotId: 'bot-a' }, { recipientBotId: 'bot-b', userName: 'Dan Young' }),
+    ).toBe('[Replying to earlier message from user "Dan Young" (sender message #7):]\n> Earlier note\n\nCross-bot quote')
+
+    const botQuote: MessageQuote = { messageId: '8', author: 'bot', excerpt: 'Bot reply' }
+    expect(formatQuotedPrompt('Thanks', botQuote, { userName: 'Dan Young' })).toBe(
+      '[Replying to earlier message from you (the assistant) (id: 8):]\n> Bot reply\n\nThanks',
+    )
+
+    // Non-user origins (bot request, bot direct reply, team message, system, routine) remain byte-identical even when userName is provided.
+    const chain = { chainId: 'c1', hops: 1, path: ['bot-a', 'bot-b'] }
+    expect(
+      formatOriginPrompt('Ping', { kind: 'bot', botId: 'bot-a', botName: 'Lead' }, chain, 5, { messageId: '12', userName: 'Dan Young' }),
+    ).toBe(
+      formatOriginPrompt('Ping', { kind: 'bot', botId: 'bot-a', botName: 'Lead' }, chain, 5, { messageId: '12' }),
+    )
+    expect(
+      formatOriginPrompt(
+        'Done',
+        { kind: 'bot', botId: 'bot-a', botName: 'Lead', directKind: 'reply', replyTo: { messageId: '9' } },
+        chain,
+        5,
+        { messageId: '13', userName: 'Dan Young' },
+      ),
+    ).toBe(
+      formatOriginPrompt(
+        'Done',
+        { kind: 'bot', botId: 'bot-a', botName: 'Lead', directKind: 'reply', replyTo: { messageId: '9' } },
+        chain,
+        5,
+        { messageId: '13' },
+      ),
+    )
+    expect(
+      formatOriginPrompt('Alert', { kind: 'system', label: 'Monitor' }, undefined, 5, { userName: 'Dan Young' }),
+    ).toBe(formatOriginPrompt('Alert', { kind: 'system', label: 'Monitor' }))
+    expect(
+      formatOriginPrompt('Routine: Daily\nRun: r1', { kind: 'system', source: 'routine' }, undefined, 5, { userName: 'Dan Young' }),
+    ).toBe('Routine: Daily\nRun: r1')
+  })
+
+  it('wires live userContext.name across direct, queued, steered, quoted, and attachment-only Pi prompts while keeping transcripts clean and system prompt stable', async () => {
+    const dataDir = await makeTempDir('opengit-bot-user-attr-')
+    const sampleFile = path.join(dataDir, 'spec.txt')
+    await fs.writeFile(sampleFile, 'Small attachment body', 'utf8')
+
+    let releaseHold!: () => void
+    const hold = new Promise<void>((r) => {
+      releaseHold = r
+    })
+    let emitActive: ((ev: AgentChatSessionEvent) => void) | null = null
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((r) => settledWaiters.push(r))
+
+    const fake = createFakeBackend({
+      onPrompt: async (message, emit) => {
+        emitActive = emit
+        if (message.includes('HOLD_FOR_STEER')) {
+          emit({ type: 'text', delta: 'Holding...' })
+          await hold
+        } else {
+          emit({ type: 'text', delta: 'Ack' })
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      initialUserContext: { name: 'Dan "D" [NZ]', timezone: 'UTC', aboutMe: '' },
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Attr Bot', about: '' })
+
+    // 1. Direct user prompt with sanitized configured name; transcript stores raw text only.
+    const s1 = waitSettled()
+    await manager.api.prompt(bot.id, 'First direct question')
+    await s1
+    expect(fake.receivedPrompts[0].message).toBe('[Message from user "Dan D NZ":]\n\nFirst direct question')
+
+    // 2. Attachment-only user prompt (empty text, no quote) emits header without trailing blank lines.
+    const s2 = waitSettled()
+    await manager.api.prompt(bot.id, '', { attachments: [{ path: sampleFile }] })
+    await s2
+    const attPrompt = fake.receivedPrompts[1].message
+    expect(attPrompt).toContain('<attachments-manifest>')
+    expect(attPrompt).toContain('<file name="spec.txt">')
+    expect(attPrompt.endsWith('\n[Message from user "Dan D NZ":]')).toBe(true)
+    expect(attPrompt.endsWith('\n\n')).toBe(false)
+
+    // 3. Live userContext update applies immediately to subsequent quoted, queued, and steered prompts.
+    await manager.syncUserContext({ name: 'Dan Young', timezone: 'UTC', aboutMe: '' })
+    const s3 = waitSettled()
+    await manager.api.prompt(bot.id, 'HOLD_FOR_STEER')
+    await vi.waitFor(() => expect(fake.receivedPrompts).toHaveLength(3))
+    expect(fake.receivedPrompts[2].message).toBe('[Message from user "Dan Young":]\n\nHOLD_FOR_STEER')
+
+    await manager.api.prompt(bot.id, 'Queued follow-up')
+    await manager.api.prompt(bot.id, 'Steered quoted follow-up', {
+      quote: { messageId: '1', author: 'user', excerpt: 'First direct question' },
+    })
+    const queuedItems = (await manager.api.open(bot.id)).transcript.queued!
+    expect(queuedItems.map((q) => q.text)).toEqual(['Queued follow-up', 'Steered quoted follow-up'])
+
+    await manager.api.steerQueued(bot.id, queuedItems[1].id)
+    expect(fake.steerCalls).toHaveLength(1)
+    expect(fake.steerCalls[0].message).toBe(
+      '[Message from user "Dan Young":]\n\n[Replying to earlier message from user "Dan Young" (id: 1):]\n> First direct question\n\nSteered quoted follow-up',
+    )
+    emitActive!({ type: 'steer_delivered' })
+
+    // Clearing userContext.name before queued item drains switches subsequent dispatch to [Message from the user:].
+    await manager.syncUserContext({ name: '', timezone: 'UTC', aboutMe: '' })
+    releaseHold()
+    await s3
+    expect(fake.receivedPrompts[3].message).toBe('[Message from the user:]\n\nQueued follow-up')
+
+    // Persisted SQLite transcript rows NEVER contain the model wrapper.
+    const opened = await manager.api.open(bot.id)
+    const userTexts = opened.transcript.items.filter((i) => i.kind === 'user').map((i) => i.text)
+    expect(userTexts).toEqual([
+      'First direct question',
+      '',
+      'HOLD_FOR_STEER',
+      'Steered quoted follow-up',
+      'Queued follow-up',
+    ])
+    for (const text of userTexts) {
+      expect(text).not.toContain('[Message from ')
+    }
   })
 })

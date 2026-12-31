@@ -508,10 +508,11 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
         state.estimatedTokens += 120_000
         state.alreadyCompacted = false
         state.hasHistory = true
-        if (message.startsWith('SEND_DIRECT:')) {
-          const targetId = message.slice('SEND_DIRECT:'.length)
+        const sendDirectMatch = /SEND_DIRECT:(\S+)/.exec(message)
+        if (sendDirectMatch) {
+          const targetId = sendDirectMatch[1]
           await executeTool('message_bot', { botId: targetId, text: 'Direct hello from peer' })
-        } else if (message.startsWith('SEND_TEAM:')) {
+        } else if (message.includes('SEND_TEAM:')) {
           await executeTool('post_team_message', {
             text: '@TargetBot please check this team update',
           })

@@ -1723,4 +1723,169 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(routineHtml).toContain('Cron: 0 2 * * *')
     expect(routineHtml).toContain('Next scheduled run: 28 Dec 2026, 02:00 (UTC) (provisional)')
   })
+
+  it('parses user origin wrappers, strips them from Triggered by previews, preserves attachment-only fallbacks, and keeps legacy unwrapped prompts compatible (#232)', () => {
+    const msg = (raw: Record<string, unknown>[]) =>
+      parseExchangeMessages({ canonicalContext: { messages: raw }, providerPayload: null })
+
+    // 1. Named user wrapper with <turn-instructions>, <attachments-manifest>, quote, and user text
+    const fullWrapped = [
+      '<turn-instructions>',
+      '## Stale loaded skills (informational)',
+      '- Skill "ops" changed.',
+      '</turn-instructions>',
+      '',
+      '<attachments-manifest>',
+      '- <attachment id="a1" name="notes.md" kind="text" mime="text/markdown" size="20"></attachment>',
+      '</attachments-manifest>',
+      '[Message from user "Dan D NZ":]',
+      '',
+      '[Replying to earlier message from user "Dan D NZ" (id: 7):]',
+      '> Prior note',
+      '',
+      'Please review this diff.',
+    ].join('\n')
+
+    const fullParts = parseUserPromptAdditions(fullWrapped, 'm0')
+    expect(fullParts.map((p) => p.kind)).toEqual([
+      'turn_instructions',
+      'attachments_manifest',
+      'origin',
+      'quote',
+      'user_text',
+    ])
+    expect(fullParts[2]).toMatchObject({
+      kind: 'origin',
+      label: 'Origin wrapper',
+      text: '[Message from user "Dan D NZ":]',
+    })
+    expect(fullParts[3]).toMatchObject({
+      kind: 'quote',
+      label: 'Quoted message',
+      text: '[Replying to earlier message from user "Dan D NZ" (id: 7):]\n> Prior note',
+    })
+    expect(fullParts[4]).toMatchObject({
+      kind: 'user_text',
+      label: 'User text',
+      text: 'Please review this diff.',
+    })
+
+    const tFull = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([{ role: 'user', content: fullWrapped }]),
+    })
+    expect(tFull.kind).toBe('user')
+    expect(tFull.label).toBe('User prompt')
+    expect(tFull.originLabel).toBeUndefined()
+    expect(tFull.originKind).toBeUndefined()
+    expect(tFull.userTextPreview).toBe('Please review this diff.')
+    expect(tFull.preview).toBe('Please review this diff.')
+    expect(tFull.wrappers).toEqual(['turn_instructions', 'attachments_manifest', 'origin', 'quote'])
+
+    // 2. Fallback unnamed user wrapper [Message from the user:]
+    const unnamedParts = parseUserPromptAdditions('[Message from the user:]\n\nSimple prompt', 'm1')
+    expect(unnamedParts.map((p) => ({ kind: p.kind, label: p.label, text: p.text }))).toEqual([
+      { kind: 'origin', label: 'Origin wrapper', text: '[Message from the user:]' },
+      { kind: 'user_text', label: 'User text', text: 'Simple prompt' },
+    ])
+    const tUnnamed = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([{ role: 'user', content: '[Message from the user:]\n\nSimple prompt' }]),
+    })
+    expect(tUnnamed.kind).toBe('user')
+    expect(tUnnamed.label).toBe('User prompt')
+    expect(tUnnamed.originLabel).toBeUndefined()
+    expect(tUnnamed.userTextPreview).toBe('Simple prompt')
+
+    // 3. Explicit user wrapper takes precedence over activeOrigin (e.g. human steering an active bot turn) and routine-like pasted text
+    const tSteeredOverBot = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      activeOrigin: { kind: 'bot', botId: 'bot-a', botName: 'Lead' },
+      messages: msg([
+        { role: 'user', content: '[Message from user "Dan Young":]\n\nRoutine: Foo (id: r-1)\nRun: run-1\nHold on!' },
+      ]),
+    })
+    expect(tSteeredOverBot.kind).toBe('user')
+    expect(tSteeredOverBot.label).toBe('User prompt')
+    expect(tSteeredOverBot.originLabel).toBeUndefined()
+
+    // 4. Attachment-only wrapped prompts (image-only & non-image) fall back cleanly without leaking manifest/wrapper into preview
+    const imageOnlyWrapped =
+      '<attachments-manifest>\n- <attachment id="a1" name="diagram.png" kind="image" mime="image/png" size="68"></attachment>\n</attachments-manifest>\n[Message from user "Dan Young":]'
+    const imageOnlyParts = parseUserPromptAdditions(imageOnlyWrapped, 'm2')
+    expect(imageOnlyParts.map((p) => p.kind)).toEqual(['attachments_manifest', 'origin'])
+    const tImageOnly = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: imageOnlyWrapped },
+            { type: 'image_elided', mimeType: 'image/png', bytes: 68, sha256: TINY_PNG_SHA256, label: 'diagram.png' },
+          ],
+        },
+      ]),
+    })
+    expect(tImageOnly.kind).toBe('user')
+    expect(tImageOnly.label).toBe('User prompt')
+    expect(tImageOnly.userTextPreview).toBeUndefined()
+    expect(tImageOnly.preview).toBe('Image attachment prompt')
+
+    const docOnlyWrapped =
+      '<attachments-manifest>\n- <attachment id="a2" name="report.pdf" kind="document" mime="application/pdf" size="4200"></attachment>\n</attachments-manifest>\n[Message from the user:]'
+    const tDocOnly = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([{ role: 'user', content: docOnlyWrapped }]),
+    })
+    expect(tDocOnly.kind).toBe('user')
+    expect(tDocOnly.userTextPreview).toBeUndefined()
+    expect(tDocOnly.preview).toBe('Attachment prompt')
+
+    // 5. Quote-only wrapped prompt falls back to "Quoted message reply"
+    const quoteOnlyWrapped =
+      '[Message from user "Dan Young":]\n\n[Replying to earlier message from user "Dan Young" (id: 9):]\n> Original'
+    const tQuoteOnly = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([{ role: 'user', content: quoteOnlyWrapped }]),
+    })
+    expect(tQuoteOnly.kind).toBe('user')
+    expect(tQuoteOnly.userTextPreview).toBeUndefined()
+    expect(tQuoteOnly.preview).toBe('Quoted message reply')
+
+    // 6. Legacy unwrapped user prompts remain fully parseable
+    const legacyParts = parseUserPromptAdditions('Plain legacy user prompt', 'm3')
+    expect(legacyParts.map((p) => ({ kind: p.kind, label: p.label, text: p.text }))).toEqual([
+      { kind: 'user_text', label: 'Prompt text', text: 'Plain legacy user prompt' },
+    ])
+    const tLegacy = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: msg([{ role: 'user', content: 'Plain legacy user prompt' }]),
+    })
+    expect(tLegacy.kind).toBe('user')
+    expect(tLegacy.label).toBe('User prompt')
+    expect(tLegacy.userTextPreview).toBe('Plain legacy user prompt')
+    expect(tLegacy.wrappers).toBeUndefined()
+
+    // 7. Rendered Inspector UI shows Origin wrapper + User text + User prompt without an extra origin badge
+    const userWrappedDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      id: 'ex-ui-user-wrapped',
+      trigger: null,
+      canonicalContext: {
+        messages: [{ role: 'user', content: '[Message from user "Dan Young":]\n\nCheck deployment logs.' }],
+      },
+    }
+    const html = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: userWrappedDetail,
+        initialTab: 'request',
+      }),
+    )
+    expect(html).toContain('User prompt')
+    expect(html).toContain('Origin wrapper')
+    expect(html).toContain('User text')
+    expect(html).toContain('[Message from user &quot;Dan Young&quot;:]')
+    expect(html).toContain('Check deployment logs.')
+    expect(html).not.toContain('data-testid="ai-inspector-trigger-origin"')
+  })
 })

@@ -558,7 +558,7 @@ describe('BotsService pagination contracts and Remote Web pagination routes', ()
     expect(reopened.transcriptPage?.hasNewer).toBe(false)
     expect(reopened.transcript.items.at(-1)).toMatchObject({
       kind: 'assistant',
-      text: 'Reply to: Fresh live message',
+      text: 'Reply to: [Message from the user:]\n\nFresh live message',
     })
 
     // Walk back from reopened latest page — no overlap with reopened oldestMessageId!

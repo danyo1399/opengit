@@ -938,13 +938,13 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
           const bot = (res.details as { bot?: { id: string } } | undefined)?.bot
           if (bot?.id) childId = bot.id
         } else if (message.includes('CREATE_GRANDCHILD')) {
-          toolResults[message] = await callTool('create_bot', {
+          toolResults.CREATE_GRANDCHILD = await callTool('create_bot', {
             template: workerTemplateId,
             name: 'Grandchild Worker',
             about: 'Should be blocked in flat channels.',
           })
         } else if (message.includes('LIST_READONLY')) {
-          toolResults[message] = await callTool('list_bots', {})
+          toolResults.LIST_READONLY = await callTool('list_bots', {})
         }
         emit({ type: 'text', delta: `Done on ${sessionId}` })
         emit({ type: 'message_end' })
@@ -1205,17 +1205,17 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
         if (!(sessionId in capturedPrompts)) {
           capturedPrompts[sessionId] = message
         }
-        if (message === 'RUN_SCOPES_ROOT') {
+        if (message.includes('RUN_SCOPES_ROOT')) {
           results.children = await callTool('list_bots', {})
           results.descendants = await callTool('list_bots', { scope: 'descendants' })
           results.legacyDescendants = await callTool('list_bots', { includeDescendants: true })
           results.peers = await callTool('list_bots', { scope: 'peers' })
           results.all = await callTool('list_bots', { scope: 'all' })
           results.invalid = await callTool('list_bots', { scope: 'bogus' })
-        } else if (message === 'RUN_SCOPES_SUB') {
+        } else if (message.includes('RUN_SCOPES_SUB')) {
           results.subPeers = await callTool('list_bots', { scope: 'peers' })
           results.subAll = await callTool('list_bots', { scope: 'all' })
-        } else if (message === 'RUN_SCOPES_SOLO') {
+        } else if (message.includes('RUN_SCOPES_SOLO')) {
           results.soloPeers = await callTool('list_bots', { scope: 'peers' })
         }
         emit({ type: 'text', delta: 'OK' })
@@ -1265,8 +1265,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
     // Normal user turns carry no <turn-instructions> wrapper and no dynamic peer/child lists; AGENTS.md keeps sub-bot parent note and omits dynamic bot lists or duplicated list_bots bullets.
-    expect(capturedPrompts[rootA.id]).toBe('RUN_SCOPES_ROOT')
-    expect(capturedPrompts[childA.id]).toBe('RUN_SCOPES_SUB')
+    expect(capturedPrompts[rootA.id]).toBe('[Message from the user:]\n\nRUN_SCOPES_ROOT')
+    expect(capturedPrompts[childA.id]).toBe('[Message from the user:]\n\nRUN_SCOPES_SUB')
     const rootAgentsMd = await fs.readFile(path.join(dataDir, 'bots', rootA.id, 'AGENTS.md'), 'utf8')
     const childAgentsMd = await fs.readFile(path.join(dataDir, 'bots', childA.id, 'AGENTS.md'), 'utf8')
     expect(rootAgentsMd).toContain('## Team & sub-bots')
@@ -1455,7 +1455,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
           results.supportReply = await callTool('respond_to_message', {
             text: 'DISCOVERY_PONG_FROM_SUPPORT',
           })
-        } else if (sessionId === leadId && message === 'RUN_DISCOVERY_QUERIES') {
+        } else if (sessionId === leadId && message.includes('RUN_DISCOVERY_QUERIES')) {
           results.supportByName = await callTool('list_bots', { scope: 'peers', section: '  support  ' })
           results.supportById = await callTool('list_bots', { scope: 'peers', section: supportGroupId })
           results.pinnedCheck = await callTool('list_bots', { scope: 'peers', section: 'Pinned' })
@@ -1509,12 +1509,12 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
               text: 'DISCOVERY_PING: need refund triage',
             })
           }
-        } else if (sessionId === leadChildId && message === 'RUN_SUB_QUERIES') {
+        } else if (sessionId === leadChildId && message.includes('RUN_SUB_QUERIES')) {
           results.subChannel = await callTool('list_bots', { scope: 'channel' })
           results.subChannelInSupport = await callTool('list_bots', { scope: 'channel', section: 'Support' })
           results.subPeersInSupport = await callTool('list_bots', { scope: 'peers', section: 'Support' })
           results.subChildrenFiltered = await callTool('list_bots', { scope: 'children', search: 'anything' })
-        } else if (sessionId === leadId && message === 'RUN_AFTER_RENAMES_AND_DELETE') {
+        } else if (sessionId === leadId && message.includes('RUN_AFTER_RENAMES_AND_DELETE')) {
           results.afterRenameOldSection = await callTool('list_bots', { scope: 'peers', section: 'Support' })
           results.afterRenameNewSection = await callTool('list_bots', { scope: 'peers', section: 'Customer Care' })
           results.afterRenameById = await callTool('list_bots', { scope: 'peers', section: supportGroupId })
@@ -2185,7 +2185,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === supportBotId && message === 'SEED_SUPPORT_PRIVATE') {
+        if (sessionId === supportBotId && message.includes('SEED_SUPPORT_PRIVATE')) {
           const tempAttachment = path.join(dataDir, 'support-secret-doc.txt')
           await fs.writeFile(tempAttachment, 'GET_BOT_PRIVATE_ATTACHMENT_BODY_999', 'utf8')
           results.seedRule = await callTool('add_rule', {
@@ -2200,12 +2200,12 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
             path: tempAttachment,
             name: 'GET_BOT_PRIVATE_ATT_NAME_996.txt',
           })
-        } else if (sessionId === supportBotId && message === 'HOLD_SUPPORT_BUSY') {
+        } else if (sessionId === supportBotId && message.includes('HOLD_SUPPORT_BUSY')) {
           supportRunningResolve?.()
           await new Promise<void>((resolve) => {
             holdControl.release = resolve
           })
-        } else if (sessionId === leadId && message === 'RUN_GET_BOT_TOP_LEVEL') {
+        } else if (sessionId === leadId && message.includes('RUN_GET_BOT_TOP_LEVEL')) {
           results.rootSelf = await callTool('get_bot', { botId: leadId })
           results.rootOwnChild = await callTool('get_bot', { botId: leadChildId })
           results.rootPeerSupport = await callTool('get_bot', { botId: supportBotId })
@@ -2215,7 +2215,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
           results.rootMissing = await callTool('get_bot', { botId: 'bot-doesnotexist' })
           results.rootExtraProp = await callTool('get_bot', { botId: supportBotId, includePrivate: true })
           results.rootEmptyId = await callTool('get_bot', { botId: '   ' })
-        } else if (sessionId === leadChildId && message === 'RUN_GET_BOT_SUB') {
+        } else if (sessionId === leadChildId && message.includes('RUN_GET_BOT_SUB')) {
           results.subSelf = await callTool('get_bot', { botId: leadChildId })
           results.subOwner = await callTool('get_bot', { botId: leadId })
           results.subSibling = await callTool('get_bot', { botId: leadSiblingId })
@@ -2227,7 +2227,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
             botId: leadSiblingId,
             text: 'Should still be blocked',
           })
-        } else if (sessionId === leadId && message === 'RUN_GET_BOT_AFTER_LIVE_UPDATES') {
+        } else if (sessionId === leadId && message.includes('RUN_GET_BOT_AFTER_LIVE_UPDATES')) {
           results.afterRenameChild = await callTool('get_bot', { botId: leadChildId })
           results.afterDeleteGroupTemp = await callTool('get_bot', { botId: tempPeerId })
           results.afterSupportRunning = await callTool('get_bot', { botId: supportBotId })

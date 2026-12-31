@@ -4144,9 +4144,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const quotedText = formatQuotedPrompt(item.text, item.quote, {
       recipientBotId: botId,
       resolveBotName,
+      userName: userContext.name,
     })
     const withOrigin = formatOriginPrompt(quotedText, item.origin, item.chain, communicationGuard.maxHops, {
       messageId: options?.recipientMessageId,
+      userName: userContext.name,
     })
     const body = attachmentPrefix
       ? withOrigin

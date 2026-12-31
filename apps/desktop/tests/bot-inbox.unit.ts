@@ -385,7 +385,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     expect(fake2.prompts[0].message).toContain('Turn 1') // quote context preserved!
     expect(fake2.prompts[0].images).toHaveLength(1)
     expect(fake2.prompts[0].images![0].data).toBe(TINY_PNG_BASE64)
-    expect(fake2.prompts[1].message).toBe('Turn 3')
+    expect(fake2.prompts[1].message).toBe('[Message from the user:]\n\nTurn 3')
 
     // Post-turn image description was scheduled after Turn 2 settled, and no duplicate attachment rows were created!
     await vi.waitFor(() => expect(fake2.completeCalls.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 })
@@ -532,7 +532,9 @@ describe('durable per-bot inbox queue (issue #143)', () => {
       defaultModel: { provider: DEFAULT_VISION_MODEL.provider, id: DEFAULT_VISION_MODEL.id },
     })
 
-    await vi.waitFor(() => expect(fake2.prompts.map((p) => p.message)).toEqual(['Waiting for model']))
+    await vi.waitFor(() =>
+      expect(fake2.prompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\nWaiting for model']),
+    )
     await vi.waitFor(async () => {
       expect((await bots2.api.open(bot.id)).transcript.queued).toBeUndefined()
       expect((await bots2.api.list()).bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
@@ -544,7 +546,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const holdChild = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Child busy') await holdChild.promise
+        if (message.includes('Child busy')) await holdChild.promise
         emit({ type: 'text', delta: 'child done' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -606,8 +608,8 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     queues2.start()
     await vi.waitFor(() =>
       expect(fake2.prompts.filter((p) => p.sessionId === child.id).map((p) => p.message)).toEqual([
-        'Child queued 1',
-        'Child queued 2',
+        '[Message from the user:]\n\nChild queued 1',
+        '[Message from the user:]\n\nChild queued 2',
       ]),
     )
   })
@@ -617,7 +619,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const hold = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Active turn') await hold.promise
+        if (message.includes('Active turn')) await hold.promise
         emit({ type: 'text', delta: 'done' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -675,7 +677,9 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     expect(beforeStart.transcript.queued![0].steering).toBeUndefined()
 
     queues2.start()
-    await vi.waitFor(() => expect(fake2.prompts.map((p) => p.message)).toEqual(['Steered prompt']))
+    await vi.waitFor(() =>
+      expect(fake2.prompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\nSteered prompt']),
+    )
   })
 
   it('persists coalesced background job wakes durably across restart without losing any completions', async () => {
@@ -683,7 +687,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const hold = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Main work') await hold.promise
+        if (message.includes('Main work')) await hold.promise
         emit({ type: 'text', delta: 'done' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -771,7 +775,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const hold = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Busy turn') await hold.promise
+        if (message.includes('Busy turn')) await hold.promise
         if (message.includes('Active Routine')) await hold.promise
         emit({ type: 'text', delta: 'done' })
         emit({ type: 'message_end' })
@@ -1332,7 +1336,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
         return { summary: 'ok', tokensBefore: 150_000 }
       },
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Hold') await hold.promise
+        if (message === '[Message from the user:]\n\nHold') await hold.promise
         emit({ type: 'text', delta: `reply:${message}` })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -1381,8 +1385,8 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     // Durable prompt queued during compaction drains automatically once compaction finishes.
     await vi.waitFor(() => {
       expect(fake1.prompts.filter((p) => p.sessionId === bot3.id).map((p) => p.message)).toEqual([
-        'Seed history',
-        'After compaction',
+        '[Message from the user:]\n\nSeed history',
+        '[Message from the user:]\n\nAfter compaction',
       ])
     })
     expect(
@@ -1392,7 +1396,9 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     // Now test proactive idle compaction gating when a durable inbox item is pending on bot1 & bot2.
     await bots1.api.prompt(bot1.id, 'Hold')
     await bots1.api.prompt(bot2.id, 'Hold')
-    await vi.waitFor(() => expect(fake1.prompts.filter((p) => p.message === 'Hold')).toHaveLength(2))
+    await vi.waitFor(() =>
+      expect(fake1.prompts.filter((p) => p.message === '[Message from the user:]\n\nHold')).toHaveLength(2),
+    )
     await bots1.api.prompt(bot1.id, 'Queued on bot1')
     await bots1.api.prompt(bot2.id, 'Queued on bot2', { attachments: [{ path: attPath }] })
 
@@ -1670,7 +1676,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const holdTarget = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Target busy') await holdTarget.promise
+        if (message.includes('Target busy')) await holdTarget.promise
         emit({ type: 'text', delta: 'ok' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -1896,7 +1902,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const events: Array<{ botId: string; event: AgentChatEvent }> = []
     const fake = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Will fail') {
+        if (message.includes('Will fail')) {
           await holdFail.promise
           throw new Error('Synthetic provider outage')
         }
@@ -1925,7 +1931,9 @@ describe('durable per-bot inbox queue (issue #143)', () => {
 
     const bot = await bots.api.create({ name: 'Error Drain Bot', about: '' })
     await bots.api.prompt(bot.id, 'Will fail')
-    await vi.waitFor(() => expect(fake.prompts.map((p) => p.message)).toEqual(['Will fail']))
+    await vi.waitFor(() =>
+      expect(fake.prompts.map((p) => p.message)).toEqual(['[Message from the user:]\n\nWill fail']),
+    )
 
     await bots.api.prompt(bot.id, 'Follow-up one')
     await bots.api.prompt(bot.id, 'Follow-up two')
@@ -1936,7 +1944,11 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     // Reject the active turn's prompt promise; queued follow-ups must NOT stall and must drain in FIFO order.
     holdFail.resolve()
     await vi.waitFor(() => {
-      expect(fake.prompts.map((p) => p.message)).toEqual(['Will fail', 'Follow-up one', 'Follow-up two'])
+      expect(fake.prompts.map((p) => p.message)).toEqual([
+        '[Message from the user:]\n\nWill fail',
+        '[Message from the user:]\n\nFollow-up one',
+        '[Message from the user:]\n\nFollow-up two',
+      ])
     })
     expect(
       events.some(
@@ -2095,7 +2107,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const hold = deferred<void>()
     const fake1 = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Hold') await hold.promise
+        if (message === '[Message from the user:]\n\nHold') await hold.promise
         emit({ type: 'text', delta: `reply:${message}` })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
@@ -2149,7 +2161,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     hold.resolve()
     await vi.waitFor(() => {
       expect(fake1.prompts.filter((p) => p.sessionId === botA.id).map((p) => p.message)).toEqual([
-        'Hold',
+        '[Message from the user:]\n\nHold',
         expect.stringContaining('Prompt A2'),
       ])
     })
@@ -2164,7 +2176,7 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     const holdC = deferred<void>()
     const fakeC = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'Hold C') await holdC.promise
+        if (message.includes('Hold C')) await holdC.promise
         emit({ type: 'text', delta: 'ok' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })

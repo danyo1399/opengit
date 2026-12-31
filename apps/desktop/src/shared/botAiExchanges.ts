@@ -557,8 +557,11 @@ export function parseUserPromptAdditions(text: string, idPrefix: string): Inspec
     break
   }
 
-  // 3. Origin wrapper: [Message from bot "...":], [Direct reply from bot "...":], [System message (...):], or routine prompt header
-  const originMatch = /^(\[(?:(?:Message|Direct reply) from bot [^\]]+|System message[^\]]*):[^\]]*\])(?:\s*\n+|$)/.exec(remaining)
+  // 3. Origin wrapper: [Message from user "...":], [Message from the user:], [Message from bot "...":], [Direct reply from bot "...":], [System message (...):], or routine prompt header
+  const originMatch =
+    /^(\[(?:(?:(?:Message|Direct reply) from bot [^\]]+|System message[^\]]*):[^\]]*|Message from (?:the user|user "[^"\]]+"):)\])(?:\s*\n+|$)/.exec(
+      remaining,
+    )
   if (originMatch) {
     pushPart('origin', 'Origin wrapper', originMatch[1])
     remaining = remaining.slice(originMatch[0].length)
@@ -1146,6 +1149,11 @@ function classifyOriginFromMessageAndMeta(
     }
   }
 
+  // 2b. Explicit [Message from user "...":] or [Message from the user:] wrapper in message text
+  if (/^\[Message from (?:the user|user "[^"\]]+"):]$/.test(originText)) {
+    return { kind: 'user' }
+  }
+
   // 3. Routine prompt header (formatOriginPrompt omits [System message] wrapper for routines)
   const routineNameMatch = /^Routine:\s+([^\n(]+?)\s*\(id:\s*[^)]+\)\nRun:\s+/m.exec(msg.rawText)
   if (routineNameMatch) {
@@ -1418,7 +1426,11 @@ export function deriveBotAiExchangeTrigger(input: {
     }
 
     const userTextPart = primaryUser.promptAdditions?.find((a) => a.kind === 'user_text')
-    const rawUserText = userTextPart ? userTextPart.text : primaryUser.rawText
+    const rawUserText = userTextPart
+      ? userTextPart.text
+      : primaryUser.promptAdditions && primaryUser.promptAdditions.length > 0
+        ? ''
+        : primaryUser.rawText
     const userTextPreview =
       originInfo.routineInstructionsPreview ??
       (rawUserText.trim() ? compactSingleLinePreview(rawUserText) : undefined)

@@ -393,7 +393,7 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
         list.push(message)
         wokenByBot.set(sessionId, list)
 
-        if (sessionId === ownerId && message === 'POST_ZERO_WITH_ATTACHMENT') {
+        if (sessionId === ownerId && message.includes('POST_ZERO_WITH_ATTACHMENT')) {
           const samplePath = path.join(dir, 'release-notes.txt')
           await fs.writeFile(samplePath, 'Release notes v2', 'utf8')
           toolResults.zeroPost = await callTool('post_team_message', {
@@ -401,7 +401,7 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
             attachments: [{ path: samplePath }],
           })
           firstSeq = Number((toolResults.zeroPost.details as { teamSeq?: number })?.teamSeq ?? 0)
-        } else if (sessionId === ownerId && message === 'TEST_INVALID_REPLIES') {
+        } else if (sessionId === ownerId && message.includes('TEST_INVALID_REPLIES')) {
           // Missing seq
           toolResults.missingReply = await callTool('post_team_message', {
             text: 'Replying to missing',
@@ -417,7 +417,7 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
             text: 'Adding follow-up note to my own announcement.',
             replyToSeq: firstSeq,
           })
-        } else if (sessionId === workerAId && message === 'WORKER_A_REPLY_AND_MENTION') {
+        } else if (sessionId === workerAId && message.includes('WORKER_A_REPLY_AND_MENTION')) {
           // Worker A replies to Owner's post (#firstSeq) AND mentions @Lead (overlap -> deduped!) + @"Worker B"
           toolResults.replyOverlap = await callTool('post_team_message', {
             text: 'Reviewing this with @Lead and @"Worker B".',
@@ -428,7 +428,7 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
           toolResults.ownerRespond = await callTool('respond_to_team_message', { noResponse: true })
         } else if (sessionId === workerBId && message.includes('Reviewing this with')) {
           toolResults.workerBRespond = await callTool('respond_to_team_message', { noResponse: true })
-        } else if (sessionId === ownerId && message === 'REPLY_TO_DELETED_AUTHOR') {
+        } else if (sessionId === ownerId && message.includes('REPLY_TO_DELETED_AUTHOR')) {
           // Worker A was deleted; replying to Worker A's event still works and wakes 0 bots (or only explicit mentions)!
           toolResults.deletedAuthorReply = await callTool('post_team_message', {
             text: 'Closing thread after Worker A left.',
@@ -585,7 +585,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     const fake = createFakeChannelV2Backend({
       noModelForSession: (sid) => sid === brokenSubId,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'FANOUT_ONE_BROKEN') {
+        if (sessionId === ownerId && message.includes('FANOUT_ONE_BROKEN')) {
           const attPath = path.join(dir, 'plan.txt')
           await fs.writeFile(attPath, 'Plan content', 'utf8')
           postResult = await callTool('post_team_message', {
@@ -632,7 +632,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
 
     const fake = createFakeChannelV2Backend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'MID_FANOUT_FAIL') {
+        if (sessionId === ownerId && message.includes('MID_FANOUT_FAIL')) {
           const attPath = path.join(dir, 'diagram.txt')
           await fs.writeFile(attPath, 'Architecture diagram notes', 'utf8')
           postResult = await callTool('post_team_message', {
@@ -690,7 +690,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
 
     const fake = createFakeChannelV2Backend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'POST_OVER_TOKEN_BUDGET') {
+        if (sessionId === ownerId && message.includes('POST_OVER_TOKEN_BUDGET')) {
           const attPath = path.join(dir, 'large-notes.txt')
           await fs.writeFile(attPath, 'Detailed release notes '.repeat(80), 'utf8')
           guardBlockedResult = await callTool('post_team_message', {
@@ -756,7 +756,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, stepIndex, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'START_FANOUT') {
+        if (sessionId === ownerId && message.includes('START_FANOUT')) {
           const res = await callTool('post_team_message', {
             text: '@"Sub A" @"Sub B" please confirm readiness',
           })
@@ -1022,7 +1022,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'POST_AND_HOLD') {
+        if (sessionId === ownerId && message.includes('POST_AND_HOLD')) {
           await callTool('post_team_message', { text: '@"Sub A" @"Sub B" FYI status update' })
           ownerBusyResolve()
           await ownerGate
@@ -1087,7 +1087,7 @@ describe('8. Full read_team projection, batch budgeting, cursor-neutral get_team
 
     const fake = createFakeChannelV2Backend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'RUN_RETRIEVAL_TESTS') {
+        if (sessionId === ownerId && message.includes('RUN_RETRIEVAL_TESTS')) {
           // 1. read_team with tight 700-char budget returns first event with full >140 text,
           // stops before second event, and advances cursor ONLY to the last returned event!
           toolResults.read1 = await callTool('read_team', {})
@@ -1521,7 +1521,7 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'POST_BOTH') {
+        if (sessionId === ownerId && message.includes('POST_BOTH')) {
           const res = await callTool('post_team_message', { text: '@"Sub A" @"Sub B" parallel task' })
           postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === subAId) {
@@ -1586,7 +1586,7 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'PING_AT_MAX_HOPS') {
+        if (sessionId === ownerId && message.includes('PING_AT_MAX_HOPS')) {
           const res = await callTool('post_team_message', { text: '@Worker ping at hop limit' })
           expect(res.isError).toBe(false)
           postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
@@ -1637,9 +1637,9 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId === ownerId && message === 'SEND_BOTH_KINDS') {
+        if (sessionId === ownerId && message.includes('SEND_BOTH_KINDS')) {
           await callTool('post_team_message', { text: '@Worker team ping' })
-        } else if (sessionId === ownerId && message === 'SEND_DIRECT') {
+        } else if (sessionId === ownerId && message.includes('SEND_DIRECT')) {
           directSendRes = await callTool('message_bot', { botId: workerId, text: 'direct ping' })
         } else if (sessionId === workerId && message.includes('team ping')) {
           wrongDirectOnTeam = await callTool('respond_to_message', { text: 'wrong tool' })
@@ -1689,13 +1689,13 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
       const fake = createFakeChannelV2Backend({
         enforceBeforeSettle: true,
         onPrompt: async ({ sessionId, message, emit, callTool }) => {
-          if (sessionId === ownerId && message === 'PING_CLI_1') {
+          if (sessionId === ownerId && message.includes('PING_CLI_1')) {
             const res = await callTool('post_team_message', {
               text: '@"CLI Worker" run team audit #1',
             })
             expect(res.isError).toBe(false)
             post1Seq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
-          } else if (sessionId === ownerId && message === 'PING_CLI_2') {
+          } else if (sessionId === ownerId && message.includes('PING_CLI_2')) {
             const res = await callTool('post_team_message', {
               text: '@"CLI Worker" FYI post-reset note',
             })

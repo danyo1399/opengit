@@ -1217,7 +1217,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
 
         const pi = createFakePiBackend({
           async onPrompt(_botId, message, emit, tools) {
-            if (message === 'DELEGATE_CLI') {
+            if (message.includes('DELEGATE_CLI')) {
               await tools.execute('message_bot', {
                 botId: cliSubId,
                 text: 'Run CLI check',
@@ -3267,7 +3267,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
 
         const piBackend = createFakePiBackend({
           onPrompt: async (botId, message, emit, tools) => {
-            if (botId === teamAPdId && message === 'SEND_TO_CLI_PEER') {
+            if (botId === teamAPdId && message.includes('SEND_TO_CLI_PEER')) {
               const res = (await tools.execute('message_bot', {
                 botId: '@principal-developer',
                 text: 'PI_SUB_REQUEST_TO_CLI_PEER_216',
@@ -3348,6 +3348,66 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           ),
         ).toBe(true)
       }
+    })
+
+    it('wraps direct user prompts sent to CLI-backed bots with active userContext.name while keeping transcript clean (#232)', async () => {
+      const dir = await makeTempDir('opengit-232-cli-user-attr-')
+      const binDir = await makeTempDir('opengit-232-cli-user-attr-bin-')
+      const fakeCli = await createFakeAntigravityBin(binDir)
+      const piBackend = createFakePiBackend()
+
+      const svc = createBotsApi({
+        backend: piBackend.backend,
+        dataDir: () => dir,
+        initialUserContext: { name: 'Dan Young', timezone: 'UTC', aboutMe: '' },
+        antigravityCliBin: fakeCli.binPath,
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => {
+        svc.shutdown()
+      })
+
+      await fakeCli.setScript({
+        conversationId: 'agy-232-attr',
+        turns: [
+          { response: 'Hello Dan!' },
+          { response: 'Hello again!' },
+        ],
+      })
+
+      const cliBot = await svc.api.create({
+        name: 'CLI Attr Bot',
+        about: '',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      await svc.api.prompt(cliBot.id, 'First CLI user prompt')
+      await vi.waitFor(
+        async () => {
+          expect((await fakeCli.readInvocations()).length).toBeGreaterThanOrEqual(1)
+          expect((await svc.api.open(cliBot.id)).transcript.busy).toBe(false)
+        },
+        { timeout: 10_000 },
+      )
+
+      await svc.syncUserContext({ name: '', timezone: 'UTC', aboutMe: '' })
+      await svc.api.prompt(cliBot.id, 'Second CLI user prompt')
+      await vi.waitFor(
+        async () => {
+          expect((await fakeCli.readInvocations()).length).toBeGreaterThanOrEqual(2)
+          expect((await svc.api.open(cliBot.id)).transcript.busy).toBe(false)
+        },
+        { timeout: 10_000 },
+      )
+
+      const invs = await fakeCli.readInvocations()
+      expect(invs[0].prompt).toBe('[Message from user "Dan Young":]\n\nFirst CLI user prompt')
+      expect(invs[1].prompt).toBe('[Message from the user:]\n\nSecond CLI user prompt')
+
+      const detail = await svc.api.open(cliBot.id)
+      const userTexts = detail.transcript.items.filter((i) => i.kind === 'user').map((i) => i.text)
+      expect(userTexts).toEqual(['First CLI user prompt', 'Second CLI user prompt'])
     })
   })
 })

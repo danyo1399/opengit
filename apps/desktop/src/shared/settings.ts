@@ -41,6 +41,7 @@ import {
   normalizeUserContextName,
   normalizeUserContextSettings,
   resolveSystemTimezone,
+  sanitizeUserContextNameForPrompt,
 } from './userContext'
 import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
@@ -72,6 +73,7 @@ export {
   normalizeUserContextName,
   normalizeUserContextSettings,
   resolveSystemTimezone,
+  sanitizeUserContextNameForPrompt,
 }
 
 /** A settings update: every part is optional, including the nested groups. */

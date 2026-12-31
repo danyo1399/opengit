@@ -260,7 +260,8 @@ describe('Bounded live-session transcript memory (issue #146)', () => {
       onPrompt: async ({ message, emit, beforeToolCall }) => {
         turnNumber++
         const currentTurn = turnNumber
-        const toolName = message === 'needs-approval' ? 'gated_action' : 'bash'
+        const isApproval = message.includes('needs-approval')
+        const toolName = isApproval ? 'gated_action' : 'bash'
         emit({
           type: 'tool_start',
           id: `tc-${currentTurn}`,
@@ -268,7 +269,7 @@ describe('Bounded live-session transcript memory (issue #146)', () => {
           summary: `echo turn-${currentTurn}`,
           input: `echo turn-${currentTurn}`,
         })
-        if (message === 'needs-approval') {
+        if (isApproval) {
           const decisionPromise = beforeToolCall?.({
             toolCallId: `tc-${currentTurn}`,
             toolName: 'gated_action',
@@ -397,7 +398,7 @@ describe('Bounded live-session transcript memory (issue #146)', () => {
     const reachedMid = deferred<void>()
     const fake = createScriptedBackend({
       onPrompt: async ({ message, emit }) => {
-        if (message === 'marathon') {
+        if (message.includes('marathon')) {
           for (let k = 1; k <= 16; k++) {
             emit({ type: 'tool_start', id: `m-${k}`, name: 'shell', summary: `step ${k}` })
             emit({ type: 'tool_end', id: `m-${k}`, output: `done ${k}`, isError: false })

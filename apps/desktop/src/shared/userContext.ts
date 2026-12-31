@@ -110,6 +110,23 @@ export function normalizeUserContextName(raw: unknown): string {
 }
 
 /**
+ * Normalize and sanitize the optional profile-level user display name for embedding inside
+ * bracketed model prompt headers (e.g. `[Message from user "...":]` and
+ * `[Replying to earlier message from user "..." (...):]`).
+ * Applies `normalizeUserContextName` (single-line, control characters stripped, max length)
+ * and strips/replaces double quotes (`"`) and square brackets (`[` / `]`) so configured
+ * names cannot break out of prompt headers or defeat inspector prompt-addition regexes.
+ */
+export function sanitizeUserContextNameForPrompt(raw: unknown): string {
+  const normalized = normalizeUserContextName(raw)
+  if (!normalized) return ''
+  return normalized
+    .replace(/["[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
  * Normalize the optional profile-level free-form "About you" text:
  * converts CRLF/CR line endings to LF, strips NUL and disallowed control characters
  * while preserving tabs and newlines, trims outer whitespace, and safely clamps persisted/API
