@@ -22,9 +22,12 @@
  * - General bot CRUD and `adminAccess` mutations are strictly excluded.
  */
 import {
+  ADMIN_URL_KEY_RE,
   isSafeSecretPlaceholderValue,
+  isSensitiveAdminKey,
   redactInlineSecretLiterals,
   redactUrlSecrets,
+  redactUrlsInFreeText,
 } from '../shared/agentChat'
 import { isSkillScriptFilename, type BotBackendKind, type BotSummary } from '../shared/bots'
 import type {
@@ -94,16 +97,6 @@ export interface AdminBotToolsDeps {
 const ADMIN_DENIED_REASON =
   'Permission denied: this tool requires user-granted Admin access. Only the human user can grant or revoke Admin access in the Edit bot dialog.'
 
-const SENSITIVE_OAUTH_FIELD_RE = /(?:secret|token|password|passwd|private[_-]?key|credential|auth)/i
-const SAFE_OAUTH_FIELDS: ReadonlySet<string> = new Set([
-  'clientId',
-  'callbackPort',
-  'callbackUrl',
-  'clientName',
-  'clientRegistration',
-  'scopes',
-])
-
 const FORBIDDEN_SKILL_ATTACHMENT_KEYS = [
   'addAttachments',
   'attachmentIds',
@@ -166,7 +159,7 @@ function parseStringArray(value: unknown, fieldName: string): string[] | undefin
 
 function containsRawSecretInFreeText(value: unknown): boolean {
   if (typeof value === 'string') {
-    return RAW_SECRET_IN_TEXT_RE.test(value)
+    return RAW_SECRET_IN_TEXT_RE.test(value) || redactUrlsInFreeText(value) !== value
   }
   if (Array.isArray(value)) {
     return value.some((item) => containsRawSecretInFreeText(item))
@@ -180,10 +173,11 @@ function containsRawSecretInFreeText(value: unknown): boolean {
 /**
  * Validate MCP server config fields for admin tool saves:
  * - Rejects raw secret literals, `!command`, `${ENV_VAR}`, or any non-placeholder value
- *   in sensitive maps (`env`, `headers`, `oauth.clientSecret` / OAuth secret fields).
+ *   in sensitive maps (`env`, `headers`, `oauth.clientSecret`, OAuth secret fields, and any
+ *   extra sensitive top-level/nested keys preserved by `sanitizeMcpServerConfigForPi`).
  * - Requires every `${secret:NAME}` placeholder to reference an existing managed secret.
  * - Rejects embedded URL credentials or sensitive raw query parameters.
- * - Rejects obvious raw secret literals in `command` / `args`.
+ * - Rejects obvious raw secret literals in `command`, `args`, `description`, `cwd`, and extra keys.
  */
 export function validateAdminMcpServerConfigSecrets(
   config: McpServerConfig,
@@ -211,6 +205,73 @@ export function validateAdminMcpServerConfigSecrets(
     const missing = names.filter((name) => !knownSecretNames.has(name))
     if (missing.length > 0) {
       return `"${fieldPath}" references unknown managed secret${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}. Use admin_list_secrets to list configured secrets.`
+    }
+    return null
+  }
+
+  const checkSensitiveContainer = (fieldPath: string, value: unknown, depth: number): string | null => {
+    if (depth > 16) return `"${fieldPath}" exceeds maximum nesting depth.`
+    if (typeof value === 'string') return checkSensitiveValue(fieldPath, value)
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const err = checkSensitiveContainer(`${fieldPath}[${i}]`, value[i], depth + 1)
+        if (err) return err
+      }
+      return null
+    }
+    if (isPlainObject(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        const err = checkSensitiveContainer(`${fieldPath}.${k}`, v, depth + 1)
+        if (err) return err
+      }
+      return null
+    }
+    return checkSensitiveValue(fieldPath, value)
+  }
+
+  const checkExtraValue = (
+    fieldPath: string,
+    value: unknown,
+    key: string,
+    insideOAuth: boolean,
+    depth: number,
+  ): string | null => {
+    if (depth > 16) return `"${fieldPath}" exceeds maximum nesting depth.`
+    if (value === null || value === undefined) return null
+    if (isSensitiveAdminKey(key, insideOAuth)) {
+      return checkSensitiveContainer(fieldPath, value, depth + 1)
+    }
+    if (typeof value === 'string') {
+      if (ADMIN_URL_KEY_RE.test(key) && redactUrlSecrets(value) !== value) {
+        return `"${fieldPath}" cannot contain embedded credentials or raw secret query parameters.`
+      }
+      if (containsRawSecretInFreeText(value)) {
+        return `"${fieldPath}" cannot contain raw secret literals or embedded credentials. Store secrets in Preferences › Secrets and reference them as \${secret:NAME}.`
+      }
+      const invalidRefs = findInvalidSecretPlaceholders(value)
+      if (invalidRefs.length > 0) {
+        return `"${fieldPath}" contains invalid secret placeholder syntax (${invalidRefs.join(', ')}).`
+      }
+      const names = extractSecretPlaceholders(value)
+      const missing = names.filter((name) => !knownSecretNames.has(name))
+      if (missing.length > 0) {
+        return `"${fieldPath}" references unknown managed secret${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}. Use admin_list_secrets to list configured secrets.`
+      }
+      return null
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const err = checkExtraValue(`${fieldPath}[${i}]`, value[i], '', insideOAuth, depth + 1)
+        if (err) return err
+      }
+      return null
+    }
+    if (isPlainObject(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        const err = checkExtraValue(`${fieldPath}.${k}`, v, k, insideOAuth, depth + 1)
+        if (err) return err
+      }
+      return null
     }
     return null
   }
@@ -257,13 +318,19 @@ export function validateAdminMcpServerConfigSecrets(
         if (err) return { ok: false, error: err }
       }
       for (const [k, v] of Object.entries(config.oauth)) {
-        if (k === 'clientSecret' || SAFE_OAUTH_FIELDS.has(k)) continue
-        if (SENSITIVE_OAUTH_FIELD_RE.test(k) && v !== undefined) {
-          const err = checkSensitiveValue(`oauth.${k}`, v)
-          if (err) return { ok: false, error: err }
-        }
+        if (k === 'clientSecret' || k === 'callbackUrl') continue
+        const err = checkExtraValue(`oauth.${k}`, v, k, true, 1)
+        if (err) return { ok: false, error: err }
       }
     }
+  }
+
+  // Validate all remaining preserved top-level keys (description, cwd, and any extra Pi-compatible keys).
+  const ALREADY_CHECKED_TOP_KEYS = new Set(['command', 'args', 'env', 'url', 'headers', 'oauth'])
+  for (const [k, v] of Object.entries(config as Record<string, unknown>)) {
+    if (ALREADY_CHECKED_TOP_KEYS.has(k) || v === undefined) continue
+    const err = checkExtraValue(k, v, k, false, 1)
+    if (err) return { ok: false, error: err }
   }
 
   // Final sweep over any collected secret references.
@@ -285,16 +352,65 @@ export function validateAdminMcpServerConfigSecrets(
   return { ok: true }
 }
 
+function sanitizeSensitiveContainerForAdminOutput(value: unknown, depth: number): unknown {
+  if (depth > 16) return '[REDACTED]'
+  if (typeof value === 'string') {
+    return isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeSensitiveContainerForAdminOutput(item, depth + 1))
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeSensitiveContainerForAdminOutput(v, depth + 1)
+    }
+    return out
+  }
+  return '[REDACTED]'
+}
+
+function sanitizeExtraValueForAdminOutput(
+  value: unknown,
+  key: string,
+  insideOAuth: boolean,
+  depth: number,
+): unknown {
+  if (depth > 16) return '[REDACTED]'
+  if (value === null || value === undefined) return value
+  if (isSensitiveAdminKey(key, insideOAuth)) {
+    return sanitizeSensitiveContainerForAdminOutput(value, depth + 1)
+  }
+  if (typeof value === 'string') {
+    if (ADMIN_URL_KEY_RE.test(key)) {
+      return redactUrlSecrets(value)
+    }
+    return redactInlineSecretLiterals(redactUrlsInFreeText(value))
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeExtraValueForAdminOutput(item, '', insideOAuth, depth + 1))
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeExtraValueForAdminOutput(v, k, insideOAuth, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
 /**
  * Redact any legacy raw secret literals inside a stored MCP server config before
  * returning it to an admin bot, while retaining `${secret:NAME}` placeholders.
+ * Walks all preserved top-level and nested keys (`description`, `cwd`, and extra Pi keys).
  */
 export function sanitizeMcpServerConfigForAdminOutput(config: McpServerConfig): McpServerConfig {
   const copy: McpServerConfig = structuredClone(config)
   if (isStdioMcpServerConfig(copy)) {
-    copy.command = redactInlineSecretLiterals(copy.command)
+    copy.command = redactInlineSecretLiterals(redactUrlsInFreeText(copy.command))
     if (copy.args) {
-      copy.args = copy.args.map((arg) => redactInlineSecretLiterals(arg))
+      copy.args = copy.args.map((arg) => redactInlineSecretLiterals(redactUrlsInFreeText(arg)))
     }
     if (copy.env) {
       const safeEnv: Record<string, string> = {}
@@ -318,17 +434,20 @@ export function sanitizeMcpServerConfigForAdminOutput(config: McpServerConfig): 
       for (const [k, v] of Object.entries(copy.oauth)) {
         if (k === 'callbackUrl' && typeof v === 'string') {
           safeOAuth[k] = redactUrlSecrets(v)
-        } else if (
-          k === 'clientSecret' ||
-          (!SAFE_OAUTH_FIELDS.has(k) && SENSITIVE_OAUTH_FIELD_RE.test(k))
-        ) {
-          safeOAuth[k] = typeof v === 'string' && isSafeSecretPlaceholderValue(v) ? v : '[REDACTED]'
+        } else if (k === 'clientSecret' || isSensitiveAdminKey(k, true)) {
+          safeOAuth[k] = sanitizeSensitiveContainerForAdminOutput(v, 1)
         } else {
-          safeOAuth[k] = v
+          safeOAuth[k] = sanitizeExtraValueForAdminOutput(v, k, true, 1)
         }
       }
       copy.oauth = safeOAuth as McpServerConfig & { oauth?: unknown } extends never ? never : typeof copy.oauth
     }
+  }
+  const HANDLED_TOP_KEYS = new Set(['command', 'args', 'env', 'url', 'headers', 'oauth'])
+  const record = copy as Record<string, unknown>
+  for (const [k, v] of Object.entries(record)) {
+    if (HANDLED_TOP_KEYS.has(k) || v === undefined) continue
+    record[k] = sanitizeExtraValueForAdminOutput(v, k, false, 1)
   }
   return copy
 }
@@ -344,10 +463,12 @@ function summarizeMcpRecordForList(rec: McpServerRecord): Record<string, unknown
     status: rec.status,
     ...(rec.missingSecrets?.length ? { missingSecrets: rec.missingSecrets } : {}),
     ...(rec.invalidSecretReferences?.length ? { invalidSecretReferences: rec.invalidSecretReferences } : {}),
-    description: rec.config.description ?? null,
+    description: rec.config.description
+      ? redactInlineSecretLiterals(redactUrlsInFreeText(rec.config.description))
+      : null,
     target: isHttpMcpServerConfig(rec.config)
       ? redactUrlSecrets(rec.config.url)
-      : redactInlineSecretLiterals([rec.config.command, ...(rec.config.args ?? [])].join(' ')),
+      : redactInlineSecretLiterals(redactUrlsInFreeText([rec.config.command, ...(rec.config.args ?? [])].join(' '))),
   }
 }
 
@@ -885,6 +1006,16 @@ export function buildAdminBotTools(deps: AdminBotToolsDeps): BotTool[] {
           if (typeof input.assignToAllBots !== 'boolean') {
             return safeError('assignToAllBots must be a boolean.')
           }
+          if (input.assignToAllBots) {
+            const existing = await requireBotTemplates().api.get(templateId)
+            if (!existing) {
+              return safeError(`Bot template "${templateId}" was not found.`, { notFound: true })
+            }
+            await assertTemplateSkillIdsAreTextOnly(
+              existing.librarySkillIds,
+              `bot template "${existing.name}"`,
+            )
+          }
           const updated = await requireBotTemplates().setAssignToAllBots(templateId, input.assignToAllBots, {
             skipActivityLog: true,
           })
@@ -961,7 +1092,26 @@ export function buildAdminBotTools(deps: AdminBotToolsDeps): BotTool[] {
           const botId = asTrimmedString(input.botId)
           if (!botId) return safeError('botId is required.')
           if (!Array.isArray(input.overrides)) return safeError('overrides must be an array.')
-          const assignments = await requireBotTemplates().setBotOverrides(
+          const botTemplates = requireBotTemplates()
+          const checkedTemplates = new Map<string, Awaited<ReturnType<typeof botTemplates.api.get>>>()
+          for (const rawEntry of input.overrides) {
+            if (!isPlainObject(rawEntry)) continue
+            const entryTemplateId = asTrimmedString(rawEntry.templateId)
+            const entryMode = rawEntry.mode
+            if (!entryTemplateId || (entryMode !== 'include' && entryMode !== 'inherit')) continue
+            let tpl = checkedTemplates.get(entryTemplateId)
+            if (tpl === undefined) {
+              tpl = await botTemplates.api.get(entryTemplateId)
+              checkedTemplates.set(entryTemplateId, tpl)
+            }
+            if (tpl && (entryMode === 'include' || (entryMode === 'inherit' && tpl.assignToAllBots))) {
+              await assertTemplateSkillIdsAreTextOnly(
+                tpl.librarySkillIds,
+                `bot template "${tpl.name}"`,
+              )
+            }
+          }
+          const assignments = await botTemplates.setBotOverrides(
             botId,
             input.overrides as BotTemplateOverrideInput[],
             { skipActivityLog: true },
@@ -1250,6 +1400,16 @@ export function buildAdminBotTools(deps: AdminBotToolsDeps): BotTool[] {
           if (typeof input.assignToAllBots !== 'boolean') {
             return safeError('assignToAllBots must be a boolean.')
           }
+          if (input.assignToAllBots) {
+            const existing = await requireCliAgentTemplates().api.get(templateId)
+            if (!existing) {
+              return safeError(`CLI Agent template "${templateId}" was not found.`, { notFound: true })
+            }
+            await assertTemplateSkillIdsAreTextOnly(
+              existing.skillIds,
+              `CLI Agent template "${existing.name}"`,
+            )
+          }
           const updated = await requireCliAgentTemplates().setAssignToAllBots(templateId, input.assignToAllBots)
           return safeOk(
             { template: updated },
@@ -1328,7 +1488,26 @@ export function buildAdminBotTools(deps: AdminBotToolsDeps): BotTool[] {
             return safeError(`Bot "${botId}" was not found.`, { notFound: true })
           }
           if (!Array.isArray(input.overrides)) return safeError('overrides must be an array.')
-          const assignments = await requireCliAgentTemplates().api.setBotOverrides(
+          const cliTemplates = requireCliAgentTemplates()
+          const checkedTemplates = new Map<string, Awaited<ReturnType<typeof cliTemplates.api.get>>>()
+          for (const rawEntry of input.overrides) {
+            if (!isPlainObject(rawEntry)) continue
+            const entryTemplateId = asTrimmedString(rawEntry.templateId)
+            const entryMode = rawEntry.mode
+            if (!entryTemplateId || (entryMode !== 'include' && entryMode !== 'inherit')) continue
+            let tpl = checkedTemplates.get(entryTemplateId)
+            if (tpl === undefined) {
+              tpl = await cliTemplates.api.get(entryTemplateId)
+              checkedTemplates.set(entryTemplateId, tpl)
+            }
+            if (tpl && (entryMode === 'include' || (entryMode === 'inherit' && tpl.assignToAllBots))) {
+              await assertTemplateSkillIdsAreTextOnly(
+                tpl.skillIds,
+                `CLI Agent template "${tpl.name}"`,
+              )
+            }
+          }
+          const assignments = await cliTemplates.api.setBotOverrides(
             botId,
             input.overrides as BotCliAgentTemplateOverrideInput[],
           )

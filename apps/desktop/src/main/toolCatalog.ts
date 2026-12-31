@@ -1189,7 +1189,8 @@ export class ToolCatalog {
       readOnlyPrompt,
       summarizeTool: (toolName, args) => {
         const entry = this.get(toolName)
-        return entry?.summarize?.(args)
+        const safeArgs = sanitizeToolArgsForPersistence(toolName, args)
+        return entry?.summarize?.(safeArgs)
       },
     }
   }

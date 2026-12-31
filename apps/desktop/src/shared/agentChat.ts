@@ -1366,20 +1366,49 @@ export function formatToolSafetyCapNotice(shownChars: number, totalChars: number
 const ADMIN_SAFE_SECRET_PLACEHOLDER_RE =
   /^(?:[A-Za-z][A-Za-z0-9_-]{0,23}\s+)?\$\{secret:[A-Za-z][A-Za-z0-9_]*\}$/
 
-const ADMIN_SENSITIVE_KEY_RE =
-  /^(?:client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|private[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|x-api-key|x-auth-token)$/i
-
-const ADMIN_OAUTH_SECRET_KEY_RE = /(?:secret|token|password|passwd|private[_-]?key|credential|auth)/i
-const ADMIN_OAUTH_SAFE_KEYS: ReadonlySet<string> = new Set([
+const ADMIN_NON_SECRET_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'command',
+  'args',
+  'cwd',
+  'url',
+  'enabled',
+  'description',
+  'timeout',
+  'exposure',
+  'toolExposure',
+  'defaultForNewBots',
+  'transport',
+  'name',
   'clientId',
   'callbackPort',
   'callbackUrl',
   'clientName',
   'clientRegistration',
   'scopes',
+  'maxTokens',
+  'tokenLimit',
+  'contextTokens',
+  'authMode',
+  'authType',
+  'oauthEnabled',
+  'usesOAuth',
+  'hasOAuthCredentials',
 ])
 
-const ADMIN_URL_KEY_RE = /^(?:url|callbackUrl|endpoint|baseUrl)$/i
+const ADMIN_SENSITIVE_KEY_RE =
+  /(?:^|[_-])(?:secret|token|password|passwd|passphrase|authorization|cookie|credential|credentials|bearer)$|(?:secret|token|password|passwd|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|auth[_-]?header|x-api-key|x-auth-token|set-cookie)/i
+
+const ADMIN_OAUTH_SECRET_KEY_RE =
+  /(?:secret|token|password|passwd|passphrase|private[_-]?key|credential|auth|cookie|key)/i
+
+export const ADMIN_URL_KEY_RE = /^(?:url|callbackUrl|endpoint|baseUrl)$/i
+
+/** True when a config/argument key name represents a sensitive credential/secret field. */
+export function isSensitiveAdminKey(key: string, insideOAuth = false): boolean {
+  if (!key || ADMIN_NON_SECRET_CONFIG_KEYS.has(key)) return false
+  if (insideOAuth) return ADMIN_OAUTH_SECRET_KEY_RE.test(key)
+  return ADMIN_SENSITIVE_KEY_RE.test(key)
+}
 
 const INLINE_SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   // PEM private key blocks
@@ -1435,6 +1464,12 @@ export function redactUrlSecrets(raw: string): string {
   return out
 }
 
+/** Redact embedded credentials and secret query params in any HTTP(S) URLs embedded in free-form text. */
+export function redactUrlsInFreeText(text: string): string {
+  if (!text || !/https?:\/\//i.test(text)) return text
+  return text.replace(/https?:\/\/[^\s"'`<>]+/gi, (match) => redactUrlSecrets(match))
+}
+
 /** Redact obvious raw secret literals and embedded URL credentials in free-form strings. */
 export function redactInlineSecretLiterals(text: string): string {
   if (!text) return text
@@ -1445,17 +1480,104 @@ export function redactInlineSecretLiterals(text: string): string {
   return out
 }
 
-function redactSensitiveStringMap(value: unknown): unknown {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return typeof value === 'string' && isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
+function redactMapBlocksInRawJson(raw: string): string {
+  const headerRe = /"(?:env|headers)"\s*:\s*\{/g
+  let out = ''
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = headerRe.exec(raw)) !== null) {
+    const blockStart = match.index + match[0].length
+    if (blockStart < cursor) continue
+    let depth = 1
+    let inString = false
+    let escaped = false
+    let i = blockStart
+    for (; i < raw.length && depth > 0; i++) {
+      const ch = raw[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+      } else if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth++
+      } else if (ch === '}') {
+        depth--
+        if (depth === 0) break
+      }
+    }
+    const blockEnd = depth === 0 ? i : raw.length
+    const body = raw.slice(blockStart, blockEnd)
+    const sanitizedBody = body.replace(
+      /"((?:\\.|[^"\\])*)"\s*:\s*(?:"((?:\\.|[^"\\])*)"|"((?:\\.|[^"\\])*)$|(?!["{[])([^,\s}\]]+))/g,
+      (full, key: string, quotedVal: string | undefined) => {
+        if (quotedVal !== undefined && isSafeSecretPlaceholderValue(quotedVal)) {
+          return full
+        }
+        return `"${key}": "[REDACTED]"`
+      },
+    )
+    out += raw.slice(cursor, blockStart) + sanitizedBody
+    cursor = blockEnd
+    headerRe.lastIndex = blockEnd
+  }
+  return cursor === 0 ? raw : out + raw.slice(cursor)
+}
+
+/**
+ * Redact raw secrets inside non-JSON or malformed JSON string arguments for `admin_*` tools
+ * before canonical persistence, while preserving valid `${secret:NAME}` placeholders.
+ */
+function sanitizeRawAdminString(raw: string): string {
+  if (!raw) return raw
+  let out = redactMapBlocksInRawJson(raw)
+  out = out.replace(
+    /"((?:\\.|[^"\\])*)"\s*:\s*(?:"((?:\\.|[^"\\])*)"|"((?:\\.|[^"\\])*)$|(?!["{[])([^,\s}\]]+))/g,
+    (full, key: string, quotedVal: string | undefined) => {
+      if (ADMIN_URL_KEY_RE.test(key) && quotedVal !== undefined) {
+        return `"${key}": "${redactUrlSecrets(quotedVal)}"`
+      }
+      if (!isSensitiveAdminKey(key, false)) return full
+      if (quotedVal !== undefined && isSafeSecretPlaceholderValue(quotedVal)) {
+        return full
+      }
+      return `"${key}": "[REDACTED]"`
+    },
+  )
+  out = out.replace(
+    /(?<!\$\{)(\b[A-Za-z][A-Za-z0-9_-]{1,40}\s*[:=]\s*)(?!\$\{secret:[A-Za-z][A-Za-z0-9_]*\}|(?:Bearer|Basic|Token)\s+\$\{secret:[A-Za-z][A-Za-z0-9_]*\})([^\s,;}"']+)/gi,
+    (full, prefix: string, val: string) => {
+      const keyMatch = /^([A-Za-z][A-Za-z0-9_-]*)/.exec(prefix)
+      const key = keyMatch?.[1] ?? ''
+      if (!key || !isSensitiveAdminKey(key, false)) return full
+      if (isSafeSecretPlaceholderValue(val)) return full
+      return `${prefix}[REDACTED]`
+    },
+  )
+  out = redactUrlsInFreeText(out)
+  out = redactInlineSecretLiterals(out)
+  return out
+}
+
+function redactSensitiveStringMap(value: unknown, depth = 0): unknown {
+  if (depth > 16) return '[REDACTED]'
+  if (typeof value === 'string') {
+    return isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveStringMap(item, depth + 1))
+  }
+  if (!value || typeof value !== 'object') {
+    return '[REDACTED]'
   }
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof v === 'string' && isSafeSecretPlaceholderValue(v)) {
-      out[k] = v
-    } else {
-      out[k] = '[REDACTED]'
-    }
+    out[k] = redactSensitiveStringMap(v, depth + 1)
   }
   return out
 }
@@ -1464,16 +1586,16 @@ function sanitizeAdminArgsValue(value: unknown, contextKey?: string, insideOAuth
   if (depth > 16) return '[REDACTED]'
   if (value === null || value === undefined) return value
   if (typeof value === 'string') {
+    if (depth === 0 && !contextKey) {
+      return sanitizeRawAdminString(value)
+    }
     if (contextKey && ADMIN_URL_KEY_RE.test(contextKey)) {
       return redactUrlSecrets(value)
     }
-    if (
-      (insideOAuth && contextKey && !ADMIN_OAUTH_SAFE_KEYS.has(contextKey) && ADMIN_OAUTH_SECRET_KEY_RE.test(contextKey)) ||
-      (contextKey && ADMIN_SENSITIVE_KEY_RE.test(contextKey))
-    ) {
+    if (contextKey && isSensitiveAdminKey(contextKey, insideOAuth)) {
       return isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
     }
-    return redactInlineSecretLiterals(value)
+    return redactInlineSecretLiterals(redactUrlsInFreeText(value))
   }
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeAdminArgsValue(item, undefined, insideOAuth, depth + 1))
@@ -1489,11 +1611,8 @@ function sanitizeAdminArgsValue(value: unknown, contextKey?: string, insideOAuth
         out[k] = v === undefined || v === null ? v : sanitizeAdminArgsValue(v, k, true, depth + 1)
         continue
       }
-      if (
-        (insideOAuth && !ADMIN_OAUTH_SAFE_KEYS.has(k) && ADMIN_OAUTH_SECRET_KEY_RE.test(k)) ||
-        ADMIN_SENSITIVE_KEY_RE.test(k)
-      ) {
-        out[k] = typeof v === 'string' && isSafeSecretPlaceholderValue(v) ? v : '[REDACTED]'
+      if (isSensitiveAdminKey(k, insideOAuth)) {
+        out[k] = v === undefined || v === null ? v : redactSensitiveStringMap(v)
         continue
       }
       out[k] = sanitizeAdminArgsValue(v, k, insideOAuth, depth + 1)
@@ -1557,10 +1676,12 @@ export function serializeToolRawArgs(
         const parsed = JSON.parse(trimmed)
         serialized = safePrettyJson(sanitizeToolArgsForPersistence(toolName, parsed))
       } catch {
-        serialized = args
+        const sanitized = sanitizeToolArgsForPersistence(toolName, args)
+        serialized = typeof sanitized === 'string' ? sanitized : safePrettyJson(sanitized)
       }
     } else {
-      serialized = args
+      const sanitized = sanitizeToolArgsForPersistence(toolName, args)
+      serialized = typeof sanitized === 'string' ? sanitized : safePrettyJson(sanitized)
     }
   } else {
     serialized = safePrettyJson(sanitizeToolArgsForPersistence(toolName, args))

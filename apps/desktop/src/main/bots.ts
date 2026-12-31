@@ -4007,15 +4007,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function applyPendingMcpReload(session: LiveBotSession): void {
     if (closed || session.disposed || deletingBots.has(session.botId)) return
-    if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
-      if (!session.transcript.busy && !session.compacting && !session.handle.isStreaming) {
-        session.pendingAdminToolsReload = false
-        disposeIdlePiSessionForToolRefresh(session)
-        return
-      }
-    }
     if (!session.pendingMcpReload) return
     trackBackgroundTask(reloadLiveBotMcp(session), session.botId)
+  }
+
+  function applyPendingAdminToolsReload(session: LiveBotSession): boolean {
+    if (closed || session.disposed || deletingBots.has(session.botId)) return false
+    if (!session.pendingAdminToolsReload || isCliSessionHandle(session.handle)) return false
+    if (session.transcript.busy || session.compacting || session.handle.isStreaming) return false
+    session.pendingAdminToolsReload = false
+    return disposeIdlePiSessionForToolRefresh(session)
   }
 
   function disposeIdlePiSessionForToolRefresh(session: LiveBotSession): boolean {
@@ -4500,11 +4501,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
       }
       applyPendingShellTool(session)
-      if (getDurableQueuedCount(session.botId) > 0) {
-        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
-      } else {
+      const disposedForAdminReload = applyPendingAdminToolsReload(session)
+      if (!disposedForAdminReload) {
         applyPendingMcpReload(session)
         applyPendingModelAndReasoningSync(session)
+      }
+      if (!closed && !deletingBots.has(session.botId) && getDurableQueuedCount(session.botId) > 0) {
+        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+      } else if (!disposedForAdminReload && !closed && !session.disposed) {
         const current = tryEnsureDb()?.getBot(session.botId)
         if (current) armIdleTimer(session.botId, current, session)
         armIdleDisposeTimer(session.botId, session)
@@ -4579,6 +4583,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (existingLive && !existingLive.disposed && isSessionBusyOrManual(existingLive)) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
+    }
+    if (
+      existingLive &&
+      !existingLive.disposed &&
+      existingLive.pendingAdminToolsReload &&
+      !isCliSessionHandle(existingLive.handle)
+    ) {
+      applyPendingAdminToolsReload(existingLive)
     }
 
     const { models, defaultModel, cliHarnesses } = await currentModels()
@@ -9132,6 +9144,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
     if (closed || session.disposed || session.runToken !== expectedRunToken) return false
+    if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) return false
     if (isSessionBusyOrManual(session)) return false
     if (dispatchingBots.has(session.botId) || blockedBots.has(session.botId)) return false
     const claimed = claimReadyHeadForBot(session.botId, 'bot-post-compact')
@@ -9254,11 +9267,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       applyPendingShellTool(session)
       if (!closed) broadcastList()
       if (!drainQueuedPrompt(session, startToken)) {
-        applyPendingMcpReload(session)
-        applyPendingModelAndReasoningSync(session)
-        if (!closed && !session.disposed && getDurableQueuedCount(session.botId) > 0) {
+        const disposedForAdminReload = applyPendingAdminToolsReload(session)
+        if (!disposedForAdminReload) {
+          applyPendingMcpReload(session)
+          applyPendingModelAndReasoningSync(session)
+        }
+        if (!closed && !deletingBots.has(session.botId) && getDurableQueuedCount(session.botId) > 0) {
           inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
-        } else if (!closed && !session.disposed) {
+        } else if (!disposedForAdminReload && !closed && !session.disposed) {
           session.idleSinceAt = now()
           armIdleDisposeTimer(session.botId, session)
           evictLruIdleLiveSessions()
@@ -10201,13 +10217,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         emit(session, event, { settledOrigin })
         notifyRoutineSettled()
         notifyWaitTasksSettled()
-        applyPendingMcpReload(session)
-        applyPendingModelAndReasoningSync(session)
-        const record = ensureDb().getBot(session.botId)
-        if (record) armIdleTimer(session.botId, record, session)
-        armIdleDisposeTimer(session.botId, session)
-        evictLruIdleLiveSessions()
+        const disposedForAdminReload = applyPendingAdminToolsReload(session)
+        if (!disposedForAdminReload) {
+          applyPendingMcpReload(session)
+          applyPendingModelAndReasoningSync(session)
+          const record = ensureDb().getBot(session.botId)
+          if (record) armIdleTimer(session.botId, record, session)
+          armIdleDisposeTimer(session.botId, session)
+          evictLruIdleLiveSessions()
+        }
         if (
+          !closed &&
+          !deletingBots.has(session.botId) &&
           (wasTaskCancelAbort ||
             (isCliManualTerminalCancel &&
               isCliSessionHandle(session.handle) &&
@@ -10235,12 +10256,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       // If pending steers did not fire `steer_delivered` before the active turn settled,
       // promote them to front-of-queue dispatch ahead of remaining durable inbox items.
+      // When a Pi admin-tools reload is pending, release all unsettled steers back to the front
+      // of the durable inbox instead so the refreshed session picks them up with updated tools.
       if (session.pendingSteers.length > 0) {
         const unsettledSteers = session.pendingSteers.splice(0)
         session.handle.clearQueue?.()
         for (const steer of unsettledSteers) {
           stopSteerHeartbeat(steer)
         }
+        if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+          let frontAt = frontAvailableAtForBot(session.botId) - unsettledSteers.length
+          for (const steer of unsettledSteers) {
+            try {
+              inboxQueues.releaseClaim<BotInboxItem>(steer.inboxId, {
+                claimedBy: steer.claimedBy,
+                decrementAttempt: true,
+                availableAt: frontAt++,
+                payload: { ...steer.item, steering: false },
+              })
+            } catch {
+              // Best-effort release.
+            }
+          }
+        } else {
         const [firstSteer, ...restSteers] = unsettledSteers
         // Release any additional unsettled steers to the front of the durable partition in order.
         if (restSteers.length > 0) {
@@ -10330,6 +10368,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             firstSteer.inboxId,
           )
         }
+        }
       }
 
       // Check durable `bot.inbox` for the next ready FIFO item for this bot so consecutive turns
@@ -10358,7 +10397,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           hasHistory: preNextStats?.hasHistory ?? false,
         }).shouldCompact
 
-      if (!resumeDueBeforeNextTurn && !manualPausedNow && !dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
+      if (
+        !resumeDueBeforeNextTurn &&
+        !manualPausedNow &&
+        !(session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) &&
+        !dispatchingBots.has(session.botId) &&
+        !blockedBots.has(session.botId)
+      ) {
         const nextClaimed = claimReadyHeadForBot(session.botId, 'bot-next-turn')
         if (nextClaimed && isBotInboxItem(nextClaimed.payload)) {
           notifyRoutineSettled()
@@ -10376,7 +10421,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             currentlyDispatchingInboxIds.add(nextClaimed.id)
             const nextTurnTask = Promise.resolve().then(async () => {
                 try {
-                  if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
+                  if (
+                    session.disposed ||
+                    closed ||
+                    deletingBots.has(session.botId) ||
+                    session.runToken !== token ||
+                    (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle))
+                  ) {
                     try {
                       inboxQueues.releaseClaim(nextClaimed.id, {
                         claimedBy: nextClaimed.claimedBy ?? undefined,
@@ -10384,6 +10435,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       })
                     } catch {
                       // Ignore during shutdown.
+                    }
+                    if (!session.disposed && !closed && !deletingBots.has(session.botId) && session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+                      emit(session, event, { settledOrigin })
+                      applyPendingAdminToolsReload(session)
+                      if (getDurableQueuedCount(session.botId) > 0) {
+                        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+                      }
                     }
                     return
                   }
@@ -10430,7 +10488,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       ? { ...nextClaimed.payload, steering: false, blockedReason: null }
                       : nextClaimed.payload
                   const prepared = await prepareInboxItemForDispatch(session, nextClaimed.id, cleanItem)
-                  if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
+                  if (
+                    session.disposed ||
+                    closed ||
+                    deletingBots.has(session.botId) ||
+                    session.runToken !== token ||
+                    (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle))
+                  ) {
                     try {
                       inboxQueues.releaseClaim(nextClaimed.id, {
                         claimedBy: nextClaimed.claimedBy ?? undefined,
@@ -10438,6 +10502,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       })
                     } catch {
                       // Ignore during shutdown.
+                    }
+                    if (!session.disposed && !closed && !deletingBots.has(session.botId) && session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+                      emit(session, event, { settledOrigin })
+                      applyPendingAdminToolsReload(session)
+                      if (getDurableQueuedCount(session.botId) > 0) {
+                        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+                      }
                     }
                     return
                   }
@@ -10528,8 +10599,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit(session, event, { settledOrigin })
       notifyRoutineSettled()
       notifyWaitTasksSettled()
-      applyPendingMcpReload(session)
-      applyPendingModelAndReasoningSync(session)
       const record =
         !closed && !session.disposed && !deletingBots.has(session.botId)
           ? (tryEnsureDb()?.getBot(session.botId) ?? null)
@@ -10646,15 +10715,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           )
         }
       }
-      if (record && !closed && !session.disposed && !deletingBots.has(session.botId)) {
-        armIdleTimer(session.botId, record, session)
-      }
-      if (!closed && !session.disposed && !deletingBots.has(session.botId)) {
-        if (getDurableQueuedCount(session.botId) > 0) {
-          inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+      const disposedForAdminReload = applyPendingAdminToolsReload(session)
+      if (!disposedForAdminReload) {
+        applyPendingMcpReload(session)
+        applyPendingModelAndReasoningSync(session)
+        if (record && !closed && !session.disposed && !deletingBots.has(session.botId)) {
+          armIdleTimer(session.botId, record, session)
         }
-        armIdleDisposeTimer(session.botId, session)
-        evictLruIdleLiveSessions()
+        if (!closed && !session.disposed && !deletingBots.has(session.botId)) {
+          armIdleDisposeTimer(session.botId, session)
+          evictLruIdleLiveSessions()
+        }
+      }
+      if (!closed && !deletingBots.has(session.botId) && getDurableQueuedCount(session.botId) > 0) {
+        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
       }
       return
     }
@@ -12196,7 +12270,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             live.handle.requestConfigRestart()
           } else {
             live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
-            if (!live.transcript.busy && !live.compacting && !live.handle.isStreaming) {
+            if (!live.transcript.busy && !live.compacting && !live.handle.isStreaming && !dispatchingBots.has(botId)) {
               disposeIdlePiSessionForToolRefresh(live)
             } else {
               live.pendingAdminToolsReload = true
@@ -13105,9 +13179,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         applyPendingShellTool(live)
         if (!closed) broadcastList()
         if (!drainQueuedPrompt(live, startToken)) {
-          applyPendingMcpReload(live)
-          applyPendingModelAndReasoningSync(live)
-          if (!closed && !live.disposed) {
+          const disposedForAdminReload = applyPendingAdminToolsReload(live)
+          if (!disposedForAdminReload) {
+            applyPendingMcpReload(live)
+            applyPendingModelAndReasoningSync(live)
+          }
+          if (!closed && !deletingBots.has(botId) && getDurableQueuedCount(botId) > 0) {
+            inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+          } else if (!disposedForAdminReload && !closed && !live.disposed) {
             live.idleSinceAt = now()
             const current = tryEnsureDb()?.getBot(botId)
             if (current) armIdleTimer(botId, current, live)

@@ -970,4 +970,648 @@ describe('Bot admin access — schema migration, authorization, workflow exclusi
     expect(adminMd).toContain('## Admin access')
     expect(adminMd).toContain('admin_*')
   })
+
+  it('rejects assigning owner-created Bot Templates and CLI Agent Templates that reference script-bearing managed skills', async () => {
+    const dir = await makeTempDir('opengit-admin-tpl-script-boundary-')
+    const agentDir = path.join(dir, 'agent-runtime')
+    const secrets = makeFakeSecretsStore(dir)
+    const mcp = createMcpService({ dataDir: () => dir, agentDir: () => agentDir, secrets, openExternal: () => undefined })
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb.open()
+    const toolCatalog = new BotToolRegistry()
+    const { backend } = makeFakeAiBackend()
+    let botsRef: ReturnType<typeof createBotsApi> | null = null
+
+    const cliAgentTemplates = createCliAgentTemplatesService({
+      sharedDb,
+      listBots: () => (botsRef?.getDb()?.listBots() ?? []).map((b) => ({ id: b.id, name: b.name })),
+      listAvailableAgents: async () => [
+        { id: 'claude', name: 'Claude Code', command: 'claude', available: true } as never,
+      ],
+      getManagedLibrarySkill: (skillId) => {
+        const loaded = botsRef?.loadManagedLibrarySkillForTemplate(skillId) ?? null
+        return loaded ? { id: loaded.id, name: loaded.name } : null
+      },
+      listMcpServers: () => mcp.list({ probe: false }),
+    })
+
+    const bots = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      mcp,
+      secrets,
+      toolCatalog,
+      getCliAgentTemplatesService: () => cliAgentTemplates,
+      emitEvent: () => undefined,
+      emitSkillLibraryEvent: () => undefined,
+      enableExternalSkillWatching: false,
+    })
+    botsRef = bots
+    await bots.ready
+
+    try {
+      const adminBot = await bots.api.create({ name: 'Admin Bot', about: 'Admin' })
+      const targetBot = await bots.api.create({ name: 'Target Bot', about: 'Regular' })
+      await bots.api.setAdminAccess(adminBot.id, true)
+
+      const scriptFile = path.join(dir, 'helper.sh')
+      await fs.writeFile(scriptFile, '#!/bin/sh\necho hi\n', 'utf8')
+      const scriptSkill = await bots.api.saveLibrarySkill({
+        name: 'owner-script-skill',
+        description: 'Owner script skill',
+        content: 'Run helper.sh',
+        addAttachments: [{ path: scriptFile, name: 'helper.sh', image: false } as never],
+      })
+      const scriptSkillId = scriptSkill.skill.id
+
+      // Owner creates Bot Templates (one off, one assignToAllBots: true) referencing the script skill.
+      const botTemplatesSvc = bots.botTemplates
+      const offBotTpl = await botTemplatesSvc.api.create({
+        name: 'Owner Script Bot Tpl Off',
+        about: 'Has script skill',
+        backend: 'pi',
+        model: { provider: 'openai', id: 'gpt-test' },
+        librarySkillIds: [scriptSkillId],
+        assignToAllBots: false,
+      })
+      const globalBotTpl = await botTemplatesSvc.api.create({
+        name: 'Owner Script Bot Tpl Global',
+        about: 'Has script skill globally',
+        backend: 'pi',
+        model: { provider: 'openai', id: 'gpt-test' },
+        librarySkillIds: [scriptSkillId],
+        assignToAllBots: true,
+      })
+
+      // Owner creates CLI Agent Templates (one off, one assignToAllBots: true) referencing the script skill.
+      const offCliTpl = await cliAgentTemplates.api.create({
+        name: 'Owner Script CLI Tpl Off',
+        about: 'Has script skill',
+        harnessId: 'claude',
+        model: 'claude-sonnet-4-5',
+        skillIds: [scriptSkillId],
+        assignToAllBots: false,
+      })
+      const globalCliTpl = await cliAgentTemplates.api.create({
+        name: 'Owner Script CLI Tpl Global',
+        about: 'Has script skill globally',
+        harnessId: 'claude',
+        model: 'claude-sonnet-4-5',
+        skillIds: [scriptSkillId],
+        assignToAllBots: true,
+      })
+
+      const execAsAdmin = (toolName: string, args: unknown) =>
+        toolCatalog.executeTool(toolName, args, {
+          botId: adminBot.id,
+          botName: adminBot.name,
+          homeDir: dir,
+          profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'User', email: 'u@e.com' },
+          emit: () => undefined,
+        })
+
+      // Bot Template: enabling assignToAllBots on script-bearing template fails closed.
+      const botAssignAll = await execAsAdmin('admin_set_bot_template_assign_all', {
+        templateId: offBotTpl.id,
+        assignToAllBots: true,
+      })
+      expect(botAssignAll.isError).toBe(true)
+      expect(botAssignAll.text).toMatch(/Scope denied/i)
+      expect((await botTemplatesSvc.api.get(offBotTpl.id))?.assignToAllBots).toBe(false)
+
+      // Bot Template: include override on script-bearing template fails closed.
+      const botInclude = await execAsAdmin('admin_set_bot_template_overrides', {
+        botId: adminBot.id,
+        overrides: [{ templateId: offBotTpl.id, mode: 'include' }],
+      })
+      expect(botInclude.isError).toBe(true)
+      expect(botInclude.text).toMatch(/Scope denied/i)
+      expect(
+        (await botTemplatesSvc.api.listBotAssignments(adminBot.id)).find((a) => a.templateId === offBotTpl.id)
+          ?.effectiveAssigned,
+      ).toBe(false)
+
+      // Bot Template: exclude first, then inherit override when assignToAllBots === true fails closed.
+      expect(
+        (await execAsAdmin('admin_set_bot_template_overrides', {
+          botId: targetBot.id,
+          overrides: [{ templateId: globalBotTpl.id, mode: 'exclude' }],
+        })).isError,
+      ).toBeFalsy()
+      const botInheritGlobal = await execAsAdmin('admin_set_bot_template_overrides', {
+        botId: targetBot.id,
+        overrides: [{ templateId: globalBotTpl.id, mode: 'inherit' }],
+      })
+      expect(botInheritGlobal.isError).toBe(true)
+      expect(botInheritGlobal.text).toMatch(/Scope denied/i)
+      expect(
+        (await botTemplatesSvc.api.listBotAssignments(targetBot.id)).find((a) => a.templateId === globalBotTpl.id)?.mode,
+      ).toBe('exclude')
+
+      // Disabling assignToAllBots on a script-bearing template is allowed (narrows scope).
+      expect(
+        (await execAsAdmin('admin_set_bot_template_assign_all', {
+          templateId: globalBotTpl.id,
+          assignToAllBots: false,
+        })).isError,
+      ).toBeFalsy()
+
+      // CLI Agent Template: enabling assignToAllBots on script-bearing template fails closed.
+      const cliAssignAll = await execAsAdmin('admin_set_cli_agent_template_assign_all', {
+        templateId: offCliTpl.id,
+        assignToAllBots: true,
+      })
+      expect(cliAssignAll.isError).toBe(true)
+      expect(cliAssignAll.text).toMatch(/Scope denied/i)
+      expect((await cliAgentTemplates.api.get(offCliTpl.id))?.assignToAllBots).toBe(false)
+
+      // CLI Agent Template: include override on script-bearing template fails closed.
+      const cliInclude = await execAsAdmin('admin_set_cli_agent_template_overrides', {
+        botId: adminBot.id,
+        overrides: [{ templateId: offCliTpl.id, mode: 'include' }],
+      })
+      expect(cliInclude.isError).toBe(true)
+      expect(cliInclude.text).toMatch(/Scope denied/i)
+      expect(
+        (await cliAgentTemplates.api.listBotAssignments(adminBot.id)).find((a) => a.templateId === offCliTpl.id)?.effectiveAssigned,
+      ).toBe(false)
+
+      // CLI Agent Template: exclude works, then inherit when assignToAllBots === true fails closed.
+      expect(
+        (await execAsAdmin('admin_set_cli_agent_template_overrides', {
+          botId: targetBot.id,
+          overrides: [{ templateId: globalCliTpl.id, mode: 'exclude' }],
+        })).isError,
+      ).toBeFalsy()
+      const cliInheritGlobal = await execAsAdmin('admin_set_cli_agent_template_overrides', {
+        botId: targetBot.id,
+        overrides: [{ templateId: globalCliTpl.id, mode: 'inherit' }],
+      })
+      expect(cliInheritGlobal.isError).toBe(true)
+      expect(cliInheritGlobal.text).toMatch(/Scope denied/i)
+      expect(
+        (await cliAgentTemplates.api.listBotAssignments(targetBot.id)).find((a) => a.templateId === globalCliTpl.id)?.mode,
+      ).toBe('exclude')
+
+      // Disabling assignToAllBots on CLI script-bearing template is allowed.
+      expect(
+        (await execAsAdmin('admin_set_cli_agent_template_assign_all', {
+          templateId: globalCliTpl.id,
+          assignToAllBots: false,
+        })).isError,
+      ).toBeFalsy()
+    } finally {
+      await bots.shutdown()
+      mcp.shutdown()
+      sharedDb.close()
+    }
+  })
+
+  it('sanitizes admin_* args in compileBotSessionToolSet().summarizeTool and in non-JSON / malformed JSON serializeToolRawArgs fallbacks', () => {
+    const catalog = new BotToolRegistry()
+    registerAdminBotTools(catalog, {
+      isAdminBot: () => true,
+      getBotTemplatesService: () => null,
+      getCliAgentTemplatesService: () => null,
+      getSkillLibraryService: () => null,
+      getMcpService: () => null,
+      getSecretsStore: () => null,
+      getBotInfo: () => null,
+      listBotsInfo: () => [],
+      setBotMcpServers: async () => {
+        throw new Error('unused')
+      },
+    })
+
+    const toolSet = catalog.compileBotSessionToolSet({
+      botId: 'admin-bot-1',
+      botName: 'Admin Bot',
+      homeDir: os.tmpdir(),
+      getProfileIdentity: () => ({ profileId: 'default', profileName: 'Default', authorName: 'User', email: 'u@e.com' }),
+      emit: () => undefined,
+    })
+
+    // Pi tool_start summary must redact inline secrets echoed from admin_* args.
+    const tplSummary = toolSet.summarizeTool?.('admin_create_bot_template', {
+      name: 'Use sk-proj-supersecret1234567890 in name',
+    })
+    expect(tplSummary).toBeDefined()
+    expect(tplSummary).not.toContain('sk-proj-supersecret1234567890')
+    expect(tplSummary).toContain('[REDACTED]')
+
+    const mcpSummary = toolSet.summarizeTool?.('admin_save_mcp_server', {
+      name: 'Bearer rawtokenvalue987654321',
+    })
+    expect(mcpSummary).toBeDefined()
+    expect(mcpSummary).not.toContain('rawtokenvalue987654321')
+    expect(mcpSummary).toContain('[REDACTED]')
+
+    // Malformed / truncated JSON string passed to serializeToolRawArgs for admin_* tool.
+    const malformedJson =
+      '{"name":"srv","config":{"url":"https://alice:topsecretpw@mcp.example.com/sse?api_key=rawqueryval","env":{"RAW_KEY":"plain-env-secret","SAFE_KEY":"${secret:API_TOKEN}","TRUNC":"unclosed-secret-val'
+    const malformedOut = serializeToolRawArgs('admin_save_mcp_server', malformedJson)!.text
+    expect(malformedOut).not.toContain('topsecretpw')
+    expect(malformedOut).not.toContain('rawqueryval')
+    expect(malformedOut).not.toContain('plain-env-secret')
+    expect(malformedOut).not.toContain('unclosed-secret-val')
+    expect(malformedOut).toContain('${secret:API_TOKEN}')
+    expect(malformedOut).toContain('[REDACTED]')
+
+    const malformedJson2 =
+      '{"name":"srv","config":{"headers":{"Authorization":"Bearer rawheadertok999","X-Safe":"Bearer ${secret:API_TOKEN}"},"oauth":{"clientSecret":"raw-oauth-sec"},"apiKey":"raw-extra-apikey","token":"raw-extra-tok"'
+    const malformedOut2 = serializeToolRawArgs('admin_save_mcp_server', malformedJson2)!.text
+    expect(malformedOut2).not.toContain('rawheadertok999')
+    expect(malformedOut2).not.toContain('raw-oauth-sec')
+    expect(malformedOut2).not.toContain('raw-extra-apikey')
+    expect(malformedOut2).not.toContain('raw-extra-tok')
+    expect(malformedOut2).toContain('Bearer ${secret:API_TOKEN}')
+
+    // Non-JSON plain string passed to serializeToolRawArgs for admin_* tool.
+    const plainString =
+      'apiKey=plain-kv-secret clientSecret: colon-secret Bearer rawbearertok12345 https://bob:bobpass@host.test/mcp?token=qtok123'
+    const plainOut = serializeToolRawArgs('admin_save_mcp_server', plainString)!.text
+    expect(plainOut).not.toContain('plain-kv-secret')
+    expect(plainOut).not.toContain('colon-secret')
+    expect(plainOut).not.toContain('rawbearertok12345')
+    expect(plainOut).not.toContain('bobpass')
+    expect(plainOut).not.toContain('qtok123')
+    expect(plainOut).toContain('[REDACTED]')
+  })
+
+  it('validates and redacts extra top-level and nested MCP config keys (apiKey, clientSecret, token, description, cwd)', async () => {
+    const known = new Set(['API_TOKEN'])
+
+    // Reject raw secrets in arbitrary extra top-level and nested keys.
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        { url: 'https://api.example.com/mcp', apiKey: 'raw-top-level-key' } as never,
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        { url: 'https://api.example.com/mcp', clientSecret: 'raw-client-secret' } as never,
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        { url: 'https://api.example.com/mcp', token: 'raw-token-value' } as never,
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        { url: 'https://api.example.com/mcp', nested: { accessToken: 'raw-nested-token' } } as never,
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        {
+          command: 'npx',
+          args: ['-y', 'srv'],
+          description: 'Uses sk-ant-rawdescriptionsecret12345',
+        },
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        {
+          command: 'npx',
+          args: ['-y', 'srv'],
+          cwd: '/tmp/https://u:p@example.com/dir',
+        },
+        known,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        {
+          url: 'https://api.example.com/mcp',
+          endpoint: 'https://api.example.com/alt?api_key=rawq',
+        } as never,
+        known,
+      ).ok,
+    ).toBe(false)
+
+    // Accept valid ${secret:NAME} placeholders in extra sensitive keys and clean metadata.
+    expect(
+      validateAdminMcpServerConfigSecrets(
+        {
+          url: 'https://api.example.com/mcp',
+          apiKey: '${secret:API_TOKEN}',
+          description: 'Clean MCP server description',
+        } as never,
+        known,
+      ),
+    ).toEqual({ ok: true })
+
+    // Output sanitizer redacts legacy raw secrets across extra top-level keys, nested keys, description, and cwd.
+    const sanitized = sanitizeMcpServerConfigForAdminOutput({
+      command: 'npx',
+      args: ['-y', 'srv'],
+      description: 'Legacy sk-proj-rawdescsecret123456 and https://a:b@host.test/mcp?token=qraw',
+      cwd: '/tmp/Bearer rawcwdtoken123456',
+      apiKey: 'raw-top-level-apikey',
+      clientSecret: 'raw-top-level-clientsecret',
+      token: 'raw-top-level-token',
+      safeToken: '${secret:API_TOKEN}',
+      nested: {
+        password: 'raw-nested-password',
+        endpoint: 'https://u:p@nested.test/mcp?api_key=nestedraw',
+      },
+    } as never) as Record<string, unknown>
+
+    const dumped = JSON.stringify(sanitized)
+    expect(dumped).not.toContain('sk-proj-rawdescsecret123456')
+    expect(dumped).not.toContain('a:b')
+    expect(dumped).not.toContain('qraw')
+    expect(dumped).not.toContain('rawcwdtoken123456')
+    expect(dumped).not.toContain('raw-top-level-apikey')
+    expect(dumped).not.toContain('raw-top-level-clientsecret')
+    expect(dumped).not.toContain('raw-top-level-token')
+    expect(dumped).not.toContain('raw-nested-password')
+    expect(dumped).not.toContain('nestedraw')
+    expect(sanitized.apiKey).toBe('[REDACTED]')
+    expect(sanitized.clientSecret).toBe('[REDACTED]')
+    expect(sanitized.token).toBe('[REDACTED]')
+    expect(sanitized.safeToken).toBe('${secret:API_TOKEN}')
+    expect((sanitized.nested as Record<string, unknown>).password).toBe('[REDACTED]')
+
+    // End-to-end check through admin_save_mcp_server & admin_get_mcp_server.
+    const dir = await makeTempDir('opengit-admin-mcp-extra-')
+    const agentDir = path.join(dir, 'agent-runtime')
+    const secrets = makeFakeSecretsStore(dir)
+    await secrets.set('API_TOKEN', 'REAL_SECRET_XYZ_1234', 'Test token')
+    const mcp = createMcpService({ dataDir: () => dir, agentDir: () => agentDir, secrets, openExternal: () => undefined })
+    const toolCatalog = new BotToolRegistry()
+    const { backend } = makeFakeAiBackend()
+    const bots = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      mcp,
+      secrets,
+      toolCatalog,
+      emitEvent: () => undefined,
+      emitSkillLibraryEvent: () => undefined,
+      enableExternalSkillWatching: false,
+    })
+    await bots.ready
+
+    try {
+      const adminBot = await bots.api.create({ name: 'Admin Bot', about: 'Admin' })
+      await bots.api.setAdminAccess(adminBot.id, true)
+      const execAsAdmin = (toolName: string, args: unknown) =>
+        toolCatalog.executeTool(toolName, args, {
+          botId: adminBot.id,
+          botName: adminBot.name,
+          homeDir: dir,
+          profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'User', email: 'u@e.com' },
+          emit: () => undefined,
+        })
+
+      // admin_save_mcp_server rejects raw extra top-level apiKey with zero writes.
+      const saveBad = await execAsAdmin('admin_save_mcp_server', {
+        name: 'extra-secret-srv',
+        config: { url: 'https://api.example.com/mcp', apiKey: 'raw-extra-secret-literal' },
+      })
+      expect(saveBad.isError).toBe(true)
+      expect((await mcp.list({ probe: false })).servers.some((s) => s.name === 'extra-secret-srv')).toBe(false)
+
+      // Owner saves legacy config with raw extra keys; admin_get_mcp_server returns them redacted.
+      await mcp.api.saveServer({
+        name: 'legacy-extra-srv',
+        config: {
+          url: 'https://api.example.com/mcp',
+          apiKey: 'legacy-raw-apikey',
+          clientSecret: 'legacy-raw-client-secret',
+          token: '${secret:API_TOKEN}',
+          description: 'Legacy Bearer rawdesctoken99999',
+        } as never,
+      })
+
+      const got = await execAsAdmin('admin_get_mcp_server', { name: 'legacy-extra-srv' })
+      expect(got.isError).toBeFalsy()
+      expect(got.text).not.toContain('legacy-raw-apikey')
+      expect(got.text).not.toContain('legacy-raw-client-secret')
+      expect(got.text).not.toContain('rawdesctoken99999')
+      expect(got.text).not.toContain('REAL_SECRET_XYZ_1234')
+      expect(got.text).toContain('${secret:API_TOKEN}')
+      expect(got.text).toContain('[REDACTED]')
+    } finally {
+      await bots.shutdown()
+      mcp.shutdown()
+    }
+  })
+
+  it('bypasses same-session fast-path on mid-turn setAdminAccess toggle, emits bot.turn.settled + leader wake, disposes stale Pi session, and drains queued prompt on refreshed Pi session', async () => {
+    const dir = await makeTempDir('opengit-admin-reload-drain-')
+    const agentDir = path.join(dir, 'agent-runtime')
+    const secrets = makeFakeSecretsStore(dir)
+    const mcp = createMcpService({ dataDir: () => dir, agentDir: () => agentDir, secrets, openExternal: () => undefined })
+    const toolCatalog = new BotToolRegistry()
+
+    const fakeModel = {
+      provider: 'openai',
+      id: 'gpt-test',
+      name: 'GPT Test',
+      providerName: 'OpenAI',
+      images: false,
+      reasoning: false,
+      reasoningLevels: ['off' as const],
+    }
+
+    type TrackedSession = {
+      botId: string
+      customToolNames: string[]
+      prompts: string[]
+      disposed: boolean
+    }
+    const sessions: TrackedSession[] = []
+    let subBotId = ''
+    let leaderBotId = ''
+    let turn1StartedResolve!: () => void
+    const turn1Started = new Promise<void>((r) => {
+      turn1StartedResolve = r
+    })
+    let releaseTurn1!: () => void
+    const turn1Gate = new Promise<void>((r) => {
+      releaseTurn1 = r
+    })
+    let turn2DoneResolve!: () => void
+    const turn2Done = new Promise<void>((r) => {
+      turn2DoneResolve = r
+    })
+    let leaderWokenResolve!: () => void
+    const leaderWoken = new Promise<void>((r) => {
+      leaderWokenResolve = r
+    })
+    let subPromptCount = 0
+
+    const controllableBackend = {
+      listModels: () => [fakeModel],
+      listChatModels: async () => [fakeModel],
+      listAvailableModels: async () => [fakeModel],
+      resolveModel: async () => fakeModel,
+      defaultModel: () => fakeModel,
+      updateSettings: () => undefined,
+      createChatSession: async (opts: {
+        sessionId?: string
+        toolSet?: { activeTools: string[]; customTools: Array<{ name: string }> }
+      }) => {
+        const botId = opts.sessionId ?? ''
+        const tracked: TrackedSession = {
+          botId,
+          customToolNames: (opts.toolSet?.customTools ?? []).map((t) => t.name),
+          prompts: [],
+          disposed: false,
+        }
+        sessions.push(tracked)
+        let streaming = false
+        const listeners = new Set<(e: AgentChatSessionEvent) => void>()
+        const handle: AgentChatSessionHandle = {
+          sessionFile: path.join(dir, `${botId}-${sessions.length}.jsonl`),
+          model: fakeModel,
+          reasoningEffort: 'off',
+          get isStreaming() {
+            return streaming
+          },
+          isCompacting: false,
+          subscribe: (cb: (e: AgentChatSessionEvent) => void) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+          prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
+          prompt: async (text: string) => {
+            tracked.prompts.push(text)
+            streaming = true
+            try {
+              if (botId === subBotId) {
+                subPromptCount++
+                if (subPromptCount === 1) {
+                  turn1StartedResolve()
+                  await turn1Gate
+                }
+              }
+              for (const cb of listeners) cb({ type: 'text', delta: `reply:${subPromptCount}` })
+              for (const cb of listeners) cb({ type: 'message_end' })
+              for (const cb of listeners) cb({ type: 'settled', aborted: false })
+              if (botId === subBotId && subPromptCount === 2) {
+                turn2DoneResolve()
+              }
+              if (botId === leaderBotId) {
+                leaderWokenResolve()
+              }
+            } finally {
+              streaming = false
+            }
+          },
+          steer: async () => undefined,
+          clearQueue: () => undefined,
+          abort: async () => undefined,
+          compact: async () => ({ summary: 'ok', tokensBefore: 100 }),
+          setModel: async () => fakeModel,
+          syncModel: async () => fakeModel,
+          setReasoningEffort: () => 'off',
+          syncReasoningEffort: () => undefined,
+          setReadOnly: () => undefined,
+          setContextFiles: () => undefined,
+          reloadExtensions: async () => undefined,
+          getActiveToolNames: () => [...(opts.toolSet?.activeTools ?? [])],
+          getContextStats: () => ({ estimatedTokens: 0, alreadyCompacted: false, hasHistory: false }),
+          dispose: () => {
+            tracked.disposed = true
+          },
+        } as unknown as AgentChatSessionHandle
+        return handle
+      },
+    } as unknown as AiBackend
+
+    const bots = createBotsApi({
+      backend: controllableBackend,
+      dataDir: () => dir,
+      mcp,
+      secrets,
+      toolCatalog,
+      emitEvent: () => undefined,
+      emitSkillLibraryEvent: () => undefined,
+      enableExternalSkillWatching: false,
+    })
+    await bots.ready
+
+    try {
+      const leader = await bots.api.create({ name: 'Leader Bot', about: 'Team leader' })
+      const subBot = await bots.api.create({
+        name: 'Sub Worker',
+        about: 'Direct sub-bot',
+        parentBotId: leader.id,
+      })
+      leaderBotId = leader.id
+      subBotId = subBot.id
+
+      // Kick off a team turn on the sub-bot by posting a team message mentioning @sub-worker.
+      const teamPost = await toolCatalog.executeTool(
+        'post_team_message',
+        { text: '@sub-worker please complete task 1' },
+        {
+          botId: leader.id,
+          botName: leader.name,
+          homeDir: dir,
+          profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'User', email: 'u@e.com' },
+          emit: () => undefined,
+        },
+      )
+      expect(teamPost.isError).toBeFalsy()
+
+      // Wait until turn 1 is actively streaming on subBot's first Pi session.
+      await turn1Started
+      const subSessionsAfterTurn1Start = sessions.filter((s) => s.botId === subBot.id)
+      expect(subSessionsAfterTurn1Start).toHaveLength(1)
+      expect(subSessionsAfterTurn1Start[0].customToolNames.some((n) => n.startsWith('admin_'))).toBe(false)
+
+      // Queue a second prompt into durable bot.inbox while turn 1 is still active.
+      await bots.api.prompt(subBot.id, 'follow-up prompt requiring admin tools')
+
+      // Toggle adminAccess ON mid-turn (must defer disposal until settle, not dispose mid-stream).
+      const promoted = await bots.api.setAdminAccess(subBot.id, true)
+      expect(promoted.adminAccess).toBe(true)
+      expect(subSessionsAfterTurn1Start[0].disposed).toBe(false)
+
+      // Release turn 1 -> must:
+      // 1. bypass same-session fast-path,
+      // 2. emit bot.turn.settled + wake leader,
+      // 3. dispose stale Pi session 1,
+      // 4. notify bot.inbox so queued turn 2 hydrates fresh Pi session 2 WITH admin_* tools.
+      releaseTurn1()
+
+      await Promise.all([turn2Done, leaderWoken])
+
+      const subSessions = sessions.filter((s) => s.botId === subBot.id)
+      expect(subSessions).toHaveLength(2)
+      expect(subSessions[0].prompts).toHaveLength(1)
+      expect(subSessions[0].disposed).toBe(true)
+      expect(subSessions[0].customToolNames.some((n) => n.startsWith('admin_'))).toBe(false)
+
+      expect(subSessions[1].prompts).toHaveLength(1)
+      expect(subSessions[1].prompts[0]).toContain('follow-up prompt requiring admin tools')
+      expect(subSessions[1].customToolNames).toContain('admin_list_bot_templates')
+
+      // Verify bot.turn.settled team event was persisted on leader's team stream.
+      const teamEvents = bots.getDb()!.listTeamEventsPage(leader.id, { limit: 50 }).events
+      const settledEvent = teamEvents.find(
+        (ev) => ev.type === 'bot.turn.settled' && ev.actorBotId === subBot.id,
+      )
+      expect(settledEvent).toBeDefined()
+
+      // Verify leader received the settle wake prompt.
+      const leaderSessions = sessions.filter((s) => s.botId === leader.id)
+      expect(leaderSessions.length).toBeGreaterThanOrEqual(1)
+      expect(leaderSessions.some((s) => s.prompts.length > 0)).toBe(true)
+    } finally {
+      await bots.shutdown()
+      mcp.shutdown()
+    }
+  })
 })
