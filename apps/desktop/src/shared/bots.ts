@@ -25,7 +25,7 @@ import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
-import type { BotChannelSummary } from './botChannels'
+import type { BotTeamSummary } from './botTeams'
 import type { BotActiveTasksSummary } from './botTasks'
 import type { BotAssignedCliAgentTemplateSummary } from './cliAgentTemplates'
 import type {
@@ -113,76 +113,83 @@ export {
 import { formatBotHandle, formatBotNameHandle } from './botHandles'
 
 export {
-  areBotsInSameChannel,
-  BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS,
-  BOT_CHANNEL_EVENT_MAX_CHARS,
-  BOT_CHANNEL_EVENT_TYPES,
-  BOT_CHANNEL_LIFECYCLE_EVENT_TYPES,
-  BOT_CHANNEL_MESSAGE_EVENT_TYPES,
-  BOT_CHANNEL_READ_BATCH_MAX_CHARS,
-  BOT_CHANNEL_READ_DEFAULT_LIMIT,
-  BOT_CHANNEL_READ_MAX_LIMIT,
-  BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS,
-  BOT_CHANNEL_SEARCH_DEFAULT_LIMIT,
-  BOT_CHANNEL_SEARCH_MAX_LIMIT,
-  BOT_CHANNEL_UI_DEFAULT_LIMIT,
-  BOT_CHANNEL_UI_MAX_LIMIT,
-  clampChannelEventMaxChars,
-  clampChannelReadLimit,
-  clampChannelSearchLimit,
-  clampChannelUiLimit,
-  DEFAULT_BOT_CHANNEL_MAX_FANOUT,
-  extractChannelEventSearchText,
-  extractChannelMentionTokens,
-  formatChannelEventForReadTool,
-  formatChannelEventSummary,
-  isValidBotChannelEventType,
-  listChannelMembers,
-  makeChannelReplyPreview,
-  matchesChannelEventFilter,
-  matchesChannelEventSearch,
-  projectChannelMessageText,
-  resolveBotChannelId,
-  resolveChannelDisplayName,
-  resolveChannelEventMentionsForDisplay,
-  resolveChannelMentionFromText,
-  resolveChannelMessageMentions,
-  resolveChannelMessageTarget,
-  resolveExplicitChannelMention,
-  selectChannelRosterParticipants,
-  validateChannelPostArgs,
-  validateRespondToChannelArgs,
-  type BotChannelAttachmentMeta,
-  type BotChannelCursor,
-  type BotChannelDetail,
-  type BotChannelEvent,
-  type BotChannelEventFilter,
-  type BotChannelEventPayload,
-  type BotChannelEventType,
-  type BotChannelLiveEventPayload,
-  type BotChannelMemberRef,
-  type BotChannelMention,
-  type BotChannelParticipant,
-  type BotChannelPayloadMap,
-  type BotChannelQueryOptions,
-  type BotChannelReadBatch,
-  type BotChannelSummary,
+  areBotsInSameTeam,
+  BOT_TEAM_EVENT_DEFAULT_MAX_CHARS,
+  BOT_TEAM_EVENT_MAX_CHARS,
+  BOT_TEAM_EVENT_TYPES,
+  BOT_TEAM_LIFECYCLE_EVENT_TYPES,
+  BOT_TEAM_MESSAGE_EVENT_TYPES,
+  BOT_TEAM_READ_BATCH_MAX_CHARS,
+  BOT_TEAM_READ_DEFAULT_LIMIT,
+  BOT_TEAM_READ_MAX_LIMIT,
+  BOT_TEAM_REPLY_PREVIEW_MAX_CHARS,
+  BOT_TEAM_SEARCH_DEFAULT_LIMIT,
+  BOT_TEAM_SEARCH_MAX_LIMIT,
+  BOT_TEAM_TOOL_NAMES,
+  BOT_TEAM_UI_DEFAULT_LIMIT,
+  BOT_TEAM_UI_MAX_LIMIT,
+  canonicalizeBotToolName,
+  clampTeamEventMaxChars,
+  clampTeamReadLimit,
+  clampTeamSearchLimit,
+  clampTeamUiLimit,
+  DEFAULT_BOT_TEAM_MAX_FANOUT,
+  extractTeamEventSearchText,
+  extractTeamMentionTokens,
+  formatTeamEventForReadTool,
+  formatTeamEventSummary,
+  getLegacyAliasesForTeamTool,
+  isLegacyChannelToolAlias,
+  isValidBotTeamEventType,
+  LEGACY_CHANNEL_TOOL_ALIASES,
+  LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS,
+  listTeamMembers,
+  makeTeamReplyPreview,
+  matchesTeamEventFilter,
+  matchesTeamEventSearch,
+  projectTeamMessageText,
+  resolveBotTeamId,
+  resolveExplicitTeamMention,
+  resolveTeamDisplayName,
+  resolveTeamEventMentionsForDisplay,
+  resolveTeamMentionFromText,
+  resolveTeamMessageMentions,
+  resolveTeamMessageTarget,
+  selectTeamRosterParticipants,
+  validateRespondToTeamArgs,
+  validateTeamPostArgs,
   type BotJoinedPayload,
   type BotLeftPayload,
   type BotRenamedPayload,
+  type BotTeamAttachmentMeta,
+  type BotTeamCursor,
+  type BotTeamDetail,
+  type BotTeamEvent,
+  type BotTeamEventFilter,
+  type BotTeamEventPayload,
+  type BotTeamEventType,
+  type BotTeamLiveEventPayload,
+  type BotTeamMemberRef,
+  type BotTeamMention,
+  type BotTeamParticipant,
+  type BotTeamPayloadMap,
+  type BotTeamQueryOptions,
+  type BotTeamReadBatch,
+  type BotTeamSummary,
+  type BotTeamToolName,
   type BotTurnSettledPayload,
-  type ChannelCreatedPayload,
-  type ChannelMessagePostedPayload,
-  type ChannelRosterParticipantsResult,
-  type ChannelTurnResponseOutcome,
-  type FormattedChannelEventForTool,
+  type FormattedTeamEventForTool,
   type MentionCandidate,
-  type ResolveChannelMentionResult,
-  type ResolveChannelMentionsErrorCode,
-  type ResolveChannelMentionsResult,
-  type ValidatedChannelPostArgs,
-  type ValidatedRespondToChannelArgs,
-} from './botChannels'
+  type ResolveTeamMentionResult,
+  type ResolveTeamMentionsErrorCode,
+  type ResolveTeamMentionsResult,
+  type TeamCreatedPayload,
+  type TeamMessagePostedPayload,
+  type TeamRosterParticipantsResult,
+  type TeamTurnResponseOutcome,
+  type ValidatedRespondToTeamArgs,
+  type ValidatedTeamPostArgs,
+} from './botTeams'
 
 export {
   BOT_INBOX_PAYLOAD_VERSION,
@@ -191,13 +198,14 @@ export {
   formatQueuedOriginLabel,
   inboxPromptKindFromOrigin,
   isBotInboxItem,
+  normalizeBotInboxItem,
   parseBotInboxPartitionKey,
   type BotInboxAttachmentRef,
   type BotInboxBackgroundWakeItem,
-  type BotInboxChannelSettleItem,
   type BotInboxItem,
   type BotInboxPromptKind,
   type BotInboxRoutineMeta,
+  type BotInboxTeamSettleItem,
 } from './botInbox'
 
 export {
@@ -400,7 +408,7 @@ export function buildNewConversationConfirmationCopy(bot: {
       modelContextItem,
     ],
     preservedSummary:
-      'Preserved: bot identity and configuration, AGENTS.md, rules and skills, skill-owned and unattached attachments, routines, workflows, settings, channels and channel events, and analytics/metrics.',
+      'Preserved: bot identity and configuration, AGENTS.md, rules and skills, skill-owned and unattached attachments, routines, workflows, settings, teams and team activity, and analytics/metrics.',
     queuedWarning:
       queuedCount > 0
         ? `This bot currently has ${queuedCount} pending queued ${queuedCount === 1 ? 'prompt' : 'prompts'} that will be permanently discarded.`
@@ -794,7 +802,7 @@ export interface BotAttachmentRecord {
   createdAt: number
 }
 
-/** Input item accepted by `bot_attach_files`, `post_channel_message`, and `message_bot` `attachments[]`. */
+/** Input item accepted by `bot_attach_files`, `post_team_message`, and `message_bot` `attachments[]`. */
 export interface BotMessageAttachmentInput {
   attachmentId?: string
   path?: string
@@ -1784,7 +1792,7 @@ export function serializeBotSettingsJson(settings: BotSettings): string {
  * that should reset a bot's dedicated idle-compaction anchor.
  *
  * Automated system-origin wakes (routines, background-job completions, CLI-agent watch
- * notifications, channel-settle wakes, and other `kind: 'system'` origins) must not
+ * notifications, team-settle wakes, and other `kind: 'system'` origins) must not
  * reset the anchor so they cannot starve idle compaction.
  */
 export function resetsIdleCompactionAnchor(origin?: MessageOrigin | null): boolean {
@@ -1893,8 +1901,8 @@ export interface BotSummary {
   queuedCount?: number
   /** Visible blocked reason when durable inbox items cannot currently drain (e.g. no AI model configured). */
   queueBlockedReason?: string | null
-  /** Channel summary for top-level bots (`parentBotId === null`), including direct sub-bot count and latest stream activity. */
-  channel?: BotChannelSummary | null
+  /** Team summary for top-level leader bots (`parentBotId === null`), including direct team member count and latest activity. */
+  team?: BotTeamSummary | null
   /** Active non-terminal tasks summary for list/header waiting indicators. */
   activeTasks?: BotActiveTasksSummary | null
   /** Read-only summaries of CLI Agent Templates effectively assigned to this bot (sanitized, safe for UI/Remote Web). */
@@ -2217,7 +2225,7 @@ export interface BotListViewModel<T extends GroupableBotSummary> {
  * Shared single-source view-model derivation for both desktop and remote-web Bots lists.
  *
  * Only top-level bots (`parentBotId === null`) are displayed in the main Bots list;
- * sub-bots live inside their owner's flat Bot Channel and are excluded from list rows,
+ * sub-bots live inside their team leader's flat Bot Team and are excluded from list rows,
  * section counts/order, and pinning.
  */
 export function buildBotListViewModel<T extends GroupableBotSummary>(
@@ -3226,22 +3234,22 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, channel owner or top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_channel_message` (or `{ noResponse: true }`), `read_channel`/`get_channel_event`/`search_channel`.',
+          '- Direct requests (`message_bot`, team leader or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
+          '- Teams: `post_team_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_team_message` (or `{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Channels: `post_channel_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_channel_message` (or `{ noResponse: true }`), `read_channel`/`get_channel_event`/`search_channel`.',
+          '- Direct requests (`message_bot`, team members or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
+          '- Teams: `post_team_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_team_message` (or `{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n'),
   )
   const subBotLines = [
-    '## Sub-bots and monitoring',
+    '## Team & sub-bots',
     '',
     parentId
-      ? '- Flat channels (no nested sub-bots); discover channel members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Channel turns record `bot.turn.settled` without auto-publishing.'
-      : '- Flat channels (no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Create sub-bots via `list_bot_templates` + `create_bot` with an assigned `template` (no raw overrides). Channel turns record `bot.turn.settled` without auto-publishing.',
+      ? '- Flat teams (no nested sub-bots); discover team members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Team turns record `bot.turn.settled` without auto-publishing.'
+      : '- Flat teams (you are the team leader; no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Create team members via `list_bot_templates` + `create_bot` with an assigned `template` (no raw overrides). Team turns record `bot.turn.settled` without auto-publishing.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -3249,13 +3257,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     const parentNameHandle = parentName ? formatBotNameHandle(parentName) : null
     const parentHandleSuffix =
       parentNameHandle && parentNameHandle !== parentIdHandle
-        ? ` Parent handles: \`${parentNameHandle}\` / \`${parentIdHandle}\`.`
-        : ` Parent handle: \`${parentIdHandle}\`.`
+        ? ` Leader handles: \`${parentNameHandle}\` / \`${parentIdHandle}\`.`
+        : ` Leader handle: \`${parentIdHandle}\`.`
     subBotLines.push(
       '',
       parentName
-        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message your channel owner or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`
-        : `You are a sub-bot (parent id: ${parentId}). Direct-message your channel owner or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`,
+        ? `You are a team member (sub-bot) of team leader "${parentName}" (id: ${parentId}). Direct-message your team leader or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_team_message\`/\`read_team\` for team communication.${parentHandleSuffix}`
+        : `You are a team member (sub-bot, leader id: ${parentId}). Direct-message your team leader or top-level peers (\`message_bot\`/\`respond_to_message\`); use \`post_team_message\`/\`read_team\` for team communication.${parentHandleSuffix}`,
     )
   }
   sections.push(subBotLines.join('\n'))
@@ -3519,10 +3527,10 @@ export function formatDirectResponseObligationReminder(input: {
   ].join(' ')
 }
 
-/** Format a bounded internal continuation reminder when a channel-triggered turn tries to settle without calling `respond_to_channel_message`. */
-export function formatChannelResponseObligationReminder(input: {
-  channelId: string
-  channelSeq: number
+/** Format a bounded internal continuation reminder when a team-triggered turn tries to settle without calling `respond_to_team_message`. */
+export function formatTeamResponseObligationReminder(input: {
+  teamId: string
+  teamSeq: number
   senderBotId: string
   senderBotName?: string
   attempt: number
@@ -3532,9 +3540,9 @@ export function formatChannelResponseObligationReminder(input: {
     ? `"${input.senderBotName.trim()}" (${input.senderBotId})`
     : input.senderBotId
   return [
-    `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required channel response obligation for channel message #${input.channelSeq} from ${senderLabel}.`,
-    'Plain assistant text in your transcript is NEVER auto-published to the channel and does NOT satisfy the obligation.',
-    'Before this turn can settle, call `respond_to_channel_message` with either `{ text, attachments? }` (automatically replying to the triggering channel event) or `{ noResponse: true }` to close silently without posting.',
+    `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required team response obligation for team message #${input.teamSeq} from ${senderLabel}.`,
+    'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy the obligation.',
+    'Before this turn can settle, call `respond_to_team_message` with either `{ text, attachments? }` (automatically replying to the triggering team event) or `{ noResponse: true }` to close silently without posting.',
   ].join(' ')
 }
 
@@ -3621,9 +3629,9 @@ export function renderStaleSkillNoticesSection(
  * Render dynamic per-turn instructions (active-turn origin guidance and passive stale-skill notices)
  * attached to the triggering user message as `<turn-instructions>...</turn-instructions>` so the
  * system prompt stays stable across turns for prompt caching.
- * Attribution metadata (sender, message ID, hop count, channel/seq, system label) is emitted by
+ * Attribution metadata (sender, message ID, hop count, team/seq, system label) is emitted by
  * `formatOriginPrompt` immediately below, while static identity, home folder, about, chat-history
- * location, tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live in `AGENTS.md`.
+ * location, tool/messaging/team guidance, and capped `## Rules` / `## Skills` live in `AGENTS.md`.
  */
 export function renderBotTurnInstructions(
   bot: {
@@ -3633,8 +3641,8 @@ export function renderBotTurnInstructions(
       hops: number
       maxHops: number
       messageId?: string
-      channelId?: string
-      channelSeq?: number
+      teamId?: string
+      teamSeq?: number
       replyToSeq?: number
       directKind?: DirectBotMessageKind
       replyTo?: DirectBotMessageReplyTo
@@ -3644,8 +3652,8 @@ export function renderBotTurnInstructions(
       label?: string
       hops?: number
       maxHops?: number
-      channelId?: string
-      channelSeq?: number
+      teamId?: string
+      teamSeq?: number
     }
     staleSkillNotices?: readonly BotStaleSkillNotice[]
   } = {},
@@ -3653,15 +3661,15 @@ export function renderBotTurnInstructions(
   const sections: string[] = []
   if (bot.activeBotOrigin) {
     const senderLabel = bot.activeBotOrigin.botName?.trim() || bot.activeBotOrigin.botId
-    if (bot.activeBotOrigin.channelId) {
+    if (bot.activeBotOrigin.teamId) {
       const seqLabel =
-        typeof bot.activeBotOrigin.channelSeq === 'number' ? `channel message #${bot.activeBotOrigin.channelSeq}` : 'this channel message'
+        typeof bot.activeBotOrigin.teamSeq === 'number' ? `team message #${bot.activeBotOrigin.teamSeq}` : 'this team message'
       const lines = [
-        '## Active turn: channel message (response required)',
-        'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting (use `get_channel_event` or `search_channel` for full historical lookup without moving your cursor).',
-        'Plain assistant text in your transcript is NEVER auto-published to the channel and does NOT satisfy your obligation.',
-        `Before this turn can settle, you MUST call \`respond_to_channel_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@handle\` mentions) or \`{ noResponse: true }\` to close silently without posting.`,
-        'You may still use `post_channel_message` during the turn to coordinate with other channel members, but `post_channel_message` does not satisfy this turn’s `respond_to_channel_message` obligation.',
+        '## Active turn: team message (response required)',
+        'Call `read_team` first to catch up on unseen team activity from your high-water mark before acting (use `get_team_event` or `search_team` for full historical lookup without moving your cursor).',
+        'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy your obligation.',
+        `Before this turn can settle, you MUST call \`respond_to_team_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@handle\` mentions) or \`{ noResponse: true }\` to close silently without posting.`,
+        'You may still use `post_team_message` during the turn to coordinate with other team members, but `post_team_message` does not satisfy this turn’s `respond_to_team_message` obligation.',
       ]
       sections.push(lines.join('\n'))
     } else if (bot.activeBotOrigin.directKind === 'reply') {
@@ -3710,21 +3718,24 @@ export function renderBotTurnInstructions(
           'Before finishing your turn, you MUST call `complete_routine` with the exact `routineId`, `runId`, and `outcome` (`"success"` or `"failed"`). Schedule any follow-up or reschedule via `update_routine` / `create_routine` BEFORE calling `complete_routine`.',
         ].join('\n'),
       )
-    } else if (bot.activeSystemOrigin.source === 'channel-settle') {
+    } else if (
+      bot.activeSystemOrigin.source === 'team-settle' ||
+      bot.activeSystemOrigin.source === 'channel-settle'
+    ) {
       sections.push(
         [
-          '## Active turn: channel settle wake (informational)',
-          'This is an informational system notification with NO `respond_to_channel_message` obligation.',
-          'Call `read_channel` to read the canonical `bot.turn.settled` lifecycle event and catch up on unseen channel activity from your high-water mark before acting.',
-          'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to sub-bots.',
+          '## Active turn: team settle wake (informational)',
+          'This is an informational system notification with NO `respond_to_team_message` obligation.',
+          'Call `read_team` to read the canonical `bot.turn.settled` lifecycle event and catch up on unseen team activity from your high-water mark before acting.',
+          'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to team members.',
         ].join('\n'),
       )
     } else {
       const lines = ['## Active turn: system notification']
-      if (bot.activeSystemOrigin.channelId) {
-        lines.push('Call `read_channel` if you need to catch up on full channel activity from your high-water mark.')
+      if (bot.activeSystemOrigin.teamId) {
+        lines.push('Call `read_team` if you need to catch up on full team activity from your high-water mark.')
       }
-      lines.push('Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.')
+      lines.push('Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to team members.')
       sections.push(lines.join('\n'))
     }
   }
@@ -3872,10 +3883,10 @@ export function parseDirectBotMessageReplyTo(raw: unknown): DirectBotMessageRepl
 
 /** True when `origin` represents a direct `respond_to_message` reply (optional response context). */
 export function isDirectBotReplyOrigin(origin?: MessageOrigin): boolean {
-  return Boolean(origin && origin.kind === 'bot' && !origin.channelId && origin.directKind === 'reply')
+  return Boolean(origin && origin.kind === 'bot' && !origin.teamId && origin.directKind === 'reply')
 }
 
-/** Validate and normalize a persisted `origin` object from `bot_messages.payload`. */
+/** Validate and normalize a persisted `origin` object from `bot_messages.payload` (dual-reads legacy `channelId`/`channelSeq`/`channel-settle`). */
 export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const item = raw as {
@@ -3884,16 +3895,24 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     botName?: unknown
     source?: unknown
     label?: unknown
+    teamId?: unknown
+    teamSeq?: unknown
     channelId?: unknown
     channelSeq?: unknown
     replyToSeq?: unknown
     directKind?: unknown
     replyTo?: unknown
   }
-  const channelId = typeof item.channelId === 'string' && item.channelId.trim() ? item.channelId.trim() : undefined
-  const channelSeq =
-    typeof item.channelSeq === 'number' && Number.isSafeInteger(item.channelSeq) && item.channelSeq > 0
-      ? item.channelSeq
+  const teamId =
+    typeof item.teamId === 'string' && item.teamId.trim()
+      ? item.teamId.trim()
+      : typeof item.channelId === 'string' && item.channelId.trim()
+        ? item.channelId.trim()
+        : undefined
+  const rawTeamSeq = typeof item.teamSeq === 'number' ? item.teamSeq : item.channelSeq
+  const teamSeq =
+    typeof rawTeamSeq === 'number' && Number.isSafeInteger(rawTeamSeq) && rawTeamSeq > 0
+      ? rawTeamSeq
       : undefined
   const replyToSeq =
     typeof item.replyToSeq === 'number' && Number.isSafeInteger(item.replyToSeq) && item.replyToSeq > 0
@@ -3905,22 +3924,23 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     if (!botId) return undefined
     const botName = typeof item.botName === 'string' && item.botName.trim() ? item.botName.trim() : undefined
     const directKind: DirectBotMessageKind | undefined =
-      !channelId && (item.directKind === 'request' || item.directKind === 'reply') ? item.directKind : undefined
-    const replyTo = !channelId ? parseDirectBotMessageReplyTo(item.replyTo) : undefined
+      !teamId && (item.directKind === 'request' || item.directKind === 'reply') ? item.directKind : undefined
+    const replyTo = !teamId ? parseDirectBotMessageReplyTo(item.replyTo) : undefined
     return {
       kind: 'bot',
       botId,
       ...(botName ? { botName } : {}),
-      ...(channelId ? { channelId } : {}),
-      ...(channelSeq !== undefined ? { channelSeq } : {}),
-      ...(channelId && replyToSeq !== undefined ? { replyToSeq } : {}),
+      ...(teamId ? { teamId } : {}),
+      ...(teamSeq !== undefined ? { teamSeq } : {}),
+      ...(teamId && replyToSeq !== undefined ? { replyToSeq } : {}),
       ...(directKind ? { directKind } : {}),
       ...(replyTo ? { replyTo } : {}),
     }
   }
   if (item.kind === 'system') {
     const rawSys = item as Record<string, unknown>
-    const source = typeof rawSys.source === 'string' && rawSys.source.trim() ? rawSys.source.trim() : undefined
+    const rawSource = typeof rawSys.source === 'string' && rawSys.source.trim() ? rawSys.source.trim() : undefined
+    const source = rawSource === 'channel-settle' ? 'team-settle' : rawSource
     const label = typeof rawSys.label === 'string' && rawSys.label.trim() ? rawSys.label.trim() : undefined
     const routineId = typeof rawSys.routineId === 'string' && rawSys.routineId.trim() ? rawSys.routineId.trim() : undefined
     const routineName =
@@ -3950,8 +3970,8 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
       kind: 'system',
       ...(source ? { source } : {}),
       ...(label ? { label } : {}),
-      ...(channelId ? { channelId } : {}),
-      ...(channelSeq !== undefined ? { channelSeq } : {}),
+      ...(teamId ? { teamId } : {}),
+      ...(teamSeq !== undefined ? { teamSeq } : {}),
       ...(routineId ? { routineId } : {}),
       ...(routineName ? { routineName } : {}),
       ...(runId ? { runId } : {}),
@@ -4008,19 +4028,19 @@ export function formatOriginPrompt(
         : `, hop ${chain.hops}`
       : ''
     const replySeqInfo =
-      origin.channelId && typeof origin.replyToSeq === 'number'
+      origin.teamId && typeof origin.replyToSeq === 'number'
         ? `, replyToSeq: ${origin.replyToSeq}`
         : ''
-    const channelInfo =
-      origin.channelId && typeof origin.channelSeq === 'number'
-        ? `, channel: ${origin.channelId}, seq: ${origin.channelSeq}${replySeqInfo}`
-        : origin.channelId
-          ? `, channel: ${origin.channelId}${replySeqInfo}`
+    const teamInfo =
+      origin.teamId && typeof origin.teamSeq === 'number'
+        ? `, team: ${origin.teamId}, seq: ${origin.teamSeq}${replySeqInfo}`
+        : origin.teamId
+          ? `, team: ${origin.teamId}${replySeqInfo}`
           : ''
-    const catchUpHint = origin.channelId
-      ? ' Call read_channel to catch up on channel activity before acting, then call respond_to_channel_message.'
+    const catchUpHint = origin.teamId
+      ? ' Call read_team to catch up on team activity before acting, then call respond_to_team_message.'
       : ''
-    if (!origin.channelId && origin.directKind === 'reply') {
+    if (!origin.teamId && origin.directKind === 'reply') {
       const replyMessageId = parseSafeReplyMessageId(origin.replyTo?.messageId)
       if (replyMessageId) {
         return `[Direct reply from bot "${sender}" (id: ${origin.botId}${messageInfo}, in reply to your message #${replyMessageId}${hopInfo}): No acknowledgement required.]\n\n${text}`
@@ -4029,16 +4049,16 @@ export function formatOriginPrompt(
       const chainInfo = fallbackChainId ? `, chain ${fallbackChainId}` : ''
       return `[Direct reply from bot "${sender}" (id: ${origin.botId}${messageInfo}${chainInfo}${hopInfo}) to your earlier message: No acknowledgement required.]\n\n${text}`
     }
-    return `[Message from bot "${sender}" (id: ${origin.botId}${messageInfo}${hopInfo}${channelInfo}):${catchUpHint}]\n\n${text}`
+    return `[Message from bot "${sender}" (id: ${origin.botId}${messageInfo}${hopInfo}${teamInfo}):${catchUpHint}]\n\n${text}`
   }
   if (origin?.kind === 'system') {
     if (origin.source === 'routine') return text
     const label = origin.label?.trim()
-    const channelInfo =
-      origin.channelId && typeof origin.channelSeq === 'number'
-        ? ` — channel ${origin.channelId} seq ${origin.channelSeq}`
+    const teamInfo =
+      origin.teamId && typeof origin.teamSeq === 'number'
+        ? ` — team ${origin.teamId} seq ${origin.teamSeq}`
         : ''
-    return `[System message${label ? ` (${label})` : ''}${channelInfo}:]\n\n${text}`
+    return `[System message${label ? ` (${label})` : ''}${teamInfo}:]\n\n${text}`
   }
   return text
 }

@@ -15,6 +15,11 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { Intrinsics, QuickJS, type Deferred, type JSValueHandle } from 'quickjs-wasi'
 import {
+  canonicalizeBotToolName,
+  LEGACY_CHANNEL_TOOL_ALIASES,
+  LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS,
+} from '../shared/botTeams'
+import {
   isToolAllowedByPermissions,
   WORKFLOW_DEFAULT_SLICE_TIMEOUT_MS,
   WORKFLOW_MAX_CODE_BYTES,
@@ -271,12 +276,36 @@ function __createWorkflowCtx__(meta, toolDescriptors) {
     }
   }
 
+  // Non-enumerable deprecated legacy channel aliases (camelCase & snake_case) so
+  // existing workflows continue executing through identical canonical tool checks
+  // without advertising legacy names via Object.keys(ctx.tools) or ctx.tools.list().
+  const legacyAliases = ${JSON.stringify({
+    ...LEGACY_CHANNEL_TOOL_ALIASES,
+    ...LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS,
+  })};
+  for (const aliasName of Object.keys(legacyAliases)) {
+    if (!(aliasName in tools)) {
+      const canonicalName = legacyAliases[aliasName];
+      Object.defineProperty(tools, aliasName, {
+        value: function invokeLegacyAlias(args) {
+          return tools.call(canonicalName, args);
+        },
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    }
+  }
+
   return {
     runId: meta.runId,
     workflowId: meta.workflowId,
     revision: meta.revision,
     input: meta.input,
     tools: tools,
+    callTool: function callTool(name, args) {
+      return tools.call(name, args);
+    },
     now: function now() {
       return __wf_now();
     },
@@ -733,7 +762,7 @@ export async function executeWorkflowSlice(options: ExecuteWorkflowSliceOptions)
       }
 
       const resolved = options.toolCatalog.resolveWorkflowTool(rawName)
-      const canonicalName = resolved?.name ?? rawName
+      const canonicalName = resolved?.name ?? canonicalizeBotToolName(rawName)
       const argsSummary = options.toolCatalog.summarizeTool(canonicalName, parsedArgs)
       const stepRecord: WorkflowStepRecord = {
         runId: options.runId,

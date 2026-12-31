@@ -1,10 +1,10 @@
 /**
  * Unified per-bot Tasks sub-view inside the Desktop Bots pane (shared by both
- * top-level bots and sub-bots from #185).
+ * team leaders and team members from #185).
  *
  * Displays active tasks first and bounded recent terminal tasks across:
  * - Direct bot-to-bot message waits
- * - Channel mention waits
+ * - Team mention waits
  * - CLI agent watches
  * - Bot-owned background jobs
  * - Bot-owned / run-as workflow runs
@@ -63,7 +63,7 @@ function kindIcon(kind: BotTaskKind) {
   switch (kind) {
     case 'direct_wait':
       return MessageSquare
-    case 'channel_wait':
+    case 'team_wait':
       return Radio
     case 'cli_watch':
       return Eye
@@ -171,15 +171,15 @@ function TaskRow({
   }
 
   const canOpenTargetBot = task.target.kind === 'bot' && !task.target.deleted && botsById.has(task.target.id)
-  const canOpenChannel = task.kind === 'channel_wait' && Boolean(task.refs.channelId) && botsById.has(task.refs.channelId!)
+  const canOpenTeam = task.kind === 'team_wait' && Boolean(task.refs.teamId) && botsById.has(task.refs.teamId!)
   const outgoingMsgNum =
     task.refs.outgoingMessageId && /^\d+$/.test(task.refs.outgoingMessageId)
       ? Number(task.refs.outgoingMessageId)
       : null
 
   const handleOpenTarget = () => {
-    if (canOpenChannel && task.refs.channelId) {
-      void openBot(task.refs.channelId, { subView: 'channel' })
+    if (canOpenTeam && task.refs.teamId) {
+      void openBot(task.refs.teamId, { subView: 'team' })
       return
     }
     if (canOpenTargetBot) {
@@ -199,8 +199,8 @@ function TaskRow({
     }
   }
 
-  const openTargetLabel = canOpenChannel
-    ? 'Open channel'
+  const openTargetLabel = canOpenTeam
+    ? 'Open team'
     : canOpenTargetBot
       ? `Open ${task.target.name}`
       : task.kind === 'background_job'
@@ -429,7 +429,7 @@ export function BotTasksView({
             ['all', 'All'],
             ['active', `Active${totalActiveCount > 0 ? ` (${totalActiveCount})` : ''}`],
             ['direct_wait', 'Direct'],
-            ['channel_wait', 'Channel'],
+            ['team_wait', 'Team'],
             ['cli_watch', 'CLI watch'],
             ['background_job', 'Jobs'],
             ['workflow_run', 'Workflows'],
@@ -475,7 +475,7 @@ export function BotTasksView({
             </p>
             <p className="og-bots__subview-empty-desc">
               {tasks.length === 0
-                ? 'Active and recent async work appears here: direct bot-to-bot message waits, channel mention waits, CLI agent watches, bot background jobs, and workflow runs.'
+                ? 'Active and recent async work appears here: direct bot-to-bot message waits, team mention waits, CLI agent watches, bot background jobs, and workflow runs.'
                 : 'Try switching the filter above to inspect other task kinds or recent finished tasks.'}
             </p>
           </div>

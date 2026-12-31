@@ -13,7 +13,7 @@ export const REMOTE_CHAT_NARROW_CONTAINER_MAX_PX = 560
 
 export type RemoteBotSubView =
   | 'chat'
-  | 'channel'
+  | 'team'
   | 'attachments'
   | 'knowledge'
   | 'routines'
@@ -25,7 +25,7 @@ export type BotHeaderActivityTone = 'amber' | 'blue' | null
 export interface BotHeaderActivityState {
   tone: BotHeaderActivityTone
   activeTasksCount: number
-  hasChannelActivity: boolean
+  hasTeamActivity: boolean
   ariaLabel: string
 }
 
@@ -63,17 +63,17 @@ export function isChatHeaderCollapsed(viewportWidth: number, chatPaneWidth: numb
  * Resolve the composite activity indicator state on the `⋮` Bot menu button
  * when inline sub-view icons are collapsed and the Chat sub-view is open.
  *
- * Priority: active tasks (amber) take precedence over channel activity (blue).
+ * Priority: active tasks (amber) take precedence over team activity (blue).
  */
 export function resolveBotHeaderActivity({
   activeSubView,
   activeTasksCount,
-  hasChannelActivity,
+  hasTeamActivity,
   headerCollapsed,
 }: {
   activeSubView: RemoteBotSubView
   activeTasksCount: number
-  hasChannelActivity: boolean
+  hasTeamActivity: boolean
   headerCollapsed: boolean
 }): BotHeaderActivityState {
   const safeTasks = Number.isFinite(activeTasksCount) && activeTasksCount > 0 ? Math.floor(activeTasksCount) : 0
@@ -81,7 +81,7 @@ export function resolveBotHeaderActivity({
     return {
       tone: null,
       activeTasksCount: safeTasks,
-      hasChannelActivity,
+      hasTeamActivity,
       ariaLabel: 'Bot menu',
     }
   }
@@ -91,26 +91,26 @@ export function resolveBotHeaderActivity({
     return {
       tone: 'amber',
       activeTasksCount: safeTasks,
-      hasChannelActivity,
-      ariaLabel: hasChannelActivity
-        ? `Bot menu (${tasksPart}, channel activity)`
+      hasTeamActivity,
+      ariaLabel: hasTeamActivity
+        ? `Bot menu (${tasksPart}, team activity)`
         : `Bot menu (${tasksPart})`,
     }
   }
 
-  if (hasChannelActivity) {
+  if (hasTeamActivity) {
     return {
       tone: 'blue',
       activeTasksCount: 0,
-      hasChannelActivity: true,
-      ariaLabel: 'Bot menu (channel activity)',
+      hasTeamActivity: true,
+      ariaLabel: 'Bot menu (team activity)',
     }
   }
 
   return {
     tone: null,
     activeTasksCount: 0,
-    hasChannelActivity: false,
+    hasTeamActivity: false,
     ariaLabel: 'Bot menu',
   }
 }

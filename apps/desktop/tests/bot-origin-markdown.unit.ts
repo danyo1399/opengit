@@ -382,7 +382,7 @@ describe('System-origin and bot-origin Markdown rendering (Issue #181)', () => {
         pin,
         item: {
           ...botOriginItem,
-          origin: { kind: 'bot', botId: 'bot-sub-1', botName: 'Verifier', channelId: 'bot-main-1', channelSeq: 7 },
+          origin: { kind: 'bot', botId: 'bot-sub-1', botName: 'Verifier', teamId: 'bot-main-1', teamSeq: 7 },
         },
       }),
     )

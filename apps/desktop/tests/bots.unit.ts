@@ -62,7 +62,7 @@ import type {
 import { activityLog } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
 import { createAttachmentBotTools } from '../src/main/botAttachmentTools'
-import { createMessageBotTool, createPostChannelMessageTool } from '../src/main/botCommunication'
+import { createMessageBotTool, createPostTeamMessageTool } from '../src/main/botCommunication'
 import { createOpenGitBotTools, type CreateOpenGitBotToolsOptions } from '../src/main/botOpenGitTools'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
 import { createSubBotTools } from '../src/main/botSubBots'
@@ -398,12 +398,12 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')
     expect(rendered).toContain('respond_to_message')
     expect(rendered).toContain('noResponse')
-    expect(rendered).toContain('post_channel_message')
+    expect(rendered).toContain('post_team_message')
     expect(rendered).toContain('message_bot')
-    expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(rendered).toContain('\n\n## Team & sub-bots\n\n')
     expect(rendered).toContain('get_bot')
     expect(rendered).toContain('bot.turn.settled')
-    expect(rendered).toContain('read_channel')
+    expect(rendered).toContain('read_team')
     expect(rendered).toContain('\n\n## OpenGit tools\n\n')
     expect(rendered).toContain('list_repositories')
     expect(rendered).toContain('\n\n## Scheduled routines\n\n')
@@ -700,7 +700,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       'You are "Release Helper", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
     )
     expect(groupedSub).toContain(
-      'You are a sub-bot of "Release Bot" (id: bot-rel001). Direct-message your channel owner or top-level peers (`message_bot`/`respond_to_message`); use `post_channel_message`/`read_channel` for channel communication.',
+      'You are a team member (sub-bot) of team leader "Release Bot" (id: bot-rel001). Direct-message your team leader or top-level peers (`message_bot`/`respond_to_message`); use `post_team_message`/`read_team` for team communication.',
     )
     expect(parseBotAgentsMd(groupedSub)).toEqual({
       id: 'bot-sub222',
@@ -794,7 +794,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(emptyPrompt).not.toContain('## Conversation history and rules')
     expect(emptyPrompt).not.toContain('## Attachments')
     expect(emptyPrompt).not.toContain('## Bot-to-bot messaging')
-    expect(emptyPrompt).not.toContain('## Sub-bots and monitoring')
+    expect(emptyPrompt).not.toContain('## Team & sub-bots')
     expect(emptyPrompt).not.toContain('## OpenGit tools')
     expect(emptyPrompt).not.toContain('## Rules')
 
@@ -806,7 +806,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(dynamicPrompt).not.toContain('## Conversation history and rules')
     expect(dynamicPrompt).not.toContain('## Attachments')
     expect(dynamicPrompt).not.toContain('## Bot-to-bot messaging')
-    expect(dynamicPrompt).not.toContain('## Sub-bots and monitoring')
+    expect(dynamicPrompt).not.toContain('## Team & sub-bots')
     expect(dynamicPrompt).not.toContain('## OpenGit tools')
   })
 
@@ -825,8 +825,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       createMessageBotTool({
         dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
       }),
-      createPostChannelMessageTool({
-        postChannelMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      createPostTeamMessageTool({
+        postTeamMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
       }),
       ...createSubBotTools({
         maxDepth: 2,
@@ -881,27 +881,27 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(deleteAttachment.description).toMatch(/hard-delete/i)
     expect(deleteAttachment.description).toMatch(/audit-logged/i)
 
-    // Communication tool details dropped from AGENTS.md live in message_bot, post_channel_message, and list_bots.
+    // Communication tool details dropped from AGENTS.md live in message_bot, post_team_message, and list_bots.
     const messageBot = toolOf('message_bot')
     expect(messageBot.description).toMatch(/list_bots.*peers.*all/i)
     expect(messageBot.description).toMatch(/hop limit/i)
     expect(messageBot.description).toMatch(/cycle detection/i)
     expect(messageBot.description).toMatch(/hourly per-bot budget/i)
     expect(messageBot.description).toMatch(/top-level peer/i)
-    expect(messageBot.description).toMatch(/post_channel_message/i)
+    expect(messageBot.description).toMatch(/post_team_message/i)
 
-    const postChannel = toolOf('post_channel_message')
-    expect(postChannel.description).toMatch(/flat bot channel/i)
-    expect(postChannel.description).toMatch(/respond_to_channel_message/i)
+    const postTeam = toolOf('post_team_message')
+    expect(postTeam.description).toMatch(/flat bot team|team activity/i)
+    expect(postTeam.description).toMatch(/respond_to_team_message/i)
 
     // Sub-bot tool details dropped from AGENTS.md live in agent-management tool metadata.
     const createBot = toolOf('create_bot')
-    expect(createBot.description).toMatch(/flat channel/i)
-    expect(createBot.description).toMatch(/sub-bots are rejected/i)
-    expect(createBot.promptSnippet).toMatch(/sub-bots cannot create sub-bots/i)
+    expect(createBot.description).toMatch(/flat team|team member/i)
+    expect(createBot.description).toMatch(/team members \(sub-bots\) are rejected/i)
+    expect(createBot.promptSnippet).toMatch(/sub-bots cannot|team[- ]leader/i)
 
     const listBots = toolOf('list_bots')
-    expect(listBots.description).toMatch(/"channel"/)
+    expect(listBots.description).toMatch(/"team"/)
     expect(listBots.description).toMatch(/"children"/)
     expect(listBots.description).toMatch(/"descendants"/)
     expect(listBots.description).toMatch(/"peers"/)
@@ -940,12 +940,12 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     const botStatus = toolOf('bot_status')
     expect(botStatus.description).toMatch(/running or idle/i)
     expect(botStatus.description).toMatch(/unread/i)
-    expect(botStatus.description).toMatch(/caller’s channel/i)
+    expect(botStatus.description).toMatch(/caller’s team|same team/i)
     expect(botStatus.description).toMatch(/get_bot/)
 
     const stopBot = toolOf('stop_bot')
     expect(stopBot.description).toMatch(/live run/i)
-    expect(stopBot.description).toMatch(/owner-only/i)
+    expect(stopBot.description).toMatch(/leader-only|team leader/i)
 
     // OpenGit inventory details dropped from AGENTS.md live in OpenGit tool metadata.
     const listRepos = toolOf('list_repositories')
@@ -1276,8 +1276,8 @@ describe('BotsApi lifecycle and edge cases', () => {
     const afterPrompt = await manager.api.open(legacyId)
     expect(afterPrompt.transcript.items.some((item) => item.kind === 'assistant')).toBe(true)
 
-    const channel = await manager.api.getChannel(legacyId)
-    expect(channel.channelId).toBe(legacyId)
+    const team = await manager.api.getTeam(legacyId)
+    expect(team.teamId).toBe(legacyId)
 
     await manager.api.delete(legacyId)
     expect((await manager.api.list()).bots.map((b) => b.id)).toEqual([newBot.id])
@@ -1357,7 +1357,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(agentsMdRaw).toContain('## Conversation history and rules')
     expect(agentsMdRaw).toContain('## Attachments')
     expect(agentsMdRaw).toContain('## Bot-to-bot messaging')
-    expect(agentsMdRaw).toContain('## Sub-bots and monitoring')
+    expect(agentsMdRaw).toContain('## Team & sub-bots')
     expect(agentsMdRaw).toContain('## OpenGit tools')
     expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
     expect(existsSync(chatHistoryPath)).toBe(true)
@@ -1801,11 +1801,11 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_attachment_delete',
       'message_bot',
       'respond_to_message',
-      'post_channel_message',
-      'respond_to_channel_message',
-      'read_channel',
-      'get_channel_event',
-      'search_channel',
+      'post_team_message',
+      'respond_to_team_message',
+      'read_team',
+      'get_team_event',
+      'search_team',
       'notify_user',
       'list_bot_templates',
       'create_bot',
@@ -4247,7 +4247,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.about).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.about).toBe('')
@@ -4320,7 +4320,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const parent = db.getBot('v18-parent')
     const child = db.getBot('v18-child')
@@ -4823,7 +4823,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const child = await mgr1.api.create({ name: 'Worker Bot', about: 'Worker profile.', parentBotId: parent.id })
     const parentAgentsPath = path.join(dataDir, 'bots', parent.id, 'AGENTS.md')
     const childAgentsPath = path.join(dataDir, 'bots', child.id, 'AGENTS.md')
-    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
+    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a team member (sub-bot) of team leader "Lead Bot" (id: ${parent.id}).`)
     await mgr1.shutdown()
 
     // 2. Simulate an older app version's AGENTS.md on parent (missing static guidance), while leaving child up to date.
@@ -4853,7 +4853,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(refreshedParent).toContain('## Conversation history and rules')
     expect(refreshedParent).toContain('## Attachments')
     expect(refreshedParent).toContain('## Bot-to-bot messaging')
-    expect(refreshedParent).toContain('## Sub-bots and monitoring')
+    expect(refreshedParent).toContain('## Team & sub-bots')
     expect(refreshedParent).toContain('## OpenGit tools')
 
     // Opening both bots now produces zero writes because both match rendered content.
@@ -4937,7 +4937,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     await mgr5.api.prompt(child.id, 'Turn 1')
     await s1
     const sys1 = systemPromptForTurn('Turn 1')
-    expect(sys1).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
+    expect(sys1).toContain(`You are a team member (sub-bot) of team leader "Lead Bot" (id: ${parent.id}).`)
 
     // Overwrite child's AGENTS.md on disk with stale content, then trigger ensureBotHomeLayout via open().
     await fs.writeFile(childAgentsPath, 'STALE_ON_DISK_MARKER\n', 'utf8')
@@ -4946,12 +4946,12 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
 
     // Rename parent -> child AGENTS.md refreshes -> live child session picks up new parent name on next turn without restart.
     await mgr5.api.update(parent.id, { name: 'Renamed Lead' })
-    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
+    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a team member (sub-bot) of team leader "Renamed Lead" (id: ${parent.id}).`)
     const s2 = waitSettled()
     await mgr5.api.prompt(child.id, 'Turn 2')
     await s2
     const sys2 = systemPromptForTurn('Turn 2')
-    expect(sys2).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
+    expect(sys2).toContain(`You are a team member (sub-bot) of team leader "Renamed Lead" (id: ${parent.id}).`)
 
     // 7. Deleting the root parent cascades deletion of its direct sub-bots (home folders, DB rows, channel).
     await mgr5.api.delete(parent.id)
@@ -5031,7 +5031,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     // Channel-triggered child turn settles -> triggers background channel-settle wake -> enters createChatSession(parent).
     const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
     await mgr.api.prompt(child.id, 'Work item', {
-      origin: { kind: 'bot', botId: parent.id, botName: parent.name, channelId: parent.id, channelSeq: 1 },
+      origin: { kind: 'bot', botId: parent.id, botName: parent.name, teamId: parent.id, teamSeq: 1 },
     })
     await childSettled
     await onParentCreateEntered
@@ -5117,7 +5117,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
 
     const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
     await mgr.api.prompt(child.id, 'Finish work', {
-      origin: { kind: 'bot', botId: parent.id, botName: parent.name, channelId: parent.id, channelSeq: 1 },
+      origin: { kind: 'bot', botId: parent.id, botName: parent.name, teamId: parent.id, teamSeq: 1 },
     })
     await childSettled
     await onParentCreateEntered
@@ -5642,7 +5642,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -5703,7 +5703,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -5840,7 +5840,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -6529,7 +6529,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const rows = db.listMessages('mig-bot')
     expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([

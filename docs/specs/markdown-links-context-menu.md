@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#app", "#clipboard", "#menu", "#security", "#ux"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 related: [docs/specs/transcript-streaming-render-performance.md]
 ---
 
@@ -10,7 +10,7 @@ related: [docs/specs/transcript-streaming-render-performance.md]
 
 ## Context
 
-Markdown content is rendered across the desktop application—including Bot chat, Bot channels, Bot knowledge, Agent chat, CLI sessions, File preview, Repository README preview, Issues, and Pull Requests. Previously, local `file://` links (frequently emitted by agents and bots to reference generated HTML pages, reports, or local files) were silently stripped by the default Markdown URL sanitizer while still appearing styled as clickable links, and failed link opens were silently swallowed. Additionally, right-clicking links in rendered Markdown offered no link actions because native browser menus are suppressed globally and chat transcript context menus only exposed message-level actions.
+Markdown content is rendered across the desktop application—including Bot chat, Bot teams, Bot knowledge, Agent chat, CLI sessions, File preview, Repository README preview, Issues, and Pull Requests. Previously, local `file://` links (frequently emitted by agents and bots to reference generated HTML pages, reports, or local files) were silently stripped by the default Markdown URL sanitizer while still appearing styled as clickable links, and failed link opens were silently swallowed. Additionally, right-clicking links in rendered Markdown offered no link actions because native browser menus are suppressed globally and chat transcript context menus only exposed message-level actions.
 
 External `http(s)` links also flow through the desktop main-process browser handoff from both rendered Markdown (including Agent Chat and Bot chat) and non-Markdown buttons/menus. That handoff must enforce a single strict URL allowlist, avoid duplicate tab launches, propagate launch failures to visible error toasts across all callers, and never leak sensitive query strings, fragments, or userinfo (such as OAuth or MCP authorization URLs) into diagnostic or activity logs.
 
@@ -41,7 +41,7 @@ This spec defines safe `http(s)` external browser handoff, local `file://` link 
 - **FR-7** — Right-clicking a local `file://` link in rendered Markdown must open a context menu containing **Open file**, **Reveal in file manager**, **Copy link URL**, and **Copy path** (copying the decoded local filesystem path).
 - **FR-8** — Right-clicking a repository-relative link in rendered Markdown must open a context menu containing **Open file** and **Copy path**.
 - **FR-9** — Right-clicking a link inside Bot chat or Agent chat transcripts must present the link actions above a separator alongside the existing message-level actions (such as Copy, Copy message, Quote message, and Pin/Unpin message); right-clicking non-link text in transcripts must keep the existing message-level menu unchanged.
-- **FR-10** — Link context menus must work across all desktop Markdown surfaces (including Bot chat, Bot channels, Bot knowledge, Agent chat, CLI sessions, File preview, Repository README preview, Issues, Pull Requests, and rendered frontmatter URLs) without falling back to Chromium's native menu.
+- **FR-10** — Link context menus must work across all desktop Markdown surfaces (including Bot chat, Bot teams, Bot knowledge, Agent chat, CLI sessions, File preview, Repository README preview, Issues, Pull Requests, and rendered frontmatter URLs) without falling back to Chromium's native menu.
 - **FR-11** — Only rendered anchor elements with a valid `href` attribute must receive clickable link styling (accent color, pointer cursor, hover underline); stripped or inert anchor elements without an `href` must not appear clickable and must not respond to link clicks or open a link context menu.
 - **FR-12** — Both IPC-initiated external-link opens and renderer window-open requests (`target="_blank"` / `window.open`) must route through the same centralized, validated main-process external-link opener while denying creation of secondary application windows.
 

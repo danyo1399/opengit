@@ -567,14 +567,14 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         .poll(() => originBotRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
         .toBe('true')
 
-      // 8. Desktop read-only Channel participant transcript drawer parity
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      // 8. Desktop read-only Team participant transcript drawer parity
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
       await botsPage
-        .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
-        .getByTestId('channel-subbot-transcript')
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
+        .getByTestId('team-member-transcript')
         .click()
-      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
       await drawer.waitFor()
       const drawerMsg = drawer.locator(`[data-message-id="${subLongAssistantId}"]`)
       await drawerMsg.waitFor()

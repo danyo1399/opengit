@@ -3,16 +3,16 @@
  * owner-target authorization, notify-on-settle summary formatting, and the six
  * `agent-management` tools registered into `BotToolRegistry`:
  * - `create_bot(name, about, model?, backend?, harnessId?, reasoningEffort?)` — depth-capped
- * - `update_bot(botId?, ...)` — self or owner-direct-sub-bot profile/appearance/model/CLI/MCP update
- * - `bot_status(botId)` — inspect same-channel member state (running/idle/last message/unread)
+ * - `update_bot(botId?, ...)` — self or team-leader-direct-member profile/appearance/model/CLI/MCP update
+ * - `bot_status(botId)` — inspect same-team member state (running/idle/last message/unread)
  * - `list_bots(scope?, search?, section?)` — list/discover visible bots with section, kind/parent, and about preview metadata
  * - `get_bot(botId)` — inspect full public profile (full about, section, kind/parent, relationship) and status for any visible bot
- * - `stop_bot(botId)` — abort a live direct sub-bot run (owner-only)
+ * - `stop_bot(botId)` — abort a live direct team member run (team-leader-only)
  */
 import { toolSummary } from '../shared/agentChat'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
-  areBotsInSameChannel,
+  areBotsInSameTeam,
   BOT_AVATAR_COLOR_IDS,
   BOT_AVATAR_KINDS,
   BOT_UNGROUPED_SECTION_NAME,
@@ -25,7 +25,7 @@ import {
   isValidBotAvatarKind,
   listHandleScopeCandidates,
   listVisibleBotsForCaller,
-  resolveBotChannelId,
+  resolveBotTeamId,
   resolveBotTarget,
   resolveEffectiveBotSection,
   validateBotAvatarEmoji,
@@ -95,7 +95,7 @@ export type BotOwnerTargetResult<T extends BotParentageNode = BotParentageNode> 
  * - Self is always allowed (for both top-level bots and sub-bots).
  * - Top-level bots may also target their own direct sub-bots (`target.parentBotId === callerBotId`).
  * - Sub-bots may NEVER target parent, sibling, peer, or any other bot.
- * - Top-level bots may NEVER target peer top-level bots or another channel's sub-bots.
+ * - Top-level bots may NEVER target peer top-level bots or another team's direct members.
  * - Scope-before-resolution security: out-of-scope invisible bots return generic `not_found`
  *   without leaking names or IDs; visible non-owned bots return `access_denied` with allowed hints.
  */
@@ -186,9 +186,9 @@ export function isDescendantBot(
   return false
 }
 
-export type ListBotsScope = 'channel' | 'children' | 'descendants' | 'peers' | 'all'
+export type ListBotsScope = 'team' | 'children' | 'descendants' | 'peers' | 'all'
 
-const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['channel', 'children', 'descendants', 'peers', 'all']
+const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['team', 'children', 'descendants', 'peers', 'all']
 
 export const LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS = 500
 
@@ -387,11 +387,11 @@ function resolveBotRelationship(
 ): BotProfileRelationship {
   if (target.id === caller.id) return 'self'
   if (caller.parentBotId === null) {
-    return areBotsInSameChannel(caller.id, target.id, bots) ? 'sub-bot' : 'peer'
+    return areBotsInSameTeam(caller.id, target.id, bots) ? 'sub-bot' : 'peer'
   }
-  if (target.id === caller.parentBotId) return 'owner'
+  if (target.id === caller.parentBotId) return 'leader'
   if (target.parentBotId === null) return 'peer'
-  return 'channel-member'
+  return 'team-member'
 }
 
 /**
@@ -479,7 +479,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   }
 }
 
-export type BotProfileRelationship = 'self' | 'peer' | 'owner' | 'sub-bot' | 'channel-member'
+export type BotProfileRelationship = 'self' | 'peer' | 'leader' | 'sub-bot' | 'team-member'
 
 export type ResolvedBotForGet<T extends ListBotsQueryNode> = T & {
   depth: number
@@ -513,7 +513,7 @@ export type QueryBotForGetResult<T extends ListBotsQueryNode> =
  * (matching the asymmetric visibility matrix):
  * - Every bot sees itself and all top-level bots.
  * - Top-level caller: self, direct sub-bots, and other top-level peer bots (never foreign sub-bots).
- * - Sub-bot caller: self, channel owner, fellow same-channel direct sub-bots, and all other top-level bots
+ * - Team member caller: self, team leader, fellow same-team direct members, and all other top-level bots
  *   (never foreign sub-bots).
  */
 export function isBotVisibleToCaller(
@@ -616,24 +616,27 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
   }
 }
 
-/** Resolve `list_bots` scope from `scope` or deprecated `includeDescendants` alias. */
+/** Resolve `list_bots` scope from `scope` (accepting deprecated `'channel'` alias for `'team'`) or deprecated `includeDescendants` alias. */
 export function resolveListBotsScope(args: {
   scope?: unknown
   includeDescendants?: unknown
 }): { ok: true; scope: ListBotsScope } | { ok: false; reason: string } {
   if (args.scope !== undefined && args.scope !== null && args.scope !== '') {
+    if (args.scope === 'channel') {
+      return { ok: true, scope: 'team' }
+    }
     if (typeof args.scope === 'string' && (LIST_BOTS_SCOPES as readonly string[]).includes(args.scope)) {
       return { ok: true, scope: args.scope as ListBotsScope }
     }
     return {
       ok: false,
-      reason: 'Invalid scope. Must be one of "channel", "children", "descendants", "peers", or "all".',
+      reason: 'Invalid scope. Must be one of "team", "children", "descendants", "peers", or "all".',
     }
   }
   if (args.includeDescendants) {
     return { ok: true, scope: 'descendants' }
   }
-  return { ok: true, scope: 'channel' }
+  return { ok: true, scope: 'team' }
 }
 
 export type ListBotsByScopeResult<T extends BotParentageNode> =
@@ -647,12 +650,12 @@ export type ListBotsByScopeResult<T extends BotParentageNode> =
 
 /**
  * List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order:
- * - `channel`: other members of the caller's flat channel.
+ * - `team`: other members of the caller's flat team.
  * - `children` / `descendants`: caller's own sub-bots (empty for sub-bots).
- * - `peers`: for top-level callers, all other top-level bots; for sub-bot callers, all top-level bots
- *   (channel owner + external top-level peers, matching `message_bot` permitted targets).
- * - `all`: all other bots visible to the caller (same-channel members + external top-level bots,
- *   deduplicated, zero foreign sub-bots).
+ * - `peers`: for team leaders, all other top-level bots; for team members, all top-level bots
+ *   (team leader + external top-level peers, matching `message_bot` permitted targets).
+ * - `all`: all other bots visible to the caller (same-team members + external top-level bots,
+ *   deduplicated, zero foreign team members).
  */
 export function listBotsByScope<T extends BotParentageNode>(
   callerBotId: string,
@@ -668,12 +671,12 @@ export function listBotsByScope<T extends BotParentageNode>(
     }
   }
   const callerIsSubBot = caller.parentBotId !== null
-  const callerChannelId = resolveBotChannelId(callerBotId, bots)
+  const callerTeamId = resolveBotTeamId(callerBotId, bots)
   const result: Array<T & { depth: number }> = []
   switch (scope) {
-    case 'channel':
+    case 'team':
       for (const bot of bots) {
-        if (bot.id !== callerBotId && callerChannelId && resolveBotChannelId(bot.id, bots) === callerChannelId) {
+        if (bot.id !== callerBotId && callerTeamId && resolveBotTeamId(bot.id, bots) === callerTeamId) {
           result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
         }
       }
@@ -694,7 +697,7 @@ export function listBotsByScope<T extends BotParentageNode>(
       break
     case 'peers':
       // Top-level callers see all other top-level bots; sub-bot callers see all top-level bots
-      // (both channel owner and external top-level peers, matching message_bot targets).
+      // (both team leader and external top-level peers, matching message_bot targets).
       for (const bot of bots) {
         if (bot.id !== callerBotId && bot.parentBotId === null) {
           result.push({ ...bot, depth: 0 })
@@ -733,7 +736,7 @@ export function listDescendantBots<T extends BotParentageNode>(
 }
 
 /**
- * Enforce flat channel membership for `create_bot`:
+ * Enforce flat team membership for `create_bot`:
  * only top-level bots (`parentBotId === null`) may create direct sub-bots;
  * sub-bots MUST NOT create child sub-bots.
  */
@@ -757,7 +760,7 @@ export function canCreateSubBot(
       allowed: false,
       code: 'depth_cap',
       reason:
-        'Cannot create sub-bot: sub-bots cannot create child sub-bots. Channels are flat: only the top-level channel owner may create sub-bots.',
+        'Cannot create sub-bot: team members cannot create child sub-bots. Teams are flat: only the top-level team leader may create team members.',
     }
   }
   const normalizedMax = Math.max(0, Math.min(1, Math.floor(maxDepth)))
@@ -773,9 +776,9 @@ export function canCreateSubBot(
 }
 
 /**
- * Enforce flat channel management & status permissions:
- * - `'stop'` is owner-only (top-level channel owner stopping its own direct sub-bot).
- * - `'inspect'` (`bot_status`) is allowed for any member inspecting another member of the same channel.
+ * Enforce flat team management & status permissions:
+ * - `'stop'` is leader-only (top-level team leader stopping its own direct team member).
+ * - `'inspect'` (`bot_status`) is allowed for any member inspecting another member of the same team.
  */
 export function canBotManageDescendant(
   callerBotId: string,
@@ -806,33 +809,33 @@ export function canBotManageDescendant(
       code: 'access_denied',
       reason:
         action === 'stop'
-          ? `Cannot stop self ("${targetBotId}"). Only direct sub-bots may be stopped by the channel owner.`
-          : `Cannot inspect self ("${targetBotId}"). Specify another channel member’s botId.`,
+          ? `Cannot stop self ("${targetBotId}"). Only direct team members may be stopped by the team leader.`
+          : `Cannot inspect self ("${targetBotId}"). Specify another team member’s botId.`,
     }
   }
   if (action === 'inspect') {
-    if (!areBotsInSameChannel(callerBotId, targetBotId, bots)) {
+    if (!areBotsInSameTeam(callerBotId, targetBotId, bots)) {
       return {
         allowed: false,
         code: 'access_denied',
-        reason: `Access denied: cannot inspect "${target.name || targetBotId}" (${targetBotId}) because it is not a member of this channel.`,
+        reason: `Access denied: cannot inspect "${target.name || targetBotId}" (${targetBotId}) because it is not a member of this team.`,
       }
     }
     return { allowed: true }
   }
-  // action === 'stop' is owner-only.
+  // action === 'stop' is team-leader-only.
   if (caller.parentBotId !== null) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: sub-bots cannot stop other bots. Only the channel owner may stop sub-bots.`,
+      reason: `Access denied: team members cannot stop other bots. Only the team leader may stop team members.`,
     }
   }
   if (!isDescendantBot(callerBotId, targetBotId, bots)) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: cannot stop "${target.name || targetBotId}" (${targetBotId}) because it is not a sub-bot in this channel.`,
+      reason: `Access denied: cannot stop "${target.name || targetBotId}" (${targetBotId}) because it is not a member of this team.`,
     }
   }
   return { allowed: true }
@@ -840,10 +843,10 @@ export function canBotManageDescendant(
 
 /**
  * Enforce direct bot-to-bot messaging permissions for `message_bot`:
- * - Top-level bots may send direct messages to their own direct sub-bots or other top-level peer bots
- *   (cannot initiate direct messages to another top-level bot's sub-bots).
- * - Sub-bots may send direct messages to their channel owner OR any other top-level peer bot
- *   (rejects sibling sub-bots with a channel hint and foreign sub-bots).
+ * - Team leaders (top-level bots) may send direct messages to their own direct team members or other top-level peer bots
+ *   (cannot initiate direct messages to another team's members).
+ * - Team members (sub-bots) may send direct messages to their team leader OR any other top-level peer bot
+ *   (rejects sibling team members with a post_team_message hint and foreign team members).
  */
 export function canBotMessagePeer(
   senderBotId: string,
@@ -874,24 +877,24 @@ export function canBotMessagePeer(
     if (target.parentBotId === null) {
       return { allowed: true }
     }
-    if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
+    if (areBotsInSameTeam(senderBotId, targetBotId, bots)) {
       return {
         allowed: false,
         code: 'access_denied',
-        reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its channel owner (${sender.parentBotId}) or top-level peer bots, not sibling sub-bot "${target.name || targetBotId}" (${targetBotId}). Use post_channel_message for channel communication.`,
+        reason: `Access denied: team member "${sender.name || senderBotId}" can only send direct messages via message_bot to its team leader (${sender.parentBotId}) or top-level peer bots, not sibling team member "${target.name || targetBotId}" (${targetBotId}). Use post_team_message for team communication.`,
       }
     }
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only send direct messages via message_bot to its channel owner (${sender.parentBotId}) or top-level peer bots, not "${target.name || targetBotId}" (${targetBotId}).`,
+      reason: `Access denied: team member "${sender.name || senderBotId}" can only send direct messages via message_bot to its team leader (${sender.parentBotId}) or top-level peer bots, not "${target.name || targetBotId}" (${targetBotId}).`,
     }
   }
   if (target.parentBotId !== null && target.parentBotId !== senderBotId) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) via message_bot because it belongs to another bot’s channel.`,
+      reason: `Access denied: cannot message team member "${target.name || targetBotId}" (${targetBotId}) via message_bot because it belongs to another bot’s team.`,
     }
   }
   return { allowed: true }
@@ -904,8 +907,8 @@ export const canBotDirectMessageTarget = canBotMessagePeer
  * Enforce direct reply permissions for `respond_to_message`:
  * - Always allows whenever `canBotMessagePeer` allows.
  * - Explicitly allows a top-level bot to reply back to an active inbound direct message
- *   (`directKind: 'request'` or `'reply'`) sent by an existing foreign sub-bot, without
- *   granting unsolicited `message_bot` or discovery access to that foreign sub-bot.
+ *   (`directKind: 'request'` or `'reply'`) sent by an existing foreign team member, without
+ *   granting unsolicited `message_bot` or discovery access to that foreign team member.
  * - Continues to deny invalid sub-bot-to-sub-bot direct replies.
  */
 export function canBotRespondToDirectSender(
@@ -928,12 +931,12 @@ export function canBotRespondToDirectSender(
 }
 
 /**
- * Enforce strictly same-channel permissions for `post_channel_message`:
- * - Any channel member (owner or direct sub-bot) may message another member of the same flat channel.
- * - External top-level peers are rejected with a `Use message_bot` routing hint for both owners and sub-bots.
- * - Foreign sub-bots are rejected without leaking existence across channels.
+ * Enforce strictly same-team permissions for `post_team_message`:
+ * - Any team member (leader or direct member) may message another member of the same flat team.
+ * - External top-level peers are rejected with a `Use message_bot` routing hint for both leaders and members.
+ * - Foreign team members are rejected without leaking existence across teams.
  */
-export function canBotPostToChannelTarget(
+export function canBotPostToTeamTarget(
   senderBotId: string,
   targetBotId: string,
   bots: ReadonlyArray<BotParentageNode>,
@@ -958,35 +961,35 @@ export function canBotPostToChannelTarget(
   if (senderBotId === targetBotId) {
     return { allowed: true }
   }
-  if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
+  if (areBotsInSameTeam(senderBotId, targetBotId, bots)) {
     return { allowed: true }
   }
   if (target.parentBotId === null) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: "${target.name || targetBotId}" (${targetBotId}) is not a member of this channel. Use message_bot to message another top-level peer bot.`,
+      reason: `Access denied: "${target.name || targetBotId}" (${targetBotId}) is not a member of this team. Use message_bot to message another top-level peer bot.`,
     }
   }
   if (sender.parentBotId !== null) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel via post_channel_message, not "${target.name || targetBotId}" (${targetBotId}).`,
+      reason: `Access denied: team member "${sender.name || senderBotId}" can only message members of its own team via post_team_message, not "${target.name || targetBotId}" (${targetBotId}).`,
     }
   }
   return {
     allowed: false,
     code: 'access_denied',
-    reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
+    reason: `Access denied: cannot message team member "${target.name || targetBotId}" (${targetBotId}) because it belongs to another team.`,
   }
 }
 
 /**
  * Enforce overall bot-to-bot reachability:
- * - All members of the same channel (owner + direct sub-bots) can communicate via `post_channel_message`.
- * - Both top-level bots and sub-bots may initiate direct `message_bot` exchanges with external top-level peer bots.
- * - Neither top-level bots nor sub-bots may initiate messages to another channel's sub-bots.
+ * - All members of the same team (leader + direct members) can communicate via `post_team_message`.
+ * - Both team leaders and team members may initiate direct `message_bot` exchanges with external top-level peer bots.
+ * - Neither team leaders nor team members may initiate messages to another team's members.
  */
 export function canBotMessageTarget(
   senderBotId: string,
@@ -1013,67 +1016,67 @@ export function canBotMessageTarget(
   if (senderBotId === targetBotId) {
     return { allowed: true }
   }
-  // Same flat channel: owner and all direct sub-bots can message each other symmetrically.
-  if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
+  // Same flat team: leader and all direct members can message each other symmetrically.
+  if (areBotsInSameTeam(senderBotId, targetBotId, bots)) {
     return { allowed: true }
   }
-  // Cross-channel: external top-level peer bots are reachable via message_bot from both owners and sub-bots.
+  // Cross-team: external top-level peer bots are reachable via message_bot from both leaders and members.
   if (target.parentBotId === null) {
     return { allowed: true }
   }
-  // Cross-channel: foreign sub-bots are never directly reachable.
+  // Cross-team: foreign team members are never directly reachable.
   return {
     allowed: false,
     code: 'access_denied',
-    reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
+    reason: `Access denied: cannot message team member "${target.name || targetBotId}" (${targetBotId}) because it belongs to another team.`,
   }
 }
 
 /**
- * Format a durable owner inbox wake prompt when one or more sub-bots settle turns on the channel.
- * Carries channel/event sequence metadata and instructs the owner to call `read_channel`
- * without duplicating private assistant text outside the channel stream.
+ * Format a durable team leader inbox wake prompt when one or more team members settle turns on the team.
+ * Carries team/event sequence metadata and instructs the team leader to call `read_team`
+ * without duplicating private assistant text outside the team activity stream.
  */
-export function formatChannelSettleWakeText(input: {
-  channelId: string
-  channelSeq: number
+export function formatTeamSettleWakeText(input: {
+  teamId: string
+  teamSeq: number
   childId: string
   childName: string
   status: 'completed' | 'error'
   responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
-  responseChannelSeq?: number | null
+  responseTeamSeq?: number | null
   coalesced?: ReadonlyArray<{
-    channelSeq: number
+    teamSeq: number
     childId: string
     childName: string
     status: 'completed' | 'error'
     responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
-    responseChannelSeq?: number | null
+    responseTeamSeq?: number | null
   }>
 }): string {
   const describeOutcome = (item: {
     status: 'completed' | 'error'
     responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
-    responseChannelSeq?: number | null
+    responseTeamSeq?: number | null
   }): string => {
     if (item.status === 'error' || item.responseOutcome === 'error') return 'ended with an error'
-    if (item.responseOutcome === 'no_reply') return 'ended without required channel response'
-    if (item.responseOutcome === 'no_response') return 'closed its channel turn with noResponse'
-    if (item.responseOutcome === 'replied' && typeof item.responseChannelSeq === 'number') {
-      return `responded in channel message #${item.responseChannelSeq}`
+    if (item.responseOutcome === 'no_reply') return 'ended without required team response'
+    if (item.responseOutcome === 'no_response') return 'closed its team turn with noResponse'
+    if (item.responseOutcome === 'replied' && typeof item.responseTeamSeq === 'number') {
+      return `responded in team message #${item.responseTeamSeq}`
     }
     return 'finished its turn'
   }
 
   if (input.coalesced && input.coalesced.length > 1) {
     const items = input.coalesced
-      .map((item) => `- seq #${item.channelSeq}: sub-bot "${item.childName}" (${item.childId}) ${describeOutcome(item)}`)
+      .map((item) => `- seq #${item.teamSeq}: team member "${item.childName}" (${item.childId}) ${describeOutcome(item)}`)
       .join('\n')
-    return `Channel updates (channel ${input.channelId}, latest seq #${input.channelSeq}, ${input.coalesced.length} sub-bot turns settled):\n${items}\nCall read_channel to inspect the bot.turn.settled lifecycle events and catch up on channel activity (informational only; no respond_to_channel_message required).`
+    return `Team updates (team ${input.teamId}, latest seq #${input.teamSeq}, ${input.coalesced.length} team member turns settled):\n${items}\nCall read_team to inspect the bot.turn.settled lifecycle events and catch up on team activity (informational only; no respond_to_team_message required).`
   }
 
   const outcome = describeOutcome(input)
-  return `Channel update (channel ${input.channelId}, seq #${input.channelSeq}): sub-bot "${input.childName}" (${input.childId}) ${outcome}. Call read_channel to read the bot.turn.settled event and catch up on channel activity (informational only; no respond_to_channel_message required).`
+  return `Team update (team ${input.teamId}, seq #${input.teamSeq}): team member "${input.childName}" (${input.childId}) ${outcome}. Call read_team to read the bot.turn.settled event and catch up on team activity (informational only; no respond_to_team_message required).`
 }
 
 /** Format a bounded summary notification sent to a parent bot when a child finishes a run. */
@@ -1506,9 +1509,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: true,
     botEligible: true,
     workflowEligible: false,
-    promptSnippet: 'Create a direct sub-bot from an assigned Bot Template (call list_bot_templates first; owner-only, sub-bots cannot create sub-bots)',
+    promptSnippet: 'Create a direct team member (sub-bot) from an assigned Bot Template (call list_bot_templates first; team-leader-only)',
     description:
-      'Create a new direct sub-bot in this top-level bot’s flat channel from one of this bot’s currently assigned Bot Templates. Call `list_bot_templates` first, then pass the chosen template ID (preferred) or unique name as `template`, along with the sub-bot’s instance-specific `name` and task-specific `about`. Raw backend, model, harness, effort, MCP, instructions, skills, rules, or routines overrides are prohibited and rejected. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side. Once created, the sub-bot’s configuration is ordinary bot state editable via normal ownership paths.',
+      'Create a new direct team member (sub-bot) in this top-level team leader’s flat team from one of this bot’s currently assigned Bot Templates. Call `list_bot_templates` first, then pass the chosen template ID (preferred) or unique name as `template`, along with the team member’s instance-specific `name` and task-specific `about`. Raw backend, model, harness, effort, MCP, instructions, skills, rules, or routines overrides are prohibited and rejected. Teams are flat (team leader + direct team members only): only top-level team leaders may call create_bot; team members (sub-bots) are rejected server-side. Once created, the team member’s configuration is ordinary bot state editable via normal ownership paths.',
     parameters: {
       type: 'object',
       properties: {
@@ -1635,16 +1638,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Check a same-channel member’s state (running/idle, last message, unread)',
+    promptSnippet: 'Check a same-team member’s state (running/idle, last message, unread)',
     description:
-      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its channel-scoped handles, last message preview and timestamp, unread count, queued messages, role, and model. Accepts `@<id>` (stable), `@<name-slug>` (dynamic from current display name, resolved strictly against other channel members), or a bare ID/slug. Scoped strictly to members of the caller’s channel (use get_bot for full public profile/about/section details on any visible bot including self and external top-level peers).',
+      'Inspect the current state of another member in this bot’s team (the team leader or a direct team member): whether it is running or idle, its team-scoped handles, last message preview and timestamp, unread count, queued messages, role, and model. Accepts `@<id>` (stable), `@<name-slug>` (dynamic from current display name, resolved strictly against other team members), or a bare ID/slug. Scoped strictly to members of the caller’s team (use get_bot for full public profile/about/section details on any visible bot including self and external top-level peers).',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'The channel member to inspect: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
+            'The team member to inspect: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
         },
       },
       required: ['botId'],
@@ -1680,7 +1683,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         }
       }
       const s = result.status
-      const roleLabel = s.parentBotId === null ? 'Channel owner' : 'Sub-bot'
+      const roleLabel = s.parentBotId === null ? 'Team leader' : 'Team member'
       const handleMeta: Pick<BotHandleMetadata, 'handle' | 'nameHandle'> | undefined =
         s.handle !== undefined ? { handle: s.handle, nameHandle: s.nameHandle ?? null } : undefined
       const handleDisplay = formatBotHandleDisplay({ id: s.id, name: s.name }, handleMeta)
@@ -1715,17 +1718,17 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'List or search channel members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
+      'List or search team members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
     description:
-      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between owner and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner; empty for sub-bots), "peers" (other top-level bots for top-level callers; channel owner and all top-level peer bots for sub-bot callers — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-channel members plus external top-level peers; foreign sub-bots are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. To create a new direct sub-bot (top-level bots only), call list_bot_templates first and then create_bot with an assigned template. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "team" (default: other members of this flat team — direct team members for the team leader, or team leader + fellow team members for a team member; message them via post_team_message for team communication, or message_bot directly between team leader and direct team members), "children" / "descendants" (direct team members of a top-level team leader; empty for team members), "peers" (other top-level bots for team leaders; team leader and all top-level peer bots for team members — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-team members plus external top-level peers; foreign team members are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the team leader for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. To create a new direct team member (top-level team leaders only), call list_bot_templates first and then create_bot with an assigned template. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
         scope: {
           type: 'string',
-          enum: ['channel', 'children', 'descendants', 'peers', 'all'],
+          enum: ['team', 'children', 'descendants', 'peers', 'all'],
           description:
-            'Which bots to list: "channel" (default, same-channel roster), "children", "descendants", "peers" (other top-level bots for owners; channel owner and external top-level peers for sub-bots), or "all" (all other visible bots).',
+            'Which bots to list: "team" (default, same-team roster), "children", "descendants", "peers" (other top-level bots for team leaders; team leader and external top-level peers for team members), or "all" (all other visible bots).',
         },
         search: {
           type: 'string',
@@ -1790,16 +1793,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         ...(effectiveSection ? { section: effectiveSection } : {}),
       }
       const singular =
-        scope === 'channel'
-          ? 'channel member'
+        scope === 'team'
+          ? 'team member'
           : scope === 'peers'
             ? 'peer bot'
             : scope === 'all'
               ? 'bot'
               : 'sub-bot'
       const plural =
-        scope === 'channel'
-          ? 'channel members'
+        scope === 'team'
+          ? 'team members'
           : scope === 'peers'
             ? 'peer bots'
             : scope === 'all'
@@ -1813,25 +1816,25 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           if (effectiveSection) filterParts.push(`section: "${effectiveSection}"`)
           const filterSummary = filterParts.join(', ')
           if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
-            emptyText = `Sub-bots cannot have child sub-bots in flat channels (${filterSummary}). Use list_bots (scope: "channel") to view channel members.`
+            emptyText = `Team members cannot have child sub-bots in flat teams (${filterSummary}). Use list_bots (scope: "team") to view team members.`
           } else {
             emptyText = `No ${plural} matched (${filterSummary}).`
           }
         } else if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
           emptyText =
-            'Sub-bots cannot have child sub-bots in flat channels. Use list_bots (scope: "channel") to view channel members.'
-        } else if (scope === 'channel') {
-          emptyText = 'No other members in this channel.'
+            'Team members cannot have child sub-bots in flat teams. Use list_bots (scope: "team") to view team members.'
+        } else if (scope === 'team') {
+          emptyText = 'No other members in this team.'
         } else if (scope === 'peers') {
           emptyText = 'No peer bots found.'
         } else if (scope === 'all' && result.callerIsSubBot) {
           emptyText = 'No other visible bots found.'
         } else if (scope === 'all') {
-          emptyText = 'No peer or sub-bot members found.'
+          emptyText = 'No peer or team members found.'
         } else if (scope === 'descendants') {
-          emptyText = 'This bot has no sub-bots.'
+          emptyText = 'This team leader has no team members.'
         } else {
-          emptyText = 'This bot has no child sub-bots.'
+          emptyText = 'This team leader has no team members.'
         }
         return {
           text: emptyText,
@@ -1846,24 +1849,24 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
         const last = b.lastMessage ? `last: "${sanitizeInlineListText(b.lastMessage)}"` : 'no messages yet'
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
-        const isCallerChannelOwner =
-          b.relationship === 'owner' ||
+        const isCallerTeamLeader =
+          b.relationship === 'leader' ||
           (b.relationship !== 'peer' &&
             Boolean(result.callerIsSubBot) &&
             (result.callerParentBotId !== undefined ? b.id === result.callerParentBotId : true))
         const relation =
           b.botKind === 'top-level'
-            ? isCallerChannelOwner
-              ? 'top-level, channel owner'
+            ? isCallerTeamLeader
+              ? 'top-level, team leader'
               : 'top-level, peer'
             : (() => {
                 const parentLabel =
                   b.parentBotName && b.parentBotId
-                    ? `parent: ${sanitizeInlineListText(b.parentBotName)} (${b.parentBotId})`
+                    ? `leader: ${sanitizeInlineListText(b.parentBotName)} (${b.parentBotId})`
                     : b.parentBotId
-                      ? `parent: ${b.parentBotId}`
-                      : 'parent: unknown'
-                return `sub-bot (depth ${b.depth}, ${parentLabel})`
+                      ? `leader: ${b.parentBotId}`
+                      : 'leader: unknown'
+                return `team member (sub-bot, depth ${b.depth}, ${parentLabel})`
               })()
         const aboutInline = sanitizeInlineListText(b.about)
         const aboutSuffix = aboutInline ? `, about: "${aboutInline}"` : ''
@@ -1889,7 +1892,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'Get full public profile (handles, full about, section, bot kind/parent, relationship) and live status for a visible bot by @handle or botId',
     description:
-      'Retrieve the full public profile and live status snapshot for one visible bot by `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or bare ID/slug (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify handles (`handle`, `nameHandle`, `handles`), section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "owner", "sub-bot", or "channel-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level callers may inspect self, owned direct sub-bots, and top-level peers (never foreign sub-bots); sub-bot callers may inspect self, their channel owner, fellow same-channel members, and all external top-level peers (never foreign sub-bots). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain owner-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike channel-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
+      'Retrieve the full public profile and live status snapshot for one visible bot by `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or bare ID/slug (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify handles (`handle`, `nameHandle`, `handles`), section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "leader", "sub-bot", or "team-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level team leaders may inspect self, direct team members, and top-level peers (never foreign team members); team members may inspect self, their team leader, fellow same-team members, and all external top-level peers (never foreign team members). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain leader/self-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike team-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
     parameters: {
       type: 'object',
       properties: {
@@ -2015,16 +2018,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     category: 'agent-management',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Abort a live run on one of this channel owner’s direct sub-bots (owner-only)',
+    promptSnippet: 'Abort a live run on one of this team leader’s direct team members (leader-only)',
     description:
-      'Abort an active live run on one of this channel owner’s direct sub-bots. Accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Management is owner-only: sub-bots cannot stop other bots.',
+      'Abort an active live run on one of this team leader’s direct team members. Accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Management is team-leader-only: team members cannot stop other bots.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'The direct sub-bot whose live run should be stopped: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
+            'The direct team member whose live run should be stopped: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
         },
       },
       required: ['botId'],
@@ -2086,16 +2089,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     workflowEligible: false,
     botEligible: true,
     promptSnippet:
-      'Update this bot or one of its owned direct sub-bots (name, about, instructions, avatar emoji/color/image, model/CLI config, or MCP servers)',
+      'Update this bot or one of its direct team members (name, about, instructions, avatar emoji/color/image, model/CLI config, or MCP servers)',
     description:
-      'Partially update the profile, behavior instructions, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). `botId` accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Supports name, about, instructions (editable seeded behavior instructions rendered under ## Instructions in AGENTS.md, UTF-8 max 32 KiB, null/"" clears), avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, template assignments, template provenance, and top-level-only fields (pin/section) cannot be changed.',
+      'Partially update the profile, behavior instructions, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this team leader’s direct team members (leader-only; team members may only update themselves). `botId` accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Supports name, about, instructions (editable seeded behavior instructions rendered under ## Instructions in AGENTS.md, UTF-8 max 32 KiB, null/"" clears), avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, template assignments, template provenance, and top-level-only fields (pin/section) cannot be changed.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to update yourself; channel owners may specify one of their direct sub-bots.',
+            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to update yourself; team leaders may specify one of their direct team members.',
         },
         name: {
           type: 'string',

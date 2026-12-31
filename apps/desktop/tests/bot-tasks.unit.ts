@@ -285,8 +285,8 @@ describe('botsDb schema v28: durable bot_wait_tasks migration, idempotency, rete
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
-    expect(db.getSchemaVersion()).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(db.getSchemaVersion()).toBe(33)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     // Atomic create + inbox idempotency
@@ -533,12 +533,12 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
       async onPrompt({ botId, message, callTool }) {
         if (botId === ownerId) {
           if (message.includes('POST_TWO')) {
-            const r1 = await callTool('post_channel_message', { text: '@Worker First channel task' })
-            const r2 = await callTool('post_channel_message', { text: '@Worker Second channel task' })
+            const r1 = await callTool('post_team_message', { text: '@Worker First team task' })
+            const r2 = await callTool('post_team_message', { text: '@Worker Second team task' })
             expect(r1.isError).toBeFalsy()
             expect(r2.isError).toBeFalsy()
           } else if (message.includes('POST_INVALID')) {
-            const bad = await callTool('post_channel_message', { text: '@Nobody Invalid' })
+            const bad = await callTool('post_team_message', { text: '@Nobody Invalid' })
             expect(bad.isError).toBe(true)
           }
           return
@@ -548,12 +548,12 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
           if (subTurnCount === 1) {
             firstSubStartedResolve()
             await firstSubGate
-            const resp = await callTool('respond_to_channel_message', { noResponse: true })
+            const resp = await callTool('respond_to_team_message', { noResponse: true })
             expect(resp.isError).toBeFalsy()
             return
           }
           if (subTurnCount === 2) {
-            throw new Error('Second channel run failed')
+            throw new Error('Second team run failed')
           }
         }
       },
@@ -579,12 +579,12 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
     await bots.api.prompt(ownerId, 'POST_TWO')
     await firstSubStarted
 
-    // Wait until both channel_wait records exist: first running, second queued!
+    // Wait until both team_wait records exist: first running, second queued!
     await waitFor(() => bots.getDb()!.listWaitTasksForOwner(ownerId).length === 2)
-    const waitsBefore = bots.getDb()!.listWaitTasksForOwner(ownerId).sort((a, b) => (a.channelSeq ?? 0) - (b.channelSeq ?? 0))
-    expect(waitsBefore[0].kind).toBe('channel_wait')
-    expect(waitsBefore[1].kind).toBe('channel_wait')
-    expect(waitsBefore[0].channelSeq).not.toBe(waitsBefore[1].channelSeq)
+    const waitsBefore = bots.getDb()!.listWaitTasksForOwner(ownerId).sort((a, b) => (a.teamSeq ?? 0) - (b.teamSeq ?? 0))
+    expect(waitsBefore[0].kind).toBe('team_wait')
+    expect(waitsBefore[1].kind).toBe('team_wait')
+    expect(waitsBefore[0].teamSeq).not.toBe(waitsBefore[1].teamSeq)
     expect(waitsBefore[0].status).toBe('running')
     expect(waitsBefore[1].status).toBe('queued')
 
@@ -596,7 +596,7 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
       return a?.status === 'completed' && b?.status === 'failed'
     })
     expect(bots.getDb()!.getWaitTask(waitsBefore[0].id)?.outcome).toBe('no_response')
-    expect(bots.getDb()!.getWaitTask(waitsBefore[1].id)?.failureReason).toContain('Second channel run failed')
+    expect(bots.getDb()!.getWaitTask(waitsBefore[1].id)?.failureReason).toContain('Second team run failed')
   })
 
   it('precision-scoped cancel aborts ONLY matching target turn and leaves unrelated target turns and queued prompts untouched', async () => {
@@ -1107,14 +1107,14 @@ describe('Unified BotTasksService adapters, deduplication, sanitization, cancell
       createdAt: nowMs,
     })
     botsDb.createWaitTask({
-      id: 'w-channel-a',
+      id: 'w-team-a',
       ownerBotId: 'owner-a',
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: 'sub-a1',
       targetBotName: 'Sub A1',
-      channelId: 'owner-a',
-      channelSeq: 7,
-      summary: 'Run tests in channel',
+      teamId: 'owner-a',
+      teamSeq: 7,
+      summary: 'Run tests in team',
       status: 'queued',
       createdAt: nowMs + 1,
     })
@@ -1750,22 +1750,22 @@ describe('Reviewer round 1 regression tests: claim-vs-cancel race, startup chann
     const sub = await bots.api.create({ name: 'Channel Sub', about: 'Sub', parentBotId: owner.id })
     const store = bots.getDb()!
 
-    // Persist a channel mention event at seq N, then an UNRELATED bot.turn.settled by the same sub-bot at seq N+1
-    const mentionEv = store.appendChannelEvent({
-      channelId: owner.id,
+    // Persist a team mention event at seq N, then an UNRELATED bot.turn.settled by the same sub-bot at seq N+1
+    const mentionEv = store.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: owner.id,
       payload: {
         senderBotId: owner.id,
         recipientBotId: sub.id,
-        text: '@Channel Sub task 2',
+        text: '@Team Sub task 2',
         mentions: [{ botId: sub.id, nameAtSend: sub.name }],
         senderNameAtSend: owner.name,
       },
       at: 2_000,
     })
-    store.appendChannelEvent({
-      channelId: owner.id,
+    store.appendTeamEvent({
+      teamId: owner.id,
       type: 'bot.turn.settled',
       actorBotId: sub.id,
       payload: {
@@ -1779,18 +1779,18 @@ describe('Reviewer round 1 regression tests: claim-vs-cancel race, startup chann
       at: 2_100,
     })
 
-    // Create an unstarted channel_wait (targetTurnId = null) whose inbox item is missing after restart
+    // Create an unstarted team_wait (targetTurnId = null) whose inbox item is missing after restart
     store.createWaitTask({
       id: 'cw-unstarted-1',
       ownerBotId: owner.id,
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: sub.id,
       targetBotName: sub.name,
-      channelId: owner.id,
-      channelSeq: mentionEv.seq,
+      teamId: owner.id,
+      teamSeq: mentionEv.seq,
       targetInboxId: 'missing-inbox-id',
       targetTurnId: null,
-      summary: 'Waiting on Channel Sub in channel',
+      summary: 'Waiting on Team Sub in team',
       status: 'queued',
       createdAt: 2_000,
     })

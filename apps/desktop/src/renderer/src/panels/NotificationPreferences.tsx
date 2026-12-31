@@ -260,7 +260,7 @@ export function NotificationPreferences() {
           <div className="og-pref__label">
             <div>Successful bot-to-bot &amp; automated completions</div>
             <div className="og-hint">
-              Completed bot-to-bot or channel replies, background-job or watch wakes, and bot-launched CLI agents. Off
+              Completed bot-to-bot or team replies, background-job or watch wakes, and bot-launched CLI agents. Off
               by default while transcripts and activity remain available.
             </div>
           </div>

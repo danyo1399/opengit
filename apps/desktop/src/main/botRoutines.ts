@@ -1542,7 +1542,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
   const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
     type: 'string',
     description:
-      'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+      'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; team leaders may specify one of their direct team members.',
   } as const
 
   const toolError = (message: string): ToolResult => ({
@@ -1583,7 +1583,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Create a scheduled routine owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner). Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }) or recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone.',
+        'Create a scheduled routine owned by this bot (or an owned direct team member when botId is passed by its team leader). Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }) or recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone.',
       parameters: {
         type: 'object',
         properties: {
@@ -1660,7 +1660,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'List all scheduled routines belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner), along with the current local date/time and profile timezone for relative schedule calculations.',
+        'List all scheduled routines belonging to this bot (or an owned direct team member when botId is passed by its team leader), along with the current local date/time and profile timezone for relative schedule calculations.',
       parameters: {
         type: 'object',
         properties: {

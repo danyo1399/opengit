@@ -25,10 +25,10 @@ import {
   sortBotSummariesForList,
   transcriptHasMessageId,
   type BotBuiltinGroupCollapseState,
-  type BotChannelDetail,
-  type BotChannelEventFilter,
-  type BotChannelLiveEventPayload,
-  type BotChannelQueryOptions,
+  type BotTeamDetail,
+  type BotTeamEventFilter,
+  type BotTeamLiveEventPayload,
+  type BotTeamQueryOptions,
   type BotCliHarnessInfo,
   type BotConversationClearedEvent,
   type BotDetailCounts,
@@ -221,16 +221,16 @@ export interface RemoteBotsStore {
   skillInclusionsLoadedByBot: Record<string, boolean>
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
-  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
+  pendingSubView: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
   tasksByBot: Record<string, BotTaskSummary[]>
   tasksLoadedByBot: Record<string, boolean>
   tasksLoadingByBot: Record<string, boolean>
   tasksErrorByBot: Record<string, string | null>
-  channelsById: Record<string, BotChannelDetail>
-  channelLoadingById: Record<string, boolean>
-  channelErrorById: Record<string, string | null>
-  channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
-  channelLastViewedSeqById: Record<string, number>
+  teamsById: Record<string, BotTeamDetail>
+  teamLoadingById: Record<string, boolean>
+  teamErrorById: Record<string, string | null>
+  teamQueryById: Record<string, { filter: BotTeamEventFilter; query: string }>
+  teamLastViewedSeqById: Record<string, number>
 
   toasts: RemoteToast[]
 
@@ -252,15 +252,15 @@ export interface RemoteBotsStore {
     botId: string,
     options?: {
       pushHistory?: boolean
-      subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
+      subView?: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
     },
   ) => Promise<RemoteWebBotDetailResponse | null>
-  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
-  loadChannel: (
-    channelId: string,
-    options?: BotChannelQueryOptions & { appendOlder?: boolean },
-  ) => Promise<BotChannelDetail | null>
-  markChannelViewed: (channelId: string, seq?: number) => void
+  consumePendingSubView: () => 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
+  loadTeam: (
+    teamId: string,
+    options?: BotTeamQueryOptions & { appendOlder?: boolean },
+  ) => Promise<BotTeamDetail | null>
+  markTeamViewed: (teamId: string, seq?: number) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
   loadLatestMessages: (botId: string) => Promise<boolean>
@@ -457,16 +457,16 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadedByBot: {} as Record<string, boolean>,
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
-  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null,
+  pendingSubView: null as 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null,
   tasksByBot: {} as Record<string, BotTaskSummary[]>,
   tasksLoadedByBot: {} as Record<string, boolean>,
   tasksLoadingByBot: {} as Record<string, boolean>,
   tasksErrorByBot: {} as Record<string, string | null>,
-  channelsById: {} as Record<string, BotChannelDetail>,
-  channelLoadingById: {} as Record<string, boolean>,
-  channelErrorById: {} as Record<string, string | null>,
-  channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
-  channelLastViewedSeqById: {} as Record<string, number>,
+  teamsById: {} as Record<string, BotTeamDetail>,
+  teamLoadingById: {} as Record<string, boolean>,
+  teamErrorById: {} as Record<string, string | null>,
+  teamQueryById: {} as Record<string, { filter: BotTeamEventFilter; query: string }>,
+  teamLastViewedSeqById: {} as Record<string, number>,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0, activeTasks: 0 }
@@ -864,12 +864,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       if (survivingParent) {
         return {
           nextActiveBotId: survivingParent.id,
-          nextPendingSubView: 'channel',
+          nextPendingSubView: 'team',
           recoveredParentId: survivingParent.id,
           replaceUrlTarget: botUrlPath(survivingParent.id),
           recoveryToast: {
-            title: 'Sub-bot removed',
-            detail: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
+            title: 'Team member removed',
+            detail: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s team.`,
           },
         }
       }
@@ -879,8 +879,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         recoveredParentId: null,
         replaceUrlTarget: '/',
         recoveryToast: {
-          title: 'Sub-bot removed',
-          detail: `"${prevActiveBot.name}" and its parent bot were deleted.`,
+          title: 'Team member removed',
+          detail: `"${prevActiveBot.name}" and its team leader were deleted.`,
         },
       }
     }
@@ -905,7 +905,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       get().pushToast('info', removal.recoveryToast.title, removal.recoveryToast.detail)
     }
     if (removal.recoveredParentId) {
-      void get().openBot(removal.recoveredParentId, { pushHistory: false, subView: 'channel' })
+      void get().openBot(removal.recoveredParentId, { pushHistory: false, subView: 'team' })
     }
   }
 
@@ -917,9 +917,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         set({ connectionStatus: 'connected' })
         if (isReconnect) {
           const activeId = get().activeBotId
-          const hadActiveChannel = Boolean(activeId && get().channelsById[activeId])
-          const activeChannelQuery = activeId ? get().channelQueryById[activeId] : undefined
-          // Mark cached lazy sub-views and inactive channels stale after a disconnect so reopening fetches fresh state.
+          const hadActiveTeam = Boolean(activeId && get().teamsById[activeId])
+          const activeTeamQuery = activeId ? get().teamQueryById[activeId] : undefined
+          // Mark cached lazy sub-views and inactive teams stale after a disconnect so reopening fetches fresh state.
           set((state) => ({
             attachmentsLoadedByBot: {},
             knowledgeLoadedByBot: {},
@@ -933,12 +933,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             workflowsLoadedByBot: {},
             workflowDetailsByKey: {},
             workflowRunDetailsByKey: {},
-            channelsById:
-              activeId && state.channelsById[activeId]
-                ? { [activeId]: state.channelsById[activeId] }
+            teamsById:
+              activeId && state.teamsById[activeId]
+                ? { [activeId]: state.teamsById[activeId] }
                 : {},
-            channelLoadingById: {},
-            channelErrorById: {},
+            teamLoadingById: {},
+            teamErrorById: {},
           }))
           void get()
             .hydrate()
@@ -950,8 +950,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               if (activeId && currentActiveId === activeId) {
                 void get().openBot(activeId, { pushHistory: false })
                 void get().loadBotSkillInclusions(activeId, { force: true })
-                if (hadActiveChannel) {
-                  void get().loadChannel(activeId, activeChannelQuery)
+                if (hadActiveTeam) {
+                  void get().loadTeam(activeId, activeTeamQuery)
                 }
               }
             })
@@ -1105,18 +1105,18 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           }
           return
         }
-        if (name === 'bots:channel') {
-          const { channelId, event, latestSeq } = payload as BotChannelLiveEventPayload
-          let shouldReloadChannel = false
+        if (name === 'bots:team') {
+          const { teamId, event, latestSeq } = payload as BotTeamLiveEventPayload
+          let shouldReloadTeam = false
           set((state) => {
-            const existing = state.channelsById[channelId]
+            const existing = state.teamsById[teamId]
             const bots = state.bots.map((bot) => {
-              if (bot.id !== channelId || !bot.channel) return bot
+              if (bot.id !== teamId || !bot.team) return bot
               return {
                 ...bot,
-                channel: {
-                  ...bot.channel,
-                  latestSeq: Math.max(bot.channel.latestSeq, latestSeq),
+                team: {
+                  ...bot.team,
+                  latestSeq: Math.max(bot.team.latestSeq, latestSeq),
                   latestEventAt: event.at,
                   latestEventType: event.type,
                 },
@@ -1125,13 +1125,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             if (!existing) {
               return { bots }
             }
-            const activeQuery = state.channelQueryById[channelId] ?? { filter: 'all' as const, query: '' }
+            const activeQuery = state.teamQueryById[teamId] ?? { filter: 'all' as const, query: '' }
             const matchesFilter =
               activeQuery.filter === 'all' ||
               (activeQuery.filter === 'messages' ? event.type === 'message.posted' : event.type !== 'message.posted')
             const hasSearch = activeQuery.query.length > 0
             if (event.type === 'bot.joined' || event.type === 'bot.left' || event.type === 'bot.renamed') {
-              shouldReloadChannel = true
+              shouldReloadTeam = true
             }
             const alreadyHas = existing.events.some((e) => e.seq === event.seq)
             const nextEvents =
@@ -1140,9 +1140,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                 : existing.events
             return {
               bots,
-              channelsById: {
-                ...state.channelsById,
-                [channelId]: {
+              teamsById: {
+                ...state.teamsById,
+                [teamId]: {
                   ...existing,
                   events: nextEvents,
                   latestSeq: Math.max(existing.latestSeq, latestSeq),
@@ -1153,9 +1153,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               },
             }
           })
-          if (shouldReloadChannel) {
-            const activeQuery = get().channelQueryById[channelId]
-            void get().loadChannel(channelId, activeQuery)
+          if (shouldReloadTeam) {
+            const activeQuery = get().teamQueryById[teamId]
+            void get().loadTeam(teamId, activeQuery)
           }
           return
         }
@@ -1321,10 +1321,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                 ? { ...b, activeTasks: data.activeSummary.activeCount > 0 ? data.activeSummary : null }
                 : b,
             )
-            const nextChannels = { ...state.channelsById }
-            for (const [chId, detail] of Object.entries(nextChannels)) {
+            const nextTeams = { ...state.teamsById }
+            for (const [teamId, detail] of Object.entries(nextTeams)) {
               if (detail.participants.some((p) => p.botId === data.botId)) {
-                nextChannels[chId] = {
+                nextTeams[teamId] = {
                   ...detail,
                   participants: detail.participants.map((p) =>
                     p.botId === data.botId
@@ -1336,7 +1336,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             }
             return {
               bots: nextBots,
-              channelsById: nextChannels,
+              teamsById: nextTeams,
               countsByBot: {
                 ...state.countsByBot,
                 [data.botId]: { ...prevCounts, activeTasks: data.activeSummary.activeCount },
@@ -1388,7 +1388,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         await get().openBot(routeBotId, { pushHistory: false })
       } else {
         window.history.replaceState(null, '', '/')
-        get().pushToast('info', 'Bot unavailable', 'That bot or sub-bot is no longer available.')
+        get().pushToast('info', 'Bot unavailable', 'That bot or team member is no longer available.')
       }
     }
   }
@@ -1677,21 +1677,21 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           if (survivingParent) {
             get().pushToast(
               'info',
-              'Sub-bot unavailable',
-              `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s channel.`,
+              'Team member unavailable',
+              `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s team.`,
             )
             const parentUrl = botUrlPath(survivingParent.id)
             if (window.location.pathname !== parentUrl) {
               window.history.replaceState({ botId: survivingParent.id }, '', parentUrl)
             }
-            void get().openBot(survivingParent.id, { pushHistory: false, subView: 'channel' })
+            void get().openBot(survivingParent.id, { pushHistory: false, subView: 'team' })
             return null
           }
           set({ activeBotId: null, loadingBotId: null, error: null })
           if (window.location.pathname !== '/') {
             window.history.replaceState(null, '', '/')
           }
-          get().pushToast('info', 'Bot unavailable', 'That bot or sub-bot is no longer available.')
+          get().pushToast('info', 'Bot unavailable', 'That bot or team member is no longer available.')
           return null
         }
         set((state) => ({
@@ -1711,24 +1711,24 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       return next
     },
 
-    loadChannel: async (channelId, queryOptions) => {
-      const filter: BotChannelEventFilter = queryOptions?.filter ?? 'all'
+    loadTeam: async (teamId, queryOptions) => {
+      const filter: BotTeamEventFilter = queryOptions?.filter ?? 'all'
       const query = (queryOptions?.query ?? '').trim()
       const appendOlder = Boolean(queryOptions?.appendOlder)
       set((state) => ({
-        channelLoadingById: { ...state.channelLoadingById, [channelId]: true },
-        channelErrorById: { ...state.channelErrorById, [channelId]: null },
-        channelQueryById: { ...state.channelQueryById, [channelId]: { filter, query } },
+        teamLoadingById: { ...state.teamLoadingById, [teamId]: true },
+        teamErrorById: { ...state.teamErrorById, [teamId]: null },
+        teamQueryById: { ...state.teamQueryById, [teamId]: { filter, query } },
       }))
       try {
-        const detail = await remoteApi.getChannel(channelId, {
+        const detail = await remoteApi.getTeam(teamId, {
           beforeSeq: queryOptions?.beforeSeq,
           filter,
           query: query || undefined,
           limit: queryOptions?.limit,
         })
         set((state) => {
-          const existing = state.channelsById[channelId]
+          const existing = state.teamsById[teamId]
           let mergedDetail = detail
           if (appendOlder && existing) {
             const seenSeq = new Set(existing.events.map((e) => e.seq))
@@ -1742,35 +1742,35 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             }
           }
           return {
-            channelsById: { ...state.channelsById, [channelId]: mergedDetail },
-            channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
-            channelErrorById: { ...state.channelErrorById, [channelId]: null },
+            teamsById: { ...state.teamsById, [teamId]: mergedDetail },
+            teamLoadingById: { ...state.teamLoadingById, [teamId]: false },
+            teamErrorById: { ...state.teamErrorById, [teamId]: null },
           }
         })
         return detail
       } catch (cause) {
         const message = remoteErrorMessage(cause)
         set((state) => ({
-          channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
-          channelErrorById: { ...state.channelErrorById, [channelId]: message },
+          teamLoadingById: { ...state.teamLoadingById, [teamId]: false },
+          teamErrorById: { ...state.teamErrorById, [teamId]: message },
         }))
         return null
       }
     },
 
-    markChannelViewed: (channelId, seq) => {
+    markTeamViewed: (teamId, seq) => {
       set((state) => {
         const knownLatest =
           seq ??
-          state.channelsById[channelId]?.latestSeq ??
-          state.bots.find((b) => b.id === channelId)?.channel?.latestSeq ??
+          state.teamsById[teamId]?.latestSeq ??
+          state.bots.find((b) => b.id === teamId)?.team?.latestSeq ??
           0
-        const prev = state.channelLastViewedSeqById[channelId] ?? 0
+        const prev = state.teamLastViewedSeqById[teamId] ?? 0
         if (knownLatest <= prev) return state
         return {
-          channelLastViewedSeqById: {
-            ...state.channelLastViewedSeqById,
-            [channelId]: knownLatest,
+          teamLastViewedSeqById: {
+            ...state.teamLastViewedSeqById,
+            [teamId]: knownLatest,
           },
         }
       })
@@ -2301,11 +2301,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
-        const channelsById = { ...state.channelsById }
-        const channelLoadingById = { ...state.channelLoadingById }
-        const channelErrorById = { ...state.channelErrorById }
-        const channelQueryById = { ...state.channelQueryById }
-        const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
+        const teamsById = { ...state.teamsById }
+        const teamLoadingById = { ...state.teamLoadingById }
+        const teamErrorById = { ...state.teamErrorById }
+        const teamQueryById = { ...state.teamQueryById }
+        const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
         for (const id of deletedIds) {
           delete transcripts[id]
           delete transcriptPagination[id]
@@ -2349,11 +2349,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           delete toolOutputsByBot[id]
           invalidateToolOutputsForBot(id)
           delete conversationClearedAtByBot[id]
-          delete channelsById[id]
-          delete channelLoadingById[id]
-          delete channelErrorById[id]
-          delete channelQueryById[id]
-          delete channelLastViewedSeqById[id]
+          delete teamsById[id]
+          delete teamLoadingById[id]
+          delete teamErrorById[id]
+          delete teamQueryById[id]
+          delete teamLastViewedSeqById[id]
         }
         return {
           bots: state.bots.filter((bot) => !deletedSet.has(bot.id)),
@@ -2398,16 +2398,16 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           countsByBot,
           toolOutputsByBot,
           conversationClearedAtByBot,
-          channelsById,
-          channelLoadingById,
-          channelErrorById,
-          channelQueryById,
-          channelLastViewedSeqById,
+          teamsById,
+          teamLoadingById,
+          teamErrorById,
+          teamQueryById,
+          teamLastViewedSeqById,
           activeBotId:
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId
               : state.activeBotId,
-          ...(returnParentId ? { pendingSubView: 'channel' as const } : {}),
+          ...(returnParentId ? { pendingSubView: 'team' as const } : {}),
         }
       })
       if (returnParentId) {
@@ -2415,8 +2415,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         if (window.location.pathname !== parentUrl) {
           window.history.replaceState({ botId: returnParentId }, '', parentUrl)
         }
-        void get().openBot(returnParentId, { pushHistory: false, subView: 'channel' })
-        void get().loadChannel(returnParentId)
+        void get().openBot(returnParentId, { pushHistory: false, subView: 'team' })
+        void get().loadTeam(returnParentId)
       } else if (activeWasDeleted && window.location.pathname !== '/') {
         window.history.replaceState(null, '', '/')
       }
@@ -3370,7 +3370,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               state.bots.some((b) => b.id === botId) ||
               state.activeBotId === botId ||
               Boolean(state.tasksLoadedByBot[botId]) ||
-              Object.values(state.channelsById).some((ch) => ch.participants.some((p) => p.botId === botId))
+              Object.values(state.teamsById).some((team) => team.participants.some((p) => p.botId === botId))
             if (stillPresent) {
               void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
             }

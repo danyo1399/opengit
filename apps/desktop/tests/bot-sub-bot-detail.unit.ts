@@ -8,7 +8,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { buildBotListViewModel, defaultBotBuiltinGroupCollapseState } from '../src/shared/bots'
-import { sanitizeBotChannelDetailForWeb, sanitizeBotChannelLiveEventForWeb } from '../src/shared/remoteWeb'
+import { sanitizeBotTeamDetailForWeb, sanitizeBotTeamLiveEventForWeb } from '../src/shared/remoteWeb'
 import type {
   AgentChatSessionEvent,
   AgentChatSessionHandle,
@@ -209,10 +209,10 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
     // Top-level-only mutations remain strictly rejected for sub-bots
     await expect(botsMgr.api.setPinned(sub.id, true)).rejects.toThrow(/sub-bots cannot be pinned/i)
     await expect(botsMgr.api.setBotGroup(sub.id, group.id)).rejects.toThrow(/sub-bots cannot be assigned to sections/i)
-    await expect(botsMgr.api.getChannel(sub.id)).rejects.toThrow(/only top-level bots own a channel/i)
+    await expect(botsMgr.api.getTeam(sub.id)).rejects.toThrow(/only top-level bots|team leader|have a team/i)
     await expect(
       botsMgr.api.create({ name: 'Nested Sub', about: 'Disallowed', parentBotId: sub.id }),
-    ).rejects.toThrow(/sub-bot|channel|nested|direct/i)
+    ).rejects.toThrow(/sub-bot|team|nested|direct/i)
 
     // Sub-bot updates (name, about, avatar, model, reasoning, MCP servers) succeed
     const updated = await botsMgr.api.update(sub.id, {
@@ -247,9 +247,9 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
     expect(agentsMd).toContain('section: Platform')
     expect(agentsMd).toContain('You belong to the "Platform" section.')
 
-    // Channel recorded bot.renamed event for sub-bot rename
-    const channel = await botsMgr.api.getChannel(owner.id)
-    expect(channel.events.some((e) => e.type === 'bot.renamed' && e.payload.newName === 'Worker Sub v2')).toBe(true)
+    // Team recorded bot.renamed event for sub-bot rename
+    const team = await botsMgr.api.getTeam(owner.id)
+    expect(team.events.some((e) => e.type === 'bot.renamed' && e.payload.newName === 'Worker Sub v2')).toBe(true)
   })
 
   it('allows direct user chat with a sub-bot with no response obligation and no parent channel settle wake', async () => {
@@ -281,9 +281,9 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
     // No response-obligation reminder continuation was injected
     expect(beforeSettleCalls.filter((c) => c.sessionId === sub.id && c.result !== undefined)).toHaveLength(0)
 
-    // Parent channel must NOT have a bot.turn.settled event from a direct user turn
-    const channel = await botsMgr.api.getChannel(owner.id)
-    expect(channel.events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
+    // Leader team must NOT have a bot.turn.settled event from a direct user turn
+    const team = await botsMgr.api.getTeam(owner.id)
+    expect(team.events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
 
     // Parent bot must have received zero wake messages
     const ownerDetail = await botsMgr.api.open(owner.id)
@@ -426,19 +426,19 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
     expect(preservedWf?.ownerBotId).toBeNull()
     expect(preservedWf?.enabled).toBe(false)
 
-    const channelAfter = await botsMgr.api.getChannel(owner.id)
-    expect(channelAfter.events.some((e) => e.type === 'bot.left' && e.payload.botId === sub.id)).toBe(true)
-    expect(channelAfter.participants.some((p) => p.botId === sub.id && p.status === 'left')).toBe(true)
+    const teamAfter = await botsMgr.api.getTeam(owner.id)
+    expect(teamAfter.events.some((e) => e.type === 'bot.left' && e.payload.botId === sub.id)).toBe(true)
+    expect(teamAfter.participants.some((p) => p.botId === sub.id && p.status === 'left')).toBe(true)
   })
 
-  it('sanitizes local paths from Remote Web channel detail and live channel events', () => {
-    const detail = sanitizeBotChannelDetailForWeb({
-      channelId: 'bot-owner',
-      ownerBotId: 'bot-owner',
+  it('sanitizes local paths from Remote Web team detail and live team events', () => {
+    const detail = sanitizeBotTeamDetailForWeb({
+      teamId: 'bot-owner',
+      leaderBotId: 'bot-owner',
       participants: [],
       events: [
         {
-          channelId: 'bot-owner',
+          teamId: 'bot-owner',
           seq: 1,
           type: 'message.posted',
           actorBotId: 'bot-owner',
@@ -452,7 +452,7 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
           },
         },
         {
-          channelId: 'bot-owner',
+          teamId: 'bot-owner',
           seq: 2,
           type: 'bot.turn.settled',
           actorBotId: 'bot-sub',
@@ -475,8 +475,8 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
     })
 
     expect(JSON.stringify(detail)).not.toContain('/Users/alice')
-    const live = sanitizeBotChannelLiveEventForWeb({
-      channelId: 'bot-owner',
+    const live = sanitizeBotTeamLiveEventForWeb({
+      teamId: 'bot-owner',
       latestSeq: 1,
       event: detail.events[0],
     })

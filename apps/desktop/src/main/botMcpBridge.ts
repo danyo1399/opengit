@@ -21,6 +21,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AgentChatEvent } from '../shared/agentChat'
+import { canonicalizeBotToolName } from '../shared/botTeams'
 import type { AgentToolApprovalHook } from './aiBackend'
 import type { BotProfileIdentity, BotToolAuditSink, BotToolRegistry, RegisteredBotTool } from './botToolRegistry'
 import { logger } from './log'
@@ -269,10 +270,10 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
 
     if (method === 'tools/call') {
       const params = rpc.params && typeof rpc.params === 'object' ? (rpc.params as Record<string, unknown>) : {}
-      const toolName = typeof params.name === 'string' ? params.name.trim() : ''
+      const rawToolName = typeof params.name === 'string' ? params.name.trim() : ''
       const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
 
-      if (!toolName) {
+      if (!rawToolName) {
         return {
           jsonrpc: '2.0',
           id,
@@ -280,6 +281,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
         }
       }
 
+      const toolName = canonicalizeBotToolName(rawToolName)
       const eligible = listEligibleMcpTools(session)
       const registered = eligible.find((entry) => entry.name === toolName)
       if (!registered) {
@@ -290,7 +292,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
             content: [
               {
                 type: 'text',
-                text: `Tool "${toolName}" is not available for bot "${session.botId}".`,
+                text: `Tool "${rawToolName}" is not available for bot "${session.botId}".`,
               },
             ],
             isError: true,
@@ -298,7 +300,9 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
         }
       }
 
-      const resolvedActiveToolCallId = session.resolveActiveToolCallId?.(toolName, args)
+      const resolvedActiveToolCallId =
+        session.resolveActiveToolCallId?.(rawToolName, args) ??
+        (toolName !== rawToolName ? session.resolveActiveToolCallId?.(toolName, args) : undefined)
       const toolCallId =
         typeof resolvedActiveToolCallId === 'string' && resolvedActiveToolCallId.trim()
           ? resolvedActiveToolCallId.trim()

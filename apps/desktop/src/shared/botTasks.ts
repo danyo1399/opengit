@@ -7,13 +7,13 @@
  * main-process services, Desktop renderer, and Remote Web.
  *
  * Existing primitives (`jobs`, `cli_agent_watches`, `workflow_runs`, `bot.inbox`,
- * direct messaging, and channels) remain authoritative for execution/delivery;
+ * direct messaging, and teams) remain authoritative for execution/delivery;
  * this module defines the unified read-model contract and durable wait-task types.
  */
 
 export const BOT_TASK_KINDS = [
   'direct_wait',
-  'channel_wait',
+  'team_wait',
   'cli_watch',
   'background_job',
   'workflow_run',
@@ -47,7 +47,7 @@ export type BotTaskStatus = (typeof BOT_TASK_STATUSES)[number]
 
 export type BotTaskSourcePrefix = 'wait' | 'job' | 'watch' | 'workflow-run'
 
-export const BOT_WAIT_TASK_KINDS = ['direct_wait', 'channel_wait'] as const
+export const BOT_WAIT_TASK_KINDS = ['direct_wait', 'team_wait'] as const
 export type BotWaitTaskKind = (typeof BOT_WAIT_TASK_KINDS)[number]
 
 /** Default retention age for terminal durable wait tasks (7 days). */
@@ -83,7 +83,7 @@ export function isActiveBotTaskStatus(status: BotTaskStatus | string): status is
 }
 
 export function isBotWaitTaskKind(value: unknown): value is BotWaitTaskKind {
-  return value === 'direct_wait' || value === 'channel_wait'
+  return value === 'direct_wait' || value === 'team_wait'
 }
 
 /** Build a stable opaque namespaced `taskId` for a backing source item. */
@@ -119,9 +119,9 @@ export interface BotWaitTaskRecord {
   kind: BotWaitTaskKind
   targetBotId: string
   targetBotName: string
-  channelId: string | null
-  channelSeq: number | null
-  responseChannelSeq: number | null
+  teamId: string | null
+  teamSeq: number | null
+  responseTeamSeq: number | null
   sourceMessageId: string | null
   toolCallId: string | null
   targetInboxId: string | null
@@ -141,7 +141,7 @@ export interface BotWaitTaskRecord {
   finishedAt: number | null
 }
 
-export type BotTaskTargetKind = 'bot' | 'channel' | 'cli_agent' | 'job' | 'workflow'
+export type BotTaskTargetKind = 'bot' | 'team' | 'cli_agent' | 'job' | 'workflow'
 
 /** Safe, path-free target descriptor for a unified task item. */
 export interface BotTaskTarget {
@@ -160,9 +160,9 @@ export interface BotTaskTarget {
 export interface BotTaskRefs {
   sourceId: string
   targetBotId?: string | null
-  channelId?: string | null
-  channelSeq?: number | null
-  responseChannelSeq?: number | null
+  teamId?: string | null
+  teamSeq?: number | null
+  responseTeamSeq?: number | null
   outgoingMessageId?: string | null
   cliAgentId?: string | null
   workflowId?: string | null
@@ -217,7 +217,7 @@ export interface BotActiveTaskPreview {
   targetName: string
 }
 
-/** Lightweight active-task indicator summary embedded on `BotSummary` and channel participants. */
+/** Lightweight active-task indicator summary embedded on `BotSummary` and team participants. */
 export interface BotActiveTasksSummary {
   activeCount: number
   waitingCount: number
@@ -319,8 +319,8 @@ export function botTaskKindLabel(kind: BotTaskKind): string {
   switch (kind) {
     case 'direct_wait':
       return 'Direct wait'
-    case 'channel_wait':
-      return 'Channel wait'
+    case 'team_wait':
+      return 'Team wait'
     case 'cli_watch':
       return 'CLI watch'
     case 'background_job':
@@ -435,10 +435,10 @@ export function buildCancelTaskConfirmationCopy(task: BotTaskSummary): BotTaskCa
         note: 'Unrelated prompts, jobs, and active turns on the target bot will not be touched.',
         confirmLabel: 'Cancel task',
       }
-    case 'channel_wait':
+    case 'team_wait':
       return {
-        title: `Cancel channel wait on "${task.target.name}"?`,
-        body: `This marks the channel mention wait cancelled, removes the queued mention if "${task.target.name}" has not started it yet, and stops "${task.target.name}" only if it is currently processing that channel mention.`,
+        title: `Cancel team wait on "${task.target.name}"?`,
+        body: `This marks the team mention wait cancelled, removes the queued mention if "${task.target.name}" has not started it yet, and stops "${task.target.name}" only if it is currently processing that team mention.`,
         note: 'Unrelated turns and queued events on the target bot will not be touched.',
         confirmLabel: 'Cancel task',
       }

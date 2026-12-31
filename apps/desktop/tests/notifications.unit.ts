@@ -286,14 +286,14 @@ describe('notifications helpers', () => {
     ).toBe('automated-completion')
     expect(
       classifyBotCompletionCategory(
-        { kind: 'bot', botId: 'bot-a', channelId: 'ch-1', channelSeq: 4, replyToSeq: 2 },
+        { kind: 'bot', botId: 'bot-a', teamId: 'tm-1', teamSeq: 4, replyToSeq: 2 },
         false,
       ),
     ).toBe('automated-completion')
     expect(classifyBotCompletionCategory({ kind: 'bot', botId: 'bot-a' }, true)).toBe('system-warning-error')
 
     // Non-routine system wakes -> automated-completion on success, system-warning-error on failure
-    for (const source of ['channel-settle', 'background-job', 'cli-agent-watch', 'unknown-wake', undefined]) {
+    for (const source of ['team-settle', 'channel-settle', 'background-job', 'cli-agent-watch', 'unknown-wake', undefined]) {
       expect(classifyBotCompletionCategory({ kind: 'system', ...(source ? { source } : {}) }, false)).toBe(
         'automated-completion',
       )

@@ -1,7 +1,7 @@
 /**
  * Grouped Bot Overflow Sheet for the Remote Web open-bot view.
  * Organizes controls into three scannable groups:
- *   1. Views — compact 2-column tile grid with counts, active highlight, and live Channel/Tasks status
+ *   1. Views — compact 2-column tile grid with counts, active highlight, and live Team/Tasks status
  *   2. Chat & Bot — trace toggle, Mark as read, Pin/Unpin, Move to section, Compact, Edit, divider, New conversation, Delete
  *   3. Device & App — DisplayZoomControl, Notifications on this device (On/Off), Theme toggle, conditional Install app, divider, Sign out
  *
@@ -27,10 +27,10 @@ import {
   Pencil,
   Pin,
   PinOff,
-  Radio,
   RotateCcw,
   Sun,
   Trash2,
+  Users,
   Workflow,
   X,
 } from 'lucide-react'
@@ -46,9 +46,9 @@ export interface BotOverflowSheetProps {
   isCliBot: boolean
   degraded: boolean
   activeSubView: RemoteBotSubView
-  channelSubBotCount: number
-  channelActiveSubBotCount: number
-  hasChannelActivity: boolean
+  teamMemberCount: number
+  teamActiveMemberCount: number
+  hasTeamActivity: boolean
   activeTasksCount: number
   storedAttachmentCount: number
   storedKnowledgeCount: number
@@ -85,9 +85,9 @@ export function BotOverflowSheet({
   isCliBot,
   degraded,
   activeSubView,
-  channelSubBotCount,
-  channelActiveSubBotCount,
-  hasChannelActivity,
+  teamMemberCount,
+  teamActiveMemberCount,
+  hasTeamActivity,
   activeTasksCount,
   storedAttachmentCount,
   storedKnowledgeCount,
@@ -135,7 +135,7 @@ export function BotOverflowSheet({
   }, [onClose])
 
   const isRootBot = !isSubBot
-  const channelLive = isRootBot && (hasChannelActivity || channelActiveSubBotCount > 0)
+  const teamLive = isRootBot && (hasTeamActivity || teamActiveMemberCount > 0)
 
   return (
     <div
@@ -183,48 +183,48 @@ export function BotOverflowSheet({
                   type="button"
                   className={cx(
                     'rw-overflow-tile',
-                    activeSubView === 'channel' && 'rw-overflow-tile--active',
+                    activeSubView === 'team' && 'rw-overflow-tile--active',
                   )}
-                  aria-current={activeSubView === 'channel' ? 'page' : undefined}
+                  aria-current={activeSubView === 'team' ? 'page' : undefined}
                   aria-label={
-                    channelSubBotCount > 0
-                      ? `Channel & Sub-bots (${channelSubBotCount}${channelLive ? ', live activity' : ''})`
-                      : channelLive
-                        ? 'Channel & Sub-bots (live activity)'
-                        : 'Channel & Sub-bots'
+                    teamMemberCount > 0
+                      ? `Team (${teamMemberCount}${teamLive ? ', live activity' : ''})`
+                      : teamLive
+                        ? 'Team (live activity)'
+                        : 'Team'
                   }
-                  data-testid="bot-menu-channel"
-                  data-active={activeSubView === 'channel' ? 'true' : 'false'}
-                  data-count={String(channelSubBotCount)}
-                  data-channel-live={channelLive ? 'true' : 'false'}
+                  data-testid="bot-menu-team"
+                  data-active={activeSubView === 'team' ? 'true' : 'false'}
+                  data-count={String(teamMemberCount)}
+                  data-team-live={teamLive ? 'true' : 'false'}
                   onClick={() => {
                     onClose({ restoreFocus: false })
-                    onSelectSubView(activeSubView === 'channel' ? 'chat' : 'channel')
+                    onSelectSubView(activeSubView === 'team' ? 'chat' : 'team')
                   }}
                 >
                   <span className="rw-overflow-tile__top">
-                    <Radio className="rw-icon" aria-hidden />
+                    <Users className="rw-icon" aria-hidden />
                     <span className="rw-overflow-tile__badges">
-                      {channelLive && (
+                      {teamLive && (
                         <span
                           className="rw-overflow-tile__dot rw-overflow-tile__dot--blue"
-                          data-testid="bot-menu-channel-activity-dot"
+                          data-testid="bot-menu-team-activity-dot"
                           aria-hidden
                         />
                       )}
-                      {channelSubBotCount > 0 && (
+                      {teamMemberCount > 0 && (
                         <span
                           className={cx(
                             'rw-overflow-tile__count',
-                            channelLive && 'rw-overflow-tile__count--blue',
+                            teamLive && 'rw-overflow-tile__count--blue',
                           )}
                         >
-                          {channelSubBotCount}
+                          {teamMemberCount}
                         </span>
                       )}
                     </span>
                   </span>
-                  <span className="rw-overflow-tile__label">Channel &amp; Sub-bots</span>
+                  <span className="rw-overflow-tile__label">Team</span>
                 </button>
               )}
 
@@ -515,7 +515,7 @@ export function BotOverflowSheet({
             >
               <Pencil className="rw-icon" aria-hidden />
               <span className="rw-menu-item__label">
-                {isSubBot ? 'Edit sub-bot…' : 'Edit bot…'}
+                {isSubBot ? 'Edit team member…' : 'Edit bot…'}
               </span>
             </button>
 
@@ -547,7 +547,7 @@ export function BotOverflowSheet({
             >
               <Trash2 className="rw-icon" aria-hidden />
               <span className="rw-menu-item__label">
-                {isSubBot ? 'Delete sub-bot…' : 'Delete bot…'}
+                {isSubBot ? 'Delete team member…' : 'Delete bot…'}
               </span>
             </button>
           </section>

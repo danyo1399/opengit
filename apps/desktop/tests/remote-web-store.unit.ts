@@ -7,7 +7,7 @@ import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '@shared/agentChat'
 import {
   defaultBotBuiltinGroupCollapseState,
   defaultBotSettings,
-  type BotChannelDetail,
+  type BotTeamDetail,
 } from '@shared/bots'
 import type { RemoteWebBotDetailResponse, RemoteWebBotListResponse, RemoteWebBotSummary } from '@shared/remoteWeb'
 import type { EventStreamHandlers } from '../src/remote-web/src/api'
@@ -20,7 +20,7 @@ const remoteApiMock = {
   logout: vi.fn(),
   listBots: vi.fn<() => Promise<RemoteWebBotListResponse>>(),
   openBot: vi.fn<(botId: string) => Promise<RemoteWebBotDetailResponse>>(),
-  getChannel: vi.fn<(botId: string, opts?: unknown) => Promise<BotChannelDetail>>(),
+  getTeam: vi.fn<(botId: string, opts?: unknown) => Promise<BotTeamDetail>>(),
   listBotSkillInclusions: vi.fn(),
   markRead: vi.fn(),
   deleteBot: vi.fn(),
@@ -85,10 +85,10 @@ function makeWebBot(overrides: Partial<RemoteWebBotSummary> = {}): RemoteWebBotS
   }
 }
 
-function makeChannelDetail(channelId: string, latestSeq: number): BotChannelDetail {
+function makeTeamDetail(teamId: string, latestSeq: number): BotTeamDetail {
   return {
-    channelId,
-    ownerBotId: channelId,
+    teamId,
+    leaderBotId: teamId,
     participants: [],
     events: [],
     hasMore: false,
@@ -147,11 +147,11 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       bots: [],
       activeBotId: null,
       pendingSubView: null,
-      channelsById: {},
-      channelLoadingById: {},
-      channelErrorById: {},
-      channelQueryById: {},
-      channelLastViewedSeqById: {},
+      teamsById: {},
+      teamLoadingById: {},
+      teamErrorById: {},
+      teamQueryById: {},
+      teamLastViewedSeqById: {},
       toasts: [],
       degraded: null,
     })
@@ -181,26 +181,26 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       reasoningEffort: 'medium',
       models: [MODEL],
     }))
-    remoteApiMock.getChannel
-      .mockResolvedValueOnce(makeChannelDetail(parent.id, 3))
-      .mockResolvedValueOnce(makeChannelDetail(other.id, 1))
-      .mockResolvedValueOnce(makeChannelDetail(parent.id, 7))
+    remoteApiMock.getTeam
+      .mockResolvedValueOnce(makeTeamDetail(parent.id, 3))
+      .mockResolvedValueOnce(makeTeamDetail(other.id, 1))
+      .mockResolvedValueOnce(makeTeamDetail(parent.id, 7))
 
     await useRemoteBots.getState().bootstrap()
     expect(capturedStreamHandlers).not.toBeNull()
 
-    await useRemoteBots.getState().openBot(parent.id, { subView: 'channel' })
-    await useRemoteBots.getState().loadChannel(parent.id, { filter: 'messages', query: 'deploy' })
-    await useRemoteBots.getState().loadChannel(other.id)
-    expect(Object.keys(useRemoteBots.getState().channelsById).sort()).toEqual([parent.id, other.id])
+    await useRemoteBots.getState().openBot(parent.id, { subView: 'team' })
+    await useRemoteBots.getState().loadTeam(parent.id, { filter: 'messages', query: 'deploy' })
+    await useRemoteBots.getState().loadTeam(other.id)
+    expect(Object.keys(useRemoteBots.getState().teamsById).sort()).toEqual([parent.id, other.id])
 
-    // Simulate SSE reconnect: inactive channel cache is pruned and active channel re-fetches with its active query.
+    // Simulate SSE reconnect: inactive team cache is pruned and active team re-fetches with its active query.
     capturedStreamHandlers!.onOpen(true)
     await vi.waitFor(() => {
-      expect(useRemoteBots.getState().channelsById[parent.id]?.latestSeq).toBe(7)
+      expect(useRemoteBots.getState().teamsById[parent.id]?.latestSeq).toBe(7)
     })
-    expect(useRemoteBots.getState().channelsById[other.id]).toBeUndefined()
-    expect(remoteApiMock.getChannel).toHaveBeenLastCalledWith(
+    expect(useRemoteBots.getState().teamsById[other.id]).toBeUndefined()
+    expect(remoteApiMock.getTeam).toHaveBeenLastCalledWith(
       parent.id,
       expect.objectContaining({ filter: 'messages', query: 'deploy' }),
     )
@@ -251,7 +251,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     await vi.waitFor(() => {
       expect(useRemoteBots.getState().activeBotId).toBe(parent.id)
     })
-    expect(useRemoteBots.getState().pendingSubView).toBe('channel')
+    expect(useRemoteBots.getState().pendingSubView).toBe('team')
     expect(historyState.pathname).toBe(`/b/${parent.id}`)
     expect(useRemoteBots.getState().toasts.some((t) => t.detail?.includes('Worker Sub'))).toBe(true)
     // Stale openBot(sub.id) was NOT called on reconnect; only parent channel was opened.
@@ -274,6 +274,6 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     await useRemoteBots.getState().hydrate()
     expect(useRemoteBots.getState().activeBotId).toBeNull()
     expect(historyState.pathname).toBe('/')
-    expect(useRemoteBots.getState().toasts.some((t) => t.detail?.includes('parent bot were deleted'))).toBe(true)
+    expect(useRemoteBots.getState().toasts.some((t) => t.detail?.includes('team leader were deleted'))).toBe(true)
   })
 })

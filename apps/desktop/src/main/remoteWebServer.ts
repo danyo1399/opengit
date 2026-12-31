@@ -45,7 +45,7 @@ import {
   validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentKind,
-  type BotChannelEventFilter,
+  type BotTeamEventFilter,
   type BotKnowledgeListOptions,
   type CreateBotInput,
   type UpdateBotInput,
@@ -66,8 +66,8 @@ import {
   REMOTE_WEB_SSE_HEARTBEAT_MS,
   normalizeRemoteWebPort,
   sanitizeAttachmentForWeb,
-  sanitizeBotChannelDetailForWeb,
-  sanitizeBotChannelLiveEventForWeb,
+  sanitizeBotTeamDetailForWeb,
+  sanitizeBotTeamLiveEventForWeb,
   sanitizeBotSkillInclusionForRemoteWeb,
   sanitizeBotSummaryForWeb,
   sanitizeBotTaskCancelResultForWeb,
@@ -794,8 +794,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           purgedQueued: payload.purgedQueued,
         })
       }),
-      options.eventBus.subscribe('bot.channel', (payload) => {
-        broadcastSse('bots:channel', sanitizeBotChannelLiveEventForWeb(payload))
+      options.eventBus.subscribe('bot.team', (payload) => {
+        broadcastSse('bots:team', sanitizeBotTeamLiveEventForWeb(payload))
       }),
       options.eventBus.subscribe('bot.attachments', (payload) => {
         broadcastSse('bots:attachments', {
@@ -2222,8 +2222,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
 
       const sub = segments[3]
 
-      // Channel & participants: GET /api/bots/:botId/channel
-      if (segments.length === 4 && sub === 'channel') {
+      // Team & participants: GET /api/bots/:botId/team
+      if (segments.length === 4 && sub === 'team') {
         if (method !== 'GET') {
           sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
           return
@@ -2240,7 +2240,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           }
         }
         const rawFilter = searchParams.get('filter')
-        let filter: BotChannelEventFilter | undefined
+        let filter: BotTeamEventFilter | undefined
         if (rawFilter !== null && rawFilter !== '') {
           if (rawFilter !== 'all' && rawFilter !== 'messages' && rawFilter !== 'lifecycle') {
             throw new HttpError(400, 'filter must be all, messages, or lifecycle.')
@@ -2259,13 +2259,13 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           }
         }
         const rawQuery = searchParams.get('query')?.trim()
-        const detail = await options.bots.getChannel(botId, {
+        const detail = await options.bots.getTeam(botId, {
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           ...(filter !== undefined ? { filter } : {}),
           ...(rawQuery ? { query: rawQuery } : {}),
           ...(limit !== undefined ? { limit } : {}),
         })
-        sendJson(res, 200, sanitizeBotChannelDetailForWeb(detail), responseHeaders)
+        sendJson(res, 200, sanitizeBotTeamDetailForWeb(detail), responseHeaders)
         return
       }
 

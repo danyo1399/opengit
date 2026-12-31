@@ -33,7 +33,7 @@ This specification introduces owner-managed, profile-scoped **CLI Agent Template
 - Verifying at runtime whether a configured model identifier resolves to a local provider (owners choose genuinely local models/routes where required).
 - Allowing additive MCP injection on harnesses that cannot strictly exclude global user MCP servers, or supporting OAuth-authenticated MCP servers and Pi `!command` MCP values in templates in v1.
 - Remote Web authoring of templates or assignments (Remote Web displays assigned template summaries read-only; bot enforcement remains identical server-side).
-- Sandboxing out-of-band shell tools or inter-bot delegation (`message_bot`/channels), or restricting profile-wide read-only session inspection tools (which still redact secrets and omit prompt/skill/MCP config bodies).
+- Sandboxing out-of-band shell tools or inter-bot delegation (`message_bot`/teams), or restricting profile-wide read-only session inspection tools (which still redact secrets and omit prompt/skill/MCP config bodies).
 
 ## Verified Harness Capability Matrix
 

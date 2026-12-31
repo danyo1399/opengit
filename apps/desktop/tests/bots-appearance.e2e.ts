@@ -370,18 +370,18 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     expect(new Set(allBots.map((b) => b.avatarColor)).size).toBe(9)
     expect(new Set(allBots.map((b) => b.avatarEmoji)).size).toBe(9)
 
-    // Open Squad Lead's Channel sub-view and verify the participant roster renders 5 visually distinct avatars.
-    await botsPage.getByTestId('bot-channel-toggle').click()
-    await botsPage.getByTestId('bot-channel-view').waitFor()
-    const roster = botsPage.getByTestId('bot-channel-participants')
-    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(5)
+    // Open Squad Lead's Team sub-view and verify the participant roster renders 5 visually distinct avatars.
+    await botsPage.getByTestId('bot-team-toggle').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    const roster = botsPage.getByTestId('bot-team-participants')
+    await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(5)
 
-    const participantCount = await roster.getByTestId('bot-channel-participant').count()
+    const participantCount = await roster.getByTestId('bot-team-participant').count()
     const uiCombos: string[] = []
     const uiColors: string[] = []
     const uiEmojis: string[] = []
     for (let i = 0; i < participantCount; i++) {
-      const row = roster.getByTestId('bot-channel-participant').nth(i)
+      const row = roster.getByTestId('bot-team-participant').nth(i)
       const avatar = row.getByTestId('bot-avatar')
       const color = (await avatar.getAttribute('data-avatar-color')) ?? ''
       const emoji = (await avatar.textContent())?.trim() ?? ''

@@ -406,19 +406,19 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
       }, ids.foreignSubId)) as { id: string; name: string } | undefined
       expect(foreignState?.name).toBe('Foreign Sub')
 
-      // Check Channel view live update: renamed participant + bot.renamed event!
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      // Check Team view live update: renamed participant + bot.renamed event!
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
       await expect
-        .poll(async () => (await botsPage.getByTestId('bot-channel-participants').textContent()) ?? '')
+        .poll(async () => (await botsPage.getByTestId('bot-team-participants').textContent()) ?? '')
         .toContain('Ops Specialist')
       await expect
-        .poll(() => botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.renamed"]').count())
+        .poll(() => botsPage.locator('[data-testid="bot-team-event"][data-event-type="bot.renamed"]').count())
         .toBeGreaterThanOrEqual(1)
 
       // Open full sub-bot detail view (#185 UI) and verify all target-scoped mutations are live!
-      const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${ids.subId}"]`)
-      await subParticipant.getByTestId('channel-subbot-open').click()
+      const subParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${ids.subId}"]`)
+      await subParticipant.getByTestId('team-member-open').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Ops Specialist').waitFor()
 
       // Knowledge shows updated rule + new skill

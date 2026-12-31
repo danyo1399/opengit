@@ -128,7 +128,7 @@ async function startMetricsStandInAi() {
         return
       }
 
-      // 2. Alpha -> post_channel_message -> SubWorker -> sub_bot_settle delegation
+      // 2. Alpha -> post_team_message -> SubWorker -> team settle delegation
       if (lastUserText.includes('DELEGATE_SUB_E2E') && !hasToolResult && subBotId) {
         res.end(
           [
@@ -146,7 +146,7 @@ async function startMetricsStandInAi() {
                         id: 'call_e2e_msg_sub',
                         type: 'function',
                         function: {
-                          name: 'post_channel_message',
+                          name: 'post_team_message',
                           arguments: JSON.stringify({
                             text: `@${subBotId} SUB_WORK_E2E finish the child task.`,
                           }),
@@ -187,7 +187,7 @@ async function startMetricsStandInAi() {
                         id: 'call_e2e_sub_noresp',
                         type: 'function',
                         function: {
-                          name: 'respond_to_channel_message',
+                          name: 'respond_to_team_message',
                           arguments: JSON.stringify({ noResponse: true }),
                         },
                       },

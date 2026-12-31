@@ -483,8 +483,8 @@ describe('Bot New conversation (Issue #178)', () => {
     expect(knowledgeAfter.find((k) => k.kind === 'rule')?.sourceMessageId).toBeNull()
     expect(knowledgeAfter.find((k) => k.kind === 'skill')?.name).toBe('architecture-checklist')
     expect(db.getAiExchange('exch-keep-1')).not.toBeNull()
-    const channelAfter = await svc.api.getChannel(bot.id)
-    expect(channelAfter.events.length).toBeGreaterThanOrEqual(1)
+    const teamAfter = await svc.api.getTeam(bot.id)
+    expect(teamAfter.events.length).toBeGreaterThanOrEqual(1)
 
     // 7. Verify live Desktop/event-bus broadcasts!
     expect(bridgedEvents.some((e) => e.event === 'bots:conversation-cleared')).toBe(true)
@@ -832,11 +832,11 @@ describe('Bot New conversation (Issue #178)', () => {
         avatarEmoji: '🔧',
         avatarImageVersion: null,
       })
-      db.appendChannelEvent({
-        channelId: parent.id,
+      db.appendTeamEvent({
+        teamId: parent.id,
         type: 'bot.joined',
         actorBotId: parent.id,
-        payload: { botId: id, botName: name, role: 'sub-bot' },
+        payload: { botId: id, botName: name, role: 'member' },
         at: Date.now(),
       })
     }
@@ -850,9 +850,9 @@ describe('Bot New conversation (Issue #178)', () => {
       expect((await svc.api.open(subBId)).bot.busy).toBe(false)
     })
 
-    const channelEventsBefore = (await svc.api.getChannel(parent.id)).totalEvents
+    const teamEventsBefore = (await svc.api.getTeam(parent.id)).totalEvents
 
-    // Clear SubA only -> Parent and SubB and channel history remain intact!
+    // Clear SubA only -> Parent and SubB and team history remain intact!
     await svc.api.newConversation(subAId)
     expect(db.listMessages(subAId)).toHaveLength(0)
     expect(existsSync(path.join(dir, 'bots', subAId, BOT_CHAT_HISTORY_FILENAME))).toBe(false)
@@ -860,13 +860,13 @@ describe('Bot New conversation (Issue #178)', () => {
     expect(existsSync(path.join(dir, 'bots', parent.id, BOT_CHAT_HISTORY_FILENAME))).toBe(true)
     expect(db.listMessages(subBId).length).toBeGreaterThanOrEqual(2)
     expect(existsSync(path.join(dir, 'bots', subBId, BOT_CHAT_HISTORY_FILENAME))).toBe(true)
-    expect((await svc.api.getChannel(parent.id)).totalEvents).toBe(channelEventsBefore)
+    expect((await svc.api.getTeam(parent.id)).totalEvents).toBe(teamEventsBefore)
 
-    // Clear Parent -> SubB and channel history remain intact!
+    // Clear Parent -> SubB and team history remain intact!
     await svc.api.newConversation(parent.id)
     expect(db.listMessages(parent.id)).toHaveLength(0)
     expect(db.listMessages(subBId).length).toBeGreaterThanOrEqual(2)
-    expect((await svc.api.getChannel(parent.id)).totalEvents).toBe(channelEventsBefore)
+    expect((await svc.api.getTeam(parent.id)).totalEvents).toBe(teamEventsBefore)
   })
 
   it('handles transactional DB failure without touching files and handles partial file-cleanup failure safely without leaving orphaned DB rows', async () => {

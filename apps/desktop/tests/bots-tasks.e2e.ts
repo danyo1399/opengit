@@ -234,7 +234,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
           return {
             type: 'tool_call',
             id: `tc-${++seq}`,
-            name: 'post_channel_message',
+            name: 'post_team_message',
             args: { text: '@"Worker Sub" HOLD_CHANNEL_TASK: run checks' },
           }
         }
@@ -258,7 +258,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
           return {
             type: 'tool_call',
             id: `tc-${++seq}`,
-            name: 'respond_to_channel_message',
+            name: 'respond_to_team_message',
             args: { noResponse: true },
           }
         }
@@ -352,25 +352,25 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     )
     await channelWorkerEntered
 
-    const channelRow = tasksView.locator('[data-testid="bot-task-row"][data-task-kind="channel_wait"]')
+    const channelRow = tasksView.locator('[data-testid="bot-task-row"][data-task-kind="team_wait"]')
     await channelRow.waitFor({ state: 'visible', timeout: 10_000 })
     await channelRow.getByTestId('bot-task-cancel-btn').click()
 
-    // Confirmation dialog explains channel wait cancellation and precision scoping
+    // Confirmation dialog explains team wait cancellation and precision scoping
     const confirmDialog = botsPage.locator('[role="dialog"]')
     await confirmDialog.waitFor({ state: 'visible' })
     const dialogText = (await confirmDialog.textContent()) ?? ''
-    expect(dialogText).toContain('Cancel channel wait')
+    expect(dialogText).toContain('Cancel team wait')
     expect(dialogText).toContain('Unrelated turns')
     await confirmDialog.getByRole('button', { name: 'Cancel task' }).click()
 
     await expect.poll(async () => await channelRow.getAttribute('data-task-status'), { timeout: 10_000 }).toBe('cancelled')
     releaseChannelWorker()
 
-    // 3. Sub-bot detail Tasks view (#185) + background job + Channel roster waiting indicator
+    // 3. Sub-bot detail Tasks view (#185) + background job + Team roster waiting indicator
     await botsPage.getByTestId('bot-tasks-back').click()
-    await botsPage.getByTestId('bot-channel-toggle').click()
-    const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+    await botsPage.getByTestId('bot-team-toggle').click()
+    const subParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
     await subParticipant.waitFor({ state: 'visible' })
 
     // Start a slow background command job on Worker Sub
@@ -381,11 +381,11 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
       { id: subId },
     )
 
-    // Channel roster shows active-tasks indicator on Worker Sub!
-    await subParticipant.getByTestId('channel-participant-active-tasks').waitFor({ state: 'visible', timeout: 10_000 })
+    // Team roster shows active-tasks indicator on Worker Sub!
+    await subParticipant.getByTestId('team-participant-active-tasks').waitFor({ state: 'visible', timeout: 10_000 })
 
     // Open Worker Sub detail view (#185) -> open Tasks sub-view -> cancel background job!
-    await subParticipant.getByTestId('channel-subbot-open').click()
+    await subParticipant.getByTestId('team-member-open').click()
     await botsPage.getByTestId('bot-subbot-banner').waitFor({ state: 'visible' })
     await botsPage.getByTestId('bot-tasks-toggle').click()
 
@@ -416,7 +416,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
       await restartedView.locator('[data-testid="bot-task-row"][data-task-kind="direct_wait"]').getAttribute('data-task-status'),
     ).toBe('completed')
     expect(
-      await restartedView.locator('[data-testid="bot-task-row"][data-task-kind="channel_wait"]').getAttribute('data-task-status'),
+      await restartedView.locator('[data-testid="bot-task-row"][data-task-kind="team_wait"]').getAttribute('data-task-status'),
     ).toBe('cancelled')
   }, 90_000)
 
@@ -584,12 +584,12 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     store.createWaitTask({
       id: 'rw-channel-1',
       ownerBotId: lead.id,
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: sub.id,
       targetBotName: sub.name,
-      channelId: lead.id,
-      channelSeq: 3,
-      summary: 'Channel deploy check',
+      teamId: lead.id,
+      teamSeq: 3,
+      summary: 'Team deploy check',
       status: 'queued',
       createdAt: Date.now() - 4_000,
     })
@@ -704,14 +704,14 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
     await confirmModal.getByRole('button', { name: 'Cancel watch' }).click()
     await expect.poll(async () => await watchRow.getAttribute('data-task-status'), { timeout: 10_000 }).toBe('cancelled')
 
-    // 4. Open Channel -> verify RW Sub waiting indicator in roster -> open RW Sub -> open sub-bot Tasks -> cancel!
+    // 4. Open Team -> verify RW Sub waiting indicator in roster -> open RW Sub -> open sub-bot Tasks -> cancel!
     await page.getByTestId('bot-tasks-back').click()
-    await page.getByTestId('bot-channel-toggle').click()
-    const subRosterRow = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${sub.id}"]`)
+    await page.getByTestId('bot-team-toggle').click()
+    const subRosterRow = page.locator(`[data-testid="bot-team-participant"][data-bot-id="${sub.id}"]`)
     await subRosterRow.waitFor({ state: 'visible' })
-    await subRosterRow.getByTestId('channel-participant-active-tasks').waitFor({ state: 'visible' })
+    await subRosterRow.getByTestId('team-participant-active-tasks').waitFor({ state: 'visible' })
 
-    await subRosterRow.getByTestId('channel-subbot-open').click()
+    await subRosterRow.getByTestId('team-member-open').click()
     await page.getByTestId('bot-subbot-banner').waitFor({ state: 'visible' })
     await page.getByTestId('bot-tasks-toggle').click()
     const subTaskRow = page.getByTestId('bot-tasks-view').locator('[data-testid="bot-task-row"][data-task-kind="direct_wait"]')

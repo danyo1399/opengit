@@ -7,30 +7,30 @@
 import { randomUUID } from 'node:crypto'
 import { toolSummary, type BotNotificationPushSummary, type MessageChainMeta } from '../shared/agentChat'
 import {
-  BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS,
-  BOT_CHANNEL_EVENT_MAX_CHARS,
-  BOT_CHANNEL_EVENT_TYPES,
-  BOT_CHANNEL_READ_DEFAULT_LIMIT,
-  BOT_CHANNEL_READ_MAX_LIMIT,
-  BOT_CHANNEL_SEARCH_DEFAULT_LIMIT,
-  BOT_CHANNEL_SEARCH_MAX_LIMIT,
+  BOT_TEAM_EVENT_DEFAULT_MAX_CHARS,
+  BOT_TEAM_EVENT_MAX_CHARS,
+  BOT_TEAM_EVENT_TYPES,
+  BOT_TEAM_READ_DEFAULT_LIMIT,
+  BOT_TEAM_READ_MAX_LIMIT,
+  BOT_TEAM_SEARCH_DEFAULT_LIMIT,
+  BOT_TEAM_SEARCH_MAX_LIMIT,
   BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
   BOT_NOTIFICATION_TITLE_MAX_CHARS,
   DEFAULT_BOT_BUDGET_WINDOW_MS,
-  DEFAULT_BOT_CHANNEL_MAX_FANOUT,
+  DEFAULT_BOT_TEAM_MAX_FANOUT,
   DEFAULT_BOT_HOURLY_CALL_BUDGET,
   DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
   formatBotNotificationPreview,
-  formatChannelEventForReadTool,
-  isValidBotChannelEventType,
+  formatTeamEventForReadTool,
+  isValidBotTeamEventType,
   validateBotUserNotificationInput,
-  validateChannelPostArgs,
-  validateRespondToChannelArgs,
-  type BotChannelAttachmentMeta,
-  type BotChannelEvent,
-  type BotChannelEventType,
-  type BotChannelMention,
+  validateTeamPostArgs,
+  validateRespondToTeamArgs,
+  type BotTeamAttachmentMeta,
+  type BotTeamEvent,
+  type BotTeamEventType,
+  type BotTeamMention,
   type MentionCandidate,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
@@ -52,7 +52,9 @@ export interface BotCommunicationGuardConfig {
   maxCallsPerHour?: number
   /** Maximum estimated tokens allowed for bot-to-bot activity per bot per rolling window (defaults to 100,000). */
   maxTokensPerHour?: number
-  /** Maximum woken recipients allowed per single channel post (defaults to 10). */
+  /** Maximum woken recipients allowed per single team post (defaults to 10). */
+  maxTeamFanout?: number
+  /** @deprecated Alias for `maxTeamFanout`. */
   maxChannelFanout?: number
   /** Rolling budget window duration in milliseconds (defaults to 1 hour). */
   windowMs?: number
@@ -140,7 +142,7 @@ export class BotCommunicationGuard {
   private _maxHops: number
   readonly maxCallsPerHour: number
   readonly maxTokensPerHour: number
-  readonly maxChannelFanout: number
+  readonly maxTeamFanout: number
   readonly windowMs: number
   private readonly now: () => number
   private readonly usageByBot = new Map<string, UsageEntry[]>()
@@ -149,7 +151,10 @@ export class BotCommunicationGuard {
     this._maxHops = normalizeMaxHops(config.maxHops, DEFAULT_BOT_MESSAGE_MAX_HOPS)
     this.maxCallsPerHour = normalizeNonNegativeInt(config.maxCallsPerHour, DEFAULT_BOT_HOURLY_CALL_BUDGET)
     this.maxTokensPerHour = normalizeNonNegativeInt(config.maxTokensPerHour, DEFAULT_BOT_HOURLY_TOKEN_BUDGET)
-    this.maxChannelFanout = normalizeNonNegativeInt(config.maxChannelFanout, DEFAULT_BOT_CHANNEL_MAX_FANOUT)
+    this.maxTeamFanout = normalizeNonNegativeInt(
+      config.maxTeamFanout ?? config.maxChannelFanout,
+      DEFAULT_BOT_TEAM_MAX_FANOUT,
+    )
     this.windowMs = normalizePositiveInt(config.windowMs, DEFAULT_BOT_BUDGET_WINDOW_MS)
     this.now = config.now ?? Date.now
   }
@@ -195,7 +200,7 @@ export class BotCommunicationGuard {
      * Allow repeated directed edges when directly continuing an explicit two-bot exchange
      * (`basePath[last - 1] === targetBotId`, e.g. `A -> B -> A -> B` task/question/answer/result),
      * bounded by `maxHops` and hourly budgets while still stopping multi-bot rings (`A -> B -> C -> A -> B`).
-     * Defaults to `true` for direct `bot` origin and `false` for `system` origin (pass `false` for channel turns).
+     * Defaults to `true` for direct `bot` origin and `false` for `system` origin (pass `false` for team turns).
      */
     allowDirectContinuation?: boolean
   }): BotCommunicationEvaluation {
@@ -334,7 +339,7 @@ export class BotCommunicationGuard {
   }
 
   /**
-   * Read-only multi-recipient guard evaluation for channel fan-out posts; never mutates the usage ledger.
+   * Read-only multi-recipient guard evaluation for team fan-out posts; never mutates the usage ledger.
    * Evaluates fan-out cap, per-recipient hop depth & cycle checks (`allowDirectContinuation: true` by default),
    * and aggregate sender call (N recipients) + token (N × estimatedTokensPerTarget) budgets atomically.
    */
@@ -349,7 +354,7 @@ export class BotCommunicationGuard {
     maxFanout?: number
   }): BotCommunicationBatchEvaluation {
     const senderBotId = input.senderBotId.trim()
-    const prefix = input.originKind === 'system' ? 'System notification refused' : 'Channel message refused'
+    const prefix = input.originKind === 'system' ? 'System notification refused' : 'Team message refused'
     const currentNow = this.now()
     const { callsUsed, tokensUsed } = this.pruneAndSum(senderBotId, currentNow)
     const remainingCalls = Math.max(0, this.maxCallsPerHour - callsUsed)
@@ -377,8 +382,8 @@ export class BotCommunicationGuard {
 
     const effectiveMaxFanout =
       input.maxFanout !== undefined
-        ? normalizeNonNegativeInt(input.maxFanout, this.maxChannelFanout)
-        : this.maxChannelFanout
+        ? normalizeNonNegativeInt(input.maxFanout, this.maxTeamFanout)
+        : this.maxTeamFanout
     if (targets.length > effectiveMaxFanout) {
       return {
         allowed: false,
@@ -649,9 +654,9 @@ export type DispatchBotMessageResult =
       queued: boolean
       messageId?: string
       outgoingMessageId?: string
-      channelId?: string
-      channelSeq?: number
-      mentions?: BotChannelMention[]
+      teamId?: string
+      teamSeq?: number
+      mentions?: BotTeamMention[]
       attachmentCount?: number
       attachmentNames?: string[]
       quotedMessageId?: number
@@ -671,7 +676,7 @@ export type DispatchBotMessageResult =
       candidates?: MentionCandidate[]
     }
 
-export interface ChannelDeliveryRecord {
+export interface TeamDeliveryRecord {
   targetBotId: string
   targetBotName: string
   queued: boolean
@@ -680,16 +685,16 @@ export interface ChannelDeliveryRecord {
   waitTaskId?: string
 }
 
-export type PostChannelMessageResult =
+export type PostTeamMessageResult =
   | {
       ok: true
-      channelId: string
-      channelSeq: number
-      mentions: BotChannelMention[]
+      teamId: string
+      teamSeq: number
+      mentions: BotTeamMention[]
       replyToSeq?: number
       replyToAuthorBotId?: string
       replyToAuthorName?: string
-      deliveries: ChannelDeliveryRecord[]
+      deliveries: TeamDeliveryRecord[]
       attachmentCount?: number
       attachmentNames?: string[]
       partialErrors?: Array<{ targetBotId: string; targetBotName: string; reason: string }>
@@ -709,15 +714,15 @@ export type PostChannelMessageResult =
       candidates?: MentionCandidate[]
     }
 
-export type RespondToChannelMessageResult =
+export type RespondToTeamMessageResult =
   | {
       ok: true
       mode: 'replied'
-      channelId: string
-      triggerChannelSeq: number
-      responseChannelSeq: number
-      mentions: BotChannelMention[]
-      deliveries: ChannelDeliveryRecord[]
+      teamId: string
+      triggerTeamSeq: number
+      responseTeamSeq: number
+      mentions: BotTeamMention[]
+      deliveries: TeamDeliveryRecord[]
       attachmentCount?: number
       attachmentNames?: string[]
       partialErrors?: Array<{ targetBotId: string; targetBotName: string; reason: string }>
@@ -726,8 +731,8 @@ export type RespondToChannelMessageResult =
   | {
       ok: true
       mode: 'no_response'
-      channelId: string
-      triggerChannelSeq: number
+      teamId: string
+      triggerTeamSeq: number
       senderBotId: string
       senderBotName?: string
       turnId?: string
@@ -749,7 +754,7 @@ export type RespondToChannelMessageResult =
       candidates?: MentionCandidate[]
     }
 
-export type ReadChannelToolEvent = BotChannelEvent & {
+export type ReadTeamToolEvent = BotTeamEvent & {
   actorName: string
   summary: string
   rendered: string
@@ -760,11 +765,11 @@ export type ReadChannelToolEvent = BotChannelEvent & {
   nextOffset?: number | null
 }
 
-export type ReadChannelToolResult =
+export type ReadTeamToolResult =
   | {
       ok: true
-      channelId: string
-      events: ReadChannelToolEvent[]
+      teamId: string
+      events: ReadTeamToolEvent[]
       previousHighWaterMark: number
       highWaterMark: number
       latestSeq: number
@@ -776,16 +781,16 @@ export type ReadChannelToolResult =
       reason: string
     }
 
-export type GetChannelEventToolResult =
+export type GetTeamEventToolResult =
   | {
       ok: true
-      channelId: string
+      teamId: string
       seq: number
-      type: BotChannelEventType
+      type: BotTeamEventType
       at: number
       actorBotId: string
       actorName: string
-      event: BotChannelEvent
+      event: BotTeamEvent
       rendered: string
       content: string
       offset: number
@@ -795,12 +800,12 @@ export type GetChannelEventToolResult =
       truncated: boolean
       hasMore: boolean
       nextOffset: number | null
-      mentions?: Array<BotChannelMention & { displayName: string }>
+      mentions?: Array<BotTeamMention & { displayName: string }>
       replyToSeq?: number
       replyToAuthorBotId?: string
       replyToAuthorName?: string
       replyToPreview?: string
-      attachments?: BotChannelAttachmentMeta[]
+      attachments?: BotTeamAttachmentMeta[]
     }
   | {
       ok: false
@@ -808,9 +813,9 @@ export type GetChannelEventToolResult =
       reason: string
     }
 
-export interface SearchChannelToolHit {
+export interface SearchTeamToolHit {
   seq: number
-  type: BotChannelEventType
+  type: BotTeamEventType
   at: number
   actorBotId: string
   actorName: string
@@ -820,16 +825,16 @@ export interface SearchChannelToolHit {
   replyToSeq?: number
   replyToAuthorBotId?: string
   replyToAuthorName?: string
-  mentions?: Array<BotChannelMention & { displayName: string }>
-  attachments?: BotChannelAttachmentMeta[]
-  event: BotChannelEvent
+  mentions?: Array<BotTeamMention & { displayName: string }>
+  attachments?: BotTeamAttachmentMeta[]
+  event: BotTeamEvent
 }
 
-export type SearchChannelToolResult =
+export type SearchTeamToolResult =
   | {
       ok: true
-      channelId: string
-      hits: SearchChannelToolHit[]
+      teamId: string
+      hits: SearchTeamToolHit[]
       totalReturned: number
     }
   | {
@@ -905,40 +910,40 @@ export interface CreateCommunicationBotToolsOptions {
     quotedMessageId?: number
     toolCallId?: string
   }) => Promise<RespondToMessageResult>
-  postChannelMessage?: (input: {
+  postTeamMessage?: (input: {
     senderBotId: string
     text: string
     attachments?: readonly unknown[]
     replyToSeq?: number
-  }) => Promise<PostChannelMessageResult>
-  respondToChannelMessage?: (input: {
+  }) => Promise<PostTeamMessageResult>
+  respondToTeamMessage?: (input: {
     responderBotId: string
     noResponse?: boolean
     text?: string
     attachments?: readonly unknown[]
     toolCallId?: string
-  }) => Promise<RespondToChannelMessageResult>
-  readChannel?: (input: {
+  }) => Promise<RespondToTeamMessageResult>
+  readTeam?: (input: {
     botId: string
     limit?: number
-  }) => Promise<ReadChannelToolResult>
-  getChannelEvent?: (input: {
+  }) => Promise<ReadTeamToolResult>
+  getTeamEvent?: (input: {
     botId: string
     seq: number
     offset?: number
     maxChars?: number
-  }) => Promise<GetChannelEventToolResult>
-  searchChannel?: (input: {
+  }) => Promise<GetTeamEventToolResult>
+  searchTeam?: (input: {
     botId: string
     query?: string
-    types?: readonly BotChannelEventType[]
+    types?: readonly BotTeamEventType[]
     actor?: string
     mention?: string
     replyToSeq?: number
     afterSeq?: number
     beforeSeq?: number
     limit?: number
-  }) => Promise<SearchChannelToolResult>
+  }) => Promise<SearchTeamToolResult>
   notifyUser?: (input: {
     botId: string
     title?: string
@@ -950,11 +955,11 @@ export interface CreateCommunicationBotToolsOptions {
 export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = [
   'message_bot',
   'respond_to_message',
-  'post_channel_message',
-  'respond_to_channel_message',
-  'read_channel',
-  'get_channel_event',
-  'search_channel',
+  'post_team_message',
+  'respond_to_team_message',
+  'read_team',
+  'get_team_event',
+  'search_team',
   'notify_user',
 ]
 
@@ -992,16 +997,16 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by @handle or botId (top-level: direct sub-bots or top-level peers; sub-bot: channel owner or top-level peers)',
+      'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by @handle or botId (team leader: direct team members or top-level peers; team member: team leader or top-level peers)',
     description:
-      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message their channel owner or any top-level peer bot (sibling sub-bots are rejected with a post_channel_message hint; foreign sub-bots are private and invisible). Use post_channel_message for shared channel collaboration. Use list_bots (scope: "channel", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign sub-bot that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a profile-configurable hop limit (default 5; 0 = unlimited), cycle detection, and an hourly per-bot budget.',
+      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any team activity stream. Permissions: top-level team leaders may message their direct team members or other top-level peer bots; team members (sub-bots) may message their team leader or any top-level peer bot (sibling team members are rejected with a post_team_message hint; foreign team members are private and invisible). Use post_team_message for shared team collaboration. Use list_bots (scope: "team", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign team member that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a profile-configurable hop limit (default 5; 0 = unlimited), cycle detection, and an hourly per-bot budget.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Target bot handle or ID (`@<id>`, `@<name-slug>`, bare ID, or bare slug; for top-level bots: a direct sub-bot or another top-level peer; for sub-bots: channel owner or any top-level peer bot).',
+            'Target bot handle or ID (`@<id>`, `@<name-slug>`, bare ID, or bare slug; for team leaders: a direct team member or another top-level peer; for team members: team leader or any top-level peer bot).',
         },
         text: {
           type: 'string',
@@ -1055,7 +1060,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       }
       if (rawMention) {
         return {
-          text: 'message_bot does not accept a "mention" parameter; pass "botId" with @<id>, @<name-slug>, or a bare ID/slug (or use post_channel_message for channel mentions).',
+          text: 'message_bot does not accept a "mention" parameter; pass "botId" with @<id>, @<name-slug>, or a bare ID/slug (or use post_team_message for team mentions).',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
@@ -1154,7 +1159,7 @@ export function createRespondToMessageTool(options: {
     promptSnippet:
       'Reply to the active direct bot message (delivers an optional reply needing no acknowledgement) or close silently with noResponse: true',
     description:
-      'Reply tool for an active direct bot-to-bot message turn. When triggered by a direct request (message_bot), you MUST call respond_to_message before settling — plain assistant text in your own transcript is NOT delivered back and does NOT satisfy the obligation. When triggered by a direct reply (respond_to_message), calling respond_to_message is OPTIONAL: no acknowledgement is required, so finish normally with plain assistant text unless you need to answer, clarify, or continue (do NOT send courtesy acknowledgements like "thanks" or "got it"). Automatically targets the sender of the current direct message (including replying back to another team’s sub-bot that directly messaged a top-level bot) — does not accept botId and never posts to a channel. Call with EITHER a reply payload (text, optional 1–20 attachments, optional quotedMessageId referencing an earlier quotable message in your own transcript) OR { noResponse: true } to explicitly close without sending a message. Sending a reply delivers a direct reply with structured reply correlation and optional response context (no reminder enforcement and no reciprocal direct_wait task); if you need a guaranteed answer to a new request or follow-up, use message_bot to a permitted bot instead. Reply correlation is automatic and independent of quotedMessageId — use quotedMessageId only when quoting a specific excerpt adds needed context rather than automatically quoting the entire incoming request. Returns an error if called when no direct bot message context is active (such as user prompts, channel mentions, or routine/system wakes) or after already responding on this turn.',
+      'Reply tool for an active direct bot-to-bot message turn. When triggered by a direct request (message_bot), you MUST call respond_to_message before settling — plain assistant text in your own transcript is NOT delivered back and does NOT satisfy the obligation. When triggered by a direct reply (respond_to_message), calling respond_to_message is OPTIONAL: no acknowledgement is required, so finish normally with plain assistant text unless you need to answer, clarify, or continue (do NOT send courtesy acknowledgements like "thanks" or "got it"). Automatically targets the sender of the current direct message (including replying back to another team’s member that directly messaged a top-level bot) — does not accept botId and never posts to a team activity stream. Call with EITHER a reply payload (text, optional 1–20 attachments, optional quotedMessageId referencing an earlier quotable message in your own transcript) OR { noResponse: true } to explicitly close without sending a message. Sending a reply delivers a direct reply with structured reply correlation and optional response context (no reminder enforcement and no reciprocal direct_wait task); if you need a guaranteed answer to a new request or follow-up, use message_bot to a permitted bot instead. Reply correlation is automatic and independent of quotedMessageId — use quotedMessageId only when quoting a specific excerpt adds needed context rather than automatically quoting the entire incoming request. Returns an error if called when no direct bot message context is active (such as user prompts, team mentions, or routine/system wakes) or after already responding on this turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -1180,7 +1185,7 @@ export function createRespondToMessageTool(options: {
         noResponse: {
           type: 'boolean',
           description:
-            'Set to true to explicitly close the pending direct-message response obligation without sending a reply or posting to any channel. Mutually exclusive with text, attachments, and quotedMessageId.',
+            'Set to true to explicitly close the pending direct-message response obligation without sending a reply or posting to any team. Mutually exclusive with text, attachments, and quotedMessageId.',
         },
       },
       additionalProperties: false,
@@ -1329,7 +1334,7 @@ export function createRespondToMessageTool(options: {
   }
 }
 
-function formatChannelDeliveriesSummary(deliveries: readonly ChannelDeliveryRecord[]): string {
+function formatTeamDeliveriesSummary(deliveries: readonly TeamDeliveryRecord[]): string {
   if (deliveries.length === 0) return 'no recipients woken'
   return deliveries
     .map((d) => {
@@ -1339,13 +1344,13 @@ function formatChannelDeliveriesSummary(deliveries: readonly ChannelDeliveryReco
     .join(', ')
 }
 
-/** Build the `post_channel_message` tool registered under category `'communication'` (channel family messaging). */
-export function createPostChannelMessageTool(options: {
-  postChannelMessage: NonNullable<CreateCommunicationBotToolsOptions['postChannelMessage']>
+/** Build the `post_team_message` tool registered under category `'communication'` (team messaging). */
+export function createPostTeamMessageTool(options: {
+  postTeamMessage: NonNullable<CreateCommunicationBotToolsOptions['postTeamMessage']>
 }): BotTool {
   return {
-    name: 'post_channel_message',
-    label: 'Post channel message',
+    name: 'post_team_message',
+    label: 'Post team message',
     category: 'communication',
     scope: 'bot',
     approval: 'none',
@@ -1354,22 +1359,22 @@ export function createPostChannelMessageTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Post a message or reply to your flat bot channel using inline @<handle> mentions and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
+      'Post a message or reply to your flat bot team using inline @<handle> mentions and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
     description:
-      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot channel, appending one canonical message.posted event. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline @<handle> mentions in text (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` resolved strictly against current members of your channel) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body @handles) are allowed and append to the channel without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_channel_message obligation and channel_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), ambiguous names, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Use list_bots (scope: "channel") to discover channel members and channel-scoped handles. For answering a channel message that triggered your current turn, call respond_to_channel_message instead (post_channel_message does NOT satisfy an active channel response obligation). For private direct exchanges with your owner, owned sub-bots, or external top-level peers without channel events, use message_bot and respond_to_message.',
+      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot team, appending one canonical message.posted event to team activity. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline @<handle> mentions in text (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` resolved strictly against current members of your team) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body @handles) are allowed and append to team activity without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_team_message obligation and team_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), ambiguous names, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Use list_bots (scope: "team") to discover team members and team-scoped handles. For answering a team message that triggered your current turn, call respond_to_team_message instead (post_team_message does NOT satisfy an active team response obligation). For private direct exchanges with your team leader, direct team members, or external top-level peers without team events, use message_bot and respond_to_message.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'The message text to post to the channel. Mention zero, one, or more same-channel members inline using `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` (wrap literal @tokens in backticks). May be empty only when attachments are provided.',
+            'The message text to post to the team. Mention zero, one, or more same-team members inline using `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` (wrap literal @tokens in backticks). May be empty only when attachments are provided.',
         },
         replyToSeq: {
           type: 'integer',
           minimum: 1,
           description:
-            'Optional positive integer seq of an existing message.posted event in your channel to reply to. Wakes/queues that event’s author (if active and not self) alongside any inline @<handle> mentions (deduplicated).',
+            'Optional positive integer seq of an existing message.posted event in your team to reply to. Wakes/queues that event’s author (if active and not self) alongside any inline @<handle> mentions (deduplicated).',
         },
         attachments: {
           type: 'array',
@@ -1383,13 +1388,13 @@ export function createPostChannelMessageTool(options: {
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('post_channel_message', args)
+      return toolSummary('post_team_message', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
         return { text: 'Aborted.', details: { delivered: false, aborted: true }, isError: true }
       }
-      const validated = validateChannelPostArgs(args, { maxAttachments: MAX_ATTACHMENTS })
+      const validated = validateTeamPostArgs(args, { maxAttachments: MAX_ATTACHMENTS })
       if (!validated.ok) {
         return {
           text: validated.reason,
@@ -1398,7 +1403,7 @@ export function createPostChannelMessageTool(options: {
         }
       }
 
-      const result = await options.postChannelMessage({
+      const result = await options.postTeamMessage({
         senderBotId: ctx.botId,
         text: validated.value.text,
         ...(validated.value.attachments?.length ? { attachments: validated.value.attachments } : {}),
@@ -1423,14 +1428,14 @@ export function createPostChannelMessageTool(options: {
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
       const replyNote = result.replyToSeq !== undefined ? ` replying to #${result.replyToSeq}` : ''
-      const deliveryDesc = formatChannelDeliveriesSummary(result.deliveries)
+      const deliveryDesc = formatTeamDeliveriesSummary(result.deliveries)
       const firstDelivery = result.deliveries[0]
       return {
-        text: `Posted channel message #${result.channelSeq}${replyNote}${attNote} (${deliveryDesc}).`,
+        text: `Posted team message #${result.teamSeq}${replyNote}${attNote} (${deliveryDesc}).`,
         details: {
           delivered: true,
-          channelId: result.channelId,
-          channelSeq: result.channelSeq,
+          teamId: result.teamId,
+          teamSeq: result.teamSeq,
           mentions: result.mentions,
           ...(result.replyToSeq !== undefined ? { replyToSeq: result.replyToSeq } : {}),
           ...(result.replyToAuthorBotId ? { replyToAuthorBotId: result.replyToAuthorBotId } : {}),
@@ -1455,13 +1460,13 @@ export function createPostChannelMessageTool(options: {
   }
 }
 
-/** Build the `respond_to_channel_message` tool registered under category `'communication'`. */
-export function createRespondToChannelMessageTool(options: {
-  respondToChannelMessage: NonNullable<CreateCommunicationBotToolsOptions['respondToChannelMessage']>
+/** Build the `respond_to_team_message` tool registered under category `'communication'`. */
+export function createRespondToTeamMessageTool(options: {
+  respondToTeamMessage: NonNullable<CreateCommunicationBotToolsOptions['respondToTeamMessage']>
 }): BotTool {
   return {
-    name: 'respond_to_channel_message',
-    label: 'Respond to channel message',
+    name: 'respond_to_team_message',
+    label: 'Respond to team message',
     category: 'communication',
     scope: 'bot',
     approval: 'none',
@@ -1470,16 +1475,16 @@ export function createRespondToChannelMessageTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Respond to the channel message that triggered your current turn (auto-replies to its seq) or close silently with { noResponse: true }',
+      'Respond to the team message that triggered your current turn (auto-replies to its seq) or close silently with { noResponse: true }',
     description:
-      'Mandatory response tool for channel-triggered turns. Every woken recipient of a channel message (replied-to author and every body-mentioned bot, including FYI mentions) MUST call respond_to_channel_message before normal settlement — plain assistant text is NEVER auto-published to the channel and does NOT satisfy the obligation, and post_channel_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering channel event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline @<handle> mentions in text, deduplicated) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different channel event during your turn, use post_channel_message instead. Returns an error outside an active channel-message turn or after already responding on this turn.',
+      'Mandatory response tool for team-triggered turns. Every woken recipient of a team message (replied-to author and every body-mentioned bot, including FYI mentions) MUST call respond_to_team_message before normal settlement — plain assistant text is NEVER auto-published to the team and does NOT satisfy the obligation, and post_team_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering team event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline @<handle> mentions in text, deduplicated) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different team event during your turn, use post_team_message instead. Returns an error outside an active team-message turn or after already responding on this turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'Channel reply text to post (may include inline `@<handle>` mentions; omit when noResponse is true; may be empty only when attachments are provided).',
+            'Team reply text to post (may include inline `@<handle>` mentions; omit when noResponse is true; may be empty only when attachments are provided).',
         },
         attachments: {
           type: 'array',
@@ -1492,19 +1497,19 @@ export function createRespondToChannelMessageTool(options: {
         noResponse: {
           type: 'boolean',
           description:
-            'Set to true to close your channel response obligation silently without posting a channel message or waking anyone (exempt from hop/budget limits). Mutually exclusive with text and attachments.',
+            'Set to true to close your team response obligation silently without posting a team message or waking anyone (exempt from hop/budget limits). Mutually exclusive with text and attachments.',
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('respond_to_channel_message', args)
+      return toolSummary('respond_to_team_message', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
         return { text: 'Aborted.', details: { responded: false, aborted: true }, isError: true }
       }
-      const validated = validateRespondToChannelArgs(args, { maxAttachments: MAX_ATTACHMENTS })
+      const validated = validateRespondToTeamArgs(args, { maxAttachments: MAX_ATTACHMENTS })
       if (!validated.ok) {
         return {
           text: validated.reason,
@@ -1513,7 +1518,7 @@ export function createRespondToChannelMessageTool(options: {
         }
       }
 
-      const result = await options.respondToChannelMessage({
+      const result = await options.respondToTeamMessage({
         responderBotId: ctx.botId,
         noResponse: validated.value.noResponse,
         ...(validated.value.text ? { text: validated.value.text } : {}),
@@ -1539,14 +1544,14 @@ export function createRespondToChannelMessageTool(options: {
           ? `"${result.senderBotName}" (${result.senderBotId})`
           : result.senderBotId
         return {
-          text: `Closed channel message #${result.triggerChannelSeq} from ${senderLabel} with no response.`,
+          text: `Closed team message #${result.triggerTeamSeq} from ${senderLabel} with no response.`,
           details: {
             responded: true,
             mode: 'no_response',
             noResponse: true,
-            channelId: result.channelId,
-            channelSeq: result.triggerChannelSeq,
-            triggerChannelSeq: result.triggerChannelSeq,
+            teamId: result.teamId,
+            teamSeq: result.triggerTeamSeq,
+            triggerTeamSeq: result.triggerTeamSeq,
             senderBotId: result.senderBotId,
             ...(result.senderBotName ? { senderBotName: result.senderBotName } : {}),
             ...(result.turnId ? { turnId: result.turnId } : {}),
@@ -1558,18 +1563,18 @@ export function createRespondToChannelMessageTool(options: {
         result.attachmentCount && result.attachmentCount > 0
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
-      const deliveryDesc = formatChannelDeliveriesSummary(result.deliveries)
+      const deliveryDesc = formatTeamDeliveriesSummary(result.deliveries)
       return {
-        text: `Channel response posted as #${result.responseChannelSeq} (replying to #${result.triggerChannelSeq})${attNote} (${deliveryDesc}).`,
+        text: `Team response posted as #${result.responseTeamSeq} (replying to #${result.triggerTeamSeq})${attNote} (${deliveryDesc}).`,
         details: {
           responded: true,
           delivered: true,
           mode: 'replied',
-          channelId: result.channelId,
-          channelSeq: result.triggerChannelSeq,
-          triggerChannelSeq: result.triggerChannelSeq,
-          responseChannelSeq: result.responseChannelSeq,
-          replyToSeq: result.triggerChannelSeq,
+          teamId: result.teamId,
+          teamSeq: result.triggerTeamSeq,
+          triggerTeamSeq: result.triggerTeamSeq,
+          responseTeamSeq: result.responseTeamSeq,
+          replyToSeq: result.triggerTeamSeq,
           mentions: result.mentions,
           deliveries: result.deliveries,
           recipientCount: result.deliveries.length,
@@ -1583,13 +1588,13 @@ export function createRespondToChannelMessageTool(options: {
   }
 }
 
-/** Build the `read_channel({ limit? })` tool registered under category `'communication'`. */
-export function createReadChannelTool(options: {
-  readChannel: NonNullable<CreateCommunicationBotToolsOptions['readChannel']>
+/** Build the `read_team({ limit? })` tool registered under category `'communication'`. */
+export function createReadTeamTool(options: {
+  readTeam: NonNullable<CreateCommunicationBotToolsOptions['readTeam']>
 }): BotTool {
   return {
-    name: 'read_channel',
-    label: 'Read channel',
+    name: 'read_team',
+    label: 'Read team',
     category: 'communication',
     scope: 'bot',
     approval: 'none',
@@ -1598,23 +1603,23 @@ export function createReadChannelTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Catch up on unseen channel events with full projected text after your durable high-water mark (atomically advances your cursor)',
+      'Catch up on unseen team activity with full projected text after your durable high-water mark (atomically advances your cursor)',
     description:
-      `Read unseen events from your flat bot channel in ascending sequence order (seq > your persisted high-water mark) with full rename-projected message text, replies, mentions, attachment metadata, and lifecycle details, bounded by limit (default ${BOT_CHANNEL_READ_DEFAULT_LIMIT}, max ${BOT_CHANNEL_READ_MAX_LIMIT}) and a per-batch text budget. Atomically advances your durable high-water mark only to the highest event seq actually returned without skipping unread events. Oversized single events include a get_channel_event continuation hint. For cursor-neutral lookup or search of older events, use get_channel_event or search_channel.`,
+      `Read unseen events from your flat bot team in ascending sequence order (seq > your persisted high-water mark) with full rename-projected message text, replies, mentions, attachment metadata, and lifecycle details, bounded by limit (default ${BOT_TEAM_READ_DEFAULT_LIMIT}, max ${BOT_TEAM_READ_MAX_LIMIT}) and a per-batch text budget. Atomically advances your durable high-water mark only to the highest event seq actually returned without skipping unread events. Oversized single events include a get_team_event continuation hint. For cursor-neutral lookup or search of older events, use get_team_event or search_team.`,
     parameters: {
       type: 'object',
       properties: {
         limit: {
           type: 'integer',
           minimum: 1,
-          maximum: BOT_CHANNEL_READ_MAX_LIMIT,
-          description: `Maximum number of events to return in this batch (1–${BOT_CHANNEL_READ_MAX_LIMIT}, default ${BOT_CHANNEL_READ_DEFAULT_LIMIT}).`,
+          maximum: BOT_TEAM_READ_MAX_LIMIT,
+          description: `Maximum number of events to return in this batch (1–${BOT_TEAM_READ_MAX_LIMIT}, default ${BOT_TEAM_READ_DEFAULT_LIMIT}).`,
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('read_channel', args)
+      return toolSummary('read_team', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -1625,7 +1630,7 @@ export function createReadChannelTool(options: {
       if (params.limit !== undefined && params.limit !== null) {
         if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1) {
           return {
-            text: `Invalid limit: expected a positive integer (1–${BOT_CHANNEL_READ_MAX_LIMIT}).`,
+            text: `Invalid limit: expected a positive integer (1–${BOT_TEAM_READ_MAX_LIMIT}).`,
             details: { code: 'invalid_args' },
             isError: true,
           }
@@ -1633,7 +1638,7 @@ export function createReadChannelTool(options: {
         limit = params.limit
       }
 
-      const result = await options.readChannel({ botId: ctx.botId, limit })
+      const result = await options.readTeam({ botId: ctx.botId, limit })
       if (!result.ok) {
         return {
           text: result.reason,
@@ -1642,12 +1647,12 @@ export function createReadChannelTool(options: {
         }
       }
 
-      const header = `Channel ${result.channelId} — highWaterMark: ${result.highWaterMark} (was ${result.previousHighWaterMark}), latestSeq: ${result.latestSeq}, hasMore: ${result.hasMore}`
+      const header = `Team ${result.teamId} — highWaterMark: ${result.highWaterMark} (was ${result.previousHighWaterMark}), latestSeq: ${result.latestSeq}, hasMore: ${result.hasMore}`
       if (result.events.length === 0) {
         return {
-          text: `${header}\nNo new channel events.`,
+          text: `${header}\nNo new team activity.`,
           details: {
-            channelId: result.channelId,
+            teamId: result.teamId,
             events: [],
             previousHighWaterMark: result.previousHighWaterMark,
             highWaterMark: result.highWaterMark,
@@ -1657,12 +1662,12 @@ export function createReadChannelTool(options: {
         }
       }
 
-      const blocks = result.events.map((ev) => ev.rendered || formatChannelEventForReadTool(ev).rendered)
-      const tail = result.hasMore ? '\n\nMore unread channel events remain; call read_channel again to continue catching up.' : ''
+      const blocks = result.events.map((ev) => ev.rendered || formatTeamEventForReadTool(ev).rendered)
+      const tail = result.hasMore ? '\n\nMore unread team events remain; call read_team again to continue catching up.' : ''
       return {
         text: `${header}\n\n${blocks.join('\n\n')}${tail}`,
         details: {
-          channelId: result.channelId,
+          teamId: result.teamId,
           events: result.events,
           previousHighWaterMark: result.previousHighWaterMark,
           highWaterMark: result.highWaterMark,
@@ -1674,13 +1679,13 @@ export function createReadChannelTool(options: {
   }
 }
 
-/** Build the cursor-neutral, read-only `get_channel_event({ seq, offset?, maxChars? })` tool. */
-export function createGetChannelEventTool(options: {
-  getChannelEvent: NonNullable<CreateCommunicationBotToolsOptions['getChannelEvent']>
+/** Build the cursor-neutral, read-only `get_team_event({ seq, offset?, maxChars? })` tool. */
+export function createGetTeamEventTool(options: {
+  getTeamEvent: NonNullable<CreateCommunicationBotToolsOptions['getTeamEvent']>
 }): BotTool {
   return {
-    name: 'get_channel_event',
-    label: 'Get channel event',
+    name: 'get_team_event',
+    label: 'Get team event',
     category: 'communication',
     scope: 'bot',
     approval: 'none',
@@ -1689,16 +1694,16 @@ export function createGetChannelEventTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Fetch a specific channel event by seq (with optional offset/maxChars chunking) without moving your read_channel cursor',
+      'Fetch a specific team event by seq (with optional offset/maxChars chunking) without moving your read_team cursor',
     description:
-      `Cursor-neutral, read-only retrieval of a single channel event by seq in your own flat channel. Never advances your read_channel high-water mark. Returns full rename-projected content, reply metadata, mentions, metadata-only attachments, and deterministic character-offset chunking (offset default 0, maxChars default ${BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS}, max ${BOT_CHANNEL_EVENT_MAX_CHARS}) for large events.`,
+      `Cursor-neutral, read-only retrieval of a single team event by seq in your own flat team. Never advances your read_team high-water mark. Returns full rename-projected content, reply metadata, mentions, metadata-only attachments, and deterministic character-offset chunking (offset default 0, maxChars default ${BOT_TEAM_EVENT_DEFAULT_MAX_CHARS}, max ${BOT_TEAM_EVENT_MAX_CHARS}) for large events.`,
     parameters: {
       type: 'object',
       properties: {
         seq: {
           type: 'integer',
           minimum: 1,
-          description: 'Positive integer sequence number of the channel event to retrieve.',
+          description: 'Positive integer sequence number of the team event to retrieve.',
         },
         offset: {
           type: 'integer',
@@ -1708,15 +1713,15 @@ export function createGetChannelEventTool(options: {
         maxChars: {
           type: 'integer',
           minimum: 1,
-          maximum: BOT_CHANNEL_EVENT_MAX_CHARS,
-          description: `Optional maximum characters of content to return (1–${BOT_CHANNEL_EVENT_MAX_CHARS}, default ${BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS}).`,
+          maximum: BOT_TEAM_EVENT_MAX_CHARS,
+          description: `Optional maximum characters of content to return (1–${BOT_TEAM_EVENT_MAX_CHARS}, default ${BOT_TEAM_EVENT_DEFAULT_MAX_CHARS}).`,
         },
       },
       required: ['seq'],
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('get_channel_event', args)
+      return toolSummary('get_team_event', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -1725,7 +1730,7 @@ export function createGetChannelEventTool(options: {
       const params = asRecord(args)
       if (typeof params.seq !== 'number' || !Number.isSafeInteger(params.seq) || params.seq <= 0) {
         return {
-          text: 'Invalid seq: provide a positive integer channel event sequence number.',
+          text: 'Invalid seq: provide a positive integer team event sequence number.',
           details: { code: 'invalid_args' },
           isError: true,
         }
@@ -1745,7 +1750,7 @@ export function createGetChannelEventTool(options: {
       if (params.maxChars !== undefined && params.maxChars !== null) {
         if (typeof params.maxChars !== 'number' || !Number.isSafeInteger(params.maxChars) || params.maxChars < 1) {
           return {
-            text: `Invalid maxChars: expected a positive integer (1–${BOT_CHANNEL_EVENT_MAX_CHARS}).`,
+            text: `Invalid maxChars: expected a positive integer (1–${BOT_TEAM_EVENT_MAX_CHARS}).`,
             details: { code: 'invalid_args' },
             isError: true,
           }
@@ -1753,7 +1758,7 @@ export function createGetChannelEventTool(options: {
         maxChars = params.maxChars
       }
 
-      const result = await options.getChannelEvent({
+      const result = await options.getTeamEvent({
         botId: ctx.botId,
         seq: params.seq,
         ...(offset !== undefined ? { offset } : {}),
@@ -1770,7 +1775,7 @@ export function createGetChannelEventTool(options: {
       return {
         text: result.rendered,
         details: {
-          channelId: result.channelId,
+          teamId: result.teamId,
           seq: result.seq,
           type: result.type,
           at: result.at,
@@ -1797,13 +1802,13 @@ export function createGetChannelEventTool(options: {
   }
 }
 
-/** Build the cursor-neutral, read-only FTS5 `search_channel` tool. */
-export function createSearchChannelTool(options: {
-  searchChannel: NonNullable<CreateCommunicationBotToolsOptions['searchChannel']>
+/** Build the cursor-neutral, read-only FTS5 `search_team` tool. */
+export function createSearchTeamTool(options: {
+  searchTeam: NonNullable<CreateCommunicationBotToolsOptions['searchTeam']>
 }): BotTool {
   return {
-    name: 'search_channel',
-    label: 'Search channel',
+    name: 'search_team',
+    label: 'Search team',
     category: 'communication',
     scope: 'bot',
     approval: 'none',
@@ -1812,9 +1817,9 @@ export function createSearchChannelTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Search or filter events in your flat bot channel using FTS5 and structured filters without moving your read_channel cursor',
+      'Search or filter events in your flat bot team using FTS5 and structured filters without moving your read_team cursor',
     description:
-      `Cursor-neutral, read-only search over your own flat bot channel history (never scans private bot histories or other channels, and never moves your read_channel high-water mark). Provide query (BM25-ranked FTS5 full-text search) and/or structured filters (types, actor, mention, replyToSeq, afterSeq, beforeSeq). When query is omitted, returns newest-first filtered matches. actor and mention resolve via @handle / display name / canonical ID with historical snapshot fallback so renamed bots remain searchable. Bounded by limit (default ${BOT_CHANNEL_SEARCH_DEFAULT_LIMIT}, max ${BOT_CHANNEL_SEARCH_MAX_LIMIT}). Use get_channel_event({ seq }) to read full content of any hit.`,
+      `Cursor-neutral, read-only search over your own flat bot team activity history (never scans private bot histories or other teams, and never moves your read_team high-water mark). Provide query (BM25-ranked FTS5 full-text search) and/or structured filters (types, actor, mention, replyToSeq, afterSeq, beforeSeq). When query is omitted, returns newest-first filtered matches. actor and mention resolve via @handle / display name / canonical ID with historical snapshot fallback so renamed bots remain searchable. Bounded by limit (default ${BOT_TEAM_SEARCH_DEFAULT_LIMIT}, max ${BOT_TEAM_SEARCH_MAX_LIMIT}). Use get_team_event({ seq }) to read full content of any hit.`,
     parameters: {
       type: 'object',
       properties: {
@@ -1824,7 +1829,7 @@ export function createSearchChannelTool(options: {
         },
         types: {
           type: 'array',
-          items: { type: 'string', enum: [...BOT_CHANNEL_EVENT_TYPES] },
+          items: { type: 'string', enum: [...BOT_TEAM_EVENT_TYPES] },
           description: 'Optional event type filter (e.g. ["message.posted"], ["bot.turn.settled"]).',
         },
         actor: {
@@ -1853,14 +1858,14 @@ export function createSearchChannelTool(options: {
         limit: {
           type: 'integer',
           minimum: 1,
-          maximum: BOT_CHANNEL_SEARCH_MAX_LIMIT,
-          description: `Maximum number of matching events to return (1–${BOT_CHANNEL_SEARCH_MAX_LIMIT}, default ${BOT_CHANNEL_SEARCH_DEFAULT_LIMIT}).`,
+          maximum: BOT_TEAM_SEARCH_MAX_LIMIT,
+          description: `Maximum number of matching events to return (1–${BOT_TEAM_SEARCH_MAX_LIMIT}, default ${BOT_TEAM_SEARCH_DEFAULT_LIMIT}).`,
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('search_channel', args)
+      return toolSummary('search_team', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -1876,25 +1881,25 @@ export function createSearchChannelTool(options: {
       }
       const query = typeof params.query === 'string' ? params.query.trim() : ''
 
-      let types: BotChannelEventType[] | undefined
+      let types: BotTeamEventType[] | undefined
       if (params.types !== undefined) {
         if (!Array.isArray(params.types)) {
           return {
-            text: 'Invalid types: expected an array of channel event types.',
+            text: 'Invalid types: expected an array of team event types.',
             details: { code: 'invalid_args' },
             isError: true,
           }
         }
-        const invalidTypes = params.types.filter((t) => !isValidBotChannelEventType(t))
+        const invalidTypes = params.types.filter((t) => !isValidBotTeamEventType(t))
         if (invalidTypes.length > 0) {
           return {
-            text: `Invalid channel event type(s): ${invalidTypes.map((t) => String(t)).join(', ')}. Allowed: ${BOT_CHANNEL_EVENT_TYPES.join(', ')}.`,
+            text: `Invalid team event type(s): ${invalidTypes.map((t) => String(t)).join(', ')}. Allowed: ${BOT_TEAM_EVENT_TYPES.join(', ')}.`,
             details: { code: 'invalid_args' },
             isError: true,
           }
         }
         if (params.types.length > 0) {
-          types = params.types as BotChannelEventType[]
+          types = params.types as BotTeamEventType[]
         }
       }
 
@@ -1936,7 +1941,7 @@ export function createSearchChannelTool(options: {
       if (params.limit !== undefined && params.limit !== null) {
         if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1) {
           return {
-            text: `Invalid limit: expected a positive integer (1–${BOT_CHANNEL_SEARCH_MAX_LIMIT}).`,
+            text: `Invalid limit: expected a positive integer (1–${BOT_TEAM_SEARCH_MAX_LIMIT}).`,
             details: { code: 'invalid_args' },
             isError: true,
           }
@@ -1960,7 +1965,7 @@ export function createSearchChannelTool(options: {
         }
       }
 
-      const result = await options.searchChannel({
+      const result = await options.searchTeam({
         botId: ctx.botId,
         ...(query ? { query } : {}),
         ...(types ? { types } : {}),
@@ -1981,9 +1986,9 @@ export function createSearchChannelTool(options: {
 
       if (result.hits.length === 0) {
         return {
-          text: `Channel ${result.channelId} — 0 matching events.`,
+          text: `Team ${result.teamId} — 0 matching events.`,
           details: {
-            channelId: result.channelId,
+            teamId: result.teamId,
             hits: [],
             totalReturned: 0,
           },
@@ -1997,9 +2002,9 @@ export function createSearchChannelTool(options: {
         return `#${hit.seq} [${hit.type}] (${ts}) ${hit.actorName}${replyPart}: ${snippet}`
       })
       return {
-        text: `Channel ${result.channelId} — ${result.totalReturned} matching ${result.totalReturned === 1 ? 'event' : 'events'}:\n${lines.join('\n')}\nUse get_channel_event({ seq }) to read full event content.`,
+        text: `Team ${result.teamId} — ${result.totalReturned} matching ${result.totalReturned === 1 ? 'event' : 'events'}:\n${lines.join('\n')}\nUse get_team_event({ seq }) to read full event content.`,
         details: {
-          channelId: result.channelId,
+          teamId: result.teamId,
           hits: result.hits,
           totalReturned: result.totalReturned,
         },
@@ -2046,7 +2051,7 @@ export function createNotifyUserTool(options: {
     promptSnippet:
       'Post a durable notification card for the user in this bot’s chat, desktop notification bell, and subscribed Remote Web devices (not for messaging other bots)',
     description:
-      'Send a durable, user-visible notification card into this bot’s own chat window, the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open), and enrolled Remote Web push devices (when push is not false and at least one device is subscribed). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Pass push: false for quiet chat/desktop-only notifications. Use this to notify the logged-in user directly; use post_channel_message to message members of your channel (or message_bot for top-level peer bots) instead.',
+      'Send a durable, user-visible notification card into this bot’s own chat window, the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open), and enrolled Remote Web push devices (when push is not false and at least one device is subscribed). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Pass push: false for quiet chat/desktop-only notifications. Use this to notify the logged-in user directly; use post_team_message to message members of your team (or message_bot for top-level peer bots) instead.',
     parameters: {
       type: 'object',
       properties: {
@@ -2148,7 +2153,7 @@ export function createNotifyUserTool(options: {
   }
 }
 
-/** Register bot communication tools (`message_bot`, `respond_to_message`, `post_channel_message`, `respond_to_channel_message`, `read_channel`, `get_channel_event`, `search_channel`, and `notify_user`) into `registry`. */
+/** Register bot communication tools (`message_bot`, `respond_to_message`, `post_team_message`, `respond_to_team_message`, `read_team`, `get_team_event`, `search_team`, and `notify_user`) into `registry`. */
 export function registerCommunicationBotTools(
   registry: BotToolRegistry,
   options: CreateCommunicationBotToolsOptions,
@@ -2157,22 +2162,22 @@ export function registerCommunicationBotTools(
   if (options.respondToMessage) {
     registry.register(createRespondToMessageTool({ respondToMessage: options.respondToMessage }))
   }
-  if (options.postChannelMessage) {
-    registry.register(createPostChannelMessageTool({ postChannelMessage: options.postChannelMessage }))
+  if (options.postTeamMessage) {
+    registry.register(createPostTeamMessageTool({ postTeamMessage: options.postTeamMessage }))
   }
-  if (options.respondToChannelMessage) {
+  if (options.respondToTeamMessage) {
     registry.register(
-      createRespondToChannelMessageTool({ respondToChannelMessage: options.respondToChannelMessage }),
+      createRespondToTeamMessageTool({ respondToTeamMessage: options.respondToTeamMessage }),
     )
   }
-  if (options.readChannel) {
-    registry.register(createReadChannelTool({ readChannel: options.readChannel }))
+  if (options.readTeam) {
+    registry.register(createReadTeamTool({ readTeam: options.readTeam }))
   }
-  if (options.getChannelEvent) {
-    registry.register(createGetChannelEventTool({ getChannelEvent: options.getChannelEvent }))
+  if (options.getTeamEvent) {
+    registry.register(createGetTeamEventTool({ getTeamEvent: options.getTeamEvent }))
   }
-  if (options.searchChannel) {
-    registry.register(createSearchChannelTool({ searchChannel: options.searchChannel }))
+  if (options.searchTeam) {
+    registry.register(createSearchTeamTool({ searchTeam: options.searchTeam }))
   }
   if (options.notifyUser) {
     registry.register(createNotifyUserTool({ notifyUser: options.notifyUser }))

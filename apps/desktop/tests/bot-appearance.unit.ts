@@ -426,7 +426,7 @@ describe('bots.sqlite v17 -> v18 migration and appearance persistence', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     const b1 = db.getBot('bot-first')!
     const b2 = db.getBot('bot-second')!
@@ -1066,10 +1066,10 @@ describe('concurrent bot creation serialization via shared LockService (#189)', 
     expect(new Set(bots.map((b) => b.avatarColor)).size).toBe(5)
     expect(new Set(bots.map((b) => b.avatarEmoji)).size).toBe(5)
 
-    // Channel must contain all 4 bot.joined events for the 4 sub-bots.
-    const channel = await service.api.getChannel(parent.id)
+    // Team must contain all 4 bot.joined events for the 4 sub-bots.
+    const team = await service.api.getTeam(parent.id)
     const joinedIds = new Set(
-      channel.events.filter((ev) => ev.type === 'bot.joined').map((ev) => ev.payload.botId),
+      team.events.filter((ev) => ev.type === 'bot.joined').map((ev) => ev.payload.botId),
     )
     for (const sub of subBots) {
       expect(joinedIds.has(sub.id)).toBe(true)

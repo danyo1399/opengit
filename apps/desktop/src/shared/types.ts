@@ -13,7 +13,7 @@ import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSumma
 import type {
   BotAttachmentRecord,
   BotBuiltinGroupCollapseState,
-  BotChannelLiveEventPayload,
+  BotTeamLiveEventPayload,
   BotCliHarnessInfo,
   BotConversationClearedEvent,
   BotGroup,
@@ -346,7 +346,7 @@ export interface BotsSettings {
   /**
    * Maximum hops allowed per bot-to-bot message chain across the profile (defaults to `5`).
    * Any non-negative safe integer is accepted; `0` disables the hop-depth cap (unlimited chain depth)
-   * while keeping cycle detection, hourly budgets, and channel fan-out limits enforced.
+   * while keeping cycle detection, hourly budgets, and team fan-out limits enforced.
    */
   messageMaxHops: number
 }
@@ -1286,8 +1286,8 @@ export interface AppEvents {
   'bots:cli-terminal-data': { botId: string; data: string; seq: number }
   /** A CLI-backed bot's persistent interactive terminal state changed. */
   'bots:cli-terminal-state': CliBotTerminalStateEvent
-  /** A top-level bot channel appended a new immutable event. */
-  'bots:channel': BotChannelLiveEventPayload
+  /** A top-level bot team appended a new immutable activity event. */
+  'bots:team': BotTeamLiveEventPayload
   /** A bot's durable attachment store changed (added, extracted, or deleted). */
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
   /** A bot's saved knowledge entries (rules, skills, or memories) or memory tags changed. */

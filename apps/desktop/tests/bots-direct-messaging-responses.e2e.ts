@@ -222,7 +222,7 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
 
       if (req.system.includes('You are "Release Worker"')) {
         if (last?.role === 'tool') {
-          if (last.text.toLowerCase().includes('post_channel_message')) {
+          if (last.text.toLowerCase().includes('post_team_message')) {
             siblingRejectionText = last.text
             return {
               type: 'tool_call',
@@ -301,7 +301,7 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
 
     await expect.poll(() => parentClosedFinalResult, { timeout: 25_000 }).toBe(true)
     expect(sawReminderOnSub).toBe(true)
-    expect(siblingRejectionText).toMatch(/channel owner|post_channel_message/i)
+    expect(siblingRejectionText).toMatch(/team leader|post_team_message/i)
 
     // Verify SQLite state: zero automatic settle messages, zero channel message.posted/bot.turn.settled, valid quotes, clean transcripts.
     const sqlite = require('node:sqlite') as {
@@ -315,18 +315,18 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
       const parentRows = db.prepare('SELECT id, role, kind, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC').all(parentId)
       expect(parentRows.some((r) => r.role === 'system')).toBe(false)
       expect(parentRows.some((r) => String(r.payload).includes('sub-bot-settle'))).toBe(false)
-      expect(parentRows.some((r) => String(r.payload).includes('channel-settle'))).toBe(false)
+      expect(parentRows.some((r) => String(r.payload).includes('team-settle'))).toBe(false)
       expect(parentRows.some((r) => String(r.payload).includes('Plain note in own transcript'))).toBe(false)
 
       const finalResultRow = parentRows.find((r) => String(r.payload).includes('FINAL_RESULT: v9 deployed to staging'))
       expect(finalResultRow).toBeDefined()
       const finalPayload = JSON.parse(String(finalResultRow!.payload)) as {
-        origin?: { kind: string; botId?: string; channelId?: string }
+        origin?: { kind: string; botId?: string; teamId?: string }
         chain?: { hops: number }
         quote?: { excerpt: string; sourceBotId?: string; authorBotId?: string }
       }
       expect(finalPayload.origin).toMatchObject({ kind: 'bot', botId: subId })
-      expect(finalPayload.origin?.channelId).toBeUndefined()
+      expect(finalPayload.origin?.teamId).toBeUndefined()
       expect(finalPayload.chain?.hops).toBe(4)
       expect(finalPayload.quote?.excerpt).toContain('CLARIFY_ANSWER: deploy to staging only.')
 
@@ -338,9 +338,9 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
       // Sibling bot was never woken.
       expect(db.prepare('SELECT id FROM bot_messages WHERE bot_id = ?').all(siblingId)).toHaveLength(0)
 
-      // Zero channel message.posted or bot.turn.settled events!
+      // Zero team message.posted or bot.turn.settled events!
       const chRows = db
-        .prepare("SELECT type FROM bot_channel_events WHERE channel_id = ? AND type IN ('message.posted', 'bot.turn.settled')")
+        .prepare("SELECT type FROM bot_team_events WHERE team_id = ? AND type IN ('message.posted', 'bot.turn.settled')")
         .all(parentId)
       expect(chRows).toHaveLength(0)
     } finally {
@@ -554,7 +554,7 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
       expect(parentRows.some((r) => r.role === 'system')).toBe(false)
       expect(parentRows.some((r) => String(r.payload).includes('ALERT_PR_169_FAILED'))).toBe(true)
       const chRows = verifyDb
-        .prepare("SELECT type FROM bot_channel_events WHERE channel_id = ? AND type IN ('message.posted', 'bot.turn.settled')")
+        .prepare("SELECT type FROM bot_team_events WHERE team_id = ? AND type IN ('message.posted', 'bot.turn.settled')")
         .all(parentId)
       expect(chRows).toHaveLength(0)
       // Persistent monitoring sub-bot is NOT auto-deleted!

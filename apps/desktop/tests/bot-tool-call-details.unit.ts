@@ -96,7 +96,7 @@ const botsApiMock = {
   listPinnedMessages: vi.fn(),
   setMessagePinned: vi.fn(),
   searchMessages: vi.fn(),
-  getChannel: vi.fn(),
+  getTeam: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({

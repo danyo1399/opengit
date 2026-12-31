@@ -49,7 +49,7 @@ function kindIcon(kind: BotTaskKind) {
   switch (kind) {
     case 'direct_wait':
       return MessageSquare
-    case 'channel_wait':
+    case 'team_wait':
       return Radio
     case 'cli_watch':
       return Eye
@@ -125,7 +125,7 @@ function RemoteTaskRow({
     : Math.max(0, (task.finishedAt ?? task.updatedAt) - (task.startedAt ?? task.createdAt))
 
   const canOpenTargetBot = task.target.kind === 'bot' && !task.target.deleted && botsById.has(task.target.id)
-  const canOpenChannel = task.kind === 'channel_wait' && Boolean(task.refs.channelId) && botsById.has(task.refs.channelId!)
+  const canOpenTeam = task.kind === 'team_wait' && Boolean(task.refs.teamId) && botsById.has(task.refs.teamId!)
   const outgoingMsgNum =
     task.refs.outgoingMessageId && /^\d+$/.test(task.refs.outgoingMessageId)
       ? Number(task.refs.outgoingMessageId)
@@ -225,15 +225,15 @@ function RemoteTaskRow({
             <span>Message #{outgoingMsgNum}</span>
           </button>
         )}
-        {canOpenChannel && task.refs.channelId ? (
+        {canOpenTeam && task.refs.teamId ? (
           <button
             type="button"
             className="rw-btn rw-btn--xs"
-            onClick={() => void openBot(task.refs.channelId!, { subView: 'channel' })}
+            onClick={() => void openBot(task.refs.teamId!, { subView: 'team' })}
             data-testid="bot-task-open-target"
           >
             <ArrowUpRight className="rw-icon-xs" aria-hidden />
-            <span>Open channel</span>
+            <span>Open team</span>
           </button>
         ) : canOpenTargetBot ? (
           <button
@@ -398,7 +398,7 @@ export function TasksSubView({
             ['all', 'All'],
             ['active', `Active${totalActiveCount > 0 ? ` (${totalActiveCount})` : ''}`],
             ['direct_wait', 'Direct'],
-            ['channel_wait', 'Channel'],
+            ['team_wait', 'Team'],
             ['cli_watch', 'CLI watch'],
             ['background_job', 'Jobs'],
             ['workflow_run', 'Workflows'],
@@ -442,7 +442,7 @@ export function TasksSubView({
             <p className="rw-empty__title">{tasks.length === 0 ? 'No tasks yet' : 'No matching tasks'}</p>
             <p className="rw-empty__desc">
               {tasks.length === 0
-                ? 'Active and recent async work appears here: direct bot-to-bot message waits, channel mention waits, CLI agent watches, bot background jobs, and workflow runs.'
+                ? 'Active and recent async work appears here: direct bot-to-bot message waits, team mention waits, CLI agent watches, bot background jobs, and workflow runs.'
                 : 'Try switching the filter above to inspect other task kinds or recent finished tasks.'}
             </p>
           </div>

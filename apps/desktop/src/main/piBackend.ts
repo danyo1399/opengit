@@ -21,6 +21,11 @@ import {
 } from '../shared/agentChat'
 import { formatMcpToolLabel, isMcpResourceToolName, isMcpToolName } from '../shared/mcp'
 import {
+  canonicalizeBotToolName,
+  getLegacyAliasesForTeamTool,
+  isLegacyChannelToolAlias,
+} from '../shared/botTeams'
+import {
   clampReasoningEffort,
   customModelThinkingLevelMap,
   DEFAULT_AI_SETTINGS,
@@ -577,13 +582,22 @@ export function forwardAgentSessionEvent(
   }
 }
 
-function wrapAgentCustomTool(tool: AgentCustomTool): ToolDefinition {
+function wrapAgentCustomTool(
+  tool: AgentCustomTool,
+  options?: { overrideName?: string; hiddenDeclarations?: readonly string[] },
+): ToolDefinition {
+  const hidden = options?.hiddenDeclarations
   return {
-    name: tool.name,
+    name: options?.overrideName ?? tool.name,
     label: tool.label,
     description: tool.description,
-    ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
+    ...(tool.promptSnippet && !options?.overrideName ? { promptSnippet: tool.promptSnippet } : {}),
     parameters: tool.parameters as ToolDefinition['parameters'],
+    ...(hidden && hidden.length > 0
+      ? {
+          prepareLoadout: () => ({ hiddenDeclarations: [...hidden] }),
+        }
+      : {}),
     async execute(toolCallId, params, signal) {
       const input = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
       const result = await tool.execute(input, signal, toolCallId)
@@ -1760,12 +1774,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       })
       agentExt.on('tool_call', async (event) => {
-        if (readOnly && !readOnlyToolSet.has(event.toolName)) {
+        const canonicalName = canonicalizeBotToolName(event.toolName)
+        if (readOnly && !readOnlyToolSet.has(canonicalName)) {
           return { block: true, reason: `Tool "${event.toolName}" is not available in read-only mode.` }
         }
         return sessionOptions.beforeToolCall({
           toolCallId: event.toolCallId,
-          toolName: event.toolName,
+          toolName: canonicalName,
           input: event.input,
         })
       })
@@ -2114,9 +2129,24 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionManager = sdk.SessionManager.inMemory(sessionOptions.cwd)
     }
 
+    const hiddenLegacyAliasesByCanonical = new Map<string, string[]>()
+    const wrappedExtraTools: ToolDefinition[] = []
+    for (const tool of extraTools) {
+      const aliases = getLegacyAliasesForTeamTool(tool.name)
+      if (aliases.length > 0) {
+        hiddenLegacyAliasesByCanonical.set(tool.name, aliases)
+        wrappedExtraTools.push(wrapAgentCustomTool(tool, { hiddenDeclarations: aliases }))
+        for (const alias of aliases) {
+          wrappedExtraTools.push(wrapAgentCustomTool(tool, { overrideName: alias }))
+        }
+      } else {
+        wrappedExtraTools.push(wrapAgentCustomTool(tool))
+      }
+    }
+
     const customTools: ToolDefinition[] = [
       ...(includeGitTool ? [createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)] : []),
-      ...extraTools.map(wrapAgentCustomTool),
+      ...wrappedExtraTools,
     ]
     let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredDefaultReasoningEffort()
     const explicitInitialThinking =
@@ -2180,7 +2210,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       }
       readCurrentActiveToolNames = () => {
         try {
-          return agent.getActiveToolNames()
+          return agent.getActiveToolNames().filter((name) => !isLegacyChannelToolAlias(name))
         } catch {
           return []
         }
@@ -2246,7 +2276,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
               }
               emitToolCallMetricSafely(traceSink, {
                 toolCallId: event.toolCallId,
-                toolName: event.toolName,
+                toolName: canonicalizeBotToolName(event.toolName),
                 startedAt,
                 completedAt,
                 durationMs,
@@ -2505,7 +2535,17 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             }
           : undefined,
       )
-      agent.setActiveToolsByName(nextTools)
+      const withHiddenAliases = [...nextTools]
+      for (const toolName of nextTools) {
+        const aliases = hiddenLegacyAliasesByCanonical.get(toolName)
+        if (!aliases) continue
+        for (const alias of aliases) {
+          if (!withHiddenAliases.includes(alias)) {
+            withHiddenAliases.push(alias)
+          }
+        }
+      }
+      agent.setActiveToolsByName(withHiddenAliases)
     }
     applyToolMode(readOnly)
 

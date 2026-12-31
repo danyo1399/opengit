@@ -4,6 +4,7 @@
  *
  * Pure module free of Node, Electron, and DOM APIs.
  */
+import { canonicalizeBotToolName, LEGACY_CHANNEL_TOOL_ALIASES } from './botTeams'
 import type { IssueProviderKind } from './issueTriage'
 import type { Issue, IssueDetails } from './types'
 
@@ -437,7 +438,9 @@ export function matchesWorkflowPermission(pattern: string, toolName: string, cat
   const p = pattern.trim()
   if (!p) return false
   if (p === '*') return true
-  if (p === toolName) return true
+  const canonicalTool = canonicalizeBotToolName(toolName)
+  const canonicalPattern = canonicalizeBotToolName(p)
+  if (p === toolName || canonicalPattern === canonicalTool) return true
   if (p === category) return true
   if (p.endsWith(':*')) {
     const cat = p.slice(0, -2)
@@ -445,7 +448,12 @@ export function matchesWorkflowPermission(pattern: string, toolName: string, cat
   }
   if (p.endsWith('*')) {
     const prefix = p.slice(0, -1)
-    return prefix.length > 0 && toolName.startsWith(prefix)
+    if (prefix.length === 0) return false
+    if (canonicalTool.startsWith(prefix) || toolName.startsWith(prefix)) return true
+    for (const [legacy, canonical] of Object.entries(LEGACY_CHANNEL_TOOL_ALIASES)) {
+      if (canonical === canonicalTool && legacy.startsWith(prefix)) return true
+    }
+    return false
   }
   return false
 }

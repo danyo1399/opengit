@@ -29,7 +29,7 @@ export interface MessageQuote {
 }
 
 /**
- * Semantic kind of a direct bot-to-bot message (omitted for channel messages and legacy payloads).
+ * Semantic kind of a direct bot-to-bot message (omitted for team messages and legacy payloads).
  * - `'request'`: initiated via `message_bot` (or legacy direct messages without `directKind`), carrying a required response obligation and sender `direct_wait` task.
  * - `'reply'`: delivered via `respond_to_message`, carrying an optional response context with no pre-settle enforcement/reminders and no reciprocal `direct_wait` task.
  */
@@ -57,11 +57,11 @@ export type MessageOrigin =
       kind: 'bot'
       botId: string
       botName?: string
-      channelId?: string
-      channelSeq?: number
-      /** Referenced `replyToSeq` of the triggering channel event, when applicable. */
+      teamId?: string
+      teamSeq?: number
+      /** Referenced `replyToSeq` of the triggering team event, when applicable. */
       replyToSeq?: number
-      /** Direct bot-to-bot message semantic kind (`'request'` vs `'reply'`; omitted for channel and legacy messages). */
+      /** Direct bot-to-bot message semantic kind (`'request'` vs `'reply'`; omitted for team and legacy messages). */
       directKind?: DirectBotMessageKind
       /** Structured reply correlation metadata for direct `respond_to_message` replies (independent of `quotedMessageId`). */
       replyTo?: DirectBotMessageReplyTo
@@ -70,8 +70,8 @@ export type MessageOrigin =
       kind: 'system'
       source?: string
       label?: string
-      channelId?: string
-      channelSeq?: number
+      teamId?: string
+      teamSeq?: number
       routineId?: string
       routineName?: string
       runId?: string
@@ -82,6 +82,53 @@ export type MessageOrigin =
       timezone?: string
       triggerKind?: 'scheduled' | 'retry' | 'catch-up' | 'manual'
     }
+
+/** Structured team-response evidence persisted for `respond_to_team_message` tool calls (startup reconciliation). */
+export interface BotTeamResponseMeta {
+  responded: true
+  mode: 'replied' | 'no_response'
+  teamId: string
+  teamSeq: number
+  responseTeamSeq?: number
+  turnId?: string
+}
+
+/**
+ * Dual-read parser for persisted tool-call team-response metadata.
+ * Accepts canonical `teamResponse` (`teamId`, `teamSeq`, `responseTeamSeq`) as well as
+ * pre-v33 legacy `channelResponse` (`channelId`, `channelSeq`, `responseChannelSeq`).
+ */
+export function parseTeamResponseMeta(raw: unknown): BotTeamResponseMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  if (obj.responded !== true) return undefined
+  const teamId =
+    typeof obj.teamId === 'string' && obj.teamId.trim()
+      ? obj.teamId.trim()
+      : typeof obj.channelId === 'string' && obj.channelId.trim()
+        ? obj.channelId.trim()
+        : ''
+  const rawSeq = typeof obj.teamSeq === 'number' ? obj.teamSeq : obj.channelSeq
+  const teamSeq =
+    typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : undefined
+  if (!teamId || teamSeq === undefined) return undefined
+  const mode: 'replied' | 'no_response' = obj.mode === 'no_response' ? 'no_response' : 'replied'
+  const rawRespSeq =
+    typeof obj.responseTeamSeq === 'number' ? obj.responseTeamSeq : obj.responseChannelSeq
+  const responseTeamSeq =
+    typeof rawRespSeq === 'number' && Number.isSafeInteger(rawRespSeq) && rawRespSeq > 0
+      ? rawRespSeq
+      : undefined
+  const turnId = typeof obj.turnId === 'string' && obj.turnId.trim() ? obj.turnId.trim() : undefined
+  return {
+    responded: true,
+    mode,
+    teamId,
+    teamSeq,
+    ...(responseTeamSeq !== undefined ? { responseTeamSeq } : {}),
+    ...(turnId ? { turnId } : {}),
+  }
+}
 
 /** Whether a transcript item is a routine trigger prompt persisted as a system-origin message. */
 export function isRoutineTriggerItem(item: AgentTranscriptItem): boolean {
@@ -195,15 +242,8 @@ export type AgentChatEvent =
       outputStorageTruncated?: boolean
       durationMs?: number
       linkedOutgoingMessageId?: string
-      /** Structured channel-response evidence persisted for `respond_to_channel_message` tool calls (startup reconciliation). */
-      channelResponse?: {
-        responded: true
-        mode: 'replied' | 'no_response'
-        channelId: string
-        channelSeq: number
-        responseChannelSeq?: number
-        turnId?: string
-      }
+      /** Structured team-response evidence persisted for `respond_to_team_message` tool calls (startup reconciliation). */
+      teamResponse?: BotTeamResponseMeta
       at?: number
     }
   /** A tool call waits for the user to allow it. */
@@ -329,15 +369,8 @@ export type AgentTranscriptItem =
       durationMs?: number
       /** When set, this successful direct-message tool call is represented by the linked outgoing message row. */
       linkedOutgoingMessageId?: string
-      /** Structured channel-response evidence persisted for `respond_to_channel_message` tool calls (startup reconciliation). */
-      channelResponse?: {
-        responded: true
-        mode: 'replied' | 'no_response'
-        channelId: string
-        channelSeq: number
-        responseChannelSeq?: number
-        turnId?: string
-      }
+      /** Structured team-response evidence persisted for `respond_to_team_message` tool calls (startup reconciliation). */
+      teamResponse?: BotTeamResponseMeta
       approval?: { requestId: string; answer: AgentApprovalState; allowAlways?: boolean }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
@@ -1664,6 +1697,7 @@ export function toolSummary(tool: string, args: unknown): string {
       const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
       return `${snippet}${attSuffix}${quoteSuffix}`.trim() || 'reply'
     }
+    case 'post_team_message':
     case 'post_channel_message': {
       const replySeq =
         typeof input.replyToSeq === 'number' && Number.isSafeInteger(input.replyToSeq) && input.replyToSeq > 0
@@ -1677,26 +1711,30 @@ export function toolSummary(tool: string, args: unknown): string {
       if (snippet) return `${replyPrefix}${snippet}${attSuffix}`.trim()
       if (replySeq !== null && attSuffix) return `reply #${replySeq}${attSuffix}`
       if (replySeq !== null) return `reply #${replySeq}`
-      return attSuffix.trim() || 'channel post'
+      return attSuffix.trim() || 'team post'
     }
+    case 'respond_to_team_message':
     case 'respond_to_channel_message': {
       if (input.noResponse === true) return 'no response'
       const body = text('text').replace(/\s+/g, ' ').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
       const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
       const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
-      return `${snippet}${attSuffix}`.trim() || 'channel reply'
+      return `${snippet}${attSuffix}`.trim() || 'team reply'
     }
+    case 'read_team':
     case 'read_channel': {
       const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) ? Math.floor(input.limit) : null
       return limit ? `limit ${limit}` : 'catch up'
     }
+    case 'get_team_event':
     case 'get_channel_event': {
       const seq = typeof input.seq === 'number' && Number.isSafeInteger(input.seq) && input.seq > 0 ? input.seq : null
       const offset = typeof input.offset === 'number' && Number.isFinite(input.offset) && input.offset > 0 ? Math.floor(input.offset) : 0
       if (seq !== null) return offset > 0 ? `#${seq} (offset ${offset})` : `#${seq}`
       return 'event'
     }
+    case 'search_team':
     case 'search_channel': {
       const q = text('query').replace(/\s+/g, ' ').trim()
       const parts: string[] = []
@@ -1785,8 +1823,8 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'list_bots': {
       const scope = text('scope')
       const scopeLabel =
-        scope === 'channel'
-          ? 'channel'
+        scope === 'team' || scope === 'channel'
+          ? 'team'
           : scope === 'peers'
             ? 'peers'
             : scope === 'all'
@@ -1797,7 +1835,7 @@ export function toolSummary(tool: string, args: unknown): string {
                   ? 'children'
                   : input.includeDescendants
                     ? 'all descendants'
-                    : 'channel'
+                    : 'team'
       const parts = [scopeLabel]
       const section = text('section').trim()
       const search = text('search').trim().replace(/\s+/g, ' ')
@@ -2145,10 +2183,11 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'message_bot':
+    case 'post_team_message':
     case 'post_channel_message': {
       const target = tool === 'message_bot' ? text('botId').trim() : ''
       const replySeq =
-        tool === 'post_channel_message' &&
+        (tool === 'post_team_message' || tool === 'post_channel_message') &&
         typeof input.replyToSeq === 'number' &&
         Number.isSafeInteger(input.replyToSeq) &&
         input.replyToSeq > 0
@@ -2180,6 +2219,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'respond_to_message':
+    case 'respond_to_team_message':
     case 'respond_to_channel_message': {
       if (input.noResponse === true) return undefined
       const body = text('text').trim()
@@ -2810,8 +2850,8 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
                 ...(event.linkedOutgoingMessageId && !event.isError
                   ? { linkedOutgoingMessageId: event.linkedOutgoingMessageId }
                   : {}),
-                ...(event.channelResponse && !event.isError
-                  ? { channelResponse: event.channelResponse }
+                ...(event.teamResponse && !event.isError
+                  ? { teamResponse: event.teamResponse }
                   : {}),
               }
             },

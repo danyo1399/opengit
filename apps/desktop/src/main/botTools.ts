@@ -276,7 +276,7 @@ function resolveOptionalSourceMessageId(
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; team leaders may specify one of their direct team members.',
 } as const
 
 /** Build the SQLite-backed retrieval, pin, rule, and skill `BotTool` definitions. */
@@ -834,7 +834,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     promptSnippet:
       'Save or update a concise, standalone rule for stable cross-session context only (user preference, standing instruction, enduring constraint/convention, recurring entity, or reference fact — not specs, plans, or task details)',
     description:
-      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules with update_rule to revise existing rules in place, or remove_rule to clean up outdated or obsolete rules. Channel owners may pass optional botId to manage an owned direct sub-bot’s rules.',
+      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules with update_rule to revise existing rules in place, or remove_rule to clean up outdated or obsolete rules. Team leaders may pass optional botId to manage a direct team member’s rules.',
     parameters: {
       type: 'object',
       properties: {
@@ -917,7 +917,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Search or list saved rules for this bot (or an owned direct sub-bot via botId)',
     description:
-      'Search saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with update_rule and remove_rule. Channel owners may pass optional botId to inspect an owned direct sub-bot’s rules.',
+      'Search saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with update_rule and remove_rule. Team leaders may pass optional botId to inspect a direct team member’s rules.',
     parameters: {
       type: 'object',
       properties: {
@@ -983,7 +983,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Update one saved rule in place by its numeric #id while preserving its #id and source message',
     description:
-      'Update a single saved rule belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) in place by its numeric #id (discover rule IDs via list_rules), preserving its #id and source message. Follow the same stable cross-session rule-worthiness policy as add_rule: store only concise, standalone statements (one or two sentences) for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts that will still matter in future sessions unrelated to the current task and are not already recorded in a GitHub issue, doc, or attachment — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details. Rejects missing or cross-bot IDs, empty content, and duplicate collisions with another existing rule; updating with the same normalized content is an idempotent no-op.',
+      'Update a single saved rule belonging to this bot (or an owned direct team member when botId is passed by its team leader) in place by its numeric #id (discover rule IDs via list_rules), preserving its #id and source message. Follow the same stable cross-session rule-worthiness policy as add_rule: store only concise, standalone statements (one or two sentences) for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts that will still matter in future sessions unrelated to the current task and are not already recorded in a GitHub issue, doc, or attachment — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details. Rejects missing or cross-bot IDs, empty content, and duplicate collisions with another existing rule; updating with the same normalized content is an idempotent no-op.',
     parameters: {
       type: 'object',
       properties: {
@@ -1084,7 +1084,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved rule by its numeric #id',
     description:
-      'Delete a single saved rule belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by its numeric #id (as shown in list_rules output). Use to remove outdated or obsolete rules, or anything the user asks you to forget.',
+      'Delete a single saved rule belonging to this bot (or an owned direct team member when botId is passed by its team leader) by its numeric #id (as shown in list_rules output). Use to remove outdated or obsolete rules, or anything the user asks you to forget.',
     parameters: {
       type: 'object',
       properties: {
@@ -1145,7 +1145,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Search or list effective skills (bot-local and included Skill Library/external) for this bot or an owned direct sub-bot',
     description:
-      'Search effective skills (bot-local skills plus included profile Skill Library and external folder skills) by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries with unambiguous skill handles; call get_skill to load full instructions, scripts, and attached files. Channel owners may pass optional botId to inspect an owned direct sub-bot’s effective skills.',
+      'Search effective skills (bot-local skills plus included profile Skill Library and external folder skills) by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries with unambiguous skill handles; call get_skill to load full instructions, scripts, and attached files. Team leaders may pass optional botId to inspect a direct team member’s effective skills.',
     parameters: {
       type: 'object',
       properties: {
@@ -1640,7 +1640,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: `Save or update a reusable skill (name, ≤${BOT_SKILL_DESCRIPTION_MAX_CHARS}-char description, instructions, and optional linked/removed attachments)`,
     description:
-      `Save a reusable skill for this bot (or an owned direct sub-bot when botId is passed by its channel owner), or update an existing skill with the same normalized name. Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤${BOT_SKILL_NAME_MAX_CHARS} chars), description is a required concise single-line routing summary (≤${BOT_SKILL_DESCRIPTION_MAX_CHARS} chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached target-bot-owned attachment IDs — e.g. files stored via bot_attachment_add for that bot — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.`,
+      `Save a reusable skill for this bot (or an owned direct team member when botId is passed by its team leader), or update an existing skill with the same normalized name. Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤${BOT_SKILL_NAME_MAX_CHARS} chars), description is a required concise single-line routing summary (≤${BOT_SKILL_DESCRIPTION_MAX_CHARS} chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached target-bot-owned attachment IDs — e.g. files stored via bot_attachment_add for that bot — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.`,
     parameters: {
       type: 'object',
       properties: {
@@ -1846,7 +1846,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved skill by its numeric id or slug name',
     description:
-      'Permanently delete a saved bot-local skill belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by its numeric id or slug name (and any attachments linked to that skill).',
+      'Permanently delete a saved bot-local skill belonging to this bot (or an owned direct team member when botId is passed by its team leader) by its numeric id or slug name (and any attachments linked to that skill).',
     parameters: {
       type: 'object',
       properties: {
@@ -2096,7 +2096,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Create or update a tagged Markdown memory document (supports [[Wikilinks]])',
     description:
-      'Create or update a durable per-bot Markdown memory document (for this bot, or an owned direct sub-bot when botId is passed by its channel owner). Creating requires `name` (title) and `content`. Updating by `id` may rename the document and atomically updates matching [[Wikilinks]] across the bot’s memory documents (preserving aliases and code spans). When `tags` is provided, replaces the document’s tags atomically using existing tags (unknown tags fail instead of being silently created); omit `tags` to preserve existing tags.',
+      'Create or update a durable per-bot Markdown memory document (for this bot, or an owned direct team member when botId is passed by its team leader). Creating requires `name` (title) and `content`. Updating by `id` may rename the document and atomically updates matching [[Wikilinks]] across the bot’s memory documents (preserving aliases and code spans). When `tags` is provided, replaces the document’s tags atomically using existing tags (unknown tags fail instead of being silently created); omit `tags` to preserve existing tags.',
     parameters: {
       type: 'object',
       properties: {
@@ -2263,7 +2263,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Search or list saved memory documents by query and/or tags',
     description:
-      'List or full-text search durable memory documents for this bot (or an owned direct sub-bot when botId is passed by its channel owner). Filter optionally by `query`, `tag`, and/or `tags` (AND semantics across tags via tag links). Returns ids, titles, summaries, tags, and timestamps without touching last_used_at.',
+      'List or full-text search durable memory documents for this bot (or an owned direct team member when botId is passed by its team leader). Filter optionally by `query`, `tag`, and/or `tags` (AND semantics across tags via tag links). Returns ids, titles, summaries, tags, and timestamps without touching last_used_at.',
     parameters: {
       type: 'object',
       properties: {
@@ -2400,7 +2400,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Read a full memory document by id, title, or [[Wikilink]] target',
     description:
-      'Read the full Markdown content, tags, timestamps, and resolved outgoing [[Wikilink]] metadata for one memory document belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner). Accepts numeric `id`, title, or wikilink target (`[[Title]]` / `[[Title|Label]]`). Touches last_used_at; never creates missing targets.',
+      'Read the full Markdown content, tags, timestamps, and resolved outgoing [[Wikilink]] metadata for one memory document belonging to this bot (or an owned direct team member when botId is passed by its team leader). Accepts numeric `id`, title, or wikilink target (`[[Title]]` / `[[Title|Label]]`). Touches last_used_at; never creates missing targets.',
     parameters: {
       type: 'object',
       properties: {
@@ -2500,7 +2500,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved memory document by id or title',
     description:
-      'Permanently delete a saved memory document belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by numeric `id` or title (`name`), removing its FTS entry, tag links, and any linked attachments.',
+      'Permanently delete a saved memory document belonging to this bot (or an owned direct team member when botId is passed by its team leader) by numeric `id` or title (`name`), removing its FTS entry, tag links, and any linked attachments.',
     parameters: {
       type: 'object',
       properties: {
@@ -2579,7 +2579,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'List all memory tags and their document counts',
     description:
-      'List all memory tags defined for this bot (or an owned direct sub-bot when botId is passed by its channel owner), including the number of memory documents linked to each tag.',
+      'List all memory tags defined for this bot (or an owned direct team member when botId is passed by its team leader), including the number of memory documents linked to each tag.',
     parameters: {
       type: 'object',
       properties: {
@@ -2638,7 +2638,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Create, assign, remove, rename, or delete memory tags',
     description:
-      `Manage per-bot memory tags (for this bot, or an owned direct sub-bot when botId is passed by its channel owner). Actions: "create" (explicit & idempotent, max ${BOT_MEMORY_TAG_MAX_CHARS} chars, no newlines/commas), "add" (assign existing tag to a memory by memoryId/memoryName; errors on unknown tag), "remove" (unassign tag from a memory), "rename" (rename tag preserving all links via newName), "delete" (delete tag and its links atomically).`,
+      `Manage per-bot memory tags (for this bot, or an owned direct team member when botId is passed by its team leader). Actions: "create" (explicit & idempotent, max ${BOT_MEMORY_TAG_MAX_CHARS} chars, no newlines/commas), "add" (assign existing tag to a memory by memoryId/memoryName; errors on unknown tag), "remove" (unassign tag from a memory), "rename" (rename tag preserving all links via newName), "delete" (delete tag and its links atomically).`,
     parameters: {
       type: 'object',
       properties: {

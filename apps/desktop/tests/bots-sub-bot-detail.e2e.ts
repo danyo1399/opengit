@@ -214,22 +214,22 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       expect(await botsPage.getByTestId('bot-row').count()).toBe(1)
       expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${setup.subId}"]`).count()).toBe(0)
 
-      // Open parent bot -> Channel sub-view
+      // Open parent bot -> Team sub-view
       await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${setup.ownerId}"]`).click()
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
 
-      // First test opening via participant transcript preview drawer -> "Open sub-bot" button
-      const subParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
-      await subParticipant.locator('button.og-bots__channel-participant-btn').click()
-      await botsPage.getByTestId('bot-channel-transcript-drawer').waitFor()
-      await botsPage.getByTestId('bot-channel-drawer-open-subbot').click()
+      // First test opening via participant transcript preview drawer -> "Open team member" button
+      const subParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${setup.subId}"]`)
+      await subParticipant.locator('button.og-bots__team-participant-btn').click()
+      await botsPage.getByTestId('bot-team-transcript-drawer').waitFor()
+      await botsPage.getByTestId('bot-team-drawer-open-member').click()
 
-      // Verify sub-bot detail view opened with identity, parent badge, inherited section, and NO channel toggle
+      // Verify sub-bot detail view opened with identity, parent badge, inherited section, and NO team toggle
       await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub').waitFor()
       expect(await botsPage.getByTestId('bot-subbot-parent-badge').textContent()).toContain('Channel Lead')
       expect(await botsPage.getByTestId('bot-subbot-section-badge').textContent()).toContain('Platform')
-      expect(await botsPage.getByTestId('bot-channel-toggle').count()).toBe(0)
+      expect(await botsPage.getByTestId('bot-team-toggle').count()).toBe(0)
 
       // Direct user chat with sub-bot
       await botsPage.getByTestId('bot-input').fill('DIRECT_SUB_PING please answer')
@@ -277,9 +277,9 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         .toContain('Sub Owned Workflow')
       await botsPage.getByTestId('bot-workflows-back').click()
 
-      // Edit sub-bot dialog: shows read-only canonical Bot ID + Copy, parent, inherited section, fixed backend; saves rename
+      // Edit team member dialog: shows read-only canonical Bot ID + Copy, parent, inherited section, fixed backend; saves rename
       await botsPage.getByTestId('bot-edit').click()
-      const editDialog = botsPage.getByRole('dialog', { name: 'Edit sub-bot' })
+      const editDialog = botsPage.getByRole('dialog', { name: 'Edit team member' })
       await editDialog.waitFor()
       const subIdRow = editDialog.getByTestId('bot-edit-id-row')
       await subIdRow.waitFor()
@@ -310,17 +310,17 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await clearDialog.getByRole('button', { name: 'New conversation' }).click()
       await expect.poll(() => botsPage.getByTestId('bot-message-assistant').count()).toBe(0)
 
-      // Back button returns directly to parent's Channel view with updated sub-bot name and ZERO settle event from direct user chat
+      // Back button returns directly to parent's Team view with updated member name and ZERO settle event from direct user chat
       await botsPage.getByTestId('bot-back').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
-      expect(await botsPage.getByTestId('bot-channel-participants').textContent()).toContain('Worker Sub Renamed')
+      await botsPage.getByTestId('bot-team-view').waitFor()
+      expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Worker Sub Renamed')
       expect(
-        await botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').count(),
+        await botsPage.locator('[data-testid="bot-team-event"][data-event-type="bot.turn.settled"]').count(),
       ).toBe(0)
 
-      // Re-open sub-bot via explicit `channel-subbot-open` button on participant row
-      const renamedParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
-      await renamedParticipant.getByTestId('channel-subbot-open').click()
+      // Re-open team member via explicit `team-member-open` button on participant row
+      const renamedParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${setup.subId}"]`)
+      await renamedParticipant.getByTestId('team-member-open').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
       // Verify Activity Log › Bots filter lists the sub-bot with parent attribution (FR-9)
@@ -342,23 +342,23 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await page.locator('[data-tab-id^="repo:"]').first().click()
       await botsPage.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
-      // Delete the sub-bot from its detail view
+      // Delete the team member from its detail view
       await botsPage.getByTestId('bot-delete').click()
       const delDialog = botsPage.getByRole('dialog')
       await delDialog.waitFor()
-      expect(await delDialog.textContent()).toContain('Delete sub-bot "Worker Sub Renamed"?')
-      await delDialog.getByRole('button', { name: 'Delete sub-bot' }).click()
+      expect(await delDialog.textContent()).toContain('Delete team member "Worker Sub Renamed"?')
+      await delDialog.getByRole('button', { name: 'Delete team member' }).click()
 
-      // Deleting an open sub-bot returns cleanly to parent's Channel view with `bot.left` retained
-      // and the deleted sub-bot hidden from the participant roster by default behind the toggle (#221).
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      // Deleting an open team member returns cleanly to parent's Team view with `bot.left` retained
+      // and the deleted member hidden from the roster by default behind the toggle (#221).
+      await botsPage.getByTestId('bot-team-view').waitFor()
       await expect.poll(() => existsSync(setup.subHomeDir)).toBe(false)
-      await botsPage.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
+      await botsPage.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor()
       await expect
-        .poll(() => botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`).count())
+        .poll(() => botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${setup.subId}"]`).count())
         .toBe(0)
-      expect(await botsPage.getByTestId('bot-channel-participants').textContent()).toContain('Participants (1)')
-      const desktopToggle = botsPage.getByTestId('bot-channel-show-deleted-toggle')
+      expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Team (1)')
+      const desktopToggle = botsPage.getByTestId('bot-team-show-deleted-toggle')
       await desktopToggle.waitFor()
       expect(await desktopToggle.getAttribute('aria-pressed')).toBe('false')
       expect(await desktopToggle.textContent()).toBe('Show deleted bots (1)')
@@ -410,14 +410,14 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         return { ownerId: owner.value.id, subId: sub.value.id }
       })) as { ownerId: string; subId: string }
 
-      // Open parent -> Channel -> click Open sub-bot for CLI Sub
+      // Open parent -> Team -> click Open team member for CLI Sub
       const botsPage = await openBotsWindow(app)
       await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ids.ownerId}"]`).click()
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
       await botsPage
-        .locator(`[data-testid="bot-channel-participant"][data-bot-id="${ids.subId}"]`)
-        .getByTestId('channel-subbot-open')
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${ids.subId}"]`)
+        .getByTestId('team-member-open')
         .click()
 
       await botsPage.getByTestId('bot-chat-title').getByText('CLI Sub').waitFor()
@@ -453,9 +453,9 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         .poll(async () => (await botsPage.getByTestId('bot-cli-model-display').textContent()) ?? '')
         .toContain('gemini-2.5-flash')
 
-      // Back returns to parent Channel
+      // Back returns to parent Team
       await botsPage.getByTestId('bot-back').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
+      await botsPage.getByTestId('bot-team-view').waitFor()
     },
   )
 
@@ -687,22 +687,22 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await page.getByTestId('remote-login-submit').click()
       await page.getByTestId('bots-list').waitFor()
 
-      // 1. Sub-bots hidden from top-level list; parent shows sub-bot count indicator
+      // 1. Sub-bots hidden from top-level list; leader shows team member count indicator
       await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
       const ownerRow = page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`)
-      expect(await ownerRow.getByTestId('bot-row-channel-indicator').textContent()).toContain('2')
+      expect(await ownerRow.getByTestId('bot-row-team-indicator').textContent()).toContain('2')
 
-      // 2. Open parent Channel & Sub-bots view via desktop row action menu
+      // 2. Open leader Team view via desktop row action menu
       await ownerRow.getByTestId('bot-row-menu-btn').click()
       await page.getByTestId('bot-row-context-menu').waitFor()
-      await page.getByTestId('bot-context-channel').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(3)
+      await page.getByTestId('bot-context-team').click()
+      await page.getByTestId('bot-team-view').waitFor()
+      await expect.poll(() => page.getByTestId('bot-team-participant').count()).toBe(3)
 
       // 3. Open subA full detail view
       await page
-        .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subA.id}"]`)
-        .getByTestId('channel-subbot-open')
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subA.id}"]`)
+        .getByTestId('team-member-open')
         .click()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Alpha').waitFor()
       expect(await page.getByTestId('bot-subbot-parent-badge').textContent()).toContain('RW Parent')
@@ -766,58 +766,58 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await page.reload()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Alpha Renamed').waitFor()
 
-      // Back returns to parent Channel; verify live `bots:channel` SSE updates stream without manual refresh
+      // Back returns to parent Team; verify live `bots:team` SSE updates stream without manual refresh
       await page.getByTestId('bot-back').click()
-      await page.getByTestId('bot-channel-view').waitFor()
+      await page.getByTestId('bot-team-view').waitFor()
       await botsMgr.api.update(subB.id, { name: 'RW Sub Beta Live' })
       await page
-        .locator('[data-testid="bot-channel-event"][data-event-type="bot.renamed"]')
+        .locator('[data-testid="bot-team-event"][data-event-type="bot.renamed"]')
         .filter({ hasText: 'RW Sub Beta Live' })
         .waitFor({ timeout: 10_000 })
 
       // Open subB, then delete subB server-side to verify graceful concurrent deletion recovery!
       await page
-        .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subB.id}"]`)
-        .getByTestId('channel-subbot-open')
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subB.id}"]`)
+        .getByTestId('team-member-open')
         .click()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Beta Live').waitFor()
       await botsMgr.api.delete(subB.id)
-      // Automatically recovers to parent Channel view with a notice; deleted subB is hidden by default (#221)
-      await page.getByTestId('bot-channel-view').waitFor({ timeout: 10_000 })
+      // Automatically recovers to parent Team view with a notice; deleted subB is hidden by default (#221)
+      await page.getByTestId('bot-team-view').waitFor({ timeout: 10_000 })
       expect(page.url()).toContain(`/b/${owner.id}`)
       await expect
-        .poll(() => page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subB.id}"]`).count())
+        .poll(() => page.locator(`[data-testid="bot-team-participant"][data-bot-id="${subB.id}"]`).count())
         .toBe(0)
-      expect(await page.getByTestId('bot-channel-participants').textContent()).toContain('Participants (2)')
-      const rwSubToggle = page.getByTestId('bot-channel-show-deleted-toggle')
+      expect(await page.getByTestId('bot-team-participants').textContent()).toContain('Team (2)')
+      const rwSubToggle = page.getByTestId('bot-team-show-deleted-toggle')
       await rwSubToggle.waitFor()
       expect(await rwSubToggle.getAttribute('aria-pressed')).toBe('false')
       expect(await rwSubToggle.textContent()).toBe('Show deleted bots (1)')
 
-      // Mobile viewport (390x844): verify zero horizontal overflow in Channel & sub-bot detail
+      // Mobile viewport (390x844): verify zero horizontal overflow in Team & sub-bot detail
       await page.setViewportSize({ width: 390, height: 844 })
       await page
-        .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subA.id}"]`)
-        .getByTestId('channel-subbot-open')
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subA.id}"]`)
+        .getByTestId('team-member-open')
         .click()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Alpha Renamed').waitFor()
       const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
       expect(overflowPx).toBeLessThanOrEqual(1)
 
-      // Delete subA from Remote Web menu -> returns cleanly to parent Channel with both deleted sub-bots hidden by default
+      // Delete subA from Remote Web menu -> returns cleanly to parent Team with both deleted members hidden by default
       await page.getByTestId('bot-menu').click()
       await page.getByTestId('bot-delete').click()
       const delConfirm = page.getByTestId('confirm-dialog')
       await delConfirm.waitFor()
-      expect(await delConfirm.textContent()).toContain('Delete sub-bot "RW Sub Alpha Renamed"?')
+      expect(await delConfirm.textContent()).toContain('Delete team member "RW Sub Alpha Renamed"?')
       await delConfirm.getByTestId('confirm-ok').click()
-      await page.getByTestId('bot-channel-view').waitFor()
-      await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(1)
-      expect(await page.getByTestId('bot-channel-participants').textContent()).toContain('Participants (1)')
+      await page.getByTestId('bot-team-view').waitFor()
+      await expect.poll(() => page.getByTestId('bot-team-participant').count()).toBe(1)
+      expect(await page.getByTestId('bot-team-participants').textContent()).toContain('Team (1)')
       await expect.poll(() => rwSubToggle.textContent()).toBe('Show deleted bots (2)')
       expect(await rwSubToggle.getAttribute('aria-pressed')).toBe('false')
       await rwSubToggle.click()
-      await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(3)
+      await expect.poll(() => page.getByTestId('bot-team-participant').count()).toBe(3)
       const mobileChannelOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
       expect(mobileChannelOverflow).toBeLessThanOrEqual(1)
 

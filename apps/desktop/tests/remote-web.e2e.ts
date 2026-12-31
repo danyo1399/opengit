@@ -615,9 +615,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -924,9 +924,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -1381,9 +1381,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -1799,9 +1799,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -2348,9 +2348,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -2823,9 +2823,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => pins,
         setMessagePinned: async () => pins,
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -3440,9 +3440,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -4645,7 +4645,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.getByTestId('bot-row-context-menu').waitFor()
         await page.getByTestId('bot-context-delete').click()
         await expect.poll(() => page.getByTestId('confirm-dialog').isVisible()).toBe(true)
-        expect(await page.getByTestId('confirm-dialog').textContent()).toContain('1 sub-bot')
+        expect(await page.getByTestId('confirm-dialog').textContent()).toContain('1 team member')
         await page.getByTestId('confirm-cancel').click()
         await expect.poll(() => page.getByTestId('confirm-dialog').count()).toBe(0)
 
@@ -4868,9 +4868,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,
@@ -5624,9 +5624,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
-        getChannel: async (channelId) => ({
-          channelId,
-          ownerBotId: channelId,
+        getTeam: async (teamId) => ({
+          teamId,
+          leaderBotId: teamId,
           participants: [],
           events: [],
           hasMore: false,

@@ -365,10 +365,10 @@ export function BotFormDialog({
   )
 
   return (
-    <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label={bot ? (isSubBot ? 'Edit sub-bot' : 'Edit bot') : 'New bot'} data-testid="bot-form-dialog" onClick={onClose}>
+    <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label={bot ? (isSubBot ? 'Edit team member' : 'Edit bot') : 'New bot'} data-testid="bot-form-dialog" onClick={onClose}>
       <form className="rw-sheet" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void handleSubmit(e)}>
         <div className="rw-sheet__head">
-          <h2>{bot ? (isSubBot ? 'Edit sub-bot' : 'Edit bot') : 'New bot'}</h2>
+          <h2>{bot ? (isSubBot ? 'Edit team member' : 'Edit bot') : 'New bot'}</h2>
           <button type="button" className="rw-icon-btn" aria-label="Close" onClick={onClose}>
             <X className="rw-icon" aria-hidden />
           </button>

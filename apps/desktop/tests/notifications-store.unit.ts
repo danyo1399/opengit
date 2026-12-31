@@ -511,8 +511,8 @@ describe('notificationsStore engagement suppression', () => {
       // Direct bot-to-bot, channel-origin, and system-wake successes are suppressed by default.
       const automatedOrigins = [
         { kind: 'bot' as const, botId: 'bot-a', botName: 'Architect', directKind: 'request' as const },
-        { kind: 'bot' as const, botId: 'bot-a', botName: 'Architect', channelId: 'ch-1', channelSeq: 2, replyToSeq: 1 },
-        { kind: 'system' as const, source: 'channel-settle', label: 'Channel settle' },
+        { kind: 'bot' as const, botId: 'bot-a', botName: 'Architect', teamId: 'tm-1', teamSeq: 2, replyToSeq: 1 },
+        { kind: 'system' as const, source: 'team-settle', label: 'Team settle' },
         { kind: 'system' as const, source: 'background-job', label: 'Background job' },
         { kind: 'system' as const, source: 'cli-agent-watch', label: 'CLI agent watch' },
       ]

@@ -214,11 +214,12 @@ function createFakeBotsHarness(initial: {
       if (idx >= 0) bots.splice(idx, 1)
       emitList()
     },
-    async getChannel(botId: string) {
+    async getTeam(botId: string) {
       const bot = findBot(botId)
       return {
-        ownerBotId: botId,
-        ownerName: bot?.name ?? botId,
+        teamId: botId,
+        leaderBotId: botId,
+        leaderName: bot?.name ?? botId,
         participants: [],
         events: [],
         hasMore: false,
@@ -339,10 +340,10 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         compacting: false,
         waitingApproval: false,
         queuedCount: 0,
-        channel: {
-          channelId: 'bot-default',
-          subBotCount: 0,
-          activeSubBotCount: 0,
+        team: {
+          teamId: 'bot-default',
+          memberCount: 0,
+          activeMemberCount: 0,
           latestSeq: 0,
           latestEventAt: null,
           latestEventType: null,
@@ -366,10 +367,10 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
             queuedCount: 2,
             queueBlockedReason: 'Waiting on approval',
             activeTasks: { activeCount: 1, waitingCount: 1, runningCount: 0, topTasks: [] },
-            channel: {
-              channelId: 'bot-pinned',
-              subBotCount: 3,
-              activeSubBotCount: 1,
+            team: {
+              teamId: 'bot-pinned',
+              memberCount: 3,
+              activeMemberCount: 1,
               latestSeq: 9,
               latestEventAt: now - 120_000,
               latestEventType: null,
@@ -495,15 +496,15 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         })
         expect(cliMeta.find((c) => c.botId === 'bot-cli-down')?.title).toContain('Antigravity binary not found')
 
-        // Channel indicator pill is on line 2 (inside .rw-bot-row__badges), NOT line 1 (.rw-bot-row__top)
-        const channelPlacement = await page.evaluate(() => {
+        // Team indicator pill is on line 2 (inside .rw-bot-row__badges), NOT line 1 (.rw-bot-row__top)
+        const teamPlacement = await page.evaluate(() => {
           const row = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-pinned"]')!
           return {
-            inTop: Boolean(row.querySelector('.rw-bot-row__top [data-testid="bot-row-channel-indicator"]')),
-            inBadges: Boolean(row.querySelector('.rw-bot-row__badges [data-testid="bot-row-channel-indicator"]')),
+            inTop: Boolean(row.querySelector('.rw-bot-row__top [data-testid="bot-row-team-indicator"]')),
+            inBadges: Boolean(row.querySelector('.rw-bot-row__badges [data-testid="bot-row-team-indicator"]')),
           }
         })
-        expect(channelPlacement).toEqual({ inTop: false, inBadges: true })
+        expect(teamPlacement).toEqual({ inTop: false, inBadges: true })
 
         // Verify matrix: widths [220, 320, 560] x zooms [80, 100, 150]
         const widths = [220, 320, 560] as const
@@ -805,10 +806,10 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
             compacting: false,
             waitingApproval: false,
             queuedCount: 0,
-            channel: {
-              channelId: 'bot-a',
-              subBotCount: 1,
-              activeSubBotCount: 0,
+            team: {
+              teamId: 'bot-a',
+              memberCount: 1,
+              activeMemberCount: 0,
               latestSeq: 1,
               latestEventAt: now - 60_000,
               latestEventType: null,
@@ -843,10 +844,10 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
             compacting: false,
             waitingApproval: false,
             queuedCount: 0,
-            channel: {
-              channelId: 'bot-b',
-              subBotCount: 0,
-              activeSubBotCount: 0,
+            team: {
+              teamId: 'bot-b',
+              memberCount: 0,
+              activeMemberCount: 0,
               latestSeq: 0,
               latestEventAt: null,
               latestEventType: null,
@@ -1004,7 +1005,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         const alphaRow = tabletPage.locator('[data-testid="bot-row"][data-bot-id="bot-a"]')
         await alphaRow.getByTestId('bot-row-menu-btn').tap()
         await tabletPage.getByTestId('bot-row-context-menu').waitFor()
-        expect(await tabletPage.getByTestId('bot-context-channel').textContent()).toContain('(1)')
+        expect(await tabletPage.getByTestId('bot-context-team').textContent()).toContain('(1)')
         await tabletPage.getByTestId('bot-context-mark-read').tap()
         await expect.poll(() => alphaRow.getByTestId('bot-unread-badge').count()).toBe(0)
 

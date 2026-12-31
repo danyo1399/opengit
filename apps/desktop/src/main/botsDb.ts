@@ -16,6 +16,7 @@ import {
   hasMatchingTerminalCompactionNotice,
   isCompactionStartNotice,
   isTerminalCompactionNotice,
+  parseTeamResponseMeta,
   sanitizePersistedTranscript,
   type AgentApprovalState,
   type AgentAttachmentInfo,
@@ -47,30 +48,30 @@ import {
   CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX,
   botGroupNameError,
   botMessagePreview,
-  clampChannelReadLimit,
-  clampChannelSearchLimit,
-  clampChannelUiLimit,
+  clampTeamReadLimit,
+  clampTeamSearchLimit,
+  clampTeamUiLimit,
   clampTranscriptPageLimit,
   defaultBotBuiltinGroupCollapseState,
   deriveBotNameSlug,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
-  extractChannelEventSearchText,
+  extractTeamEventSearchText,
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
-  formatChannelEventForReadTool,
+  formatTeamEventForReadTool,
   isBuiltinBotGroupId,
   isValidBotAvatarColor,
   isValidBotAvatarImageVersion,
   isValidBotAvatarKind,
   isValidBotBackend,
-  isValidBotChannelEventType,
+  isValidBotTeamEventType,
   isValidBotKnowledgeKind,
   isValidCustomBotGroupId,
   isSupportedCliBotHarness,
   legacyBotAvatarColorId,
-  matchesChannelEventFilter,
-  matchesChannelEventSearch,
-  resolveChannelEventMentionsForDisplay,
+  matchesTeamEventFilter,
+  matchesTeamEventSearch,
+  resolveTeamEventMentionsForDisplay,
   memoryContentError,
   memoryTitleError,
   nextDefaultBotGroupName,
@@ -100,13 +101,13 @@ import {
   type BotAvatarColorId,
   type BotAvatarKind,
   type BotBackendKind,
-  type BotChannelCursor,
-  type BotChannelEvent,
-  type BotChannelEventFilter,
-  type BotChannelEventPayload,
-  type BotChannelEventType,
-  type BotChannelPayloadMap,
-  type BotChannelReadBatch,
+  type BotTeamCursor,
+  type BotTeamEvent,
+  type BotTeamEventFilter,
+  type BotTeamEventPayload,
+  type BotTeamEventType,
+  type BotTeamPayloadMap,
+  type BotTeamReadBatch,
   type BotCliHarnessId,
   type BotDetailCounts,
   type BotBuiltinGroupCollapseState,
@@ -421,7 +422,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 32
+export const BOTS_SCHEMA_VERSION = 33
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -464,12 +465,12 @@ function rowToWaitTaskRecord(row: Record<string, unknown>): BotWaitTaskRecord {
     kind,
     targetBotId: String(row.target_bot_id),
     targetBotName: typeof row.target_bot_name === 'string' ? row.target_bot_name : String(row.target_bot_id),
-    channelId: typeof row.channel_id === 'string' ? row.channel_id : null,
-    channelSeq: row.channel_seq === null || row.channel_seq === undefined ? null : Number(row.channel_seq),
-    responseChannelSeq:
-      row.response_channel_seq === null || row.response_channel_seq === undefined
+    teamId: typeof row.team_id === 'string' ? row.team_id : null,
+    teamSeq: row.team_seq === null || row.team_seq === undefined ? null : Number(row.team_seq),
+    responseTeamSeq:
+      row.response_team_seq === null || row.response_team_seq === undefined
         ? null
-        : Number(row.response_channel_seq),
+        : Number(row.response_team_seq),
     sourceMessageId: typeof row.source_message_id === 'string' ? row.source_message_id : null,
     toolCallId: typeof row.tool_call_id === 'string' ? row.tool_call_id : null,
     targetInboxId: typeof row.target_inbox_id === 'string' ? row.target_inbox_id : null,
@@ -1169,29 +1170,10 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       ...(typeof obj.linkedOutgoingMessageId === 'string' && obj.linkedOutgoingMessageId.trim()
         ? { linkedOutgoingMessageId: obj.linkedOutgoingMessageId.trim() }
         : {}),
-      ...(obj.channelResponse &&
-      typeof obj.channelResponse === 'object' &&
-      (obj.channelResponse as { responded?: unknown }).responded === true &&
-      typeof (obj.channelResponse as { channelId?: unknown }).channelId === 'string' &&
-      typeof (obj.channelResponse as { channelSeq?: unknown }).channelSeq === 'number'
-        ? {
-            channelResponse: {
-              responded: true as const,
-              mode:
-                (obj.channelResponse as { mode?: unknown }).mode === 'no_response'
-                  ? ('no_response' as const)
-                  : ('replied' as const),
-              channelId: (obj.channelResponse as { channelId: string }).channelId,
-              channelSeq: (obj.channelResponse as { channelSeq: number }).channelSeq,
-              ...(typeof (obj.channelResponse as { responseChannelSeq?: unknown }).responseChannelSeq === 'number'
-                ? { responseChannelSeq: (obj.channelResponse as { responseChannelSeq: number }).responseChannelSeq }
-                : {}),
-              ...(typeof (obj.channelResponse as { turnId?: unknown }).turnId === 'string'
-                ? { turnId: (obj.channelResponse as { turnId: string }).turnId }
-                : {}),
-            },
-          }
-        : {}),
+      ...(() => {
+        const teamResponse = parseTeamResponseMeta(obj.teamResponse ?? obj.channelResponse)
+        return teamResponse ? { teamResponse } : {}
+      })(),
       ...(approval ? { approval } : {}),
     }
   }
@@ -1320,7 +1302,7 @@ export interface InsertBotBootstrap {
 }
 
 export interface InsertBotResult {
-  joinedEvent: BotChannelEvent | null
+  joinedEvent: BotTeamEvent | null
   routines: BotRoutineRecord[]
 }
 
@@ -1377,7 +1359,7 @@ export interface BotsDb {
   ): InsertBotResult
   rollbackInsertedBot(
     id: string,
-    options?: { channelId?: string | null; joinedEventSeq?: number | null },
+    options?: { teamId?: string | null; joinedEventSeq?: number | null },
   ): void
   updateBot(
     id: string,
@@ -1665,8 +1647,8 @@ export interface BotsDb {
     kind: BotWaitTaskKind
     targetBotId: string
     targetBotName: string
-    channelId?: string | null
-    channelSeq?: number | null
+    teamId?: string | null
+    teamSeq?: number | null
     sourceMessageId?: string | null
     toolCallId?: string | null
     targetInboxId?: string | null
@@ -1682,12 +1664,12 @@ export interface BotsDb {
   }): { record: BotWaitTaskRecord; created: boolean }
   getWaitTask(id: string): BotWaitTaskRecord | null
   getWaitTaskByTargetInboxId(inboxId: string): BotWaitTaskRecord | null
-  getWaitTaskByChannelEvent(
-    channelId: string,
-    channelSeq: number,
+  getWaitTaskByTeamEvent(
+    teamId: string,
+    teamSeq: number,
     targetBotId?: string,
   ): BotWaitTaskRecord | null
-  listWaitTasksByChannelEvent(channelId: string, channelSeq: number): BotWaitTaskRecord[]
+  listWaitTasksByTeamEvent(teamId: string, teamSeq: number): BotWaitTaskRecord[]
   listWaitTasksForOwner(
     ownerBotId: string,
     options?: { activeOnly?: boolean; limit?: number },
@@ -1712,7 +1694,7 @@ export interface BotsDb {
       outcome: string
       finishedAt: number
       targetMessageId?: string | null
-      responseChannelSeq?: number | null
+      responseTeamSeq?: number | null
     },
   ): { record: BotWaitTaskRecord | null; transitioned: boolean }
   failWaitTask(
@@ -1743,20 +1725,20 @@ export interface BotsDb {
     options?: { limit?: number },
   ): HydratedTranscriptPage | null
   hydrateTranscript(botId: string, options?: { limit?: number }): HydratedTranscriptPage
-  appendChannelEvent<T extends BotChannelEventType>(input: {
-    channelId: string
+  appendTeamEvent<T extends BotTeamEventType>(input: {
+    teamId: string
     type: T
     actorBotId: string
-    payload: BotChannelPayloadMap[T]
+    payload: BotTeamPayloadMap[T]
     at?: number
-  }): Extract<BotChannelEvent, { type: T }>
-  getChannelEvent(channelId: string, seq: number): BotChannelEvent | null
-  getChannelLatestSeq(channelId: string): number
-  getChannelCursor(channelId: string, botId: string): BotChannelCursor | null
-  listChannelCursors(channelId: string): BotChannelCursor[]
-  setChannelCursor(channelId: string, botId: string, seq: number, updatedAt?: number): BotChannelCursor
-  consumeChannelEvents(
-    channelId: string,
+  }): Extract<BotTeamEvent, { type: T }>
+  getTeamEvent(teamId: string, seq: number): BotTeamEvent | null
+  getTeamLatestSeq(teamId: string): number
+  getTeamCursor(teamId: string, botId: string): BotTeamCursor | null
+  listTeamCursors(teamId: string): BotTeamCursor[]
+  setTeamCursor(teamId: string, botId: string, seq: number, updatedAt?: number): BotTeamCursor
+  consumeTeamEvents(
+    teamId: string,
     botId: string,
     options?: {
       limit?: number
@@ -1764,12 +1746,12 @@ export interface BotsDb {
       currentNameById?: ReadonlyMap<string, string>
       now?: number
     },
-  ): BotChannelReadBatch
-  searchChannelEvents(
-    channelId: string,
+  ): BotTeamReadBatch
+  searchTeamEvents(
+    teamId: string,
     options: {
       query?: string
-      types?: readonly BotChannelEventType[]
+      types?: readonly BotTeamEventType[]
       actorBotId?: string
       actorRaw?: string
       mentionBotId?: string
@@ -1781,46 +1763,46 @@ export interface BotsDb {
       currentNameById?: ReadonlyMap<string, string>
     },
   ): Array<{
-    event: BotChannelEvent
+    event: BotTeamEvent
     rank: number | null
     excerpt: string
   }>
-  findChannelResponseEvidenceForTurn(input: {
+  findTeamResponseEvidenceForTurn(input: {
     targetBotId: string
-    channelId: string
-    channelSeq: number
+    teamId: string
+    teamSeq: number
     targetTurnId: string
     targetMessageId?: string | null
   }): {
     outcome: 'replied' | 'no_response'
-    responseChannelSeq?: number
+    responseTeamSeq?: number
     at: number
   } | null
-  listChannelEventsPage(
-    channelId: string,
+  listTeamEventsPage(
+    teamId: string,
     options?: {
       beforeSeq?: number
-      filter?: BotChannelEventFilter
+      filter?: BotTeamEventFilter
       query?: string
       limit?: number
       currentNameById?: ReadonlyMap<string, string>
     },
   ): {
-    events: BotChannelEvent[]
+    events: BotTeamEvent[]
     hasMore: boolean
     oldestSeq: number | null
     newestSeq: number | null
     latestSeq: number
     totalEvents: number
   }
-  listChannelLeftParticipants(channelId: string): Array<{ botId: string; name: string; leftAt: number }>
-  getChannelSummaryMap(): Map<
+  listTeamLeftParticipants(teamId: string): Array<{ botId: string; name: string; leftAt: number }>
+  getTeamSummaryMap(): Map<
     string,
     {
       latestSeq: number
       latestEventAt: number | null
-      latestEventType: BotChannelEventType | null
-      latestEventPayload: BotChannelEventPayload | null
+      latestEventType: BotTeamEventType | null
+      latestEventPayload: BotTeamEventPayload | null
     }
   >
   close(): void
@@ -3372,22 +3354,41 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
         const updateSearchText = db.prepare('UPDATE bot_channel_events SET search_text = ? WHERE rowid = ?')
         for (const row of existingEvents) {
           const rawType = String(row.type ?? '')
-          const type: BotChannelEventType = isValidBotChannelEventType(rawType) ? rawType : 'channel.created'
-          let payload: unknown = {}
+          const actorBotId = String(row.actor_bot_id ?? '')
+          let parsed: Record<string, unknown> = {}
           try {
-            payload = JSON.parse(String(row.payload ?? '{}'))
+            const rawParsed = JSON.parse(String(row.payload ?? '{}'))
+            if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+              parsed = rawParsed as Record<string, unknown>
+            }
           } catch {
-            payload = {}
+            parsed = {}
+          }
+          const normalizedType: BotTeamEventType =
+            rawType === 'channel.created'
+              ? 'team.created'
+              : isValidBotTeamEventType(rawType)
+                ? rawType
+                : 'team.created'
+          const normalizedPayload: Record<string, unknown> = { ...parsed }
+          if (normalizedType === 'team.created') {
+            normalizedPayload.leaderBotId = normalizedPayload.leaderBotId ?? normalizedPayload.ownerBotId ?? actorBotId
+            normalizedPayload.leaderName = normalizedPayload.leaderName ?? normalizedPayload.ownerName ?? ''
+          } else if (normalizedType === 'bot.joined') {
+            normalizedPayload.role =
+              normalizedPayload.role === 'owner' || normalizedPayload.role === 'leader' ? 'leader' : 'member'
+          } else if (normalizedType === 'bot.turn.settled' && 'responseChannelSeq' in normalizedPayload) {
+            normalizedPayload.responseTeamSeq = normalizedPayload.responseTeamSeq ?? normalizedPayload.responseChannelSeq
           }
           const ev = {
-            channelId: String(row.channel_id),
+            teamId: String(row.channel_id),
             seq: Number(row.seq),
-            type,
-            actorBotId: String(row.actor_bot_id),
-            payload,
+            type: normalizedType,
+            actorBotId,
+            payload: normalizedPayload,
             at: Number(row.at),
-          } as BotChannelEvent
-          updateSearchText.run(extractChannelEventSearchText(ev), Number(row.rowid))
+          } as unknown as BotTeamEvent
+          updateSearchText.run(extractTeamEventSearchText(ev), Number(row.rowid))
         }
       }
 
@@ -3517,6 +3518,281 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 33,
+    description:
+      'Rename Bot Channel persistence tables, FTS, triggers, cursors, and wait-task schema to Bot Team domain',
+    up({ db }) {
+      // 1. Drop old FTS triggers and virtual table first (external-content FTS5 references bot_channel_events).
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_bot_channel_events_fts_insert;
+        DROP TRIGGER IF EXISTS trg_bot_channel_events_fts_delete;
+        DROP TRIGGER IF EXISTS trg_bot_channel_events_fts_update;
+        DROP TABLE IF EXISTS bot_channel_events_fts;
+      `)
+
+      // 2. Migrate bot_channel_events -> bot_team_events, normalizing types, payloads, and search_text.
+      db.exec(`
+        DROP INDEX IF EXISTS idx_bot_channel_events_channel_type_seq;
+        DROP INDEX IF EXISTS idx_bot_channel_events_channel_at;
+
+        CREATE TABLE bot_team_events (
+          team_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          seq          INTEGER NOT NULL,
+          type         TEXT NOT NULL,
+          actor_bot_id TEXT NOT NULL,
+          payload      TEXT NOT NULL,
+          at           INTEGER NOT NULL,
+          search_text  TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (team_id, seq)
+        );
+      `)
+
+      const hasLegacyChannelEvents = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_channel_events'")
+        .get()
+      if (hasLegacyChannelEvents) {
+        const legacyRows = db
+          .prepare('SELECT channel_id, seq, type, actor_bot_id, payload, at FROM bot_channel_events ORDER BY channel_id ASC, seq ASC')
+          .all()
+        const insertTeamEvent = db.prepare(`
+          INSERT INTO bot_team_events (team_id, seq, type, actor_bot_id, payload, at, search_text)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        for (const row of legacyRows) {
+          const teamId = String(row.channel_id)
+          const seq = Number(row.seq)
+          const rawType = String(row.type ?? '')
+          const actorBotId = String(row.actor_bot_id ?? '')
+          const at = Number(row.at ?? 0)
+          const normalizedType: BotTeamEventType =
+            rawType === 'channel.created'
+              ? 'team.created'
+              : isValidBotTeamEventType(rawType)
+                ? rawType
+                : 'team.created'
+
+          let parsedPayload: Record<string, unknown> = {}
+          try {
+            const rawParsed = JSON.parse(String(row.payload ?? '{}'))
+            if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+              parsedPayload = { ...(rawParsed as Record<string, unknown>) }
+            }
+          } catch {
+            parsedPayload = {}
+          }
+
+          if (normalizedType === 'team.created') {
+            const leaderBotId =
+              typeof parsedPayload.leaderBotId === 'string' && parsedPayload.leaderBotId.trim()
+                ? parsedPayload.leaderBotId
+                : typeof parsedPayload.ownerBotId === 'string' && parsedPayload.ownerBotId.trim()
+                  ? parsedPayload.ownerBotId
+                  : actorBotId || teamId
+            const leaderName =
+              typeof parsedPayload.leaderName === 'string'
+                ? parsedPayload.leaderName
+                : typeof parsedPayload.ownerName === 'string'
+                  ? parsedPayload.ownerName
+                  : leaderBotId
+            delete parsedPayload.ownerBotId
+            delete parsedPayload.ownerName
+            parsedPayload.leaderBotId = leaderBotId
+            parsedPayload.leaderName = leaderName
+          } else if (normalizedType === 'bot.joined') {
+            const rawRole = parsedPayload.role
+            parsedPayload.role = rawRole === 'owner' || rawRole === 'leader' ? 'leader' : 'member'
+          } else if (normalizedType === 'bot.turn.settled') {
+            if (Object.prototype.hasOwnProperty.call(parsedPayload, 'responseChannelSeq')) {
+              if (parsedPayload.responseTeamSeq === undefined) {
+                parsedPayload.responseTeamSeq = parsedPayload.responseChannelSeq
+              }
+              delete parsedPayload.responseChannelSeq
+            }
+          }
+
+          const normalizedEvent = {
+            teamId,
+            seq,
+            type: normalizedType,
+            actorBotId,
+            payload: parsedPayload,
+            at,
+          } as unknown as BotTeamEvent
+          const searchText = extractTeamEventSearchText(normalizedEvent)
+          insertTeamEvent.run(teamId, seq, normalizedType, actorBotId, JSON.stringify(parsedPayload), at, searchText)
+        }
+        db.exec(`DROP TABLE bot_channel_events;`)
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_team_events_team_type_seq
+          ON bot_team_events(team_id, type, seq);
+        CREATE INDEX IF NOT EXISTS idx_bot_team_events_team_at
+          ON bot_team_events(team_id, at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_team_events_fts USING fts5(
+          search_text,
+          content='bot_team_events',
+          content_rowid='rowid',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_team_events_fts(bot_team_events_fts) VALUES('rebuild');
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_team_events_fts_insert
+        AFTER INSERT ON bot_team_events
+        BEGIN
+          INSERT INTO bot_team_events_fts(rowid, search_text) VALUES (NEW.rowid, NEW.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_team_events_fts_delete
+        AFTER DELETE ON bot_team_events
+        BEGIN
+          INSERT INTO bot_team_events_fts(bot_team_events_fts, rowid, search_text)
+          VALUES ('delete', OLD.rowid, OLD.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_team_events_fts_update
+        AFTER UPDATE OF search_text ON bot_team_events
+        BEGIN
+          INSERT INTO bot_team_events_fts(bot_team_events_fts, rowid, search_text)
+          VALUES ('delete', OLD.rowid, OLD.search_text);
+          INSERT INTO bot_team_events_fts(rowid, search_text) VALUES (NEW.rowid, NEW.search_text);
+        END;
+      `)
+
+      // 3. Migrate bot_channel_cursors -> bot_team_cursors.
+      db.exec(`
+        DROP INDEX IF EXISTS idx_bot_channel_cursors_bot;
+
+        CREATE TABLE bot_team_cursors (
+          team_id       TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          last_seen_seq INTEGER NOT NULL DEFAULT 0,
+          updated_at    INTEGER NOT NULL,
+          PRIMARY KEY (team_id, bot_id)
+        );
+      `)
+      const hasLegacyChannelCursors = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_channel_cursors'")
+        .get()
+      if (hasLegacyChannelCursors) {
+        db.exec(`
+          INSERT INTO bot_team_cursors (team_id, bot_id, last_seen_seq, updated_at)
+          SELECT channel_id, bot_id, last_seen_seq, updated_at
+          FROM bot_channel_cursors;
+          DROP TABLE bot_channel_cursors;
+        `)
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_team_cursors_bot
+          ON bot_team_cursors(bot_id);
+      `)
+
+      // 4. Rebuild bot_wait_tasks to update CHECK constraint ('channel_wait' -> 'team_wait') and column names.
+      db.exec(`
+        CREATE TABLE bot_wait_tasks_v33 (
+          id                TEXT PRIMARY KEY,
+          owner_bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          kind              TEXT NOT NULL CHECK (kind IN ('direct_wait', 'team_wait')),
+          target_bot_id     TEXT NOT NULL,
+          target_bot_name   TEXT NOT NULL,
+          team_id           TEXT,
+          team_seq          INTEGER,
+          response_team_seq INTEGER,
+          source_message_id TEXT,
+          tool_call_id      TEXT,
+          target_inbox_id   TEXT,
+          target_message_id TEXT,
+          target_turn_id    TEXT,
+          chain_id          TEXT,
+          trace_id          TEXT,
+          parent_turn_id    TEXT,
+          summary           TEXT NOT NULL DEFAULT '',
+          status            TEXT NOT NULL CHECK (status IN (
+            'queued', 'waiting', 'running', 'waiting_approval', 'paused',
+            'completed', 'failed', 'cancelled', 'timed_out'
+          )),
+          outcome           TEXT,
+          failure_reason    TEXT,
+          cancelled_by      TEXT,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          started_at        INTEGER,
+          finished_at       INTEGER
+        );
+      `)
+
+      const hasWaitTasks = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_wait_tasks'")
+        .get()
+      if (hasWaitTasks) {
+        const hasRespChannelSeq = hasColumn(db, 'bot_wait_tasks', 'response_channel_seq')
+        const respExpr = hasRespChannelSeq ? 'response_channel_seq' : 'NULL'
+        db.exec(`
+          INSERT INTO bot_wait_tasks_v33 (
+            id, owner_bot_id, kind, target_bot_id, target_bot_name,
+            team_id, team_seq, response_team_seq,
+            source_message_id, tool_call_id, target_inbox_id, target_message_id, target_turn_id,
+            chain_id, trace_id, parent_turn_id, summary, status,
+            outcome, failure_reason, cancelled_by,
+            created_at, updated_at, started_at, finished_at
+          )
+          SELECT
+            id,
+            owner_bot_id,
+            CASE WHEN kind = 'channel_wait' THEN 'team_wait' ELSE kind END,
+            target_bot_id,
+            target_bot_name,
+            channel_id,
+            channel_seq,
+            ${respExpr},
+            source_message_id,
+            tool_call_id,
+            target_inbox_id,
+            target_message_id,
+            target_turn_id,
+            chain_id,
+            trace_id,
+            parent_turn_id,
+            summary,
+            status,
+            outcome,
+            failure_reason,
+            cancelled_by,
+            created_at,
+            updated_at,
+            started_at,
+            finished_at
+          FROM bot_wait_tasks;
+
+          DROP TABLE bot_wait_tasks;
+        `)
+      }
+
+      db.exec(`
+        ALTER TABLE bot_wait_tasks_v33 RENAME TO bot_wait_tasks;
+
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_owner_status_time
+          ON bot_wait_tasks(owner_bot_id, status, updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_target_status
+          ON bot_wait_tasks(target_bot_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_target_inbox
+          ON bot_wait_tasks(target_inbox_id) WHERE target_inbox_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wait_tasks_owner_inbox_unique
+          ON bot_wait_tasks(owner_bot_id, target_inbox_id) WHERE target_inbox_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wait_tasks_team_event_unique
+          ON bot_wait_tasks(owner_bot_id, team_id, team_seq, target_bot_id)
+          WHERE kind = 'team_wait' AND team_id IS NOT NULL AND team_seq IS NOT NULL;
+      `)
+
+      // 5. Verify foreign-key integrity post-migration.
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
+      if (fkViolations.length > 0) {
+        throw new Error(`Migration v33 foreign_key_check failed with ${fkViolations.length} violation(s).`)
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3566,11 +3842,11 @@ export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   if (hasExternalSkillsFts) {
     db.exec("INSERT INTO profile_external_skills_fts(profile_external_skills_fts) VALUES('integrity-check');")
   }
-  const hasChannelEventsFts = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_channel_events_fts'")
+  const hasTeamEventsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_team_events_fts'")
     .get()
-  if (hasChannelEventsFts) {
-    db.exec("INSERT INTO bot_channel_events_fts(bot_channel_events_fts) VALUES('integrity-check');")
+  if (hasTeamEventsFts) {
+    db.exec("INSERT INTO bot_team_events_fts(bot_team_events_fts) VALUES('integrity-check');")
   }
 }
 
@@ -3597,30 +3873,30 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListChildBots = db.prepare(
     'SELECT * FROM bots WHERE parent_bot_id = ? ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
   )
-  const stmtChannelLatestSeq = db.prepare(
-    'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_channel_events WHERE channel_id = ?',
+  const stmtTeamLatestSeq = db.prepare(
+    'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_team_events WHERE team_id = ?',
   )
-  const stmtInsertChannelEvent = db.prepare(`
-    INSERT INTO bot_channel_events (channel_id, seq, type, actor_bot_id, payload, at, search_text)
+  const stmtInsertTeamEvent = db.prepare(`
+    INSERT INTO bot_team_events (team_id, seq, type, actor_bot_id, payload, at, search_text)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `)
-  const stmtGetChannelEvent = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND seq = ?
+  const stmtGetTeamEvent = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND seq = ?
   `)
-  const stmtDeleteChannelEventsForChannel = db.prepare('DELETE FROM bot_channel_events WHERE channel_id = ?')
-  const stmtDeleteChannelEventBySeq = db.prepare('DELETE FROM bot_channel_events WHERE channel_id = ? AND seq = ?')
-  const stmtListChannelMessagesAfterByActor = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND seq > ? AND type = 'message.posted' AND actor_bot_id = ?
+  const stmtDeleteTeamEventsForTeam = db.prepare('DELETE FROM bot_team_events WHERE team_id = ?')
+  const stmtDeleteTeamEventBySeq = db.prepare('DELETE FROM bot_team_events WHERE team_id = ? AND seq = ?')
+  const stmtListTeamMessagesAfterByActor = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND seq > ? AND type = 'message.posted' AND actor_bot_id = ?
     ORDER BY seq ASC
   `)
-  const stmtListRespondChannelToolMessages = db.prepare(`
+  const stmtListRespondTeamToolMessages = db.prepare(`
     SELECT id, payload, at
     FROM bot_messages
-    WHERE bot_id = ? AND tool_name = 'respond_to_channel_message' AND id > ?
+    WHERE bot_id = ? AND tool_name IN ('respond_to_team_message', 'respond_to_channel_message') AND id > ?
     ORDER BY id ASC
   `)
   const stmtNextUserMessageIdAfter = db.prepare(`
@@ -3630,72 +3906,72 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     ORDER BY id ASC
     LIMIT 1
   `)
-  const stmtListChannelEventsAfter = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND seq > ?
+  const stmtListTeamEventsAfter = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND seq > ?
     ORDER BY seq ASC
     LIMIT ?
   `)
-  const stmtListChannelEventsLatest = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ?
+  const stmtListTeamEventsLatest = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ?
     ORDER BY seq DESC
     LIMIT ?
   `)
-  const stmtListChannelEventsBefore = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND seq < ?
+  const stmtListTeamEventsBefore = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND seq < ?
     ORDER BY seq DESC
     LIMIT ?
   `)
-  const stmtListChannelEventsAllDesc = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ?
+  const stmtListTeamEventsAllDesc = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ?
     ORDER BY seq DESC
   `)
-  const stmtListChannelEventsBeforeAllDesc = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND seq < ?
+  const stmtListTeamEventsBeforeAllDesc = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND seq < ?
     ORDER BY seq DESC
   `)
-  const stmtCountChannelEvents = db.prepare('SELECT COUNT(*) AS count FROM bot_channel_events WHERE channel_id = ?')
-  const stmtListChannelLeftEvents = db.prepare(`
-    SELECT channel_id, seq, type, actor_bot_id, payload, at
-    FROM bot_channel_events
-    WHERE channel_id = ? AND type = 'bot.left'
+  const stmtCountTeamEvents = db.prepare('SELECT COUNT(*) AS count FROM bot_team_events WHERE team_id = ?')
+  const stmtListTeamLeftEvents = db.prepare(`
+    SELECT team_id, seq, type, actor_bot_id, payload, at
+    FROM bot_team_events
+    WHERE team_id = ? AND type = 'bot.left'
     ORDER BY seq DESC
   `)
-  const stmtGetChannelCursor = db.prepare(
-    'SELECT channel_id, bot_id, last_seen_seq, updated_at FROM bot_channel_cursors WHERE channel_id = ? AND bot_id = ?',
+  const stmtGetTeamCursor = db.prepare(
+    'SELECT team_id, bot_id, last_seen_seq, updated_at FROM bot_team_cursors WHERE team_id = ? AND bot_id = ?',
   )
-  const stmtListChannelCursors = db.prepare(
-    'SELECT channel_id, bot_id, last_seen_seq, updated_at FROM bot_channel_cursors WHERE channel_id = ?',
+  const stmtListTeamCursors = db.prepare(
+    'SELECT team_id, bot_id, last_seen_seq, updated_at FROM bot_team_cursors WHERE team_id = ?',
   )
-  const stmtUpsertChannelCursorMonotonic = db.prepare(`
-    INSERT INTO bot_channel_cursors (channel_id, bot_id, last_seen_seq, updated_at)
+  const stmtUpsertTeamCursorMonotonic = db.prepare(`
+    INSERT INTO bot_team_cursors (team_id, bot_id, last_seen_seq, updated_at)
     VALUES (?, ?, ?, ?)
-    ON CONFLICT(channel_id, bot_id) DO UPDATE SET
-      last_seen_seq = MAX(bot_channel_cursors.last_seen_seq, excluded.last_seen_seq),
+    ON CONFLICT(team_id, bot_id) DO UPDATE SET
+      last_seen_seq = MAX(bot_team_cursors.last_seen_seq, excluded.last_seen_seq),
       updated_at = excluded.updated_at
   `)
-  const stmtListChannelLatestEvents = db.prepare(`
-    SELECT e.channel_id, e.seq, e.type, e.payload, e.at
-    FROM bot_channel_events e
+  const stmtListTeamLatestEvents = db.prepare(`
+    SELECT e.team_id, e.seq, e.type, e.payload, e.at
+    FROM bot_team_events e
     JOIN (
-      SELECT channel_id, MAX(seq) AS max_seq
-      FROM bot_channel_events
-      GROUP BY channel_id
-    ) latest ON latest.channel_id = e.channel_id AND latest.max_seq = e.seq
+      SELECT team_id, MAX(seq) AS max_seq
+      FROM bot_team_events
+      GROUP BY team_id
+    ) latest ON latest.team_id = e.team_id AND latest.max_seq = e.seq
   `)
 
-  function rowToChannelEvent(row: Record<string, unknown>): BotChannelEvent {
+  function rowToTeamEvent(row: Record<string, unknown>): BotTeamEvent {
     const rawType = String(row.type ?? '')
-    const type: BotChannelEventType = isValidBotChannelEventType(rawType) ? rawType : 'channel.created'
+    const type: BotTeamEventType = isValidBotTeamEventType(rawType) ? rawType : 'team.created'
     let payload: unknown = {}
     try {
       payload = JSON.parse(String(row.payload ?? '{}'))
@@ -3703,44 +3979,44 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       payload = {}
     }
     return {
-      channelId: String(row.channel_id),
+      teamId: String(row.team_id),
       seq: Number(row.seq),
       type,
       actorBotId: String(row.actor_bot_id),
       payload,
       at: Number(row.at),
-    } as BotChannelEvent
+    } as BotTeamEvent
   }
 
-  function rowToChannelCursor(row: Record<string, unknown>): BotChannelCursor {
+  function rowToTeamCursor(row: Record<string, unknown>): BotTeamCursor {
     return {
-      channelId: String(row.channel_id),
+      teamId: String(row.team_id),
       botId: String(row.bot_id),
       lastSeenSeq: Number(row.last_seen_seq ?? 0),
       updatedAt: Number(row.updated_at ?? 0),
     }
   }
 
-  function appendChannelEventInTx<T extends BotChannelEventType>(input: {
-    channelId: string
+  function appendTeamEventInTx<T extends BotTeamEventType>(input: {
+    teamId: string
     type: T
     actorBotId: string
-    payload: BotChannelPayloadMap[T]
+    payload: BotTeamPayloadMap[T]
     at: number
-  }): Extract<BotChannelEvent, { type: T }> {
-    const row = stmtChannelLatestSeq.get(input.channelId)
+  }): Extract<BotTeamEvent, { type: T }> {
+    const row = stmtTeamLatestSeq.get(input.teamId)
     const nextSeq = Number(row?.max_seq ?? 0) + 1
     const event = {
-      channelId: input.channelId,
+      teamId: input.teamId,
       seq: nextSeq,
       type: input.type,
       actorBotId: input.actorBotId,
       payload: input.payload,
       at: input.at,
-    } as Extract<BotChannelEvent, { type: T }>
-    const searchText = extractChannelEventSearchText(event)
-    stmtInsertChannelEvent.run(
-      input.channelId,
+    } as Extract<BotTeamEvent, { type: T }>
+    const searchText = extractTeamEventSearchText(event)
+    stmtInsertTeamEvent.run(
+      input.teamId,
       nextSeq,
       input.type,
       input.actorBotId,
@@ -4357,7 +4633,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertWaitTask = db.prepare(`
     INSERT INTO bot_wait_tasks (
       id, owner_bot_id, kind, target_bot_id, target_bot_name,
-      channel_id, channel_seq, source_message_id, tool_call_id,
+      team_id, team_seq, source_message_id, tool_call_id,
       target_inbox_id, target_message_id, target_turn_id,
       chain_id, trace_id, parent_turn_id, summary, status,
       outcome, failure_reason, cancelled_by,
@@ -4371,17 +4647,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetWaitTaskByTargetInbox = db.prepare(
     'SELECT * FROM bot_wait_tasks WHERE target_inbox_id = ? ORDER BY created_at DESC LIMIT 1',
   )
-  const stmtGetWaitTaskByChannelEvent = db.prepare(
-    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? ORDER BY created_at DESC LIMIT 1",
+  const stmtGetWaitTaskByTeamEvent = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'team_wait' AND team_id = ? AND team_seq = ? ORDER BY created_at DESC LIMIT 1",
   )
-  const stmtGetWaitTaskByChannelEventAndTarget = db.prepare(
-    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? AND target_bot_id = ? ORDER BY created_at DESC LIMIT 1",
+  const stmtGetWaitTaskByTeamEventAndTarget = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'team_wait' AND team_id = ? AND team_seq = ? AND target_bot_id = ? ORDER BY created_at DESC LIMIT 1",
   )
-  const stmtListWaitTasksByChannelEvent = db.prepare(
-    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? ORDER BY created_at ASC, id ASC",
+  const stmtListWaitTasksByTeamEvent = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'team_wait' AND team_id = ? AND team_seq = ? ORDER BY created_at ASC, id ASC",
   )
-  const stmtGetWaitTaskByOwnerChannelEventTarget = db.prepare(
-    "SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? AND target_bot_id = ? LIMIT 1",
+  const stmtGetWaitTaskByOwnerTeamEventTarget = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND kind = 'team_wait' AND team_id = ? AND team_seq = ? AND target_bot_id = ? LIMIT 1",
   )
   const stmtListWaitTasksForOwnerActive = db.prepare(`
     SELECT * FROM bot_wait_tasks
@@ -4444,7 +4720,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       status = 'completed',
       outcome = ?,
       target_message_id = COALESCE(?, target_message_id),
-      response_channel_seq = COALESCE(?, response_channel_seq),
+      response_team_seq = COALESCE(?, response_team_seq),
       finished_at = ?,
       updated_at = ?
     WHERE id = ?
@@ -5043,7 +5319,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             }
             if (parentRow.parent_bot_id !== null && parentRow.parent_bot_id !== undefined) {
               throw new Error(
-                'Sub-bots cannot create child sub-bots. Channels are flat: only top-level bots may create sub-bots.',
+                'Team members cannot create child sub-bots. Teams are flat: only top-level team leaders may create team members.',
               )
             }
           }
@@ -5083,33 +5359,33 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             avatar.avatarEmoji,
             avatar.avatarImageVersion,
           )
-          let joinedEvent: BotChannelEvent | null = null
+          let joinedEvent: BotTeamEvent | null = null
           if (parentBotId === null) {
-            appendChannelEventInTx({
-              channelId: bot.id,
-              type: 'channel.created',
+            appendTeamEventInTx({
+              teamId: bot.id,
+              type: 'team.created',
               actorBotId: bot.id,
-              payload: { ownerBotId: bot.id, ownerName: bot.name },
+              payload: { leaderBotId: bot.id, leaderName: bot.name },
               at: bot.createdAt,
             })
-            const joined = appendChannelEventInTx({
-              channelId: bot.id,
+            const joined = appendTeamEventInTx({
+              teamId: bot.id,
               type: 'bot.joined',
               actorBotId: bot.id,
-              payload: { botId: bot.id, botName: bot.name, role: 'owner' },
+              payload: { botId: bot.id, botName: bot.name, role: 'leader' },
               at: bot.createdAt,
             })
-            stmtUpsertChannelCursorMonotonic.run(bot.id, bot.id, joined.seq, bot.createdAt)
+            stmtUpsertTeamCursorMonotonic.run(bot.id, bot.id, joined.seq, bot.createdAt)
             joinedEvent = joined
           } else {
-            const joined = appendChannelEventInTx({
-              channelId: parentBotId,
+            const joined = appendTeamEventInTx({
+              teamId: parentBotId,
               type: 'bot.joined',
               actorBotId: bot.id,
-              payload: { botId: bot.id, botName: bot.name, role: 'sub-bot' },
+              payload: { botId: bot.id, botName: bot.name, role: 'member' },
               at: bot.createdAt,
             })
-            stmtUpsertChannelCursorMonotonic.run(parentBotId, bot.id, joined.seq, bot.createdAt)
+            stmtUpsertTeamCursorMonotonic.run(parentBotId, bot.id, joined.seq, bot.createdAt)
             joinedEvent = joined
           }
 
@@ -5203,10 +5479,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               String(row.image_description ?? ''),
             )
           }
-          if (options?.channelId && typeof options.joinedEventSeq === 'number') {
-            stmtDeleteChannelEventBySeq.run(options.channelId, options.joinedEventSeq)
+          if (options?.teamId && typeof options.joinedEventSeq === 'number') {
+            stmtDeleteTeamEventBySeq.run(options.teamId, options.joinedEventSeq)
           }
-          stmtDeleteChannelEventsForChannel.run(id)
+          stmtDeleteTeamEventsForTeam.run(id)
           stmtDeleteBot.run(id)
         },
         'IMMEDIATE',
@@ -5588,8 +5864,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
 
           let deletedTarget = false
           for (const targetId of idsToDelete) {
-            // Delete channel events explicitly before bot delete so AFTER DELETE FTS5 trigger always runs.
-            stmtDeleteChannelEventsForChannel.run(targetId)
+            // Delete team events explicitly before bot delete so AFTER DELETE FTS5 trigger always runs.
+            stmtDeleteTeamEventsForTeam.run(targetId)
             const res = stmtDeleteBot.run(targetId)
             if (targetId === id && Number(res.changes) > 0) {
               deletedTarget = true
@@ -7786,19 +8062,19 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     hydrateTranscript(botId, options = {}) {
       return this.hydrateTranscriptPage(botId, options)
     },
-    appendChannelEvent<T extends BotChannelEventType>(input: {
-      channelId: string
+    appendTeamEvent<T extends BotTeamEventType>(input: {
+      teamId: string
       type: T
       actorBotId: string
-      payload: BotChannelPayloadMap[T]
+      payload: BotTeamPayloadMap[T]
       at?: number
-    }): Extract<BotChannelEvent, { type: T }> {
+    }): Extract<BotTeamEvent, { type: T }> {
       const at = typeof input.at === 'number' && Number.isFinite(input.at) ? Math.floor(input.at) : Date.now()
       return withTransaction(
         db,
         () =>
-          appendChannelEventInTx({
-            channelId: input.channelId,
+          appendTeamEventInTx({
+            teamId: input.teamId,
             type: input.type,
             actorBotId: input.actorBotId,
             payload: input.payload,
@@ -7807,39 +8083,39 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         'IMMEDIATE',
       )
     },
-    getChannelEvent(channelId, seq) {
+    getTeamEvent(teamId, seq) {
       if (!Number.isSafeInteger(seq) || seq <= 0) return null
-      const row = stmtGetChannelEvent.get(channelId, seq)
-      return row ? rowToChannelEvent(row) : null
+      const row = stmtGetTeamEvent.get(teamId, seq)
+      return row ? rowToTeamEvent(row) : null
     },
-    getChannelLatestSeq(channelId) {
-      const row = stmtChannelLatestSeq.get(channelId)
+    getTeamLatestSeq(teamId) {
+      const row = stmtTeamLatestSeq.get(teamId)
       return Number(row?.max_seq ?? 0)
     },
-    getChannelCursor(channelId, botId) {
-      const row = stmtGetChannelCursor.get(channelId, botId)
-      return row ? rowToChannelCursor(row) : null
+    getTeamCursor(teamId, botId) {
+      const row = stmtGetTeamCursor.get(teamId, botId)
+      return row ? rowToTeamCursor(row) : null
     },
-    listChannelCursors(channelId) {
-      return stmtListChannelCursors.all(channelId).map(rowToChannelCursor)
+    listTeamCursors(teamId) {
+      return stmtListTeamCursors.all(teamId).map(rowToTeamCursor)
     },
-    setChannelCursor(channelId, botId, seq, updatedAt = Date.now()) {
+    setTeamCursor(teamId, botId, seq, updatedAt = Date.now()) {
       const safeSeq = Math.max(0, Math.floor(seq))
       const safeAt = Number.isFinite(updatedAt) ? Math.floor(updatedAt) : Date.now()
       return withTransaction(
         db,
         () => {
-          stmtUpsertChannelCursorMonotonic.run(channelId, botId, safeSeq, safeAt)
-          const row = stmtGetChannelCursor.get(channelId, botId)
+          stmtUpsertTeamCursorMonotonic.run(teamId, botId, safeSeq, safeAt)
+          const row = stmtGetTeamCursor.get(teamId, botId)
           return row
-            ? rowToChannelCursor(row)
-            : { channelId, botId, lastSeenSeq: safeSeq, updatedAt: safeAt }
+            ? rowToTeamCursor(row)
+            : { teamId, botId, lastSeenSeq: safeSeq, updatedAt: safeAt }
         },
         'IMMEDIATE',
       )
     },
-    consumeChannelEvents(channelId, botId, options = {}) {
-      const limit = clampChannelReadLimit(options.limit)
+    consumeTeamEvents(teamId, botId, options = {}) {
+      const limit = clampTeamReadLimit(options.limit)
       const nowMs = typeof options.now === 'number' && Number.isFinite(options.now) ? Math.floor(options.now) : Date.now()
       const maxBatchChars =
         typeof options.maxBatchChars === 'number' && Number.isFinite(options.maxBatchChars) && options.maxBatchChars > 0
@@ -7849,20 +8125,20 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       return withTransaction(
         db,
         () => {
-          const cursorRow = stmtGetChannelCursor.get(channelId, botId)
+          const cursorRow = stmtGetTeamCursor.get(teamId, botId)
           const previousHighWaterMark = cursorRow ? Number(cursorRow.last_seen_seq ?? 0) : 0
-          const latestRow = stmtChannelLatestSeq.get(channelId)
+          const latestRow = stmtTeamLatestSeq.get(teamId)
           const latestSeq = Number(latestRow?.max_seq ?? 0)
-          const fetched = stmtListChannelEventsAfter
-            .all(channelId, previousHighWaterMark, limit + 1)
-            .map(rowToChannelEvent)
+          const fetched = stmtListTeamEventsAfter
+            .all(teamId, previousHighWaterMark, limit + 1)
+            .map(rowToTeamEvent)
           const candidates = fetched.length > limit ? fetched.slice(0, limit) : fetched
-          let events: BotChannelEvent[]
+          let events: BotTeamEvent[]
           if (maxBatchChars !== undefined && candidates.length > 0) {
             events = []
             let usedChars = 0
             for (const ev of candidates) {
-              const formatted = formatChannelEventForReadTool(ev, currentNameById, {
+              const formatted = formatTeamEventForReadTool(ev, currentNameById, {
                 maxChars: maxBatchChars,
               })
               const evChars = formatted.rendered.length
@@ -7878,9 +8154,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           const hasMore = fetched.length > events.length
           const highWaterMark = events.length > 0 ? events[events.length - 1].seq : previousHighWaterMark
           // Monotonically advance cursor to highest returned event seq (never backward, never beyond batch).
-          stmtUpsertChannelCursorMonotonic.run(channelId, botId, highWaterMark, nowMs)
+          stmtUpsertTeamCursorMonotonic.run(teamId, botId, highWaterMark, nowMs)
           return {
-            channelId,
+            teamId,
             botId,
             events,
             previousHighWaterMark,
@@ -7892,10 +8168,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         'IMMEDIATE',
       )
     },
-    searchChannelEvents(channelId, options) {
-      const limit = clampChannelSearchLimit(options.limit)
+    searchTeamEvents(teamId, options) {
+      const limit = clampTeamSearchLimit(options.limit)
       const query = typeof options.query === 'string' ? options.query.trim() : ''
-      const types = options.types?.filter((t): t is BotChannelEventType => isValidBotChannelEventType(t)) ?? []
+      const types = options.types?.filter((t): t is BotTeamEventType => isValidBotTeamEventType(t)) ?? []
       const afterSeq =
         typeof options.afterSeq === 'number' && Number.isSafeInteger(options.afterSeq) && options.afterSeq >= 0
           ? options.afterSeq
@@ -7940,7 +8216,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         return false
       }
 
-      const matchesPostFilters = (ev: BotChannelEvent): boolean => {
+      const matchesPostFilters = (ev: BotTeamEvent): boolean => {
         if (replyToSeq !== undefined) {
           if (ev.type !== 'message.posted' || ev.payload.replyToSeq !== replyToSeq) return false
         }
@@ -7950,7 +8226,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           else if (ev.type === 'bot.turn.settled') actorSnap = ev.payload.botNameAtSend
           else if (ev.type === 'bot.joined' || ev.type === 'bot.left') actorSnap = ev.payload.botName
           else if (ev.type === 'bot.renamed') actorSnap = ev.payload.newName
-          else if (ev.type === 'channel.created') actorSnap = ev.payload.ownerName
+          else if (ev.type === 'team.created') actorSnap = ev.payload.leaderName
           const actorMatched =
             matchesIdentityFilter(options.actorBotId, options.actorRaw, ev.actorBotId, actorSnap) ||
             (ev.type === 'bot.renamed' &&
@@ -7959,7 +8235,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         }
         if (options.mentionBotId || options.mentionRaw) {
           if (ev.type !== 'message.posted') return false
-          const mentions = resolveChannelEventMentionsForDisplay(ev.payload)
+          const mentions = resolveTeamEventMentionsForDisplay(ev.payload)
           const anyMentionMatched = mentions.some((m) =>
             matchesIdentityFilter(options.mentionBotId, options.mentionRaw, m.botId, m.nameAtSend),
           )
@@ -7968,8 +8244,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         return true
       }
 
-      const baseClauses: string[] = ['e.channel_id = ?']
-      const baseParams: unknown[] = [channelId]
+      const baseClauses: string[] = ['e.team_id = ?']
+      const baseParams: unknown[] = [teamId]
       if (types.length > 0) {
         baseClauses.push(`e.type IN (${types.map(() => '?').join(', ')})`)
         baseParams.push(...types)
@@ -7986,24 +8262,24 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       if (query) {
         const ftsQueries = buildFtsQueries(query)
         if (!ftsQueries) return []
-        const clauses = ['bot_channel_events_fts MATCH ?', ...baseClauses]
+        const clauses = ['bot_team_events_fts MATCH ?', ...baseClauses]
         const sql = `
           SELECT
-            e.channel_id,
+            e.team_id,
             e.seq,
             e.type,
             e.actor_bot_id,
             e.payload,
             e.at,
-            bm25(bot_channel_events_fts) AS rank,
-            snippet(bot_channel_events_fts, 0, '[', ']', '…', 24) AS excerpt
-          FROM bot_channel_events_fts
-          JOIN bot_channel_events e ON e.rowid = bot_channel_events_fts.rowid
+            bm25(bot_team_events_fts) AS rank,
+            snippet(bot_team_events_fts, 0, '[', ']', '…', 24) AS excerpt
+          FROM bot_team_events_fts
+          JOIN bot_team_events e ON e.rowid = bot_team_events_fts.rowid
           WHERE ${clauses.join(' AND ')}
           ORDER BY rank ASC, e.seq DESC
         `
         const stmt = db.prepare(sql)
-        const hits: Array<{ event: BotChannelEvent; rank: number | null; excerpt: string }> = []
+        const hits: Array<{ event: BotTeamEvent; rank: number | null; excerpt: string }> = []
         const seenSeqs = new Set<number>()
         const queryCandidates = ftsQueries.fallback
           ? [ftsQueries.strict, ftsQueries.fallback]
@@ -8016,7 +8292,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             continue
           }
           for (const row of rows) {
-            const ev = rowToChannelEvent(row)
+            const ev = rowToTeamEvent(row)
             if (seenSeqs.has(ev.seq)) continue
             if (!matchesPostFilters(ev)) continue
             seenSeqs.add(ev.seq)
@@ -8033,17 +8309,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
 
       const sql = `
-        SELECT e.channel_id, e.seq, e.type, e.actor_bot_id, e.payload, e.at
-        FROM bot_channel_events e
+        SELECT e.team_id, e.seq, e.type, e.actor_bot_id, e.payload, e.at
+        FROM bot_team_events e
         WHERE ${baseClauses.join(' AND ')}
         ORDER BY e.seq DESC
       `
       const rows = db.prepare(sql).all(...baseParams)
-      const hits: Array<{ event: BotChannelEvent; rank: number | null; excerpt: string }> = []
+      const hits: Array<{ event: BotTeamEvent; rank: number | null; excerpt: string }> = []
       for (const row of rows) {
-        const ev = rowToChannelEvent(row)
+        const ev = rowToTeamEvent(row)
         if (!matchesPostFilters(ev)) continue
-        const preview = formatChannelEventForReadTool(ev, currentNameById, { maxChars: 240 })
+        const preview = formatTeamEventForReadTool(ev, currentNameById, { maxChars: 240 })
         hits.push({
           event: ev,
           rank: null,
@@ -8053,30 +8329,30 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
       return hits
     },
-    findChannelResponseEvidenceForTurn(input) {
+    findTeamResponseEvidenceForTurn(input) {
       if (!input.targetTurnId) return null
-      // 1. Check persisted `message.posted` reply in the same channel tied to exact `targetTurnId`.
-      const channelRows = stmtListChannelMessagesAfterByActor.all(
-        input.channelId,
-        input.channelSeq,
+      // 1. Check persisted `message.posted` reply in the same team tied to exact `targetTurnId`.
+      const teamRows = stmtListTeamMessagesAfterByActor.all(
+        input.teamId,
+        input.teamSeq,
         input.targetBotId,
       )
-      for (const row of channelRows) {
-        const ev = rowToChannelEvent(row)
+      for (const row of teamRows) {
+        const ev = rowToTeamEvent(row)
         if (
           ev.type === 'message.posted' &&
-          ev.payload.replyToSeq === input.channelSeq &&
+          ev.payload.replyToSeq === input.teamSeq &&
           ev.payload.sourceTurnId === input.targetTurnId
         ) {
           return {
             outcome: 'replied',
-            responseChannelSeq: ev.seq,
+            responseTeamSeq: ev.seq,
             at: ev.at,
           }
         }
       }
 
-      // 2. Check persisted `respond_to_channel_message` tool call result in `bot_messages`.
+      // 2. Check persisted `respond_to_team_message` / legacy `respond_to_channel_message` tool call result in `bot_messages`.
       const startMsgId =
         input.targetMessageId && /^\d+$/.test(input.targetMessageId) ? Number(input.targetMessageId) : 0
       const nextUserRow =
@@ -8084,7 +8360,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const endExclusiveId =
         nextUserRow && typeof nextUserRow.id === 'number' ? nextUserRow.id : Number.MAX_SAFE_INTEGER
 
-      const toolRows = stmtListRespondChannelToolMessages.all(input.targetBotId, startMsgId)
+      const toolRows = stmtListRespondTeamToolMessages.all(input.targetBotId, startMsgId)
       for (const row of toolRows) {
         const msgId = Number(row.id)
         let parsed: Record<string, unknown> | null = null
@@ -8095,37 +8371,28 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         }
         if (!parsed || parsed.status !== 'done') continue
 
-        // Prefer exact structured `channelResponse` metadata carrying `turnId`.
-        const meta = (parsed.channelResponse ?? parsed.resultDetails ?? parsed.details) as
-          | Record<string, unknown>
-          | undefined
-        if (meta && meta.responded === true) {
-          const metaTurnId = typeof meta.turnId === 'string' ? meta.turnId : undefined
-          const metaChannelSeq = typeof meta.channelSeq === 'number' ? meta.channelSeq : undefined
-          const metaChannelId = typeof meta.channelId === 'string' ? meta.channelId : undefined
-          if (metaTurnId) {
-            if (metaTurnId !== input.targetTurnId) continue
-            if (metaChannelId && metaChannelId !== input.channelId) continue
-            if (metaChannelSeq !== undefined && metaChannelSeq !== input.channelSeq) continue
-            const mode = meta.mode === 'no_response' ? 'no_response' : 'replied'
-            const responseChannelSeq =
-              typeof meta.responseChannelSeq === 'number' ? meta.responseChannelSeq : undefined
+        // Prefer exact structured `teamResponse` (or pre-v33 `channelResponse`) metadata carrying `turnId`.
+        const meta = parseTeamResponseMeta(
+          parsed.teamResponse ?? parsed.channelResponse ?? parsed.resultDetails ?? parsed.details,
+        )
+        if (meta) {
+          if (meta.turnId) {
+            if (meta.turnId !== input.targetTurnId) continue
+            if (meta.teamId !== input.teamId) continue
+            if (meta.teamSeq !== input.teamSeq) continue
             return {
-              outcome: mode,
-              ...(responseChannelSeq !== undefined ? { responseChannelSeq } : {}),
+              outcome: meta.mode,
+              ...(meta.responseTeamSeq !== undefined ? { responseTeamSeq: meta.responseTeamSeq } : {}),
               at: Number(row.at ?? 0),
             }
           }
           // Fallback when a row has `responded: true` without `turnId`: must lie strictly within this turn's message window.
           if (startMsgId > 0 && msgId > startMsgId && msgId < endExclusiveId) {
-            if (metaChannelId && metaChannelId !== input.channelId) continue
-            if (metaChannelSeq !== undefined && metaChannelSeq !== input.channelSeq) continue
-            const mode = meta.mode === 'no_response' ? 'no_response' : 'replied'
-            const responseChannelSeq =
-              typeof meta.responseChannelSeq === 'number' ? meta.responseChannelSeq : undefined
+            if (meta.teamId !== input.teamId) continue
+            if (meta.teamSeq !== input.teamSeq) continue
             return {
-              outcome: mode,
-              ...(responseChannelSeq !== undefined ? { responseChannelSeq } : {}),
+              outcome: meta.mode,
+              ...(meta.responseTeamSeq !== undefined ? { responseTeamSeq: meta.responseTeamSeq } : {}),
               at: Number(row.at ?? 0),
             }
           }
@@ -8133,39 +8400,39 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
       return null
     },
-    listChannelEventsPage(channelId, options = {}) {
-      const limit = clampChannelUiLimit(options.limit)
-      const filter: BotChannelEventFilter =
+    listTeamEventsPage(teamId, options = {}) {
+      const limit = clampTeamUiLimit(options.limit)
+      const filter: BotTeamEventFilter =
         options.filter === 'messages' || options.filter === 'lifecycle' ? options.filter : 'all'
       const query = typeof options.query === 'string' ? options.query.trim() : ''
       const beforeSeq =
         typeof options.beforeSeq === 'number' && Number.isSafeInteger(options.beforeSeq) && options.beforeSeq > 0
           ? options.beforeSeq
           : undefined
-      const latestSeq = Number(stmtChannelLatestSeq.get(channelId)?.max_seq ?? 0)
-      const totalEvents = Number(stmtCountChannelEvents.get(channelId)?.count ?? 0)
+      const latestSeq = Number(stmtTeamLatestSeq.get(teamId)?.max_seq ?? 0)
+      const totalEvents = Number(stmtCountTeamEvents.get(teamId)?.count ?? 0)
 
-      let descEvents: BotChannelEvent[]
+      let descEvents: BotTeamEvent[]
       let hasMore: boolean
       if (filter === 'all' && !query) {
         const rawRows =
           beforeSeq !== undefined
-            ? stmtListChannelEventsBefore.all(channelId, beforeSeq, limit + 1)
-            : stmtListChannelEventsLatest.all(channelId, limit + 1)
+            ? stmtListTeamEventsBefore.all(teamId, beforeSeq, limit + 1)
+            : stmtListTeamEventsLatest.all(teamId, limit + 1)
         hasMore = rawRows.length > limit
-        descEvents = (hasMore ? rawRows.slice(0, limit) : rawRows).map(rowToChannelEvent)
+        descEvents = (hasMore ? rawRows.slice(0, limit) : rawRows).map(rowToTeamEvent)
       } else {
         const rawRows =
           beforeSeq !== undefined
-            ? stmtListChannelEventsBeforeAllDesc.all(channelId, beforeSeq)
-            : stmtListChannelEventsAllDesc.all(channelId)
+            ? stmtListTeamEventsBeforeAllDesc.all(teamId, beforeSeq)
+            : stmtListTeamEventsAllDesc.all(teamId)
         const currentNameById = options.currentNameById ?? new Map<string, string>()
-        const matched: BotChannelEvent[] = []
+        const matched: BotTeamEvent[] = []
         hasMore = false
         for (const row of rawRows) {
-          const ev = rowToChannelEvent(row)
-          if (!matchesChannelEventFilter(ev, filter)) continue
-          if (query && !matchesChannelEventSearch(ev, query, currentNameById)) continue
+          const ev = rowToTeamEvent(row)
+          if (!matchesTeamEventFilter(ev, filter)) continue
+          if (query && !matchesTeamEventSearch(ev, query, currentNameById)) continue
           if (matched.length >= limit) {
             hasMore = true
             break
@@ -8185,8 +8452,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         totalEvents,
       }
     },
-    listChannelLeftParticipants(channelId) {
-      const rows = stmtListChannelLeftEvents.all(channelId).map(rowToChannelEvent)
+    listTeamLeftParticipants(teamId) {
+      const rows = stmtListTeamLeftEvents.all(teamId).map(rowToTeamEvent)
       const seen = new Set<string>()
       const out: Array<{ botId: string; name: string; leftAt: number }> = []
       for (const ev of rows) {
@@ -8198,20 +8465,20 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
       return out
     },
-    getChannelSummaryMap() {
-      const rows = stmtListChannelLatestEvents.all()
+    getTeamSummaryMap() {
+      const rows = stmtListTeamLatestEvents.all()
       const map = new Map<
         string,
         {
           latestSeq: number
           latestEventAt: number | null
-          latestEventType: BotChannelEventType | null
-          latestEventPayload: BotChannelEventPayload | null
+          latestEventType: BotTeamEventType | null
+          latestEventPayload: BotTeamEventPayload | null
         }
       >()
       for (const row of rows) {
-        const ev = rowToChannelEvent(row)
-        map.set(ev.channelId, {
+        const ev = rowToTeamEvent(row)
+        map.set(ev.teamId, {
           latestSeq: ev.seq,
           latestEventAt: ev.at,
           latestEventType: ev.type,
@@ -8234,15 +8501,15 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               return { record: rowToWaitTaskRecord(existingByInbox), created: false }
             }
           }
-          if (input.kind === 'channel_wait' && input.channelId && input.channelSeq !== null && input.channelSeq !== undefined) {
-            const existingByChannel = stmtGetWaitTaskByOwnerChannelEventTarget.get(
+          if (input.kind === 'team_wait' && input.teamId && input.teamSeq !== null && input.teamSeq !== undefined) {
+            const existingByTeam = stmtGetWaitTaskByOwnerTeamEventTarget.get(
               input.ownerBotId,
-              input.channelId,
-              input.channelSeq,
+              input.teamId,
+              input.teamSeq,
               input.targetBotId,
             )
-            if (existingByChannel) {
-              return { record: rowToWaitTaskRecord(existingByChannel), created: false }
+            if (existingByTeam) {
+              return { record: rowToWaitTaskRecord(existingByTeam), created: false }
             }
           }
           const initialStatus: BotTaskStatus = input.status ?? 'queued'
@@ -8252,8 +8519,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             input.kind,
             input.targetBotId,
             input.targetBotName,
-            input.channelId ?? null,
-            input.channelSeq ?? null,
+            input.teamId ?? null,
+            input.teamSeq ?? null,
             input.sourceMessageId ?? null,
             input.toolCallId ?? null,
             input.targetInboxId ?? null,
@@ -8285,14 +8552,14 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const row = stmtGetWaitTaskByTargetInbox.get(inboxId)
       return row ? rowToWaitTaskRecord(row) : null
     },
-    getWaitTaskByChannelEvent(channelId, channelSeq, targetBotId) {
+    getWaitTaskByTeamEvent(teamId, teamSeq, targetBotId) {
       const row = targetBotId
-        ? stmtGetWaitTaskByChannelEventAndTarget.get(channelId, channelSeq, targetBotId)
-        : stmtGetWaitTaskByChannelEvent.get(channelId, channelSeq)
+        ? stmtGetWaitTaskByTeamEventAndTarget.get(teamId, teamSeq, targetBotId)
+        : stmtGetWaitTaskByTeamEvent.get(teamId, teamSeq)
       return row ? rowToWaitTaskRecord(row) : null
     },
-    listWaitTasksByChannelEvent(channelId, channelSeq) {
-      return stmtListWaitTasksByChannelEvent.all(channelId, channelSeq).map(rowToWaitTaskRecord)
+    listWaitTasksByTeamEvent(teamId, teamSeq) {
+      return stmtListWaitTasksByTeamEvent.all(teamId, teamSeq).map(rowToWaitTaskRecord)
     },
     listWaitTasksForOwner(ownerBotId, listOptions) {
       const limit =
@@ -8358,7 +8625,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           const res = stmtCompleteWaitTask.run(
             input.outcome,
             input.targetMessageId ?? null,
-            input.responseChannelSeq ?? null,
+            input.responseTeamSeq ?? null,
             input.finishedAt,
             input.finishedAt,
             id,

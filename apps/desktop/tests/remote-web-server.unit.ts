@@ -351,9 +351,9 @@ function makeMockBots(homeDir: string) {
     searchMessages: vi.fn(async () => [
       { id: 10, role: 'assistant' as const, kind: 'text' as const, at: 1_700_000_001_000, excerpt: 'Important answer', rank: -1 },
     ]),
-    getChannel: vi.fn(async (channelId: string) => ({
-      channelId,
-      ownerBotId: channelId,
+    getTeam: vi.fn(async (teamId: string) => ({
+      teamId,
+      leaderBotId: teamId,
       participants: [],
       events: [],
       hasMore: false,
@@ -1910,16 +1910,16 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       if (botId === 'sub-worker') throw new Error('Sub-bots cannot be assigned to sections.')
       return makeBotSummary()
     })
-    bots.getChannel = vi.fn(async (botId) => {
-      if (botId === 'sub-worker') throw new Error('Only top-level bots own a channel.')
+    bots.getTeam = vi.fn(async (botId) => {
+      if (botId === 'sub-worker') throw new Error('Only top-level bots lead a team.')
       return {
-        channelId: 'helper',
-        ownerBotId: 'helper',
+        teamId: 'helper',
+        leaderBotId: 'helper',
         participants: [
           {
             botId: 'helper',
             name: 'Helper',
-            role: 'owner' as const,
+            role: 'leader' as const,
             status: 'idle' as const,
             busy: false,
             compacting: false,
@@ -1935,7 +1935,7 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
           {
             botId: 'sub-worker',
             name: 'Sub Worker',
-            role: 'sub-bot' as const,
+            role: 'member' as const,
             status: 'idle' as const,
             busy: false,
             compacting: false,
@@ -1951,7 +1951,7 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
         ],
         events: [
           {
-            channelId: 'helper',
+            teamId: 'helper',
             seq: 2,
             type: 'message.posted' as const,
             actorBotId: 'helper',
@@ -1994,21 +1994,21 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
       const csrfHeaders = { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'application/json' }
 
-      // GET /api/bots/helper/channel returns sanitized channel detail
-      const chanRes = await fetch(`${status.url}/api/bots/helper/channel?filter=messages&limit=25`, {
+      // GET /api/bots/helper/team returns sanitized team detail
+      const teamRes = await fetch(`${status.url}/api/bots/helper/team?filter=messages&limit=25`, {
         headers: { Cookie: cookie },
       })
-      expect(chanRes.status).toBe(200)
-      const chanBody = (await chanRes.json()) as { channelId: string; participants: Array<{ botId: string }>; events: unknown[] }
-      expect(chanBody.channelId).toBe('helper')
-      expect(chanBody.participants.map((p) => p.botId)).toEqual(['helper', 'sub-worker'])
-      expect(JSON.stringify(chanBody)).not.toContain('/Users/alice')
+      expect(teamRes.status).toBe(200)
+      const teamBody = (await teamRes.json()) as { teamId: string; participants: Array<{ botId: string }>; events: unknown[] }
+      expect(teamBody.teamId).toBe('helper')
+      expect(teamBody.participants.map((p) => p.botId)).toEqual(['helper', 'sub-worker'])
+      expect(JSON.stringify(teamBody)).not.toContain('/Users/alice')
 
-      // Invalid filter / beforeSeq -> 400; non-GET -> 405; sub-bot channel -> 400
-      expect((await fetch(`${status.url}/api/bots/helper/channel?filter=bogus`, { headers: { Cookie: cookie } })).status).toBe(400)
-      expect((await fetch(`${status.url}/api/bots/helper/channel?beforeSeq=0`, { headers: { Cookie: cookie } })).status).toBe(400)
-      expect((await fetch(`${status.url}/api/bots/helper/channel`, { method: 'POST', headers: csrfHeaders, body: '{}' })).status).toBe(405)
-      expect((await fetch(`${status.url}/api/bots/sub-worker/channel`, { headers: { Cookie: cookie } })).status).toBe(400)
+      // Invalid filter / beforeSeq -> 400; non-GET -> 405; sub-bot team -> 400
+      expect((await fetch(`${status.url}/api/bots/helper/team?filter=bogus`, { headers: { Cookie: cookie } })).status).toBe(400)
+      expect((await fetch(`${status.url}/api/bots/helper/team?beforeSeq=0`, { headers: { Cookie: cookie } })).status).toBe(400)
+      expect((await fetch(`${status.url}/api/bots/helper/team`, { method: 'POST', headers: csrfHeaders, body: '{}' })).status).toBe(405)
+      expect((await fetch(`${status.url}/api/bots/sub-worker/team`, { headers: { Cookie: cookie } })).status).toBe(400)
 
       // Sub-bot detail + sanitized DTO
       const detailRes = await fetch(`${status.url}/api/bots/sub-worker`, { headers: { Cookie: cookie } })

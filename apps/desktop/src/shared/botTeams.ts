@@ -1,6 +1,11 @@
 /**
- * Flat, event-sourced Bot Channels: shared types, mention resolution,
- * rename-safe projection, and event filtering helpers.
+ * Flat, event-sourced Bot Teams: shared types, canonical tool names &
+ * deprecated channel-tool alias mapping, mention resolution, rename-safe
+ * projection, and event filtering helpers.
+ *
+ * A team is a derived grouping/context of an existing top-level bot (the team
+ * leader, `parentBotId === null`) plus its direct sub-bots (team members).
+ * The canonical team ID is the leader bot's ID.
  *
  * Pure module free of Node, Electron, and DOM APIs so it can be shared between
  * main-process services, Desktop renderer, and Remote Web.
@@ -16,9 +21,82 @@ import {
 } from './botHandles'
 import type { BotActiveTasksSummary } from './botTasks'
 
-/** V1 event types persisted in `bot_channel_events` per top-level bot channel. */
-export const BOT_CHANNEL_EVENT_TYPES = [
-  'channel.created',
+/** Canonical bot team communication tool names. */
+export const BOT_TEAM_TOOL_NAMES = [
+  'post_team_message',
+  'respond_to_team_message',
+  'read_team',
+  'get_team_event',
+  'search_team',
+] as const
+
+export type BotTeamToolName = (typeof BOT_TEAM_TOOL_NAMES)[number]
+
+/**
+ * Authoritative static map of deprecated legacy channel tool names to canonical
+ * team tool names.
+ *
+ * Legacy names are NEVER advertised in model tool lists, MCP `tools/list`,
+ * `ToolCatalog.list()`, `listWorkflowTools()`, or generated prompts/docs.
+ * They are resolved strictly inside trusted execution, policy, and permission
+ * boundaries.
+ */
+export const LEGACY_CHANNEL_TOOL_ALIASES: Readonly<Record<string, BotTeamToolName>> = {
+  post_channel_message: 'post_team_message',
+  respond_to_channel_message: 'respond_to_team_message',
+  read_channel: 'read_team',
+  get_channel_event: 'get_team_event',
+  search_channel: 'search_team',
+}
+
+/**
+ * Deprecated camelCase QuickJS workflow tool identifiers mapped to canonical
+ * team tool names (`ctx.tools.postChannelMessage(...)`, etc.).
+ */
+export const LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS: Readonly<Record<string, BotTeamToolName>> = {
+  postChannelMessage: 'post_team_message',
+  respondToChannelMessage: 'respond_to_team_message',
+  readChannel: 'read_team',
+  getChannelEvent: 'get_team_event',
+  searchChannel: 'search_team',
+}
+
+/** Return true iff `name` is one of the 5 deprecated legacy channel tool names or camelCase workflow identifiers. */
+export function isLegacyChannelToolAlias(name: string): boolean {
+  const trimmed = name.trim()
+  return (
+    Object.prototype.hasOwnProperty.call(LEGACY_CHANNEL_TOOL_ALIASES, trimmed) ||
+    Object.prototype.hasOwnProperty.call(LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS, trimmed)
+  )
+}
+
+/**
+ * Resolve a legacy channel tool name (or camelCase workflow identifier) to its
+ * canonical team tool name, or return the trimmed input unchanged.
+ */
+export function canonicalizeBotToolName(name: string): string {
+  const trimmed = name.trim()
+  if (Object.prototype.hasOwnProperty.call(LEGACY_CHANNEL_TOOL_ALIASES, trimmed)) {
+    return LEGACY_CHANNEL_TOOL_ALIASES[trimmed]
+  }
+  if (Object.prototype.hasOwnProperty.call(LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS, trimmed)) {
+    return LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS[trimmed]
+  }
+  return trimmed
+}
+
+/** Return all legacy snake_case channel tool aliases that map to `canonicalToolName`. */
+export function getLegacyAliasesForTeamTool(canonicalToolName: string): string[] {
+  const out: string[] = []
+  for (const [legacy, canonical] of Object.entries(LEGACY_CHANNEL_TOOL_ALIASES)) {
+    if (canonical === canonicalToolName) out.push(legacy)
+  }
+  return out
+}
+
+/** Event types persisted in `bot_team_events` per top-level bot team. */
+export const BOT_TEAM_EVENT_TYPES = [
+  'team.created',
   'bot.joined',
   'bot.left',
   'bot.renamed',
@@ -26,105 +104,105 @@ export const BOT_CHANNEL_EVENT_TYPES = [
   'bot.turn.settled',
 ] as const
 
-export type BotChannelEventType = (typeof BOT_CHANNEL_EVENT_TYPES)[number]
+export type BotTeamEventType = (typeof BOT_TEAM_EVENT_TYPES)[number]
 
-const BOT_CHANNEL_EVENT_TYPE_SET: ReadonlySet<string> = new Set(BOT_CHANNEL_EVENT_TYPES)
+const BOT_TEAM_EVENT_TYPE_SET: ReadonlySet<string> = new Set(BOT_TEAM_EVENT_TYPES)
 
-export function isValidBotChannelEventType(value: unknown): value is BotChannelEventType {
-  return typeof value === 'string' && BOT_CHANNEL_EVENT_TYPE_SET.has(value)
+export function isValidBotTeamEventType(value: unknown): value is BotTeamEventType {
+  return typeof value === 'string' && BOT_TEAM_EVENT_TYPE_SET.has(value)
 }
 
-/** UI filter category for channel event streams. */
-export type BotChannelEventFilter = 'all' | 'messages' | 'lifecycle'
+/** UI filter category for team activity streams. */
+export type BotTeamEventFilter = 'all' | 'messages' | 'lifecycle'
 
-export const BOT_CHANNEL_MESSAGE_EVENT_TYPES: readonly BotChannelEventType[] = ['message.posted']
-export const BOT_CHANNEL_LIFECYCLE_EVENT_TYPES: readonly BotChannelEventType[] = [
-  'channel.created',
+export const BOT_TEAM_MESSAGE_EVENT_TYPES: readonly BotTeamEventType[] = ['message.posted']
+export const BOT_TEAM_LIFECYCLE_EVENT_TYPES: readonly BotTeamEventType[] = [
+  'team.created',
   'bot.joined',
   'bot.left',
   'bot.renamed',
   'bot.turn.settled',
 ]
 
-/** Default and maximum page sizes for bot `read_channel` and UI channel pagination. */
-export const BOT_CHANNEL_READ_DEFAULT_LIMIT = 50
-export const BOT_CHANNEL_READ_MAX_LIMIT = 100
-export const BOT_CHANNEL_UI_DEFAULT_LIMIT = 50
-export const BOT_CHANNEL_UI_MAX_LIMIT = 200
+/** Default and maximum page sizes for bot `read_team` and UI team activity pagination. */
+export const BOT_TEAM_READ_DEFAULT_LIMIT = 50
+export const BOT_TEAM_READ_MAX_LIMIT = 100
+export const BOT_TEAM_UI_DEFAULT_LIMIT = 50
+export const BOT_TEAM_UI_MAX_LIMIT = 200
 
-/** Default maximum woken recipients per channel post (fan-out cap). */
-export const DEFAULT_BOT_CHANNEL_MAX_FANOUT = 10
+/** Default maximum woken recipients per team post (fan-out cap). */
+export const DEFAULT_BOT_TEAM_MAX_FANOUT = 10
 
-/** Bounded text budget defaults for `read_channel`, `get_channel_event`, and `search_channel`. */
-export const BOT_CHANNEL_READ_BATCH_MAX_CHARS = 32_768
-export const BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS = 16_384
-export const BOT_CHANNEL_EVENT_MAX_CHARS = 65_536
-export const BOT_CHANNEL_SEARCH_DEFAULT_LIMIT = 10
-export const BOT_CHANNEL_SEARCH_MAX_LIMIT = 50
-export const BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS = 200
+/** Bounded text budget defaults for `read_team`, `get_team_event`, and `search_team`. */
+export const BOT_TEAM_READ_BATCH_MAX_CHARS = 32_768
+export const BOT_TEAM_EVENT_DEFAULT_MAX_CHARS = 16_384
+export const BOT_TEAM_EVENT_MAX_CHARS = 65_536
+export const BOT_TEAM_SEARCH_DEFAULT_LIMIT = 10
+export const BOT_TEAM_SEARCH_MAX_LIMIT = 50
+export const BOT_TEAM_REPLY_PREVIEW_MAX_CHARS = 200
 
-export function clampChannelReadLimit(limit?: number): number {
+export function clampTeamReadLimit(limit?: number): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
-    return BOT_CHANNEL_READ_DEFAULT_LIMIT
+    return BOT_TEAM_READ_DEFAULT_LIMIT
   }
   const rounded = Math.floor(limit)
   if (rounded < 1) return 1
-  if (rounded > BOT_CHANNEL_READ_MAX_LIMIT) return BOT_CHANNEL_READ_MAX_LIMIT
+  if (rounded > BOT_TEAM_READ_MAX_LIMIT) return BOT_TEAM_READ_MAX_LIMIT
   return rounded
 }
 
-export function clampChannelUiLimit(limit?: number): number {
+export function clampTeamUiLimit(limit?: number): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
-    return BOT_CHANNEL_UI_DEFAULT_LIMIT
+    return BOT_TEAM_UI_DEFAULT_LIMIT
   }
   const rounded = Math.floor(limit)
   if (rounded < 1) return 1
-  if (rounded > BOT_CHANNEL_UI_MAX_LIMIT) return BOT_CHANNEL_UI_MAX_LIMIT
+  if (rounded > BOT_TEAM_UI_MAX_LIMIT) return BOT_TEAM_UI_MAX_LIMIT
   return rounded
 }
 
-export function clampChannelEventMaxChars(maxChars?: number): number {
+export function clampTeamEventMaxChars(maxChars?: number): number {
   if (typeof maxChars !== 'number' || !Number.isFinite(maxChars)) {
-    return BOT_CHANNEL_EVENT_DEFAULT_MAX_CHARS
+    return BOT_TEAM_EVENT_DEFAULT_MAX_CHARS
   }
   const rounded = Math.floor(maxChars)
   if (rounded < 1) return 1
-  if (rounded > BOT_CHANNEL_EVENT_MAX_CHARS) return BOT_CHANNEL_EVENT_MAX_CHARS
+  if (rounded > BOT_TEAM_EVENT_MAX_CHARS) return BOT_TEAM_EVENT_MAX_CHARS
   return rounded
 }
 
-export function clampChannelSearchLimit(limit?: number): number {
+export function clampTeamSearchLimit(limit?: number): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
-    return BOT_CHANNEL_SEARCH_DEFAULT_LIMIT
+    return BOT_TEAM_SEARCH_DEFAULT_LIMIT
   }
   const rounded = Math.floor(limit)
   if (rounded < 1) return 1
-  if (rounded > BOT_CHANNEL_SEARCH_MAX_LIMIT) return BOT_CHANNEL_SEARCH_MAX_LIMIT
+  if (rounded > BOT_TEAM_SEARCH_MAX_LIMIT) return BOT_TEAM_SEARCH_MAX_LIMIT
   return rounded
 }
 
-/** Structured rename-safe mention stored inside `message.posted` channel events. */
-export interface BotChannelMention {
+/** Structured rename-safe mention stored inside `message.posted` team events. */
+export interface BotTeamMention {
   botId: string
   nameAtSend: string
 }
 
-/** Attachment metadata carried in a `message.posted` channel event (never inline file bodies). */
-export interface BotChannelAttachmentMeta {
+/** Attachment metadata carried in a `message.posted` team event (never inline file bodies). */
+export interface BotTeamAttachmentMeta {
   name: string
   kind?: AgentAttachmentKind
   attachmentId?: string
 }
 
-export interface ChannelCreatedPayload {
-  ownerBotId: string
-  ownerName: string
+export interface TeamCreatedPayload {
+  leaderBotId: string
+  leaderName: string
 }
 
 export interface BotJoinedPayload {
   botId: string
   botName: string
-  role: 'owner' | 'sub-bot'
+  role: 'leader' | 'member'
   migrated?: boolean
 }
 
@@ -140,14 +218,14 @@ export interface BotRenamedPayload {
   newName: string
 }
 
-export interface ChannelMessagePostedPayload {
+export interface TeamMessagePostedPayload {
   senderBotId: string
   senderNameAtSend: string
-  /** Legacy v1 single-recipient field — omitted on new v2 posts, kept optional for historical reads. */
+  /** Legacy v1 single-recipient field — omitted on new posts, kept optional for historical reads. */
   recipientBotId?: string | null
   /** Zero, one, or more deduplicated body `@handle` mentions preserving first-appearance order. */
-  mentions: BotChannelMention[]
-  /** Optional reply target referencing an existing `message.posted` event `seq` in the same channel. */
+  mentions: BotTeamMention[]
+  /** Optional reply target referencing an existing `message.posted` event `seq` in the same team. */
   replyToSeq?: number
   /** Immutable snapshot of the referenced event's author bot ID at send time. */
   replyToAuthorBotId?: string
@@ -157,15 +235,15 @@ export interface ChannelMessagePostedPayload {
   replyToPreview?: string
   text: string
   /** Metadata-only attachments (`name`, `kind`; no recipient-specific `attachmentId` on new posts). */
-  attachments?: BotChannelAttachmentMeta[]
+  attachments?: BotTeamAttachmentMeta[]
   sourceMessageId?: number | string | null
   sourceTurnId?: string | null
   chainId?: string | null
   hops?: number | null
 }
 
-/** Structured lifecycle response outcome recorded on `bot.turn.settled` channel events. */
-export type ChannelTurnResponseOutcome = 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted'
+/** Structured lifecycle response outcome recorded on `bot.turn.settled` team events. */
+export type TeamTurnResponseOutcome = 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted'
 
 export interface BotTurnSettledPayload {
   botId: string
@@ -175,35 +253,35 @@ export interface BotTurnSettledPayload {
   /** Concise lifecycle/status/error metadata only — never private final assistant text. */
   summary: string
   error?: string | null
-  responseOutcome?: ChannelTurnResponseOutcome | null
-  responseChannelSeq?: number | null
+  responseOutcome?: TeamTurnResponseOutcome | null
+  responseTeamSeq?: number | null
   sourceMessageId?: number | string | null
   sourceTurnId?: string | null
 }
 
-export interface BotChannelPayloadMap {
-  'channel.created': ChannelCreatedPayload
+export interface BotTeamPayloadMap {
+  'team.created': TeamCreatedPayload
   'bot.joined': BotJoinedPayload
   'bot.left': BotLeftPayload
   'bot.renamed': BotRenamedPayload
-  'message.posted': ChannelMessagePostedPayload
+  'message.posted': TeamMessagePostedPayload
   'bot.turn.settled': BotTurnSettledPayload
 }
 
-export type BotChannelEventPayload = BotChannelPayloadMap[BotChannelEventType]
+export type BotTeamEventPayload = BotTeamPayloadMap[BotTeamEventType]
 
-/** Immutable append-only channel stream event persisted in `bot_channel_events`. */
-export type BotChannelEvent =
+/** Immutable append-only team stream event persisted in `bot_team_events`. */
+export type BotTeamEvent =
   | {
-      channelId: string
+      teamId: string
       seq: number
-      type: 'channel.created'
+      type: 'team.created'
       actorBotId: string
-      payload: ChannelCreatedPayload
+      payload: TeamCreatedPayload
       at: number
     }
   | {
-      channelId: string
+      teamId: string
       seq: number
       type: 'bot.joined'
       actorBotId: string
@@ -211,7 +289,7 @@ export type BotChannelEvent =
       at: number
     }
   | {
-      channelId: string
+      teamId: string
       seq: number
       type: 'bot.left'
       actorBotId: string
@@ -219,7 +297,7 @@ export type BotChannelEvent =
       at: number
     }
   | {
-      channelId: string
+      teamId: string
       seq: number
       type: 'bot.renamed'
       actorBotId: string
@@ -227,15 +305,15 @@ export type BotChannelEvent =
       at: number
     }
   | {
-      channelId: string
+      teamId: string
       seq: number
       type: 'message.posted'
       actorBotId: string
-      payload: ChannelMessagePostedPayload
+      payload: TeamMessagePostedPayload
       at: number
     }
   | {
-      channelId: string
+      teamId: string
       seq: number
       type: 'bot.turn.settled'
       actorBotId: string
@@ -243,53 +321,53 @@ export type BotChannelEvent =
       at: number
     }
 
-/** Persisted per-bot high-water mark cursor into a channel stream. */
-export interface BotChannelCursor {
-  channelId: string
+/** Persisted per-bot high-water mark cursor into a team activity stream. */
+export interface BotTeamCursor {
+  teamId: string
   botId: string
   lastSeenSeq: number
   updatedAt: number
 }
 
-/** Result returned by atomic `consumeChannelEvents` / `read_channel`. */
-export interface BotChannelReadBatch {
-  channelId: string
+/** Result returned by atomic `consumeTeamEvents` / `read_team`. */
+export interface BotTeamReadBatch {
+  teamId: string
   botId: string
-  events: BotChannelEvent[]
+  events: BotTeamEvent[]
   previousHighWaterMark: number
   highWaterMark: number
   latestSeq: number
   hasMore: boolean
 }
 
-/** Lightweight channel summary embedded on top-level `BotSummary` rows. */
-export interface BotChannelSummary {
-  channelId: string
-  subBotCount: number
-  activeSubBotCount: number
+/** Lightweight team summary embedded on top-level `BotSummary` rows. */
+export interface BotTeamSummary {
+  teamId: string
+  memberCount: number
+  activeMemberCount: number
   latestSeq: number
   latestEventAt: number | null
-  latestEventType: BotChannelEventType | null
+  latestEventType: BotTeamEventType | null
   latestEventPreview: string | null
 }
 
-/** Query options for reading a root bot's channel stream in Desktop UI. */
-export interface BotChannelQueryOptions {
+/** Query options for reading a top-level leader bot's team activity stream in Desktop/Remote Web UI. */
+export interface BotTeamQueryOptions {
   /** Return events strictly older than `beforeSeq` (newest page when omitted). */
   beforeSeq?: number
   /** Case-insensitive search filter over event text, summaries, and participant names. */
   query?: string
   /** Filter by event category (`all` | `messages` | `lifecycle`). */
-  filter?: BotChannelEventFilter
+  filter?: BotTeamEventFilter
   /** Bounded page size (default 50, max 200). */
   limit?: number
 }
 
-/** Participant entry displayed in the Channel view participant strip/list. */
-export interface BotChannelParticipant {
+/** Participant entry displayed in the Team view roster. */
+export interface BotTeamParticipant {
   botId: string
   name: string
-  role: 'owner' | 'sub-bot'
+  role: 'leader' | 'member'
   status: 'active' | 'waiting' | 'idle' | 'left'
   busy: boolean
   compacting: boolean
@@ -306,12 +384,12 @@ export interface BotChannelParticipant {
   leftAt: number | null
 }
 
-/** Full paginated Channel view payload returned by `bots.getChannel`. */
-export interface BotChannelDetail {
-  channelId: string
-  ownerBotId: string
-  participants: BotChannelParticipant[]
-  events: BotChannelEvent[]
+/** Full paginated Team view payload returned by `bots.getTeam`. */
+export interface BotTeamDetail {
+  teamId: string
+  leaderBotId: string
+  participants: BotTeamParticipant[]
+  events: BotTeamEvent[]
   hasMore: boolean
   oldestSeq: number | null
   newestSeq: number | null
@@ -319,9 +397,9 @@ export interface BotChannelDetail {
   totalEvents: number
 }
 
-/** Partitioned participant roster view model for Desktop and Remote Web Channel views. */
-export interface ChannelRosterParticipantsResult<
-  T extends Pick<BotChannelParticipant, 'status'> = BotChannelParticipant,
+/** Partitioned participant roster view model for Desktop and Remote Web Team views. */
+export interface TeamRosterParticipantsResult<
+  T extends Pick<BotTeamParticipant, 'status'> = BotTeamParticipant,
 > {
   visibleParticipants: T[]
   liveParticipants: T[]
@@ -332,17 +410,17 @@ export interface ChannelRosterParticipantsResult<
 }
 
 /**
- * Partition channel participants into live (`status !== 'left'`) and deleted/left
+ * Partition team participants into live (`status !== 'left'`) and deleted/left
  * (`status === 'left'`) entries without mutating the input array, preserving relative
  * order within each partition. Hides left participants by default and appends them
  * after live participants when `options?.showDeleted` is true.
  */
-export function selectChannelRosterParticipants<
-  T extends Pick<BotChannelParticipant, 'status'>,
+export function selectTeamRosterParticipants<
+  T extends Pick<BotTeamParticipant, 'status'>,
 >(
   participants: readonly T[],
   options?: { showDeleted?: boolean },
-): ChannelRosterParticipantsResult<T> {
+): TeamRosterParticipantsResult<T> {
   const liveParticipants: T[] = []
   const deletedParticipants: T[] = []
   for (const participant of participants) {
@@ -365,29 +443,29 @@ export function selectChannelRosterParticipants<
   }
 }
 
-/** Live broadcast payload for `bots:channel` / `bot.channel`. */
-export interface BotChannelLiveEventPayload {
-  channelId: string
-  event: BotChannelEvent
+/** Live broadcast payload for `bots:team` / `bot.team`. */
+export interface BotTeamLiveEventPayload {
+  teamId: string
+  event: BotTeamEvent
   latestSeq: number
 }
 
-export interface BotChannelMemberRef {
+export interface BotTeamMemberRef {
   id: string
   name: string
   parentBotId: string | null
 }
 
 /**
- * Resolve the flat channel ID (root top-level bot ID) for `botId`, or `null` if unknown.
+ * Resolve the flat team ID (root top-level leader bot ID) for `botId`, or `null` if unknown.
  * Walks `parentBotId` safely with cycle protection so callers work identically before or after flattening.
  */
-export function resolveBotChannelId(
+export function resolveBotTeamId(
   botId: string,
-  bots: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'parentBotId'>>,
+  bots: ReadonlyArray<Pick<BotTeamMemberRef, 'id' | 'parentBotId'>>,
 ): string | null {
   if (!botId) return null
-  const byId = new Map<string, Pick<BotChannelMemberRef, 'id' | 'parentBotId'>>()
+  const byId = new Map<string, Pick<BotTeamMemberRef, 'id' | 'parentBotId'>>()
   for (const bot of bots) byId.set(bot.id, bot)
   let current = byId.get(botId)
   if (!current) return null
@@ -402,24 +480,24 @@ export function resolveBotChannelId(
   return current.id
 }
 
-/** Return true iff two distinct or identical existing bots belong to the same flat channel. */
-export function areBotsInSameChannel(
+/** Return true iff two distinct or identical existing bots belong to the same flat team. */
+export function areBotsInSameTeam(
   botAId: string,
   botBId: string,
-  bots: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'parentBotId'>>,
+  bots: ReadonlyArray<Pick<BotTeamMemberRef, 'id' | 'parentBotId'>>,
 ): boolean {
-  const channelA = resolveBotChannelId(botAId, bots)
-  if (!channelA) return false
-  const channelB = resolveBotChannelId(botBId, bots)
-  return channelB !== null && channelA === channelB
+  const teamA = resolveBotTeamId(botAId, bots)
+  if (!teamA) return false
+  const teamB = resolveBotTeamId(botBId, bots)
+  return teamB !== null && teamA === teamB
 }
 
-/** List all current members (owner + direct sub-bots) belonging to `channelId`. */
-export function listChannelMembers<T extends Pick<BotChannelMemberRef, 'id' | 'parentBotId'>>(
-  channelId: string,
+/** List all current members (team leader + direct team members) belonging to `teamId`. */
+export function listTeamMembers<T extends Pick<BotTeamMemberRef, 'id' | 'parentBotId'>>(
+  teamId: string,
   bots: ReadonlyArray<T>,
 ): T[] {
-  return bots.filter((bot) => bot.id === channelId || bot.parentBotId === channelId)
+  return bots.filter((bot) => bot.id === teamId || bot.parentBotId === teamId)
 }
 
 export interface MentionCandidate {
@@ -428,8 +506,8 @@ export interface MentionCandidate {
   handle?: string
 }
 
-export type ResolveChannelMentionResult =
-  | { ok: true; mention: BotChannelMention }
+export type ResolveTeamMentionResult =
+  | { ok: true; mention: BotTeamMention }
   | {
       ok: false
       code:
@@ -441,7 +519,7 @@ export type ResolveChannelMentionResult =
         | 'access_denied'
       reason: string
       candidates?: MentionCandidate[]
-      /** Set when an extracted mention did not match any channel member (for scoped visible-set hints). */
+      /** Set when an extracted mention did not match any team member (for scoped visible-set hints). */
       unresolvedLabel?: string
     }
 
@@ -490,16 +568,14 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
         while (fenceEnd < len && text[fenceEnd] === ch) fenceEnd++
         const fenceLen = fenceEnd - lead
         if (fenceLen >= 3) {
-          // Find opening line end.
           let lineEnd = text.indexOf('\n', fenceEnd)
           if (lineEnd < 0) lineEnd = len
           else lineEnd += 1
 
-          // Find matching closing fence at start of a subsequent line.
           let scan = lineEnd
           let closeEnd = len
           while (scan < len) {
-            let nextNl = text.indexOf('\n', scan)
+            const nextNl = text.indexOf('\n', scan)
             const curLineEnd = nextNl < 0 ? len : nextNl
             const line = text.slice(scan, curLineEnd)
             const trimmedLine = line.replace(/^ {0,3}/, '')
@@ -528,7 +604,6 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
       let tickEnd = i
       while (tickEnd < len && text[tickEnd] === '`') tickEnd++
       const tickCount = tickEnd - i
-      // Search for matching exact-length closing backtick run.
       let search = tickEnd
       let matchedEnd = -1
       while (search < len) {
@@ -561,21 +636,21 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
 }
 
 /**
- * Resolve a single explicit channel mention (e.g. `"@mottled-crab"`, `"@docs-worker"`,
- * `"@Docs Worker"`, `"@\"Docs Worker\""`, or bare ID/slug/name) against current channel members.
+ * Resolve a single explicit team mention (e.g. `"@mottled-crab"`, `"@docs-worker"`,
+ * `"@Docs Worker"`, `"@\"Docs Worker\""`, or bare ID/slug/name) against current team members.
  *
  * Precedence:
  * 1. Exact canonical bot ID match (case-insensitive)
  * 2. Current name slug match (`slug(name)`, case-insensitive + NFKD)
  * 3. Normalized display name match (preserving `@"Name With Spaces"` and case-insensitive names)
  *
- * Enforces v1 single-recipient, no-self-mention, unknown-member, and ambiguity rules.
+ * Enforces no-self-mention, unknown-member, and ambiguity rules.
  */
-export function resolveExplicitChannelMention(input: {
+export function resolveExplicitTeamMention(input: {
   rawMention: string
   senderBotId: string
-  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>
-}): ResolveChannelMentionResult {
+  members: ReadonlyArray<Pick<BotTeamMemberRef, 'id' | 'name'>>
+}): ResolveTeamMentionResult {
   const trimmed = input.rawMention.trim()
   if (!trimmed) {
     return {
@@ -585,7 +660,6 @@ export function resolveExplicitChannelMention(input: {
     }
   }
 
-  // Strip at most ONE leading "@" and optional enclosing double quotes.
   const withoutLeadingAt = trimmed.startsWith('@') ? trimmed.slice(1) : trimmed
   if (!withoutLeadingAt || !withoutLeadingAt.trim()) {
     return {
@@ -595,7 +669,6 @@ export function resolveExplicitChannelMention(input: {
     }
   }
 
-  // Detect multi-mention strings like "@Alice @Bob" or "@Alice, @Bob" (but allow "@@" to fail cleanly as unknown).
   const candidateBody = withoutLeadingAt.trim()
   const isQuoted =
     candidateBody.startsWith('"') && candidateBody.endsWith('"') && candidateBody.length >= 2
@@ -614,7 +687,7 @@ export function resolveExplicitChannelMention(input: {
       ok: false,
       code: 'multiple_recipients',
       reason:
-        'Only one recipient is allowed per channel message in v1 (group/fan-out mentions are not supported).',
+        'Only one recipient is allowed per explicit mention target (use inline @mentions in post_team_message text for multiple recipients).',
     }
   }
 
@@ -664,7 +737,7 @@ export function resolveExplicitChannelMention(input: {
     return {
       ok: false,
       code: 'ambiguous_mention',
-      reason: `Ambiguous mention "@${unquoted}" matches multiple channel members: ${formatted}. Disambiguate using a stable handle (e.g. ${exampleHandle}).`,
+      reason: `Ambiguous mention "@${unquoted}" matches multiple team members: ${formatted}. Disambiguate using a stable handle (e.g. ${exampleHandle}).`,
       candidates,
     }
   }
@@ -688,13 +761,13 @@ export function resolveExplicitChannelMention(input: {
   return {
     ok: false,
     code: 'unknown_mention',
-    reason: `Unknown channel member "@${unquoted}". Use list_bots (scope: "channel") to see current channel members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
+    reason: `Unknown team member "@${unquoted}". Use list_bots (scope: "team") to see current team members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
     unresolvedLabel: unquoted,
   }
 }
 
 /**
- * Extract raw `@...` mention labels from message text against current channel members.
+ * Extract raw `@...` mention labels from message text against current team members.
  *
  * - Skips Markdown inline code spans and fenced code blocks.
  * - Skips email-like patterns and double-`@` prefixes.
@@ -702,9 +775,9 @@ export function resolveExplicitChannelMention(input: {
  *   and display names at boundaries (treating `-` as a non-boundary character so `@qa-helper`
  *   never partially matches `QA`), with single-token fallback for unknown mentions.
  */
-export function extractChannelMentionTokens(
+export function extractTeamMentionTokens(
   text: string,
-  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>,
+  members: ReadonlyArray<Pick<BotTeamMemberRef, 'id' | 'name'>>,
 ): string[] {
   if (!text.trim()) return []
 
@@ -735,7 +808,6 @@ export function extractChannelMentionTokens(
     while (idx < segText.length) {
       const atPos = segText.indexOf('@', idx)
       if (atPos < 0) break
-      // Skip email-like patterns and double-`@` where "@" is immediately preceded by word/email/@ chars.
       if (atPos > 0 && /[\p{L}\p{N}_.+@-]/u.test(segText[atPos - 1])) {
         idx = atPos + 1
         continue
@@ -747,7 +819,6 @@ export function extractChannelMentionTokens(
         continue
       }
 
-      // 1. Quoted mention: @"Docs Worker"
       if (after.startsWith('"')) {
         const closeQuote = after.indexOf('"', 1)
         if (closeQuote > 1) {
@@ -757,8 +828,6 @@ export function extractChannelMentionTokens(
         }
       }
 
-      // 2. Known channel member ID, name slug, or display name matched longest-first at a boundary.
-      // Note: `-` is intentionally NOT in the boundary class so `@qa-helper` never partially matches `QA`.
       let matchedKnown: string | null = null
       for (const candidateToken of uniqueTokens) {
         const pattern = new RegExp(`^${escapeRegex(candidateToken)}(?=$|[\\s,.:;!?()\\[\\]{}<>"'])`, 'i')
@@ -774,7 +843,6 @@ export function extractChannelMentionTokens(
         continue
       }
 
-      // 3. Fallback single-token mention (preserving `-` so `@qa-helper` extracts intact).
       const tokenMatch = /^([^\s,.:;!?()[\]{}<>"']+)/.exec(after)
       if (tokenMatch) {
         foundLabels.push(tokenMatch[1])
@@ -788,7 +856,7 @@ export function extractChannelMentionTokens(
   return foundLabels
 }
 
-export type ResolveChannelMentionsErrorCode =
+export type ResolveTeamMentionsErrorCode =
   | 'not_found'
   | 'invalid_args'
   | 'self_message'
@@ -796,25 +864,25 @@ export type ResolveChannelMentionsErrorCode =
   | 'unknown_mention'
   | 'ambiguous_mention'
 
-export type ResolveChannelMentionsResult<T extends BotChannelMemberRef = BotChannelMemberRef> =
+export type ResolveTeamMentionsResult<T extends BotTeamMemberRef = BotTeamMemberRef> =
   | {
       ok: true
-      channelId: string
-      mentions: BotChannelMention[]
+      teamId: string
+      mentions: BotTeamMention[]
       targets: T[]
     }
   | {
       ok: false
-      code: ResolveChannelMentionsErrorCode
+      code: ResolveTeamMentionsErrorCode
       reason: string
       candidates?: MentionCandidate[]
     }
 
 /**
- * Shared multi-mention resolver for `post_channel_message` and `respond_to_channel_message`.
+ * Shared multi-mention resolver for `post_team_message` and `respond_to_team_message`.
  *
  * - Extracts zero, one, or more body `@handle` mentions from `text`.
- * - Resolves every mention strictly against current members of the caller's flat channel
+ * - Resolves every mention strictly against current members of the caller's flat team
  *   (`@<canonical-id>` > `@<current-name-slug>` > normalized display name / `@"Name With Spaces"`).
  * - Deduplicates resolved mentions by canonical `bot.id`, preserving first-appearance order.
  * - Rejects self-mentions, unknown `@token`s (with backtick-escaping guidance and scope-first
@@ -823,11 +891,11 @@ export type ResolveChannelMentionsResult<T extends BotChannelMemberRef = BotChan
  *   into one clear error before any mutation occurs.
  * - Allows zero-mention posts (`mentions: []`, `targets: []`).
  */
-export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(input: {
+export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
   senderBotId: string
   text: string
   allBots: ReadonlyArray<T>
-}): ResolveChannelMentionsResult<T> {
+}): ResolveTeamMentionsResult<T> {
   const sender = input.allBots.find((b) => b.id === input.senderBotId)
   if (!sender) {
     return {
@@ -836,33 +904,33 @@ export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(inp
       reason: `Sender bot "${input.senderBotId}" does not exist.`,
     }
   }
-  const channelId = resolveBotChannelId(input.senderBotId, input.allBots)
-  if (!channelId) {
+  const teamId = resolveBotTeamId(input.senderBotId, input.allBots)
+  if (!teamId) {
     return {
       ok: false,
       code: 'not_found',
-      reason: `Channel for bot "${input.senderBotId}" does not exist.`,
+      reason: `Team for bot "${input.senderBotId}" does not exist.`,
     }
   }
-  const channelMembers = listChannelMembers(channelId, input.allBots)
-  const membersById = new Map<string, T>(channelMembers.map((m) => [m.id, m]))
-  const foundLabels = extractChannelMentionTokens(input.text, channelMembers)
+  const teamMembers = listTeamMembers(teamId, input.allBots)
+  const membersById = new Map<string, T>(teamMembers.map((m) => [m.id, m]))
+  const foundLabels = extractTeamMentionTokens(input.text, teamMembers)
   if (foundLabels.length === 0) {
-    return { ok: true, channelId, mentions: [], targets: [] }
+    return { ok: true, teamId, mentions: [], targets: [] }
   }
 
-  const dedupedMentions: BotChannelMention[] = []
+  const dedupedMentions: BotTeamMention[] = []
   const dedupedTargets: T[] = []
   const seenBotIds = new Set<string>()
-  const errors: Array<{ code: ResolveChannelMentionsErrorCode; reason: string; candidates?: MentionCandidate[] }> = []
+  const errors: Array<{ code: ResolveTeamMentionsErrorCode; reason: string; candidates?: MentionCandidate[] }> = []
   const allCandidates: MentionCandidate[] = []
   const seenCandidateIds = new Set<string>()
 
   for (const label of foundLabels) {
-    const resolved = resolveExplicitChannelMention({
+    const resolved = resolveExplicitTeamMention({
       rawMention: label,
       senderBotId: input.senderBotId,
-      members: channelMembers,
+      members: teamMembers,
     })
     if (resolved.ok) {
       if (!seenBotIds.has(resolved.mention.botId)) {
@@ -879,7 +947,7 @@ export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(inp
         callerBotId: input.senderBotId,
         ref: resolved.unresolvedLabel ?? label,
         bots: input.allBots,
-        scope: 'channel_message',
+        scope: 'team_message',
         allowDisplayName: true,
       })
       if (!scoped.ok && scoped.code === 'access_denied') {
@@ -890,7 +958,7 @@ export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(inp
       continue
     }
 
-    const mappedCode: ResolveChannelMentionsErrorCode =
+    const mappedCode: ResolveTeamMentionsErrorCode =
       resolved.code === 'self_mention'
         ? 'self_message'
         : resolved.code === 'ambiguous_mention'
@@ -924,27 +992,27 @@ export function resolveChannelMessageMentions<T extends BotChannelMemberRef>(inp
 
   return {
     ok: true,
-    channelId,
+    teamId,
     mentions: dedupedMentions,
     targets: dedupedTargets,
   }
 }
 
-export interface ValidatedChannelPostArgs {
+export interface ValidatedTeamPostArgs {
   text: string
   attachments?: readonly unknown[]
   replyToSeq?: number
 }
 
 /**
- * Shared argument validator for `post_channel_message`, used identically by tool handlers
+ * Shared argument validator for `post_team_message`, used identically by tool handlers
  * and `beforeToolCall` policy pre-checks.
  * Rejects removed v1 recipient properties (`botId`, `mention`, `recipientBotId`).
  */
-export function validateChannelPostArgs(
+export function validateTeamPostArgs(
   rawArgs: unknown,
   options?: { maxAttachments?: number },
-): { ok: true; value: ValidatedChannelPostArgs } | { ok: false; code: 'invalid_args'; reason: string } {
+): { ok: true; value: ValidatedTeamPostArgs } | { ok: false; code: 'invalid_args'; reason: string } {
   const params = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {}
 
   const removedRecipientKeys = ['botId', 'mention', 'recipientBotId'].filter(
@@ -954,7 +1022,7 @@ export function validateChannelPostArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `post_channel_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address channel members inline in text using @<handle> mentions and/or pass replyToSeq to reply to an existing channel message.`,
+      reason: `post_team_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address team members inline in text using @<handle> mentions and/or pass replyToSeq to reply to an existing team message.`,
     }
   }
 
@@ -1001,7 +1069,7 @@ export function validateChannelPostArgs(
       return {
         ok: false,
         code: 'invalid_args',
-        reason: 'Invalid replyToSeq: provide a positive integer channel event seq.',
+        reason: 'Invalid replyToSeq: provide a positive integer team event seq.',
       }
     }
     replyToSeq = params.replyToSeq
@@ -1025,21 +1093,21 @@ export function validateChannelPostArgs(
   }
 }
 
-export interface ValidatedRespondToChannelArgs {
+export interface ValidatedRespondToTeamArgs {
   noResponse: boolean
   text?: string
   attachments?: readonly unknown[]
 }
 
 /**
- * Shared argument validator for `respond_to_channel_message`, used identically by tool handlers
+ * Shared argument validator for `respond_to_team_message`, used identically by tool handlers
  * and `beforeToolCall` policy pre-checks.
  * Rejects `replyToSeq`, `botId`, `mention`, and `recipientBotId` explicitly.
  */
-export function validateRespondToChannelArgs(
+export function validateRespondToTeamArgs(
   rawArgs: unknown,
   options?: { maxAttachments?: number },
-): { ok: true; value: ValidatedRespondToChannelArgs } | { ok: false; code: 'invalid_args'; reason: string } {
+): { ok: true; value: ValidatedRespondToTeamArgs } | { ok: false; code: 'invalid_args'; reason: string } {
   const params = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {}
 
   const disallowedKeys = ['replyToSeq', 'botId', 'mention', 'recipientBotId'].filter(
@@ -1049,7 +1117,7 @@ export function validateRespondToChannelArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `respond_to_channel_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering channel event seq (and addresses any inline @<handle> mentions in text). To reply to a different channel event, use post_channel_message.`,
+      reason: `respond_to_team_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering team event seq (and addresses any inline @<handle> mentions in text). To reply to a different team event, use post_team_message.`,
     }
   }
 
@@ -1125,14 +1193,14 @@ export function validateRespondToChannelArgs(
 }
 
 /**
- * Legacy helper: extract and resolve mentions from message text.
- * Now delegates to `extractChannelMentionTokens` and rejects multi-recipient mentions only when callers explicitly call it.
+ * Extract and resolve a single mention from message text.
+ * Delegates to `extractTeamMentionTokens` and rejects multi-recipient mentions.
  */
-export function resolveChannelMentionFromText(input: {
+export function resolveTeamMentionFromText(input: {
   text: string
   senderBotId: string
-  members: ReadonlyArray<Pick<BotChannelMemberRef, 'id' | 'name'>>
-}): ResolveChannelMentionResult {
+  members: ReadonlyArray<Pick<BotTeamMemberRef, 'id' | 'name'>>
+}): ResolveTeamMentionResult {
   const text = input.text
   if (!text.trim()) {
     return {
@@ -1142,7 +1210,7 @@ export function resolveChannelMentionFromText(input: {
     }
   }
 
-  const foundLabels = extractChannelMentionTokens(text, input.members)
+  const foundLabels = extractTeamMentionTokens(text, input.members)
   if (foundLabels.length === 0) {
     return {
       ok: false,
@@ -1151,9 +1219,9 @@ export function resolveChannelMentionFromText(input: {
     }
   }
 
-  const distinctTargets = new Map<string, BotChannelMention>()
+  const distinctTargets = new Map<string, BotTeamMention>()
   for (const label of foundLabels) {
-    const resolved = resolveExplicitChannelMention({
+    const resolved = resolveExplicitTeamMention({
       rawMention: label,
       senderBotId: input.senderBotId,
       members: input.members,
@@ -1165,7 +1233,7 @@ export function resolveChannelMentionFromText(input: {
         ok: false,
         code: 'multiple_recipients',
         reason:
-          'Multiple distinct recipients detected in text; use resolveChannelMessageMentions for multi-mention delivery.',
+          'Multiple distinct recipients detected in text; use resolveTeamMessageMentions for multi-mention delivery.',
       }
     }
   }
@@ -1175,17 +1243,16 @@ export function resolveChannelMentionFromText(input: {
 }
 
 /**
- * Shared target resolver for `post_channel_message` used identically by BOTH policy pre-checks
- * and the `dispatchChannelMessage` handler.
+ * Single-target resolver for team messaging.
  *
  * - Resolves `mention`, `botId`, or inline `@...` text mentions strictly within the caller's
- *   flat channel first (canonical ID -> current name slug -> normalized display name).
+ *   flat team first (canonical ID -> current name slug -> normalized display name).
  * - When both `mention` and `botId` are passed, verifies they resolve to the same canonical bot.
- * - Only when not found in the channel, checks the caller's other already-visible set
- *   (top-level peers for top-level callers) to provide a helpful `Use message_bot...` hint.
- * - Never leaks invisible foreign sub-bots or cross-channel peers to sub-bots.
+ * - Only when not found in the team, checks the caller's other already-visible set
+ *   (top-level peers) to provide a helpful `Use message_bot...` hint.
+ * - Never leaks invisible foreign team members.
  */
-export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input: {
+export function resolveTeamMessageTarget<T extends BotTeamMemberRef>(input: {
   senderBotId: string
   targetBotId?: string
   mention?: string
@@ -1194,9 +1261,9 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
 }):
   | {
       ok: true
-      channelId: string
+      teamId: string
       target: T
-      mention: BotChannelMention
+      mention: BotTeamMention
     }
   | {
       ok: false
@@ -1219,15 +1286,15 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
       reason: `Sender bot "${input.senderBotId}" does not exist.`,
     }
   }
-  const channelId = resolveBotChannelId(input.senderBotId, input.allBots)
-  if (!channelId) {
+  const teamId = resolveBotTeamId(input.senderBotId, input.allBots)
+  if (!teamId) {
     return {
       ok: false,
       code: 'not_found',
-      reason: `Channel for bot "${input.senderBotId}" does not exist.`,
+      reason: `Team for bot "${input.senderBotId}" does not exist.`,
     }
   }
-  const channelMembers = listChannelMembers(channelId, input.allBots)
+  const teamMembers = listTeamMembers(teamId, input.allBots)
 
   const rawTargetId = typeof input.targetBotId === 'string' ? input.targetBotId.trim() : ''
   const rawMention = typeof input.mention === 'string' ? input.mention.trim() : ''
@@ -1235,7 +1302,7 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
   const resolveSingleExplicit = (
     rawRef: string,
   ):
-    | { ok: true; target: T; mention: BotChannelMention }
+    | { ok: true; target: T; mention: BotTeamMention }
     | {
         ok: false
         code:
@@ -1248,23 +1315,21 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
         reason: string
         candidates?: MentionCandidate[]
       } => {
-    // Use resolveExplicitChannelMention first for multi-recipient and quoted-mention handling.
-    const explicit = resolveExplicitChannelMention({
+    const explicit = resolveExplicitTeamMention({
       rawMention: rawRef,
       senderBotId: input.senderBotId,
-      members: channelMembers,
+      members: teamMembers,
     })
     if (explicit.ok) {
-      const target = channelMembers.find((m) => m.id === explicit.mention.botId)!
+      const target = teamMembers.find((m) => m.id === explicit.mention.botId)!
       return { ok: true, target, mention: explicit.mention }
     }
     if (explicit.code === 'unknown_mention') {
-      // Scope-first visible hint check (e.g. top-level owner -> top-level peer => use message_bot).
       const scoped = resolveBotTarget({
         callerBotId: input.senderBotId,
         ref: explicit.unresolvedLabel ?? rawRef,
         bots: input.allBots,
-        scope: 'channel_message',
+        scope: 'team_message',
         allowDisplayName: true,
       })
       if (!scoped.ok && scoped.code === 'access_denied') {
@@ -1294,12 +1359,12 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
       return {
         ok: false,
         code: 'multiple_recipients',
-        reason: `Conflicting targets: botId "${rawTargetId}" (${formatBotHandle(resolvedBotId.target.id)}) does not match mention "${rawMention}" (${formatBotHandle(resolvedMention.target.id)}). Only one recipient is allowed per channel message.`,
+        reason: `Conflicting targets: botId "${rawTargetId}" (${formatBotHandle(resolvedBotId.target.id)}) does not match mention "${rawMention}" (${formatBotHandle(resolvedMention.target.id)}). Only one recipient is allowed per explicit target.`,
       }
     }
     return {
       ok: true,
-      channelId,
+      teamId,
       target: resolvedMention.target,
       mention: resolvedMention.mention,
     }
@@ -1310,27 +1375,27 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
     if (!resolved.ok) return resolved
     return {
       ok: true,
-      channelId,
+      teamId,
       target: resolved.target,
       mention: resolved.mention,
     }
   }
 
-  const fromText = resolveChannelMentionFromText({
+  const fromText = resolveTeamMentionFromText({
     text: input.text,
     senderBotId: input.senderBotId,
-    members: channelMembers,
+    members: teamMembers,
   })
   if (fromText.ok) {
-    const target = channelMembers.find((m) => m.id === fromText.mention.botId)!
-    return { ok: true, channelId, target, mention: fromText.mention }
+    const target = teamMembers.find((m) => m.id === fromText.mention.botId)!
+    return { ok: true, teamId, target, mention: fromText.mention }
   }
   if (fromText.code === 'unknown_mention' && fromText.unresolvedLabel) {
     const scoped = resolveBotTarget({
       callerBotId: input.senderBotId,
       ref: fromText.unresolvedLabel,
       bots: input.allBots,
-      scope: 'channel_message',
+      scope: 'team_message',
       allowDisplayName: true,
     })
     if (!scoped.ok && scoped.code === 'access_denied') {
@@ -1354,7 +1419,7 @@ export function resolveChannelMessageTarget<T extends BotChannelMemberRef>(input
  * Resolve the current display name for a stored mention or actor, falling back to the
  * immutable snapshot captured when the event was persisted (rename-safe and delete-safe).
  */
-export function resolveChannelDisplayName(
+export function resolveTeamDisplayName(
   botId: string,
   nameAtSend: string,
   currentNameById: ReadonlyMap<string, string>,
@@ -1374,9 +1439,9 @@ export function resolveChannelDisplayName(
  * - Never rewrites `@<canonical-id>` on rename (it remains permanently valid).
  * - Treats `-` as a non-boundary character so `@qa-helper` is never partially rewritten.
  */
-export function projectChannelMessageText(
+export function projectTeamMessageText(
   text: string,
-  mentions: readonly BotChannelMention[],
+  mentions: readonly BotTeamMention[],
   currentNameById: ReadonlyMap<string, string>,
 ): string {
   const segments = splitMarkdownCodeSegments(text)
@@ -1384,7 +1449,7 @@ export function projectChannelMessageText(
   const prefixBoundary = '(^|[^\\p{L}\\p{N}_.+@-])'
 
   for (const mention of mentions) {
-    const displayName = resolveChannelDisplayName(mention.botId, mention.nameAtSend, currentNameById)
+    const displayName = resolveTeamDisplayName(mention.botId, mention.nameAtSend, currentNameById)
     const oldName = mention.nameAtSend?.trim() ?? ''
     if (!oldName || displayName === oldName) continue
 
@@ -1404,10 +1469,8 @@ export function projectChannelMessageText(
       if (seg.isCode) continue
       let chunk = seg.text
 
-      // 1. Quoted old display name: @"Old Name" -> @"New Name" / @NewName
       chunk = chunk.replace(quotedOldRe, () => quotedReplacement)
 
-      // 2. Bare old display name and/or old name slug (never rewriting @<canonical-id>).
       if (oldSlugEqualsOldNameLower) {
         if (!oldNameEqualsId) {
           const singleTokenRe = new RegExp(
@@ -1415,8 +1478,6 @@ export function projectChannelMessageText(
             'giu',
           )
           chunk = chunk.replace(singleTokenRe, (_full, lead: string, matched: string) => {
-            // Preserve slug style when authored as all-lowercase slug (e.g. `@qa` -> `@release-qa`),
-            // and display-name style when authored with uppercase (e.g. `@QA` -> `@Release QA`).
             if (matched === oldSlug) {
               return `${lead}${slugReplacement}`
             }
@@ -1448,9 +1509,9 @@ export function projectChannelMessageText(
 }
 
 /** Return the effective display mentions list for a `message.posted` event (backward-compatible with v1 `recipientBotId`). */
-export function resolveChannelEventMentionsForDisplay(
-  payload: Pick<ChannelMessagePostedPayload, 'mentions' | 'recipientBotId'>,
-): BotChannelMention[] {
+export function resolveTeamEventMentionsForDisplay(
+  payload: Pick<TeamMessagePostedPayload, 'mentions' | 'recipientBotId'>,
+): BotTeamMention[] {
   if (Array.isArray(payload.mentions) && payload.mentions.length > 0) {
     return payload.mentions
   }
@@ -1462,16 +1523,16 @@ export function resolveChannelEventMentionsForDisplay(
 }
 
 // eslint-disable-next-line no-control-regex
-const CHANNEL_PREVIEW_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+const TEAM_PREVIEW_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
 
 /** Build a bounded, sanitized single-line preview excerpt for `replyToPreview`. */
-export function makeChannelReplyPreview(
+export function makeTeamReplyPreview(
   text: string,
-  attachments?: readonly BotChannelAttachmentMeta[],
-  maxChars = BOT_CHANNEL_REPLY_PREVIEW_MAX_CHARS,
+  attachments?: readonly BotTeamAttachmentMeta[],
+  maxChars = BOT_TEAM_REPLY_PREVIEW_MAX_CHARS,
 ): string {
   const cleaned = text
-    .replace(CHANNEL_PREVIEW_CONTROL_CHARS_RE, ' ')
+    .replace(TEAM_PREVIEW_CONTROL_CHARS_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   const base =
@@ -1486,8 +1547,8 @@ export function makeChannelReplyPreview(
   return base.length > cap ? `${base.slice(0, cap - 1).trimEnd()}…` : base
 }
 
-/** Extract plain searchable text from a channel event for persistent SQLite FTS5 indexing (`bot_channel_events_fts`). */
-export function extractChannelEventSearchText(event: BotChannelEvent): string {
+/** Extract plain searchable text from a team event for persistent SQLite FTS5 indexing (`bot_team_events_fts`). */
+export function extractTeamEventSearchText(event: BotTeamEvent): string {
   const parts: string[] = [event.type, event.actorBotId]
   const push = (val: string | null | undefined) => {
     const trimmed = typeof val === 'string' ? val.trim() : ''
@@ -1526,7 +1587,7 @@ export function extractChannelEventSearchText(event: BotChannelEvent): string {
       pushIdentity(event.payload.botId, event.payload.botNameAtSend)
       push(event.payload.status)
       push(event.payload.responseOutcome)
-      if (event.payload.responseChannelSeq) parts.push(`#${event.payload.responseChannelSeq}`)
+      if (event.payload.responseTeamSeq) parts.push(`#${event.payload.responseTeamSeq}`)
       push(event.payload.summary)
       push(event.payload.error)
       break
@@ -1546,8 +1607,8 @@ export function extractChannelEventSearchText(event: BotChannelEvent): string {
       push(event.payload.reason)
       break
     }
-    case 'channel.created': {
-      pushIdentity(event.payload.ownerBotId, event.payload.ownerName)
+    case 'team.created': {
+      pushIdentity(event.payload.leaderBotId, event.payload.leaderName)
       break
     }
   }
@@ -1555,48 +1616,48 @@ export function extractChannelEventSearchText(event: BotChannelEvent): string {
   return parts.join('\n')
 }
 
-/** Return a single-line human summary for any channel event (for BotChannelSummary / bot-list UI previews). */
-export function formatChannelEventSummary(
-  event: BotChannelEvent,
+/** Return a single-line human summary for any team event (for BotTeamSummary / bot-list UI previews). */
+export function formatTeamEventSummary(
+  event: BotTeamEvent,
   currentNameById: ReadonlyMap<string, string> = new Map(),
 ): string {
   switch (event.type) {
-    case 'channel.created': {
-      const owner = resolveChannelDisplayName(event.payload.ownerBotId, event.payload.ownerName, currentNameById)
-      return `Channel created by ${owner}`
+    case 'team.created': {
+      const leader = resolveTeamDisplayName(event.payload.leaderBotId, event.payload.leaderName, currentNameById)
+      return `Team created by ${leader}`
     }
     case 'bot.joined': {
-      const name = resolveChannelDisplayName(event.payload.botId, event.payload.botName, currentNameById)
-      return event.payload.role === 'owner' ? `${name} joined as owner` : `${name} joined the channel`
+      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botName, currentNameById)
+      return event.payload.role === 'leader' ? `${name} joined as team leader` : `${name} joined the team`
     }
     case 'bot.left': {
-      const name = resolveChannelDisplayName(event.payload.botId, event.payload.botName, currentNameById)
-      return `${name} left the channel (${event.payload.reason})`
+      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botName, currentNameById)
+      return `${name} left the team (${event.payload.reason})`
     }
     case 'bot.renamed': {
       return `${event.payload.previousName} renamed to ${event.payload.newName}`
     }
     case 'message.posted': {
-      const sender = resolveChannelDisplayName(
+      const sender = resolveTeamDisplayName(
         event.payload.senderBotId,
         event.payload.senderNameAtSend,
         currentNameById,
       )
-      const displayMentions = resolveChannelEventMentionsForDisplay(event.payload)
+      const displayMentions = resolveTeamEventMentionsForDisplay(event.payload)
       const mentionNames = displayMentions.map(
-        (m) => `@${resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById)}`,
+        (m) => `@${resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById)}`,
       )
       const replyPrefix =
         typeof event.payload.replyToSeq === 'number' ? ` ↩ #${event.payload.replyToSeq}` : ''
       const mentionPrefix = mentionNames.length > 0 ? ` → ${mentionNames.join(', ')}` : ''
-      const body = projectChannelMessageText(event.payload.text, event.payload.mentions, currentNameById)
+      const body = projectTeamMessageText(event.payload.text, event.payload.mentions, currentNameById)
         .replace(/\s+/g, ' ')
         .trim()
       const preview = body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body
       return `${sender}${replyPrefix}${mentionPrefix}: ${preview || '(attachment)'}`
     }
     case 'bot.turn.settled': {
-      const name = resolveChannelDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
       const body = (event.payload.summary || event.payload.error || '').replace(/\s+/g, ' ').trim()
       const preview = body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body
       const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
@@ -1605,7 +1666,7 @@ export function formatChannelEventSummary(
   }
 }
 
-export interface FormattedChannelEventForTool {
+export interface FormattedTeamEventForTool {
   /** Rendered multi-line tool text representation of the event (never truncated to 140 chars). */
   rendered: string
   /** Full projected primary text content (e.g. `message.posted` text or `bot.turn.settled` summary). */
@@ -1621,14 +1682,14 @@ export interface FormattedChannelEventForTool {
 }
 
 /**
- * Render a full rename-projected channel event for `read_channel` and `get_channel_event` tool text output.
- * Supports deterministic character-offset chunking for oversized events with a `get_channel_event` hint.
+ * Render a full rename-projected team event for `read_team` and `get_team_event` tool text output.
+ * Supports deterministic character-offset chunking for oversized events with a `get_team_event` hint.
  */
-export function formatChannelEventForReadTool(
-  event: BotChannelEvent,
+export function formatTeamEventForReadTool(
+  event: BotTeamEvent,
   currentNameById: ReadonlyMap<string, string> = new Map(),
   options?: { offset?: number; maxChars?: number },
-): FormattedChannelEventForTool {
+): FormattedTeamEventForTool {
   const ts = new Date(event.at).toISOString()
   const maxChars =
     typeof options?.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars >= 1
@@ -1636,20 +1697,20 @@ export function formatChannelEventForReadTool(
       : undefined
 
   if (event.type === 'message.posted') {
-    const sender = resolveChannelDisplayName(
+    const sender = resolveTeamDisplayName(
       event.payload.senderBotId,
       event.payload.senderNameAtSend,
       currentNameById,
     )
-    const displayMentions = resolveChannelEventMentionsForDisplay(event.payload)
+    const displayMentions = resolveTeamEventMentionsForDisplay(event.payload)
     const mentionList = displayMentions.map(
-      (m) => `@${resolveChannelDisplayName(m.botId, m.nameAtSend, currentNameById)} (${formatBotHandle(m.botId)})`,
+      (m) => `@${resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById)} (${formatBotHandle(m.botId)})`,
     )
     const replyPart =
       typeof event.payload.replyToSeq === 'number'
         ? (() => {
             const replyAuthor = event.payload.replyToAuthorBotId
-              ? resolveChannelDisplayName(
+              ? resolveTeamDisplayName(
                   event.payload.replyToAuthorBotId,
                   event.payload.replyToAuthorNameAtSend ?? event.payload.replyToAuthorBotId,
                   currentNameById,
@@ -1663,7 +1724,7 @@ export function formatChannelEventForReadTool(
     const mentionPart = mentionList.length > 0 ? ` → ${mentionList.join(', ')}` : ''
     const header = `#${event.seq} [message.posted] (${ts}) ${sender} (${formatBotHandle(event.payload.senderBotId)})${replyPart}${mentionPart}`
 
-    const projectedText = projectChannelMessageText(event.payload.text, event.payload.mentions, currentNameById)
+    const projectedText = projectTeamMessageText(event.payload.text, event.payload.mentions, currentNameById)
     const totalChars = projectedText.length
     const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
     const limit = maxChars ?? Math.max(1, totalChars)
@@ -1683,7 +1744,7 @@ export function formatChannelEventForReadTool(
     }
     if (hasMore && nextOffset !== null) {
       lines.push(
-        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_channel_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
+        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_team_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
       )
     }
     if (event.payload.attachments && event.payload.attachments.length > 0) {
@@ -1706,11 +1767,11 @@ export function formatChannelEventForReadTool(
   }
 
   if (event.type === 'bot.turn.settled') {
-    const name = resolveChannelDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+    const name = resolveTeamDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
     const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
     const outcomeTag = event.payload.responseOutcome ? ` [${event.payload.responseOutcome}]` : ''
     const respSeqTag =
-      typeof event.payload.responseChannelSeq === 'number' ? ` (response #${event.payload.responseChannelSeq})` : ''
+      typeof event.payload.responseTeamSeq === 'number' ? ` (response #${event.payload.responseTeamSeq})` : ''
     const fullContent = [event.payload.summary, event.payload.error].filter(Boolean).join(' — ').trim()
     const totalChars = fullContent.length
     const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
@@ -1723,7 +1784,7 @@ export function formatChannelEventForReadTool(
     const lines = [returnedContent ? `${header}: ${returnedContent}` : header]
     if (hasMore && nextOffset !== null) {
       lines.push(
-        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_channel_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
+        `[Truncated: chars ${safeOffset}–${nextOffset} of ${totalChars}. Call get_team_event({ seq: ${event.seq}, offset: ${nextOffset}, maxChars: ${limit} }) for more.]`,
       )
     }
     return {
@@ -1739,7 +1800,7 @@ export function formatChannelEventForReadTool(
     }
   }
 
-  const summary = formatChannelEventSummary(event, currentNameById)
+  const summary = formatTeamEventSummary(event, currentNameById)
   const totalChars = summary.length
   const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(options?.offset ?? 0)))
   const limit = maxChars ?? Math.max(1, totalChars)
@@ -1761,10 +1822,10 @@ export function formatChannelEventForReadTool(
   }
 }
 
-/** Check whether a channel event matches a UI event category filter. */
-export function matchesChannelEventFilter(
-  event: Pick<BotChannelEvent, 'type'>,
-  filter: BotChannelEventFilter = 'all',
+/** Check whether a team event matches a UI event category filter. */
+export function matchesTeamEventFilter(
+  event: Pick<BotTeamEvent, 'type'>,
+  filter: BotTeamEventFilter = 'all',
 ): boolean {
   if (filter === 'all') return true
   if (filter === 'messages') return event.type === 'message.posted'
@@ -1772,12 +1833,12 @@ export function matchesChannelEventFilter(
 }
 
 /**
- * Check whether a channel event matches a case-insensitive UI search query.
+ * Check whether a team event matches a case-insensitive UI search query.
  * Matches display names, message text/summaries, canonical IDs, `@<id>`, and `@<name-slug>`
  * (with optional single leading `@` stripped).
  */
-export function matchesChannelEventSearch(
-  event: BotChannelEvent,
+export function matchesTeamEventSearch(
+  event: BotTeamEvent,
   query: string,
   currentNameById: ReadonlyMap<string, string> = new Map(),
 ): boolean {
@@ -1806,7 +1867,7 @@ export function matchesChannelEventSearch(
     return false
   }
 
-  const summary = formatChannelEventSummary(event, currentNameById).toLowerCase()
+  const summary = formatTeamEventSummary(event, currentNameById).toLowerCase()
   if (summary.includes(needle)) return true
   if (event.type.toLowerCase().includes(needle)) return true
   if (matchesIdentity(currentNameById.get(event.actorBotId), event.actorBotId)) return true
@@ -1850,10 +1911,10 @@ export function matchesChannelEventSearch(
         matchesIdentity(event.payload.botName, event.payload.botId) ||
         matchesIdentity(currentNameById.get(event.payload.botId), event.payload.botId)
       )
-    case 'channel.created':
+    case 'team.created':
       return (
-        matchesIdentity(event.payload.ownerName, event.payload.ownerBotId) ||
-        matchesIdentity(currentNameById.get(event.payload.ownerBotId), event.payload.ownerBotId)
+        matchesIdentity(event.payload.leaderName, event.payload.leaderBotId) ||
+        matchesIdentity(currentNameById.get(event.payload.leaderBotId), event.payload.leaderBotId)
       )
   }
 }

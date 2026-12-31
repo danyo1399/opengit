@@ -3191,7 +3191,7 @@ function BotsSection() {
         <Group>
           <Row
             label="Maximum bot-to-bot chain hops"
-            hint={`Maximum hops allowed in a bot-to-bot message chain before stopping (default ${DEFAULT_BOTS_SETTINGS.messageMaxHops}; enter 0 for unlimited chain depth). Cycle detection, hourly budgets, and channel fan-out limits remain enforced.`}
+            hint={`Maximum hops allowed in a bot-to-bot message chain before stopping (default ${DEFAULT_BOTS_SETTINGS.messageMaxHops}; enter 0 for unlimited chain depth). Cycle detection, hourly budgets, and team fan-out limits remain enforced.`}
           >
             <div className="og-pref__inline og-pref__default-branch og-pref__bots-hops">
               <TextField

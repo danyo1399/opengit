@@ -283,7 +283,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
         {
           kind: 'user',
           text: plainMultilineText,
-          origin: { kind: 'system', source: 'channel-settle', label: 'Plain System' },
+          origin: { kind: 'system', source: 'team-settle', label: 'Plain System' },
         },
         baseTs + 33_000,
       )
@@ -347,7 +347,7 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
         {
           kind: 'user',
           text: botOriginMdText,
-          origin: { kind: 'bot', botId: rootId, botName: 'Coordinator', channelId: rootId, channelSeq: 2 },
+          origin: { kind: 'bot', botId: rootId, botName: 'Coordinator', teamId: rootId, teamSeq: 2 },
           chain: { chainId: 'c-181-drawer', hops: 1, path: [rootId, subId] },
         },
         baseTs + 41_000,
@@ -512,14 +512,14 @@ describe('System-origin and bot-origin Markdown E2E (Issue #181)', () => {
       })
       expect(overflowCheck).toEqual({ bubbleFitsRow: true, preScrollable: true })
 
-      // 7. Open Channel view -> click Analyst participant to open read-only transcript drawer (#179)
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
-      const analystParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+      // 7. Open Team view -> click Analyst participant to open read-only transcript drawer (#179)
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
+      const analystParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
       await analystParticipant.waitFor()
-      await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
+      await analystParticipant.locator('button.og-bots__team-participant-btn').click()
 
-      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
       await drawer.waitFor()
       const drawerSysRow = drawer.locator(`[data-testid="bot-message-system"][data-message-id="${subSysId}"]`)
       await drawerSysRow.waitFor()

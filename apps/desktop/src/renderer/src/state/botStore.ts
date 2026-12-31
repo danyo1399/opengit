@@ -26,10 +26,10 @@ import {
   transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
-  type BotChannelDetail,
-  type BotChannelEventFilter,
-  type BotChannelLiveEventPayload,
-  type BotChannelQueryOptions,
+  type BotTeamDetail,
+  type BotTeamEventFilter,
+  type BotTeamLiveEventPayload,
+  type BotTeamQueryOptions,
   type BotCliHarnessInfo,
   type BotConversationClearedEvent,
   type BotDetail,
@@ -143,18 +143,18 @@ export interface BotStoreState {
   countsByBot: Record<string, BotDetailCounts>
   /** On-demand full tool call inputs/outputs keyed by `botId -> messageId`. */
   toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
-  /** Loaded flat channel details keyed by `channelId` (root bot ID). */
-  channelsById: Record<string, BotChannelDetail>
-  channelLoadingById: Record<string, boolean>
-  channelErrorById: Record<string, string | null>
-  /** Active UI filter/search per channel so live events only append when matching. */
-  channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
-  /** Highest channel `seq` seen by the user in Desktop UI (for activity indicator dots). */
-  channelLastViewedSeqById: Record<string, number>
+  /** Loaded flat team details keyed by `teamId` (leader bot ID). */
+  teamsById: Record<string, BotTeamDetail>
+  teamLoadingById: Record<string, boolean>
+  teamErrorById: Record<string, string | null>
+  /** Active UI filter/search per team so live events only append when matching. */
+  teamQueryById: Record<string, { filter: BotTeamEventFilter; query: string }>
+  /** Highest team `seq` seen by the user in Desktop UI (for activity indicator dots). */
+  teamLastViewedSeqById: Record<string, number>
   /** Timestamp of the most recent destructive New conversation clear per bot (for transient UI reset/empty state). */
   conversationClearedAtByBot: Record<string, number>
-  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button or CLI terminal). */
-  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
+  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team button or CLI terminal). */
+  pendingSubView: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
   /** Profile-level Skill Library view state & cached payload. */
   skillLibraryOpen: boolean
   skillLibrarySelectedRef: { source: SharedSkillSourceKind; id: string } | null
@@ -172,15 +172,15 @@ export interface BotStoreState {
   hydrate: () => Promise<void>
   openBot: (
     botId: string,
-    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' },
+    options?: { subView?: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' },
   ) => Promise<BotDetail | null>
-  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
-  loadChannel: (
-    channelId: string,
-    options?: BotChannelQueryOptions & { appendOlder?: boolean },
-  ) => Promise<BotChannelDetail | null>
-  markChannelViewed: (channelId: string, seq?: number) => void
-  observeChannelEvent: (payload: BotChannelLiveEventPayload) => void
+  consumePendingSubView: () => 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
+  loadTeam: (
+    teamId: string,
+    options?: BotTeamQueryOptions & { appendOlder?: boolean },
+  ) => Promise<BotTeamDetail | null>
+  markTeamViewed: (teamId: string, seq?: number) => void
+  observeTeamEvent: (payload: BotTeamLiveEventPayload) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
   loadLatestMessages: (botId: string, options?: { silent?: boolean }) => Promise<boolean>
@@ -338,13 +338,13 @@ const INITIAL_STATE = {
   tasksErrorByBot: {} as Record<string, string | null>,
   countsByBot: {} as Record<string, BotDetailCounts>,
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
-  channelsById: {} as Record<string, BotChannelDetail>,
-  channelLoadingById: {} as Record<string, boolean>,
-  channelErrorById: {} as Record<string, string | null>,
-  channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
-  channelLastViewedSeqById: {} as Record<string, number>,
+  teamsById: {} as Record<string, BotTeamDetail>,
+  teamLoadingById: {} as Record<string, boolean>,
+  teamErrorById: {} as Record<string, string | null>,
+  teamQueryById: {} as Record<string, { filter: BotTeamEventFilter; query: string }>,
+  teamLastViewedSeqById: {} as Record<string, number>,
   conversationClearedAtByBot: {} as Record<string, number>,
-  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null,
+  pendingSubView: null as 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null,
   skillLibraryOpen: false,
   skillLibrarySelectedRef: null as { source: SharedSkillSourceKind; id: string } | null,
   skillLibrary: null as SkillLibraryListResult | null,
@@ -719,10 +719,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
         if (survivingParent && stateAfter.activeBotId === botId) {
           toast(
             'info',
-            'Sub-bot unavailable',
-            `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s channel.`,
+            'Team member unavailable',
+            `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s team.`,
           )
-          void get().openBot(survivingParent.id, { subView: 'channel' })
+          void get().openBot(survivingParent.id, { subView: 'team' })
           return null
         }
         set((state) => ({
@@ -743,24 +743,24 @@ export const useBots = create<BotStoreState>()((set, get) => {
       return next
     },
 
-    loadChannel: async (channelId, queryOptions) => {
-      const filter: BotChannelEventFilter = queryOptions?.filter ?? 'all'
+    loadTeam: async (teamId, queryOptions) => {
+      const filter: BotTeamEventFilter = queryOptions?.filter ?? 'all'
       const query = (queryOptions?.query ?? '').trim()
       const appendOlder = Boolean(queryOptions?.appendOlder)
       set((state) => ({
-        channelLoadingById: { ...state.channelLoadingById, [channelId]: true },
-        channelErrorById: { ...state.channelErrorById, [channelId]: null },
-        channelQueryById: { ...state.channelQueryById, [channelId]: { filter, query } },
+        teamLoadingById: { ...state.teamLoadingById, [teamId]: true },
+        teamErrorById: { ...state.teamErrorById, [teamId]: null },
+        teamQueryById: { ...state.teamQueryById, [teamId]: { filter, query } },
       }))
       try {
-        const detail = await api.bots.getChannel(channelId, {
+        const detail = await api.bots.getTeam(teamId, {
           beforeSeq: queryOptions?.beforeSeq,
           filter,
           query: query || undefined,
           limit: queryOptions?.limit,
         })
         set((state) => {
-          const existing = state.channelsById[channelId]
+          const existing = state.teamsById[teamId]
           let mergedDetail = detail
           if (appendOlder && existing) {
             const seenSeq = new Set(existing.events.map((e) => e.seq))
@@ -774,52 +774,52 @@ export const useBots = create<BotStoreState>()((set, get) => {
             }
           }
           return {
-            channelsById: { ...state.channelsById, [channelId]: mergedDetail },
-            channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
-            channelErrorById: { ...state.channelErrorById, [channelId]: null },
+            teamsById: { ...state.teamsById, [teamId]: mergedDetail },
+            teamLoadingById: { ...state.teamLoadingById, [teamId]: false },
+            teamErrorById: { ...state.teamErrorById, [teamId]: null },
           }
         })
         return detail
       } catch (cause) {
         const message = errorMessage(cause)
         set((state) => ({
-          channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
-          channelErrorById: { ...state.channelErrorById, [channelId]: message },
+          teamLoadingById: { ...state.teamLoadingById, [teamId]: false },
+          teamErrorById: { ...state.teamErrorById, [teamId]: message },
         }))
         return null
       }
     },
 
-    markChannelViewed: (channelId, seq) => {
+    markTeamViewed: (teamId, seq) => {
       set((state) => {
         const knownLatest =
           seq ??
-          state.channelsById[channelId]?.latestSeq ??
-          state.bots.find((b) => b.id === channelId)?.channel?.latestSeq ??
+          state.teamsById[teamId]?.latestSeq ??
+          state.bots.find((b) => b.id === teamId)?.team?.latestSeq ??
           0
-        const prev = state.channelLastViewedSeqById[channelId] ?? 0
+        const prev = state.teamLastViewedSeqById[teamId] ?? 0
         if (knownLatest <= prev) return state
         return {
-          channelLastViewedSeqById: {
-            ...state.channelLastViewedSeqById,
-            [channelId]: knownLatest,
+          teamLastViewedSeqById: {
+            ...state.teamLastViewedSeqById,
+            [teamId]: knownLatest,
           },
         }
       })
     },
 
-    observeChannelEvent: (payload) => {
-      const { channelId, event, latestSeq } = payload
-      let shouldReloadChannel = false
+    observeTeamEvent: (payload) => {
+      const { teamId, event, latestSeq } = payload
+      let shouldReloadTeam = false
       set((state) => {
-        const existing = state.channelsById[channelId]
+        const existing = state.teamsById[teamId]
         const bots = state.bots.map((bot) => {
-          if (bot.id !== channelId || !bot.channel) return bot
+          if (bot.id !== teamId || !bot.team) return bot
           return {
             ...bot,
-            channel: {
-              ...bot.channel,
-              latestSeq: Math.max(bot.channel.latestSeq, latestSeq),
+            team: {
+              ...bot.team,
+              latestSeq: Math.max(bot.team.latestSeq, latestSeq),
               latestEventAt: event.at,
               latestEventType: event.type,
             },
@@ -828,13 +828,13 @@ export const useBots = create<BotStoreState>()((set, get) => {
         if (!existing) {
           return { bots }
         }
-        const activeQuery = state.channelQueryById[channelId] ?? { filter: 'all' as const, query: '' }
+        const activeQuery = state.teamQueryById[teamId] ?? { filter: 'all' as const, query: '' }
         const matchesFilter =
           activeQuery.filter === 'all' ||
           (activeQuery.filter === 'messages' ? event.type === 'message.posted' : event.type !== 'message.posted')
         const hasSearch = activeQuery.query.length > 0
         if (event.type === 'bot.joined' || event.type === 'bot.left' || event.type === 'bot.renamed') {
-          shouldReloadChannel = true
+          shouldReloadTeam = true
         }
         const alreadyHas = existing.events.some((e) => e.seq === event.seq)
         const nextEvents =
@@ -843,9 +843,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
             : existing.events
         return {
           bots,
-          channelsById: {
-            ...state.channelsById,
-            [channelId]: {
+          teamsById: {
+            ...state.teamsById,
+            [teamId]: {
               ...existing,
               events: nextEvents,
               latestSeq: Math.max(existing.latestSeq, latestSeq),
@@ -856,9 +856,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
           },
         }
       })
-      if (shouldReloadChannel) {
-        const activeQuery = get().channelQueryById[channelId]
-        void get().loadChannel(channelId, activeQuery)
+      if (shouldReloadTeam) {
+        const activeQuery = get().teamQueryById[teamId]
+        void get().loadTeam(teamId, activeQuery)
       }
     },
 
@@ -1148,17 +1148,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
           const survivingParent = bots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
           if (survivingParent) {
             nextActiveBotId = survivingParent.id
-            nextPendingSubView = 'channel'
+            nextPendingSubView = 'team'
             recoveredParentId = survivingParent.id
             recoveryToast = {
-              title: 'Sub-bot removed',
-              body: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
+              title: 'Team member removed',
+              body: `"${prevActiveBot.name}" was deleted or left the team. Returned to ${survivingParent.name}’s team.`,
             }
           } else {
             nextActiveBotId = null
             recoveryToast = {
-              title: 'Sub-bot removed',
-              body: `"${prevActiveBot.name}" and its parent bot were deleted.`,
+              title: 'Team member removed',
+              body: `"${prevActiveBot.name}" and its team leader were deleted.`,
             }
           }
         }
@@ -1313,7 +1313,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         toast('info', notice.title, notice.body)
       }
       if (recoveredParentId) {
-        void get().openBot(recoveredParentId, { subView: 'channel' })
+        void get().openBot(recoveredParentId, { subView: 'team' })
       }
     },
 
@@ -1640,18 +1640,18 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const tasksErrorByBot = { ...state.tasksErrorByBot }
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
-        const channelsById = { ...state.channelsById }
-        const channelLoadingById = { ...state.channelLoadingById }
-        const channelErrorById = { ...state.channelErrorById }
-        const channelQueryById = { ...state.channelQueryById }
-        const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
+        const teamsById = { ...state.teamsById }
+        const teamLoadingById = { ...state.teamLoadingById }
+        const teamErrorById = { ...state.teamErrorById }
+        const teamQueryById = { ...state.teamQueryById }
+        const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
         for (const id of deletedIds) {
-          delete channelsById[id]
-          delete channelLoadingById[id]
-          delete channelErrorById[id]
-          delete channelQueryById[id]
-          delete channelLastViewedSeqById[id]
+          delete teamsById[id]
+          delete teamLoadingById[id]
+          delete teamErrorById[id]
+          delete teamQueryById[id]
+          delete teamLastViewedSeqById[id]
           delete conversationClearedAtByBot[id]
           delete transcripts[id]
           delete transcriptPagination[id]
@@ -1729,22 +1729,22 @@ export const useBots = create<BotStoreState>()((set, get) => {
           tasksErrorByBot,
           countsByBot,
           toolOutputsByBot,
-          channelsById,
-          channelLoadingById,
-          channelErrorById,
-          channelQueryById,
-          channelLastViewedSeqById,
+          teamsById,
+          teamLoadingById,
+          teamErrorById,
+          teamQueryById,
+          teamLastViewedSeqById,
           conversationClearedAtByBot,
           activeBotId:
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId
               : state.activeBotId,
-          ...(returnParentId ? { pendingSubView: 'channel' as const } : {}),
+          ...(returnParentId ? { pendingSubView: 'team' as const } : {}),
         }
       })
       if (returnParentId) {
-        void get().openBot(returnParentId, { subView: 'channel' })
-        void get().loadChannel(returnParentId)
+        void get().openBot(returnParentId, { subView: 'team' })
+        void get().loadTeam(returnParentId)
       }
     },
 
@@ -2714,7 +2714,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
               state.bots.some((b) => b.id === botId) ||
               state.activeBotId === botId ||
               Boolean(state.tasksLoadedByBot[botId]) ||
-              Object.values(state.channelsById).some((ch) => ch.participants.some((p) => p.botId === botId))
+              Object.values(state.teamsById).some((team) => team.participants.some((p) => p.botId === botId))
             if (stillPresent) {
               void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
             }
@@ -2733,10 +2733,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
             ? { ...b, activeTasks: activeSummary.activeCount > 0 ? activeSummary : null }
             : b,
         )
-        const nextChannels = { ...state.channelsById }
-        for (const [chId, detail] of Object.entries(nextChannels)) {
+        const nextTeams = { ...state.teamsById }
+        for (const [teamId, detail] of Object.entries(nextTeams)) {
           if (detail.participants.some((p) => p.botId === botId)) {
-            nextChannels[chId] = {
+            nextTeams[teamId] = {
               ...detail,
               participants: detail.participants.map((p) =>
                 p.botId === botId
@@ -2748,7 +2748,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         }
         return {
           bots: nextBots,
-          channelsById: nextChannels,
+          teamsById: nextTeams,
           countsByBot: {
             ...state.countsByBot,
             [botId]: { ...prevCounts, activeTasks: activeSummary.activeCount },

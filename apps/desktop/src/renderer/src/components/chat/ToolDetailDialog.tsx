@@ -2,7 +2,7 @@
  * Accessible, strictly CSP-safe (zero inline styles) full-view modal for
  * inspecting complete bot tool-call arguments and output without the 240px
  * inline preview height cap. Shared by Desktop Bot chat, Desktop read-only
- * channel transcript drawer, and Remote Web Bot chat.
+ * team transcript drawer, and Remote Web Bot chat.
  */
 import { useEffect, useId, useRef } from 'react'
 import { createPortal } from 'react-dom'

@@ -44,9 +44,9 @@ import {
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
-  type BotChannelDetail,
-  type BotChannelEvent,
-  type BotChannelLiveEventPayload,
+  type BotTeamDetail,
+  type BotTeamEvent,
+  type BotTeamLiveEventPayload,
   type BotCliHarnessInfo,
   type BotConversationClearedEvent,
   type BotDetailCounts,
@@ -531,7 +531,7 @@ export interface RemoteWebSseEventMap {
   }
   'bots:event': { botId: string; event: AgentChatEvent }
   'bots:conversation-cleared': BotConversationClearedEvent
-  'bots:channel': BotChannelLiveEventPayload
+  'bots:team': BotTeamLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }
   'bots:skill-library': SkillLibraryChangedEvent
@@ -623,19 +623,19 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     cliLogFilePath: _cliLogFilePath,
     cliHarnessUnavailableReason,
     queueBlockedReason,
-    channel,
+    team,
     activeTasks,
     cliAgentTemplates,
     botTemplates,
     templateProvenance,
     ...rest
   } = bot
-  const safeChannel = channel
+  const safeTeam = team
     ? {
-        ...channel,
-        latestEventPreview: channel.latestEventPreview ? stripLocalPathsFromText(channel.latestEventPreview) : null,
+        ...team,
+        latestEventPreview: team.latestEventPreview ? stripLocalPathsFromText(team.latestEventPreview) : null,
       }
-    : channel
+    : team
   const safeActiveTasks = activeTasks ? sanitizeBotActiveTasksSummaryForWeb(activeTasks) : activeTasks
   const safeCliAgentTemplates = Array.isArray(cliAgentTemplates)
     ? cliAgentTemplates.map((t) => ({
@@ -682,7 +682,7 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     : templateProvenance
   return {
     ...rest,
-    ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
+    ...(safeTeam !== undefined ? { team: safeTeam } : {}),
     ...(safeActiveTasks !== undefined ? { activeTasks: safeActiveTasks } : {}),
     ...(safeCliAgentTemplates !== undefined ? { cliAgentTemplates: safeCliAgentTemplates } : {}),
     ...(safeBotTemplates !== undefined ? { botTemplates: safeBotTemplates } : {}),
@@ -704,8 +704,8 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   }
 }
 
-/** Strip local filesystem paths from a single channel stream event for Remote Web. */
-export function sanitizeBotChannelEventForWeb(event: BotChannelEvent): BotChannelEvent {
+/** Strip local filesystem paths from a single team activity event for Remote Web. */
+export function sanitizeBotTeamEventForWeb(event: BotTeamEvent): BotTeamEvent {
   if (event.type === 'message.posted') {
     return {
       ...event,
@@ -731,19 +731,19 @@ export function sanitizeBotChannelEventForWeb(event: BotChannelEvent): BotChanne
   return event
 }
 
-/** Strip local filesystem paths from a live `bot.channel` / `bots:channel` SSE payload. */
-export function sanitizeBotChannelLiveEventForWeb(
-  payload: BotChannelLiveEventPayload,
-): BotChannelLiveEventPayload {
+/** Strip local filesystem paths from a live `bot.team` / `bots:team` SSE payload. */
+export function sanitizeBotTeamLiveEventForWeb(
+  payload: BotTeamLiveEventPayload,
+): BotTeamLiveEventPayload {
   const { event, ...rest } = payload
   return {
     ...rest,
-    event: sanitizeBotChannelEventForWeb(event),
+    event: sanitizeBotTeamEventForWeb(event),
   }
 }
 
-/** Strip local filesystem paths from a `BotChannelDetail` response for Remote Web. */
-export function sanitizeBotChannelDetailForWeb(detail: BotChannelDetail): BotChannelDetail {
+/** Strip local filesystem paths from a `BotTeamDetail` response for Remote Web. */
+export function sanitizeBotTeamDetailForWeb(detail: BotTeamDetail): BotTeamDetail {
   return {
     ...detail,
     participants: detail.participants.map((p) => ({
@@ -752,7 +752,7 @@ export function sanitizeBotChannelDetailForWeb(detail: BotChannelDetail): BotCha
         ? { activeTasks: p.activeTasks ? sanitizeBotActiveTasksSummaryForWeb(p.activeTasks) : null }
         : {}),
     })),
-    events: detail.events.map(sanitizeBotChannelEventForWeb),
+    events: detail.events.map(sanitizeBotTeamEventForWeb),
   }
 }
 
@@ -890,17 +890,18 @@ export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: s
 function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): MessageOrigin | undefined {
   if (!origin) return undefined
   if (origin.kind === 'bot') {
-    const safeReplyTo = !origin.channelId ? parseDirectBotMessageReplyTo(origin.replyTo) : undefined
+    const safeReplyTo = !origin.teamId ? parseDirectBotMessageReplyTo(origin.replyTo) : undefined
     const safeDirectKind =
-      !origin.channelId && (origin.directKind === 'request' || origin.directKind === 'reply')
+      !origin.teamId && (origin.directKind === 'request' || origin.directKind === 'reply')
         ? origin.directKind
         : undefined
     return {
       kind: 'bot',
       botId: origin.botId,
       ...(origin.botName ? { botName: origin.botName } : {}),
-      ...(origin.channelId ? { channelId: origin.channelId } : {}),
-      ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
+      ...(origin.teamId ? { teamId: origin.teamId } : {}),
+      ...(origin.teamSeq !== undefined ? { teamSeq: origin.teamSeq } : {}),
+      ...(origin.teamId && origin.replyToSeq !== undefined ? { replyToSeq: origin.replyToSeq } : {}),
       ...(safeDirectKind ? { directKind: safeDirectKind } : {}),
       ...(safeReplyTo ? { replyTo: safeReplyTo } : {}),
     }

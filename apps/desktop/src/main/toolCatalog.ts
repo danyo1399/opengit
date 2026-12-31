@@ -11,6 +11,7 @@
  */
 import type { ActivityEntry } from '../shared/activity'
 import { toolSummary, type AgentChatEvent } from '../shared/agentChat'
+import { canonicalizeBotToolName } from '../shared/botTeams'
 import {
   formatMcpToolLabel,
   isMcpResourceToolName,
@@ -522,13 +523,13 @@ export function evaluateRegisteredToolPolicy(
 
   if (entry.category === 'communication') {
     const isNoResponseClose =
-      (entry.name === 'respond_to_message' || entry.name === 'respond_to_channel_message') &&
+      (entry.name === 'respond_to_message' || entry.name === 'respond_to_team_message') &&
       Boolean(input && typeof input === 'object' && (input as { noResponse?: unknown }).noResponse === true)
     const isExemptReadOrNotify =
       entry.name === 'notify_user' ||
-      entry.name === 'read_channel' ||
-      entry.name === 'get_channel_event' ||
-      entry.name === 'search_channel'
+      entry.name === 'read_team' ||
+      entry.name === 'get_team_event' ||
+      entry.name === 'search_team'
     const limits =
       !isExemptReadOrNotify && !isNoResponseClose
         ? options.communicationLimits
@@ -542,8 +543,8 @@ export function evaluateRegisteredToolPolicy(
         const suffix =
           entry.name === 'respond_to_message'
             ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
-            : entry.name === 'respond_to_channel_message'
-              ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+            : entry.name === 'respond_to_team_message'
+              ? ' Call respond_to_team_message with { noResponse: true } to close this turn without posting.'
               : ''
         return {
           decision: 'block',
@@ -555,8 +556,8 @@ export function evaluateRegisteredToolPolicy(
         const suffix =
           entry.name === 'respond_to_message'
             ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
-            : entry.name === 'respond_to_channel_message'
-              ? ' Call respond_to_channel_message with { noResponse: true } to close this turn without posting.'
+            : entry.name === 'respond_to_team_message'
+              ? ' Call respond_to_team_message with { noResponse: true } to close this turn without posting.'
               : ''
         return {
           decision: 'block',
@@ -757,11 +758,23 @@ export class ToolCatalog {
   }
 
   has(name: string): boolean {
-    return this.entries.has(name) || (this.parent?.has(name) ?? false)
+    const canonical = canonicalizeBotToolName(name)
+    return (
+      this.entries.has(name) ||
+      (canonical !== name && this.entries.has(canonical)) ||
+      (this.parent?.has(name) ?? false)
+    )
   }
 
   get(name: string): RegisteredCatalogTool | undefined {
-    return this.entries.get(name) ?? this.parent?.get(name)
+    const direct = this.entries.get(name)
+    if (direct) return direct
+    const canonical = canonicalizeBotToolName(name)
+    if (canonical !== name) {
+      const aliased = this.entries.get(canonical)
+      if (aliased) return aliased
+    }
+    return this.parent?.get(name)
   }
 
   list(filter?: { category?: BotToolCategory; kind?: 'builtin' | 'custom'; workflowEligible?: boolean; botEligible?: boolean }): RegisteredCatalogTool[] {
@@ -799,12 +812,17 @@ export class ToolCatalog {
     return out
   }
 
-  /** Resolve either a canonical tool name or Pi-codemode identifier to a registered entry. */
+  /** Resolve either a canonical tool name, deprecated legacy channel alias, or Pi-codemode identifier to a registered entry. */
   resolveWorkflowTool(nameOrIdentifier: string): Extract<RegisteredCatalogTool, { kind: 'custom' }> | undefined {
     const trimmed = nameOrIdentifier.trim()
     if (!trimmed) return undefined
     const direct = this.get(trimmed)
     if (direct && direct.kind === 'custom') return direct
+    const canonical = canonicalizeBotToolName(trimmed)
+    if (canonical !== trimmed) {
+      const aliased = this.get(canonical)
+      if (aliased && aliased.kind === 'custom') return aliased
+    }
     for (const entry of this.mergedEntries().values()) {
       if (entry.kind === 'custom' && toWorkflowToolIdentifier(entry.name) === trimmed) {
         return entry
@@ -895,7 +913,8 @@ export class ToolCatalog {
 
   /** Evaluate permission category, read-only, communication, and approval policy for one bot tool call. */
   evaluatePolicy(toolName: string, input: unknown, options: EvaluateBotToolPolicyOptions): BotToolPolicyResult {
-    return evaluateRegisteredToolPolicy(this.get(toolName), toolName, input, options)
+    const canonicalName = canonicalizeBotToolName(toolName)
+    return evaluateRegisteredToolPolicy(this.get(canonicalName), canonicalName, input, options)
   }
 
   /**

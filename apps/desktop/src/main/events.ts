@@ -1535,7 +1535,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'bot.conversationCleared': 'bots:conversation-cleared',
   'bot.cliTerminalData': 'bots:cli-terminal-data',
   'bot.cliTerminalState': 'bots:cli-terminal-state',
-  'bot.channel': 'bots:channel',
+  'bot.team': 'bots:team',
   'bot.list': 'bots:list',
   'bot.attachments': 'bots:attachments',
   'bot.knowledge': 'bots:knowledge',

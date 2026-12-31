@@ -111,7 +111,7 @@ export interface BotAiExchangeTrigger {
   kind: BotAiExchangeTriggerKind
   /** Concise human-readable trigger title (e.g. "User prompt", "Tool continuation", "Routine wake", "Compaction summarization"). */
   label: string
-  /** Optional origin subtype for system/bot wakes (e.g. "routine", "background-job", "channel-settle", "sub-bot-settle", "bot", "system"). */
+  /** Optional origin subtype for system/bot wakes (e.g. "routine", "background-job", "team-settle", "sub-bot-settle", "bot", "system"). */
   originKind?: string
   /** Optional human-readable origin label (e.g. "Routine: Daily check", "Background job", "Sub-bot Worker", "Bot: Reviewer"). */
   originLabel?: string
@@ -1132,8 +1132,8 @@ function classifyOriginFromMessageAndMeta(
       ? 'background-job'
       : lower.includes('cli agent')
         ? 'cli-agent-watch'
-        : lower.startsWith('channel')
-          ? 'channel-settle'
+        : lower.startsWith('team') || lower.startsWith('channel')
+          ? 'team-settle'
           : lower.includes('sub-bot')
             ? 'sub-bot-settle'
             : lower.includes('routine')
@@ -1172,7 +1172,8 @@ function classifyOriginFromMessageAndMeta(
     }
   }
   if (activeOrigin?.kind === 'system') {
-    const originKind = activeOrigin.source?.trim() || 'system'
+    const rawOriginKind = activeOrigin.source?.trim() || 'system'
+    const originKind = rawOriginKind === 'channel-settle' ? 'team-settle' : rawOriginKind
     const originLabel =
       activeOrigin.label?.trim() ||
       (originKind === 'routine' && activeOrigin.routineName?.trim()
@@ -1181,8 +1182,8 @@ function classifyOriginFromMessageAndMeta(
           ? 'Background job'
           : originKind === 'cli-agent-watch'
             ? 'CLI agent'
-            : originKind === 'channel-settle'
-              ? 'Channel settle'
+            : originKind === 'team-settle'
+              ? 'Team settle'
               : originKind === 'sub-bot-settle'
                 ? 'Sub-bot settle'
                 : 'System')
@@ -1204,8 +1205,9 @@ function formatSystemTriggerLabel(originKind?: string): string {
       return 'Background job wake'
     case 'cli-agent-watch':
       return 'CLI agent watch wake'
+    case 'team-settle':
     case 'channel-settle':
-      return 'Channel settle wake'
+      return 'Team settle wake'
     case 'sub-bot-settle':
       return 'Sub-bot settle wake'
     default:
@@ -1577,11 +1579,15 @@ export function parseStoredExchangeTrigger(raw: unknown): BotAiExchangeTrigger |
     if (parsedResults.length > 0) toolResults = parsedResults
   }
 
+  const rawOriginKind =
+    typeof obj.originKind === 'string' && obj.originKind.trim() ? obj.originKind.trim() : undefined
+  const normalizedOriginKind = rawOriginKind === 'channel-settle' ? 'team-settle' : rawOriginKind
+
   return {
     version: 1,
     kind: obj.kind as BotAiExchangeTriggerKind,
     label: obj.label.trim(),
-    ...(typeof obj.originKind === 'string' && obj.originKind.trim() ? { originKind: obj.originKind.trim() } : {}),
+    ...(normalizedOriginKind ? { originKind: normalizedOriginKind } : {}),
     ...(typeof obj.originLabel === 'string' && obj.originLabel.trim() ? { originLabel: obj.originLabel.trim() } : {}),
     preview: obj.preview,
     ...(typeof obj.userTextPreview === 'string' && obj.userTextPreview.trim() ? { userTextPreview: obj.userTextPreview } : {}),

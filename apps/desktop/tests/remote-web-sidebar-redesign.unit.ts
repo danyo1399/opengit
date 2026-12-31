@@ -35,10 +35,10 @@ function makeBot(overrides: Partial<RemoteWebBotSummary> = {}): RemoteWebBotSumm
     compacting: false,
     waitingApproval: false,
     queuedCount: 0,
-    channel: {
-      channelId: 'bot-1',
-      subBotCount: 0,
-      activeSubBotCount: 0,
+    team: {
+      teamId: 'bot-1',
+      memberCount: 0,
+      activeMemberCount: 0,
       latestSeq: 0,
       latestEventAt: null,
       latestEventType: null,
@@ -162,14 +162,14 @@ describe('remote-web WorkspaceAppMenu SSR markup & guards', () => {
 describe('remote-web BotRowActionMenu SSR markup & guards', () => {
   const noop = () => {}
 
-  it('renders full labeled actions for top-level unread bot with channel count and zero inline styles', () => {
+  it('renders full labeled actions for top-level unread bot with team count and zero inline styles', () => {
     const bot = makeBot({
       unread: 3,
       pinned: false,
-      channel: {
-        channelId: 'bot-1',
-        subBotCount: 2,
-        activeSubBotCount: 1,
+      team: {
+        teamId: 'bot-1',
+        memberCount: 2,
+        activeMemberCount: 1,
         latestSeq: 4,
         latestEventAt: 1_700_000_000_000,
         latestEventType: null,
@@ -181,7 +181,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         bot,
         degraded: false,
         onOpenChat: noop,
-        onOpenChannel: noop,
+        onOpenTeam: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,
@@ -194,7 +194,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
 
     expect(html).toContain('data-testid="bot-row-context-menu"')
     expect(html).toContain('data-testid="bot-context-open"')
-    expect(html).toContain('Channel &amp; Sub-bots (2)')
+    expect(html).toContain('Team (2)')
     expect(html).toContain('data-testid="bot-context-mark-read"')
     expect(html).toContain('Pin to top')
     expect(html).toContain('Move to section…')
@@ -223,7 +223,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         bot: subBot,
         degraded: false,
         onOpenChat: noop,
-        onOpenChannel: noop,
+        onOpenTeam: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,
@@ -234,12 +234,12 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
       }),
     )
 
-    expect(subHtml).not.toContain('data-testid="bot-context-channel"')
+    expect(subHtml).not.toContain('data-testid="bot-context-team"')
     expect(subHtml).not.toContain('data-testid="bot-context-mark-read"')
     expect(subHtml).not.toContain('data-testid="bot-context-pin"')
     expect(subHtml).not.toContain('data-testid="bot-context-move-section"')
-    expect(subHtml).toContain('Edit sub-bot…')
-    expect(subHtml).toContain('Delete sub-bot…')
+    expect(subHtml).toContain('Edit team member…')
+    expect(subHtml).toContain('Delete team member…')
     expect(subHtml).toMatch(
       /disabled=""[^>]*data-testid="bot-context-new-conversation"|data-testid="bot-context-new-conversation"[^>]*disabled=""/,
     )
@@ -249,7 +249,7 @@ describe('remote-web BotRowActionMenu SSR markup & guards', () => {
         bot: makeBot({ unread: 2 }),
         degraded: true,
         onOpenChat: noop,
-        onOpenChannel: noop,
+        onOpenTeam: noop,
         onMarkRead: noop,
         onTogglePin: noop,
         onMoveToSection: noop,

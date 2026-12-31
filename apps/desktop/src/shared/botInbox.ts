@@ -101,15 +101,15 @@ export interface BotInboxBackgroundWakeItem {
   lineage?: BotQueuedLineage
 }
 
-/** Serializable snapshot of a sub-bot channel settle event coalesced into an owner wake prompt. */
-export interface BotInboxChannelSettleItem {
-  channelId: string
-  channelSeq: number
+/** Serializable snapshot of a team member settle event coalesced into a team leader wake prompt. */
+export interface BotInboxTeamSettleItem {
+  teamId: string
+  teamSeq: number
   childId: string
   childName: string
   status: 'completed' | 'error'
   responseOutcome?: 'replied' | 'no_response' | 'no_reply' | 'error' | 'aborted' | null
-  responseChannelSeq?: number | null
+  responseTeamSeq?: number | null
 }
 
 /**
@@ -133,13 +133,13 @@ export interface BotInboxItem {
   backgroundJobCompletions?: BotInboxBackgroundWakeItem[]
   /** Coalesced CLI agent watch wake events when `kind === 'cli-agent-watch'`. */
   cliAgentWatchEvents?: CliAgentWatchWakeItem[]
-  /** Coalesced informational sub-bot channel-settle wake entries when `origin.source === 'channel-settle'`. */
-  channelSettleEvents?: BotInboxChannelSettleItem[]
+  /** Coalesced informational team member settle wake entries when `origin.source === 'team-settle'`. */
+  teamSettleEvents?: BotInboxTeamSettleItem[]
   /** Correlation/causation lineage preserved across durable inbox queuing and restarts (metrics metadata only). */
   lineage?: BotQueuedLineage
   /**
    * Internal durable wait-task ID correlating this inbox delivery with an owning
-   * sender's `direct_wait` or `channel_wait` task record. Never injected into
+   * sender's `direct_wait` or `team_wait` task record. Never injected into
    * model-visible prompt text or user-facing message text (FR-4).
    */
   waitTaskId?: string
@@ -178,6 +178,118 @@ export function isBotInboxItem(value: unknown): value is BotInboxItem {
   if (typeof rec.text !== 'string') return false
   if (typeof rec.createdAt !== 'number' || !Number.isFinite(rec.createdAt)) return false
   return true
+}
+
+function normalizeTeamSettleEntry(raw: unknown): BotInboxTeamSettleItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const teamId =
+    typeof rec.teamId === 'string' && rec.teamId.trim()
+      ? rec.teamId.trim()
+      : typeof rec.channelId === 'string' && rec.channelId.trim()
+        ? rec.channelId.trim()
+        : ''
+  const rawSeq = typeof rec.teamSeq === 'number' ? rec.teamSeq : rec.channelSeq
+  const teamSeq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : null
+  const childId = typeof rec.childId === 'string' ? rec.childId.trim() : ''
+  const childName = typeof rec.childName === 'string' ? rec.childName : childId
+  const status = rec.status === 'error' ? 'error' : rec.status === 'completed' ? 'completed' : null
+  if (!teamId || teamSeq === null || !childId || !status) return null
+  const rawOutcome = rec.responseOutcome
+  const responseOutcome =
+    rawOutcome === 'replied' ||
+    rawOutcome === 'no_response' ||
+    rawOutcome === 'no_reply' ||
+    rawOutcome === 'error' ||
+    rawOutcome === 'aborted'
+      ? rawOutcome
+      : null
+  const rawRespSeq =
+    typeof rec.responseTeamSeq === 'number' ? rec.responseTeamSeq : rec.responseChannelSeq
+  const responseTeamSeq =
+    typeof rawRespSeq === 'number' && Number.isSafeInteger(rawRespSeq) && rawRespSeq > 0
+      ? rawRespSeq
+      : null
+  return {
+    teamId,
+    teamSeq,
+    childId,
+    childName,
+    status,
+    ...(responseOutcome !== null ? { responseOutcome } : {}),
+    ...(responseTeamSeq !== null ? { responseTeamSeq } : {}),
+  }
+}
+
+/**
+ * Normalize a persisted `BotInboxItem` read from `queue_messages`, upgrading any
+ * pre-v33 channel-domain inbox fields (`origin.source === 'channel-settle'`,
+ * `origin.channelId`/`channelSeq`, `channelSettleEvents`) to canonical team fields.
+ */
+export function normalizeBotInboxItem(raw: unknown): BotInboxItem | null {
+  if (!isBotInboxItem(raw)) return null
+  const rec = raw as BotInboxItem & {
+    channelSettleEvents?: unknown[]
+    origin?: MessageOrigin & { channelId?: string; channelSeq?: number }
+  }
+  let normalizedOrigin: MessageOrigin | undefined = rec.origin
+  if (rec.origin && typeof rec.origin === 'object') {
+    if (rec.origin.kind === 'bot') {
+      const legacy = rec.origin as Extract<MessageOrigin, { kind: 'bot' }> & {
+        channelId?: string
+        channelSeq?: number
+      }
+      const teamId = legacy.teamId ?? (typeof legacy.channelId === 'string' && legacy.channelId.trim() ? legacy.channelId.trim() : undefined)
+      const teamSeq =
+        legacy.teamSeq ??
+        (typeof legacy.channelSeq === 'number' && Number.isSafeInteger(legacy.channelSeq) && legacy.channelSeq > 0
+          ? legacy.channelSeq
+          : undefined)
+      const { channelId: _cId, channelSeq: _cSeq, ...rest } = legacy
+      normalizedOrigin = {
+        ...rest,
+        ...(teamId ? { teamId } : {}),
+        ...(teamSeq !== undefined ? { teamSeq } : {}),
+      }
+    } else if (rec.origin.kind === 'system') {
+      const legacy = rec.origin as Extract<MessageOrigin, { kind: 'system' }> & {
+        channelId?: string
+        channelSeq?: number
+      }
+      const teamId = legacy.teamId ?? (typeof legacy.channelId === 'string' && legacy.channelId.trim() ? legacy.channelId.trim() : undefined)
+      const teamSeq =
+        legacy.teamSeq ??
+        (typeof legacy.channelSeq === 'number' && Number.isSafeInteger(legacy.channelSeq) && legacy.channelSeq > 0
+          ? legacy.channelSeq
+          : undefined)
+      const source = legacy.source === 'channel-settle' ? 'team-settle' : legacy.source
+      const { channelId: _cId, channelSeq: _cSeq, ...rest } = legacy
+      normalizedOrigin = {
+        ...rest,
+        ...(source ? { source } : {}),
+        ...(teamId ? { teamId } : {}),
+        ...(teamSeq !== undefined ? { teamSeq } : {}),
+      }
+    }
+  }
+
+  const rawSettleList = Array.isArray(rec.teamSettleEvents)
+    ? rec.teamSettleEvents
+    : Array.isArray(rec.channelSettleEvents)
+      ? rec.channelSettleEvents
+      : undefined
+  const normalizedSettleEvents = rawSettleList
+    ?.map(normalizeTeamSettleEntry)
+    .filter((item): item is BotInboxTeamSettleItem => item !== null)
+
+  const { channelSettleEvents: _legacySettle, ...restItem } = rec
+  return {
+    ...restItem,
+    ...(normalizedOrigin ? { origin: normalizedOrigin } : {}),
+    ...(normalizedSettleEvents && normalizedSettleEvents.length > 0
+      ? { teamSettleEvents: normalizedSettleEvents }
+      : {}),
+  }
 }
 
 /** Derive `BotInboxPromptKind` from an optional `MessageOrigin`. */

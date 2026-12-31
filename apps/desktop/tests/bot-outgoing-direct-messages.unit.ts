@@ -337,10 +337,10 @@ describe('Outgoing direct bot messages (Issue #180)', () => {
             text: 'Second queued message to peer.',
           })
 
-          // 4. Send a channel message -> must NOT create an outgoing_bot_message row!
-          parentCallResults.channelPost = await ctx.callTool('post_channel_message', {
+          // 4. Send a team message -> must NOT create an outgoing_bot_message row!
+          parentCallResults.channelPost = await ctx.callTool('post_team_message', {
             botId: subBotId,
-            text: 'Channel-only status update',
+            text: 'Team-only status update',
           })
 
           // 5. Failed send (self-message) -> must NOT create an outgoing_bot_message row!

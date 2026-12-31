@@ -44,15 +44,15 @@ import {
   formatBotNameHandle,
   listHandleScopeCandidates,
   listVisibleBotsForCaller,
-  matchesChannelEventSearch,
-  projectChannelMessageText,
+  matchesTeamEventSearch,
+  projectTeamMessageText,
   renderBotAgentsMd,
   resolveBotTarget,
-  resolveChannelMentionFromText,
-  resolveChannelMessageMentions,
-  resolveChannelMessageTarget,
-  resolveExplicitChannelMention,
-  type BotChannelEvent,
+  resolveTeamMentionFromText,
+  resolveTeamMessageMentions,
+  resolveTeamMessageTarget,
+  resolveExplicitTeamMention,
+  type BotTeamEvent,
   type BotHandleNode,
 } from '../src/shared/bots'
 
@@ -430,7 +430,7 @@ describe('Shared resolveBotTarget() matrix & scope-before-resolution security (F
 
   it('enforces scope-before-resolution security: zero leakage of invisible bots while preserving visible-set cross-tool hints and self checks', () => {
     // Top-level owner targeting foreign sub-bot (by ID or by @slug) across every scope -> generic not_found, zero name leak!
-    for (const scope of ['direct_message', 'channel_message', 'owner_manage', 'stop_sub_bot', 'inspect_channel', 'visible'] as const) {
+    for (const scope of ['direct_message', 'team_message', 'owner_manage', 'stop_sub_bot', 'inspect_team', 'visible'] as const) {
       for (const ref of ['secret-sub', '@secret-sub', '@secret-billing-sub']) {
         const res = resolveBotTarget({ callerBotId: 'mottled-crab', ref, bots, scope })
         expect(res.ok).toBe(false)
@@ -462,60 +462,60 @@ describe('Shared resolveBotTarget() matrix & scope-before-resolution security (F
       botId: 'peer-arch',
       aliasKind: 'name_slug',
     })
-    const subToPeerChannel = resolveBotTarget({
+    const subToPeerTeam = resolveBotTarget({
       callerBotId: 'calm-heron',
       ref: '@software-architect',
       bots,
-      scope: 'channel_message',
+      scope: 'team_message',
     })
-    expect(subToPeerChannel).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_direct' })
-    if (!subToPeerChannel.ok) {
-      expect(subToPeerChannel.reason).toContain('message_bot')
+    expect(subToPeerTeam).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_direct' })
+    if (!subToPeerTeam.ok) {
+      expect(subToPeerTeam.reason).toContain('message_bot')
     }
     const subToPeerStatus = resolveBotTarget({
       callerBotId: 'calm-heron',
       ref: '@software-architect',
       bots,
-      scope: 'inspect_channel',
+      scope: 'inspect_team',
     })
     expect(subToPeerStatus).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_get_bot' })
     if (!subToPeerStatus.ok) {
       expect(subToPeerStatus.reason).toContain('get_bot')
     }
 
-    // Visible-set cross-tool hint: sub-bot -> visible sibling via message_bot -> access_denied + post_channel_message hint
+    // Visible-set cross-tool hint: sub-bot -> visible sibling via message_bot -> access_denied + post_team_message hint
     const subToSiblingDirect = resolveBotTarget({
       callerBotId: 'calm-heron',
       ref: '@cafe-bot',
       bots,
       scope: 'direct_message',
     })
-    expect(subToSiblingDirect).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_channel' })
+    expect(subToSiblingDirect).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_team' })
     if (!subToSiblingDirect.ok) {
-      expect(subToSiblingDirect.reason).toContain('post_channel_message')
-      expect(subToSiblingDirect.reason).toContain('channel owner')
+      expect(subToSiblingDirect.reason).toContain('post_team_message')
+      expect(subToSiblingDirect.reason).toContain('team leader')
       expect(subToSiblingDirect.reason).toContain('top-level peer')
       expect(subToSiblingDirect.reason).toContain('@mottled-crab')
     }
 
-    // Visible-set cross-tool hint: top-level owner -> visible peer via post_channel_message -> access_denied + message_bot hint
-    const ownerToPeerChannel = resolveBotTarget({
+    // Visible-set cross-tool hint: top-level leader -> visible peer via post_team_message -> access_denied + message_bot hint
+    const ownerToPeerTeam = resolveBotTarget({
       callerBotId: 'mottled-crab',
       ref: '@software-architect',
       bots,
-      scope: 'channel_message',
+      scope: 'team_message',
     })
-    expect(ownerToPeerChannel).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_direct' })
-    if (!ownerToPeerChannel.ok) {
-      expect(ownerToPeerChannel.reason).toContain('message_bot')
+    expect(ownerToPeerTeam).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_direct' })
+    if (!ownerToPeerTeam.ok) {
+      expect(ownerToPeerTeam.reason).toContain('message_bot')
     }
 
-    // Visible-set cross-tool hint: top-level owner -> visible peer via bot_status -> access_denied + get_bot hint
+    // Visible-set cross-tool hint: top-level leader -> visible peer via bot_status -> access_denied + get_bot hint
     const ownerToPeerStatus = resolveBotTarget({
       callerBotId: 'mottled-crab',
       ref: '@software-architect',
       bots,
-      scope: 'inspect_channel',
+      scope: 'inspect_team',
     })
     expect(ownerToPeerStatus).toMatchObject({ ok: false, code: 'access_denied', visibleHintKind: 'use_get_bot' })
     if (!ownerToPeerStatus.ok) {
@@ -527,7 +527,7 @@ describe('Shared resolveBotTarget() matrix & scope-before-resolution security (F
       ok: false,
       code: 'self_target',
     })
-    expect(resolveBotTarget({ callerBotId: 'mottled-crab', ref: '@mottled-crab', bots, scope: 'channel_message' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'mottled-crab', ref: '@mottled-crab', bots, scope: 'team_message' })).toMatchObject({
       ok: false,
       code: 'self_target',
     })
@@ -535,7 +535,7 @@ describe('Shared resolveBotTarget() matrix & scope-before-resolution security (F
       ok: false,
       code: 'self_target',
     })
-    expect(resolveBotTarget({ callerBotId: 'mottled-crab', ref: '@mottled-crab', bots, scope: 'inspect_channel' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'mottled-crab', ref: '@mottled-crab', bots, scope: 'inspect_team' })).toMatchObject({
       ok: false,
       code: 'self_target',
     })
@@ -565,22 +565,22 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
   it('resolves explicit mentions in canonical ID -> name slug -> display name order and preserves quoted names', () => {
     // Canonical ID beats name slug ('qa-bot' resolves to id 'qa-bot', NOT amber-fox named 'qa-bot')
-    expect(resolveExplicitChannelMention({ rawMention: '@qa-bot', senderBotId: 'mottled-crab', members })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@qa-bot', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'qa-bot', nameAtSend: 'QA' },
     })
     // Name slug with punctuation
-    expect(resolveExplicitChannelMention({ rawMention: '@docs-wiki', senderBotId: 'mottled-crab', members })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@docs-wiki', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
     // Legacy quoted display name
-    expect(resolveExplicitChannelMention({ rawMention: '@"Docs / Wiki"', senderBotId: 'mottled-crab', members })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@"Docs / Wiki"', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
     // Legacy ID
-    expect(resolveExplicitChannelMention({ rawMention: '@bot-1a2b3c4d5e', senderBotId: 'mottled-crab', members })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@bot-1a2b3c4d5e', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
@@ -589,7 +589,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
   it('extracts inline mentions longest-first with hyphen non-boundary and ignores emails and code spans', () => {
     // Longest-first: @qa-helper matches 'QA Helper', NOT 'QA'
     expect(
-      resolveChannelMentionFromText({
+      resolveTeamMentionFromText({
         text: 'Please @qa-helper review this PR.',
         senderBotId: 'mottled-crab',
         members,
@@ -604,7 +604,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       { id: 'mottled-crab', name: 'Owner' },
       { id: 'qa-bot', name: 'QA' },
     ]
-    const nonPartial = resolveChannelMentionFromText({
+    const nonPartial = resolveTeamMentionFromText({
       text: 'Hey @qa-helper check this',
       senderBotId: 'mottled-crab',
       members: onlyQa,
@@ -613,7 +613,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
     // Inline code spans, fenced code blocks, emails, and @@ prefixes are ignored (zero false positives)
     expect(
-      resolveChannelMentionFromText({
+      resolveTeamMentionFromText({
         text: [
           'See `@qa` and ``@docs-wiki`` and contact dev@qa.example.com or @@qa.',
           '```ts',
@@ -631,7 +631,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
     // @<id> inline mention
     expect(
-      resolveChannelMentionFromText({
+      resolveTeamMentionFromText({
         text: 'Ping @brisk-owl please.',
         senderBotId: 'mottled-crab',
         members,
@@ -651,7 +651,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       'target=@qa-helper',
     ]) {
       expect(
-        resolveChannelMentionFromText({
+        resolveTeamMentionFromText({
           text: sample,
           senderBotId: 'mottled-crab',
           members,
@@ -675,7 +675,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       '```',
     ].join('\n')
 
-    const projected = projectChannelMessageText(input, mentions, renamed)
+    const projected = projectTeamMessageText(input, mentions, renamed)
     expect(projected).toBe(
       [
         'Ping @release-scribe, @Release Scribe, @"Release Scribe", and stable @mottled-crab.',
@@ -690,7 +690,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     // Display names containing `$` (`$1`, `$&`, `$$`) must not corrupt rename projection
     const renamedDollar = new Map([['mottled-crab', 'Cost $100 $& $1 Bot']])
     expect(
-      projectChannelMessageText(
+      projectTeamMessageText(
         'Check @Docs Worker and @"Docs Worker" and @docs-worker.',
         mentions,
         renamedDollar,
@@ -699,7 +699,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
     // Even when old display name's slug equals the canonical bot ID, @<id> MUST NEVER be rewritten on rename!
     const idSlugMentions = [{ botId: 'mottled-crab', nameAtSend: 'Mottled Crab' }]
-    const projectedIdSafe = projectChannelMessageText(
+    const projectedIdSafe = projectTeamMessageText(
       'Keep @mottled-crab intact, update @Mottled Crab and @"Mottled Crab".',
       idSlugMentions,
       renamed,
@@ -708,14 +708,14 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
     // Renaming to emoji-only (empty slug) falls back to stable @<id> for slug mentions
     const renamedEmoji = new Map([['mottled-crab', '🔥']])
-    expect(projectChannelMessageText('Hey @docs-worker check this', mentions, renamedEmoji)).toBe(
+    expect(projectTeamMessageText('Hey @docs-worker check this', mentions, renamedEmoji)).toBe(
       'Hey @mottled-crab check this',
     )
   })
 
-  it('matches @<id>, bare <id>, @<name-slug>, and bare <name-slug> in channel event search', () => {
-    const ev: BotChannelEvent = {
-      channelId: 'mottled-crab',
+  it('matches @<id>, bare <id>, @<name-slug>, and bare <name-slug> in team event search', () => {
+    const ev: BotTeamEvent = {
+      teamId: 'mottled-crab',
       seq: 3,
       type: 'message.posted',
       actorBotId: 'mottled-crab',
@@ -733,14 +733,14 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       ['calm-heron', 'Release Captain'],
     ])
 
-    expect(matchesChannelEventSearch(ev, '@calm-heron', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, 'calm-heron', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, '@release-captain', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, 'release-captain', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, '@qa-release', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, '@lead-owner', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, '@mottled-crab', currentNames)).toBe(true)
-    expect(matchesChannelEventSearch(ev, '@nonexistent-bot', currentNames)).toBe(false)
+    expect(matchesTeamEventSearch(ev, '@calm-heron', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, 'calm-heron', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, '@release-captain', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, 'release-captain', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, '@qa-release', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, '@lead-owner', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, '@mottled-crab', currentNames)).toBe(true)
+    expect(matchesTeamEventSearch(ev, '@nonexistent-bot', currentNames)).toBe(false)
 
     // matchesBotSearchTerms also NFKD-normalizes accented @handle search terms
     const accentedBot = { id: 'bot-cafe01', name: 'Café Bot', about: 'Brews docs.' }
@@ -749,7 +749,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     expect(matchesBotSearchTerms(accentedBot, ['@bot-cafe01'])).toBe(true)
   })
 
-  it('resolves post_channel_message targets consistently across mention, botId, inline text, peer hints, and foreign sub-bot isolation', () => {
+  it('resolves post_team_message targets consistently across mention, botId, inline text, peer hints, and foreign sub-bot isolation', () => {
     const allBots = [
       { id: 'owner-1', name: 'Lead', parentBotId: null },
       { id: 'sub-1', name: 'QA / Release', parentBotId: 'owner-1' },
@@ -759,7 +759,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
 
     // Both mention and botId resolving to same canonical bot -> ok
     expect(
-      resolveChannelMessageTarget({
+      resolveTeamMessageTarget({
         senderBotId: 'owner-1',
         mention: '@QA / Release',
         targetBotId: '@qa-release',
@@ -768,9 +768,9 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       }),
     ).toMatchObject({ ok: true, target: { id: 'sub-1' } })
 
-    // Conflicting mention and botId -> multiple_recipients
+    // Conflicting mention and botId -> self_message
     expect(
-      resolveChannelMessageTarget({
+      resolveTeamMessageTarget({
         senderBotId: 'owner-1',
         mention: '@sub-1',
         targetBotId: '@owner-1',
@@ -779,8 +779,8 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       }),
     ).toMatchObject({ ok: false, code: 'self_message' })
 
-    // Inline peer mention from top-level owner -> access_denied with message_bot hint
-    const peerHint = resolveChannelMessageTarget({
+    // Inline peer mention from top-level leader -> access_denied with message_bot hint
+    const peerHint = resolveTeamMessageTarget({
       senderBotId: 'owner-1',
       text: 'Hey @software-architect help!',
       allBots,
@@ -789,7 +789,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     if (!peerHint.ok) expect(peerHint.reason).toContain('message_bot')
 
     // Foreign sub-bot by ID or slug -> unknown_mention with zero name leak
-    const foreignAttempt = resolveChannelMessageTarget({
+    const foreignAttempt = resolveTeamMessageTarget({
       senderBotId: 'owner-1',
       targetBotId: '@foreign-1',
       text: 'hi',
@@ -892,7 +892,7 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
     expect(ownerAgentsMd).toContain('`@<name-slug>`/`@<id>`')
     expect(subAgentsMd).toContain(`\`@qa-release\``)
     expect(subAgentsMd).toContain(`\`@${sub.id}\``)
-    expect(subAgentsMd).toContain(`Parent handles: \`@principal-lead\` / \`@${owner.id}\``)
+    expect(subAgentsMd).toContain(`Leader handles: \`@principal-lead\` / \`@${owner.id}\``)
 
     await mgr.api.prompt(owner.id, 'RUN_OWNER_HANDLES')
     await waitFor(() => toolResults.aToBAgainById, (v) => Boolean(v))
@@ -915,7 +915,7 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
 
     // bot_status by @name-slug and @id
     expect(toolResults.statusBySlug.isError).toBe(false)
-    expect(toolResults.statusBySlug.text).toContain(`Sub-bot "QA / Release" (@qa-release / @${sub.id})`)
+    expect(toolResults.statusBySlug.text).toContain(`Team member "QA / Release" (@qa-release / @${sub.id})`)
     expect(toolResults.statusByIdHandle.isError).toBe(false)
 
     // Owner-scoped tools by @name-slug / @id
@@ -964,17 +964,17 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
       const subStart = subRendered.indexOf('## Conversation history and rules')
       const subStaticOnly = subRendered
         .slice(subStart)
-        .replace(/\n\nYou are a sub-bot[^\n]+/, '')
+        .replace(/\n\nYou are a team member[^\n]+/, '')
       const subWords = subStaticOnly.trim().split(/\s+/).filter(Boolean)
       expect(subWords.length).toBeLessThanOrEqual(275)
-      expect(subRendered).toContain('channel owner or top-level peers')
+      expect(subRendered).toContain('team leader or top-level peers')
       expect(subRendered).not.toContain('direct parent only')
       expect(subRendered).not.toContain('Direct-message only your parent')
     }
   })
 })
 
-describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, non-self-first resolution, and sub-bot <-> external top-level peer direct messaging (#216)', () => {
+describe('Team-scoped sub-bot visibility, operation-scoped handle metadata, non-self-first resolution, and sub-bot <-> external top-level peer direct messaging (#216)', () => {
   it('isolates cross-team duplicate sub-bot names with zero foreign sub-bot leakage', () => {
     const bots = [
       { id: 'team-a-owner', name: 'Team A Lead', parentBotId: null, groupId: null, about: 'Leads Team A.' },
@@ -986,37 +986,37 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
     ]
 
     // Each team resolves @principal-developer locally without ambiguity.
-    expect(resolveBotTarget({ callerBotId: 'team-a-owner', ref: '@principal-developer', bots, scope: 'channel_message' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'team-a-owner', ref: '@principal-developer', bots, scope: 'team_message' })).toMatchObject({
       ok: true,
       botId: 'team-a-pd',
     })
-    expect(resolveBotTarget({ callerBotId: 'team-a-qa', ref: '@principal-developer', bots, scope: 'channel_message' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'team-a-qa', ref: '@principal-developer', bots, scope: 'team_message' })).toMatchObject({
       ok: true,
       botId: 'team-a-pd',
     })
-    expect(resolveBotTarget({ callerBotId: 'team-b-owner', ref: '@principal-developer', bots, scope: 'channel_message' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'team-b-owner', ref: '@principal-developer', bots, scope: 'team_message' })).toMatchObject({
       ok: true,
       botId: 'team-b-pd',
     })
-    expect(resolveBotTarget({ callerBotId: 'team-b-qa', ref: '@principal-developer', bots, scope: 'channel_message' })).toMatchObject({
+    expect(resolveBotTarget({ callerBotId: 'team-b-qa', ref: '@principal-developer', bots, scope: 'team_message' })).toMatchObject({
       ok: true,
       botId: 'team-b-pd',
     })
 
-    // list_bots(scope: 'channel' | 'all') advertises @principal-developer unambiguously for each team.
-    const teamAChannel = queryBotsForList({ callerBotId: 'team-a-qa', bots, groups: [], scope: 'channel' })
-    expect(teamAChannel.ok).toBe(true)
-    if (teamAChannel.ok) {
-      const pd = teamAChannel.bots.find((b) => b.id === 'team-a-pd')!
+    // list_bots(scope: 'team' | 'all') advertises @principal-developer unambiguously for each team.
+    const teamATeam = queryBotsForList({ callerBotId: 'team-a-qa', bots, groups: [], scope: 'team' })
+    expect(teamATeam.ok).toBe(true)
+    if (teamATeam.ok) {
+      const pd = teamATeam.bots.find((b) => b.id === 'team-a-pd')!
       expect(pd.nameHandle).toBe('@principal-developer')
       expect(pd.nameHandleAmbiguous).toBe(false)
       expect(pd.nameHandleShadowed).toBe(false)
-      expect(teamAChannel.bots.some((b) => b.id === 'team-b-pd')).toBe(false)
+      expect(teamATeam.bots.some((b) => b.id === 'team-b-pd')).toBe(false)
     }
 
     // Neither team can discover or probe the other team's sub-bots across any scope (identical generic not_found).
     for (const callerBotId of ['team-a-owner', 'team-a-qa']) {
-      for (const scope of ['direct_message', 'channel_message', 'inspect_channel', 'owner_manage', 'stop_sub_bot', 'visible'] as const) {
+      for (const scope of ['direct_message', 'team_message', 'inspect_team', 'owner_manage', 'stop_sub_bot', 'visible'] as const) {
         const foreign = resolveBotTarget({ callerBotId, ref: 'team-b-pd', bots, scope })
         const nonexistent = resolveBotTarget({ callerBotId, ref: 'does-not-exist', bots, scope })
         expect(foreign.ok).toBe(false)
@@ -1027,7 +1027,7 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
           expect(foreign.reason.replace('team-b-pd', 'X')).toBe(nonexistent.reason.replace('does-not-exist', 'X'))
         }
       }
-      for (const listScope of ['channel', 'children', 'descendants', 'peers', 'all'] as const) {
+      for (const listScope of ['team', 'children', 'descendants', 'peers', 'all'] as const) {
         const listed = queryBotsForList({ callerBotId, bots, groups: [], scope: listScope, search: 'Team B PD' })
         expect(listed.ok).toBe(true)
         if (listed.ok) {
@@ -1052,46 +1052,46 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
       { id: 'shadow-peer', name: 'Team A PD', parentBotId: null, groupId: 'grp-b', about: 'Slug matches caller ID.' },
     ]
 
-    // 1. Channel scope: Team A's local Principal Developer is unambiguous in list_bots(scope: 'channel'),
-    //    bot_status (inspect_channel), and channel mentions despite Team B's same-named top-level owner!
+    // 1. Team scope: Team A's local Principal Developer is unambiguous in list_bots(scope: 'team'),
+    //    bot_status (inspect_team), and team mentions despite Team B's same-named top-level leader!
     for (const callerBotId of ['team-a-owner', 'team-a-qa']) {
-      const chList = queryBotsForList({ callerBotId, bots, groups, scope: 'channel' })
-      expect(chList.ok).toBe(true)
-      if (chList.ok) {
-        const localPd = chList.bots.find((b) => b.id === 'team-a-pd')!
+      const teamList = queryBotsForList({ callerBotId, bots, groups, scope: 'team' })
+      expect(teamList.ok).toBe(true)
+      if (teamList.ok) {
+        const localPd = teamList.bots.find((b) => b.id === 'team-a-pd')!
         expect(localPd.nameHandle).toBe('@principal-developer')
         expect(localPd.nameHandleAmbiguous).toBe(false)
         expect(localPd.nameHandleShadowed).toBe(false)
       }
-      expect(resolveBotTarget({ callerBotId, ref: '@principal-developer', bots, scope: 'inspect_channel' })).toMatchObject({
+      expect(resolveBotTarget({ callerBotId, ref: '@principal-developer', bots, scope: 'inspect_team' })).toMatchObject({
         ok: true,
         botId: 'team-a-pd',
       })
-      expect(resolveChannelMessageMentions({ senderBotId: callerBotId, text: 'Hi @principal-developer!', allBots: bots })).toMatchObject({
+      expect(resolveTeamMessageMentions({ senderBotId: callerBotId, text: 'Hi @principal-developer!', allBots: bots })).toMatchObject({
         ok: true,
         mentions: [{ botId: 'team-a-pd', nameAtSend: 'Principal Developer' }],
       })
     }
 
-    // 2. Non-self-first resolution in channel mentions: when two channel members share a name with the sender
-    //    (here suppose a channel has sender + 1 other member with same name), sender never collides with itself!
+    // 2. Non-self-first resolution in team mentions: when two team members share a name with the sender
+    //    (here suppose a team has sender + 1 other member with same name), sender never collides with itself!
     const sameNameMembers = [
       { id: 'self-bot', name: 'Principal Developer' },
       { id: 'other-bot', name: 'Principal Developer' },
     ]
-    expect(resolveExplicitChannelMention({ rawMention: '@principal-developer', senderBotId: 'self-bot', members: sameNameMembers })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@principal-developer', senderBotId: 'self-bot', members: sameNameMembers })).toEqual({
       ok: true,
       mention: { botId: 'other-bot', nameAtSend: 'Principal Developer' },
     })
     // Exact canonical self ID STILL returns self_mention!
-    expect(resolveExplicitChannelMention({ rawMention: '@self-bot', senderBotId: 'self-bot', members: sameNameMembers })).toMatchObject({
+    expect(resolveExplicitTeamMention({ rawMention: '@self-bot', senderBotId: 'self-bot', members: sameNameMembers })).toMatchObject({
       ok: false,
       code: 'self_mention',
     })
 
     // 3. Peers/direct_message scope for BOTH Team A's QA sub-bot AND Team A's Principal Developer sub-bot itself:
     //    - list_bots(scope: 'peers') advertises Team B's top-level Principal Developer as unambiguous!
-    //    - message_bot('@principal-developer') resolves cleanly to Team B's top-level owner (never self-collision)!
+    //    - message_bot('@principal-developer') resolves cleanly to Team B's top-level leader (never self-collision)!
     //    - '@<own-id>' still returns self_target!
     //    - shadow-peer (name slug 'team-a-pd' === caller.id) is flagged nameHandleShadowed: true for team-a-pd!
     for (const subCallerId of ['team-a-qa', 'team-a-pd']) {
@@ -1101,7 +1101,7 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
         const ownerEntry = peersList.bots.find((b) => b.id === 'team-a-owner')!
         const teamBEntry = peersList.bots.find((b) => b.id === 'team-b-owner')!
         const shadowEntry = peersList.bots.find((b) => b.id === 'shadow-peer')!
-        expect(ownerEntry.relationship).toBe('owner')
+        expect(ownerEntry.relationship).toBe('leader')
         expect(teamBEntry.relationship).toBe('peer')
         expect(teamBEntry.nameHandle).toBe('@principal-developer')
         expect(teamBEntry.nameHandleAmbiguous).toBe(false)
@@ -1202,9 +1202,9 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
     }
 
     // 7. Verify listHandleScopeCandidates returns expected unfiltered scope sets and extraShadowIds.
-    const chScope = listHandleScopeCandidates('team-a-pd', bots, 'channel')
-    expect(chScope.candidates.map((b) => b.id)).toEqual(['team-a-owner', 'team-a-qa'])
-    expect(chScope.extraShadowIds).toEqual(['team-a-pd'])
+    const teamScope = listHandleScopeCandidates('team-a-pd', bots, 'team')
+    expect(teamScope.candidates.map((b) => b.id)).toEqual(['team-a-owner', 'team-a-qa'])
+    expect(teamScope.extraShadowIds).toEqual(['team-a-pd'])
     const ownerManageScope = listHandleScopeCandidates('team-a-owner', bots, 'children')
     expect(ownerManageScope.candidates.map((b) => b.id)).toEqual(['team-a-owner', 'team-a-pd', 'team-a-qa'])
     expect(ownerManageScope.extraShadowIds).toEqual([])
@@ -1244,7 +1244,7 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
         if (sessionId === teamAPdId && message === 'START_216_FLOW') {
           // 1. Discover peers + get_bot (accurate owner vs peer labeling & unambiguous @principal-developer)
           toolResults.subListPeers = await callTool('list_bots', { scope: 'peers' })
-          toolResults.subListChannel = await callTool('list_bots', { scope: 'channel' })
+          toolResults.subListTeam = await callTool('list_bots', { scope: 'team' })
           toolResults.subGetOwner = await callTool('get_bot', { botId: `@${teamAOwnerId}` })
           toolResults.subGetPeer = await callTool('get_bot', { botId: `@${teamBOwnerId}` })
           toolResults.subGetForeignSub = await callTool('get_bot', { botId: teamBSubId })
@@ -1255,8 +1255,8 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
             botId: '@qa',
             text: 'Forbidden sibling DM',
           })
-          toolResults.subPostPeer = await callTool('post_channel_message', {
-            text: `Hey @${teamBOwnerId} please join channel`,
+          toolResults.subPostPeer = await callTool('post_team_message', {
+            text: `Hey @${teamBOwnerId} please join team`,
           })
           toolResults.subStatusPeer = await callTool('bot_status', { botId: `@${teamBOwnerId}` })
           toolResults.subUpdatePeer = await callTool('update_bot', {
@@ -1302,23 +1302,23 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
           teamAPdTurnCount++
           // Optional direct reply settles silently without calling respond_to_message
         } else if (sessionId === teamAOwnerId && message === 'TRIGGER_CHANNEL_FOR_SUB') {
-          toolResults.ownerPostToQa = await callTool('post_channel_message', {
+          toolResults.ownerPostToQa = await callTool('post_team_message', {
             text: 'Hey @qa check status.',
           })
         } else if (sessionId === teamAQaId && message.includes('Hey @qa check status.')) {
-          // Verify respond_to_channel_message mentioning external top-level peer gets access_denied + Use message_bot hint!
-          toolResults.qaRespondMentionExternal = await callTool('respond_to_channel_message', {
+          // Verify respond_to_team_message mentioning external top-level peer gets access_denied + Use message_bot hint!
+          toolResults.qaRespondMentionExternal = await callTool('respond_to_team_message', {
             text: `Looping in @${teamBOwnerId} here`,
           })
           toolResults.qaStatusLocalPd = await callTool('bot_status', { botId: '@principal-developer' })
-          toolResults.qaRespondOk = await callTool('respond_to_channel_message', {
+          toolResults.qaRespondOk = await callTool('respond_to_team_message', {
             text: 'Checked with @principal-developer locally!',
           })
         } else if (sessionId === teamAPdId && message.includes('Checked with @principal-developer locally!')) {
-          toolResults.pdRespondChannel = await callTool('respond_to_channel_message', { noResponse: true })
+          toolResults.pdRespondTeam = await callTool('respond_to_team_message', { noResponse: true })
         } else if (sessionId === teamAOwnerId && message === 'CHECK_POST_RENAME') {
           toolResults.ownerPeersAfterRename = await callTool('list_bots', { scope: 'peers' })
-          toolResults.ownerChannelAfterRename = await callTool('list_bots', { scope: 'channel' })
+          toolResults.ownerTeamAfterRename = await callTool('list_bots', { scope: 'team' })
           toolResults.ownerGetOldSlug = await callTool('get_bot', { botId: '@principal-developer' })
           toolResults.ownerGetRenamedById = await callTool('get_bot', { botId: `@${teamBOwnerId}` })
           toolResults.ownerGetRenamedByNewSlug = await callTool('get_bot', { botId: '@platform-architect' })
@@ -1354,17 +1354,17 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
     // Discovery formatting & metadata
     expect(toolResults.subListPeers.isError).toBe(false)
     expect(toolResults.subListPeers.text).toContain('Found 2 peer bots:')
-    expect(toolResults.subListPeers.text).toContain('top-level, channel owner')
+    expect(toolResults.subListPeers.text).toContain('top-level, team leader')
     expect(toolResults.subListPeers.text).toContain('top-level, peer')
     const peerBots = (toolResults.subListPeers.details as { bots: SubBotStatusSnapshot[] }).bots
-    expect(peerBots.find((b) => b.id === teamAOwner.id)?.relationship).toBe('owner')
+    expect(peerBots.find((b) => b.id === teamAOwner.id)?.relationship).toBe('leader')
     const teamBPeerSnap = peerBots.find((b) => b.id === teamBOwner.id)!
     expect(teamBPeerSnap.relationship).toBe('peer')
     expect(teamBPeerSnap.nameHandle).toBe('@principal-developer')
     expect(teamBPeerSnap.nameHandleAmbiguous).toBe(false)
 
     // get_bot relationships & zero foreign sub-bot leakage
-    expect((toolResults.subGetOwner.details as { bot: BotProfileSnapshot }).bot.relationship).toBe('owner')
+    expect((toolResults.subGetOwner.details as { bot: BotProfileSnapshot }).bot.relationship).toBe('leader')
     expect((toolResults.subGetPeer.details as { bot: BotProfileSnapshot }).bot.relationship).toBe('peer')
     expect(toolResults.subGetForeignSub.isError).toBe(true)
     expect(toolResults.subGetMissing.isError).toBe(true)
@@ -1375,8 +1375,8 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
 
     // Preserved restrictions & routing hints
     expect(toolResults.subMsgSibling.isError).toBe(true)
-    expect(toolResults.subMsgSibling.text).toContain('post_channel_message')
-    expect(toolResults.subMsgSibling.text).toContain('channel owner')
+    expect(toolResults.subMsgSibling.text).toContain('post_team_message')
+    expect(toolResults.subMsgSibling.text).toContain('team leader')
     expect(toolResults.subMsgSibling.text).toContain('top-level peer')
     expect(toolResults.subPostPeer.isError).toBe(true)
     expect(toolResults.subPostPeer.text).toContain('message_bot')
@@ -1413,9 +1413,9 @@ describe('Channel-scoped sub-bot visibility, operation-scoped handle metadata, n
     const waits = db.listWaitTasksForOwner(teamAPd.id)
     expect(waits.some((w) => w.kind === 'direct_wait' && w.targetBotId === teamBOwner.id && w.status === 'completed')).toBe(true)
 
-    // Verify respond_to_channel_message routing hint + channel-scoped bot_status handle metadata!
+    // Verify respond_to_team_message routing hint + team-scoped bot_status handle metadata!
     await mgr.api.prompt(teamAOwner.id, 'TRIGGER_CHANNEL_FOR_SUB')
-    await waitFor(() => Boolean(toolResults.pdRespondChannel), (v) => v)
+    await waitFor(() => Boolean(toolResults.pdRespondTeam), (v) => v)
     expect(toolResults.qaRespondMentionExternal.isError).toBe(true)
     expect(toolResults.qaRespondMentionExternal.text).toContain('Use message_bot')
     expect(toolResults.qaStatusLocalPd.isError).toBe(false)

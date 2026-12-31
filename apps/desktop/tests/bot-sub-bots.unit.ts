@@ -29,11 +29,11 @@ import {
   canBotManageDescendant,
   canBotMessagePeer,
   canBotMessageTarget,
-  canBotPostToChannelTarget,
+  canBotPostToTeamTarget,
   canCreateSubBot,
   createSubBotTools,
   formatBotAboutPreview,
-  formatChannelSettleWakeText,
+  formatTeamSettleWakeText,
   formatSubBotSettleSummary,
   getBotDepth,
   isBotVisibleToCaller,
@@ -285,11 +285,13 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
-    expect(() => db.insertBot(makeDbBotRecord('grand-1', 'Grandchild', 'child-1'))).toThrow(/sub-bots cannot create/i)
+    expect(() => db.insertBot(makeDbBotRecord('grand-1', 'Grandchild', 'child-1'))).toThrow(
+      /team members cannot create|sub-bots cannot create/i,
+    )
 
     expect(db.getBot('parent-1')?.parentBotId).toBeNull()
     expect(db.getBot('child-1')?.parentBotId).toBe('parent-1')
@@ -390,7 +392,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     })
     expect(child).toContain('parent: root-1')
     expect(child).toContain('\n\n## About the user\n\n- Name: Dan\n- Timezone: Pacific/Auckland\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
-    expect(child).toContain('\n\nYou are a sub-bot of "Root" (id: root-1).')
+    expect(child).toContain('\n\nYou are a team member (sub-bot) of team leader "Root" (id: root-1).')
     expect(parseBotAgentsMd(child)).toEqual({
       id: 'child-1',
       name: 'Worker',
@@ -410,10 +412,10 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     })
     expect(childWithoutParentName).not.toContain('create_bot')
     expect(childWithoutParentName).toContain('bot.turn.settled')
-    expect(childWithoutParentName).toContain('channel owner or top-level peers')
+    expect(childWithoutParentName).toContain('team leader or top-level peers')
     expect(childWithoutParentName).toContain('respond_to_message')
-    expect(childWithoutParentName).toContain('post_channel_message')
-    expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
+    expect(childWithoutParentName).toContain('post_team_message')
+    expect(childWithoutParentName).toContain('\n\nYou are a team member (sub-bot, leader id: root-1).')
   })
 })
 
@@ -505,13 +507,13 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(canBotMessagePeer('child-a1', 'child-a2', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessagePeer('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Channel-only post_channel_message permissions: same flat channel ONLY; external top-level peers get message_bot hint.
-    expect(canBotPostToChannelTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
-    expect(canBotPostToChannelTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
-    expect(canBotPostToChannelTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
-    expect(canBotPostToChannelTarget('root-a', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotPostToChannelTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    const subPostToPeer = canBotPostToChannelTarget('child-a1', 'root-b', tree)
+    // Team-only post_team_message permissions: same flat team ONLY; external top-level peers get message_bot hint.
+    expect(canBotPostToTeamTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
+    expect(canBotPostToTeamTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
+    expect(canBotPostToTeamTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
+    expect(canBotPostToTeamTarget('root-a', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotPostToTeamTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    const subPostToPeer = canBotPostToTeamTarget('child-a1', 'root-b', tree)
     expect(subPostToPeer).toMatchObject({ allowed: false, code: 'access_denied' })
     if (!subPostToPeer.allowed) expect(subPostToPeer.reason).toContain('Use message_bot')
   })
@@ -599,16 +601,16 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(summary).toContain('Sub-bot "Helper" (c1) finished its run.')
     expect(summary).toContain('All checks passed.')
 
-    const wakeText = formatChannelSettleWakeText({
-      channelId: 'p1',
-      channelSeq: 7,
+    const wakeText = formatTeamSettleWakeText({
+      teamId: 'p1',
+      teamSeq: 7,
       childId: 'c1',
       childName: 'Helper',
       status: 'completed',
     })
-    expect(wakeText).toContain('channel p1')
+    expect(wakeText).toContain('team p1')
     expect(wakeText).toContain('seq #7')
-    expect(wakeText).toContain('read_channel')
+    expect(wakeText).toContain('read_team')
 
     const childAgentsMd = renderBotAgentsMd({
       id: 'c1',
@@ -618,30 +620,31 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
       parentBotId: 'p1',
       parentBotName: 'Lead',
     })
-    expect(childAgentsMd).toContain('## Sub-bots and monitoring')
+    expect(childAgentsMd).toContain('## Team & sub-bots')
     expect(childAgentsMd).toContain('bot.turn.settled')
-    expect(childAgentsMd).toContain('channel owner or top-level peers')
+    expect(childAgentsMd).toContain('team leader or top-level peers')
     expect(childAgentsMd).toContain('respond_to_message')
-    expect(childAgentsMd).toContain('post_channel_message')
+    expect(childAgentsMd).toContain('post_team_message')
     expect(childAgentsMd).not.toContain('create_bot')
     expect(childAgentsMd).not.toMatch(/approval required|approval-gated/i)
-    expect(childAgentsMd).toContain('You are a sub-bot of "Lead" (id: p1).')
+    expect(childAgentsMd).toContain('You are a team member (sub-bot) of team leader "Lead" (id: p1).')
     expect(childAgentsMd).not.toContain('Your child bots:')
     expect(childAgentsMd).not.toContain('Available peer bots:')
 
     const prompt = renderBotTurnInstructions({
-      activeSystemOrigin: { source: 'channel-settle', label: 'Channel · Helper', hops: 2, maxHops: 5, channelId: 'p1', channelSeq: 7 },
+      activeSystemOrigin: { source: 'team-settle', label: 'Team · Helper', hops: 2, maxHops: 5, teamId: 'p1', teamSeq: 7 },
     })
-    expect(prompt).toContain('## Active turn: channel settle wake')
-    expect(prompt).toContain('read_channel')
-    expect(prompt).not.toContain('## Sub-bots and monitoring')
-    expect(prompt).not.toContain('You are a sub-bot of')
+    expect(prompt).toContain('## Active turn: team settle wake')
+    expect(prompt).toContain('read_team')
+    expect(prompt).not.toContain('## Team & sub-bots')
+    expect(prompt).not.toContain('You are a team member')
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
   })
 
-  it('resolves list_bots scopes (including channel default and includeDescendants back-compat) and filters bots by scope', () => {
-    expect(resolveListBotsScope({})).toEqual({ ok: true, scope: 'channel' })
-    expect(resolveListBotsScope({ scope: 'channel' })).toEqual({ ok: true, scope: 'channel' })
+  it('resolves list_bots scopes (including team default, deprecated channel alias, and includeDescendants back-compat) and filters bots by scope', () => {
+    expect(resolveListBotsScope({})).toEqual({ ok: true, scope: 'team' })
+    expect(resolveListBotsScope({ scope: 'team' })).toEqual({ ok: true, scope: 'team' })
+    expect(resolveListBotsScope({ scope: 'channel' })).toEqual({ ok: true, scope: 'team' })
     expect(resolveListBotsScope({ scope: 'children' })).toEqual({ ok: true, scope: 'children' })
     expect(resolveListBotsScope({ scope: 'descendants' })).toEqual({ ok: true, scope: 'descendants' })
     expect(resolveListBotsScope({ scope: 'peers' })).toEqual({ ok: true, scope: 'peers' })
@@ -664,8 +667,8 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(rootChildren.ok && rootChildren.callerIsSubBot).toBe(false)
     expect(rootChildren.ok && rootChildren.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
 
-    const rootChannel = listBotsByScope('root-a', flatTree, 'channel')
-    expect(rootChannel.ok && rootChannel.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
+    const rootTeam = listBotsByScope('root-a', flatTree, 'team')
+    expect(rootTeam.ok && rootTeam.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
 
     const rootPeers = listBotsByScope('root-a', flatTree, 'peers')
     expect(rootPeers.ok && rootPeers.bots.map((b) => ({ id: b.id, depth: b.depth }))).toEqual([
@@ -675,8 +678,8 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     const rootAll = listBotsByScope('root-a', flatTree, 'all')
     expect(rootAll.ok && rootAll.bots.map((b) => b.id)).toEqual(['root-b', 'child-a1', 'child-a2'])
 
-    // Sub-bots see all top-level bots in `peers` (channel owner + external top-level peers),
-    // and same-channel members + external top-level peers in `all` (never foreign sub-bots).
+    // Sub-bots see all top-level bots in `peers` (team leader + external top-level peers),
+    // and same-team members + external top-level peers in `all` (never foreign sub-bots).
     const subPeers = listBotsByScope('child-a1', flatTree, 'peers')
     expect(subPeers.ok && subPeers.callerIsSubBot).toBe(true)
     expect(subPeers.ok && subPeers.callerParentBotId).toBe('root-a')
@@ -685,8 +688,9 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     const subAll = listBotsByScope('child-a1', flatTree, 'all')
     expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['root-a', 'root-b', 'child-a2'])
 
-    expect(toolSummary('list_bots', {})).toBe('channel')
-    expect(toolSummary('list_bots', { scope: 'channel' })).toBe('channel')
+    expect(toolSummary('list_bots', {})).toBe('team')
+    expect(toolSummary('list_bots', { scope: 'team' })).toBe('team')
+    expect(toolSummary('list_bots', { scope: 'channel' })).toBe('team')
     expect(toolSummary('list_bots', { scope: 'peers' })).toBe('peers')
     expect(toolSummary('list_bots', { scope: 'all' })).toBe('all')
     expect(toolSummary('list_bots', { scope: 'descendants' })).toBe('all descendants')
@@ -884,8 +888,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       expect(listEntry.tool.label).toBe('List bots')
       expect(listEntry.tool.description).toMatch(/peers/i)
       expect(listEntry.tool.promptSnippet ?? '').toMatch(/peer/i)
-      expect(listEntry.tool.summarize?.({})).toBe('channel')
-      expect(listEntry.tool.summarize?.({ scope: 'channel' })).toBe('channel')
+      expect(listEntry.tool.summarize?.({})).toBe('team')
+      expect(listEntry.tool.summarize?.({ scope: 'team' })).toBe('team')
+      expect(listEntry.tool.summarize?.({ scope: 'channel' })).toBe('team')
       expect(listEntry.tool.summarize?.({ scope: 'peers' })).toBe('peers')
       expect(listEntry.tool.summarize?.({ scope: 'all' })).toBe('all')
       expect(listEntry.tool.summarize?.({ scope: 'descendants' })).toBe('all descendants')
@@ -994,7 +999,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await manager.api.prompt(childId, 'CREATE_GRANDCHILD')
     await waitFor(() => toolResults.CREATE_GRANDCHILD, (res) => Boolean(res))
     expect(toolResults.CREATE_GRANDCHILD.isError).toBe(true)
-    expect(toolResults.CREATE_GRANDCHILD.text).toMatch(/sub-bots cannot create/i)
+    expect(toolResults.CREATE_GRANDCHILD.text).toMatch(/team members cannot create|sub-bots cannot create/i)
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
     // 3. list_bots works without prompting.
@@ -1092,10 +1097,10 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     expect(db.listMessages(parentA.id).some((m) => m.role === 'system')).toBe(false)
-    expect(db.listChannelEventsPage(parentA.id).events.some((e) => e.type === 'bot.turn.settled')).toBe(false)
+    expect(db.listTeamEventsPage(parentA.id).events.some((e) => e.type === 'bot.turn.settled')).toBe(false)
   })
 
-  it('appends canonical bot.turn.settled and emits durable channel-settle owner wake on child settle while enforcing guards', async () => {
+  it('appends canonical bot.turn.settled and emits durable team-settle leader wake on child settle while enforcing guards', async () => {
     const dataDir = await makeTempDir()
     const parentSystemMessages: string[] = []
     let ownerReadResult: FakeToolResult | null = null
@@ -1105,24 +1110,24 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === leadId && message.includes('DISPATCH')) {
-          await callTool('post_channel_message', { text: `@${childId} Run smoke audit.` })
+          await callTool('post_team_message', { text: `@${childId} Run smoke audit.` })
           emit({ type: 'text', delta: 'Delegated to child.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
         }
         if (sessionId === childId) {
-          await callTool('respond_to_channel_message', { noResponse: true })
+          await callTool('respond_to_team_message', { noResponse: true })
           emit({ type: 'text', delta: 'PRIVATE_ASSISTANT_NOTE: do not leak into bot.turn.settled.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (sessionId === leadId && message.includes('Call read_channel')) {
+        if (sessionId === leadId && message.includes('Call read_team')) {
           expect(message).toContain('<turn-instructions>')
-          expect(message).toContain('Active turn: channel settle wake')
+          expect(message).toContain('Active turn: team settle wake')
           parentSystemMessages.push(message)
-          ownerReadResult = await callTool('read_channel', {})
+          ownerReadResult = await callTool('read_team', {})
           emit({ type: 'text', delta: 'Noted child completion.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
@@ -1146,30 +1151,30 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await manager.api.prompt(lead.id, 'DISPATCH')
     await waitFor(() => Boolean(ownerReadResult && parentSystemMessages.length >= 1), (done) => done)
 
-    expect(parentSystemMessages[0]).toContain('System message (Channel · Worker)')
-    expect(parentSystemMessages[0]).toContain('read_channel')
+    expect(parentSystemMessages[0]).toContain('System message (Team · Worker)')
+    expect(parentSystemMessages[0]).toContain('read_team')
     // Private final assistant text must NEVER leak into the wake message or bot.turn.settled.
     expect(parentSystemMessages[0]).not.toContain('PRIVATE_ASSISTANT_NOTE')
     expect(ownerReadResult!.text).not.toContain('PRIVATE_ASSISTANT_NOTE')
-    expect(ownerReadResult!.text).toContain('Closed channel turn with noResponse')
+    expect(ownerReadResult!.text).toContain('Closed team turn with noResponse')
 
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     expect(db.listMessages(lead.id).some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
-    const sysRow = db.listMessages(lead.id).find((m) => m.role === 'system' && m.payload.includes('channel-settle'))
+    const sysRow = db.listMessages(lead.id).find((m) => m.role === 'system' && m.payload.includes('team-settle'))
     expect(sysRow).toBeDefined()
     expect(sysRow!.payload).not.toContain('PRIVATE_ASSISTANT_NOTE')
     const payload = JSON.parse(sysRow!.payload) as {
-      origin?: { kind: string; source?: string; label?: string; channelId?: string; channelSeq?: number }
+      origin?: { kind: string; source?: string; label?: string; teamId?: string; teamSeq?: number }
       chain?: { hops: number; path: string[] }
     }
     expect(payload.origin).toMatchObject({
       kind: 'system',
-      source: 'channel-settle',
-      label: 'Channel · Worker',
-      channelId: lead.id,
+      source: 'team-settle',
+      label: 'Team · Worker',
+      teamId: lead.id,
     })
-    expect(typeof payload.origin?.channelSeq).toBe('number')
+    expect(typeof payload.origin?.teamSeq).toBe('number')
     expect(payload.chain?.hops).toBe(2)
     expect(payload.chain?.path).toEqual([lead.id, worker.id, lead.id])
 
@@ -1264,13 +1269,13 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(capturedPrompts[childA.id]).toBe('RUN_SCOPES_SUB')
     const rootAgentsMd = await fs.readFile(path.join(dataDir, 'bots', rootA.id, 'AGENTS.md'), 'utf8')
     const childAgentsMd = await fs.readFile(path.join(dataDir, 'bots', childA.id, 'AGENTS.md'), 'utf8')
-    expect(rootAgentsMd).toContain('## Sub-bots and monitoring')
+    expect(rootAgentsMd).toContain('## Team & sub-bots')
     expect(rootAgentsMd).not.toContain('list_bots')
     expect(rootAgentsMd).not.toContain('Available peer bots:')
     expect(rootAgentsMd).not.toContain('Your child bots:')
     expect(rootAgentsMd).not.toContain(peerB.id)
     expect(rootAgentsMd).not.toContain(childA.id)
-    expect(childAgentsMd).toContain(`You are a sub-bot of "Alpha Lead" (id: ${rootA.id}).`)
+    expect(childAgentsMd).toContain(`You are a team member (sub-bot) of team leader "Alpha Lead" (id: ${rootA.id}).`)
     expect(childAgentsMd).not.toContain('Available peer bots:')
     expect(childAgentsMd).not.toContain('Your child bots:')
     expect(childAgentsMd).not.toContain(childA2.id)
@@ -1325,7 +1330,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.subPeers.isError).toBe(false)
     expect(results.subPeers.text).toContain('Found 2 peer bots:')
     expect(results.subPeers.text).toContain('Alpha Lead')
-    expect(results.subPeers.text).toContain('top-level, channel owner')
+    expect(results.subPeers.text).toContain('top-level, team leader')
     expect(results.subPeers.text).toContain('Beta Peer')
     expect(results.subPeers.text).toContain('top-level, peer')
     expect(results.subPeers.text).not.toContain('Alpha Sibling')
@@ -1703,7 +1708,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       about: 'Direct sub-bot of Triage Lead.',
       aboutTruncated: false,
     })
-    expect(results.ownChildren.text).toContain(`parent: Triage Lead (${leadId})`)
+    expect(results.ownChildren.text).toContain(`leader: Triage Lead (${leadId})`)
     expect(results.ownChildren.text).toContain('section: Support')
     expect((results.ownChildrenBySection.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
       ownChildrenBots.map((b) => b.id),
@@ -1735,8 +1740,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       section: 'Support',
       sectionId: supportGroupId,
     })
-    expect(results.subChannel.text).toContain('top-level, channel owner')
-    expect(results.subChannel.text).toContain(`parent: Triage Lead (${leadId})`)
+    expect(results.subChannel.text).toContain('top-level, team leader')
+    expect(results.subChannel.text).toContain(`leader: Triage Lead (${leadId})`)
     expect((results.subChannelInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
       subChannelBots.map((b) => b.id),
     )
@@ -1749,7 +1754,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).not.toContain(
       leadSiblingId,
     )
-    expect(results.subPeersInSupport.text).toContain('top-level, channel owner')
+    expect(results.subPeersInSupport.text).toContain('top-level, team leader')
     expect(results.subPeersInSupport.text).toContain('top-level, peer')
     expect(results.subChildrenFiltered.text).toContain('scope: "children"')
     expect(results.subChildrenFiltered.text).toContain('search: "anything"')
@@ -1807,7 +1812,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       section: 'Customer Care',
       sectionId: supportGroupId,
     })
-    expect(results.childrenAfterParentRename.text).toContain(`parent: Triage Commander (${leadId})`)
+    expect(results.childrenAfterParentRename.text).toContain(`leader: Triage Commander (${leadId})`)
   })
 
   it('formats deleted/unresolvable parent fallback safely in list_bots text output without breaking results', async () => {
@@ -1816,7 +1821,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
       listBots: async () => ({
         ok: true,
-        scope: 'channel',
+        scope: 'team',
         callerIsSubBot: true,
         bots: [
           {
@@ -1850,9 +1855,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       profileIdentity: defaultBotProfileIdentity(),
       emit: () => undefined,
     }
-    const res = await listTool.handler(ctx, { scope: 'channel' })
+    const res = await listTool.handler(ctx, { scope: 'team' })
     expect(res.isError).toBeFalsy()
-    expect(res.text).toContain('sub-bot (depth 0, parent: bot-missing-parent)')
+    expect(res.text).toContain('team member (sub-bot, depth 0, leader: bot-missing-parent)')
     expect(res.text).toContain('section: Ungrouped')
     expect(res.text).toContain('about: "Handles fallback."')
   })
@@ -1947,11 +1952,11 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
     })
     expect(queryBotForGet({ callerBotId: 'bot-child-1', targetBotId: 'bot-lead', bots, groups })).toMatchObject({
       ok: true,
-      bot: { relationship: 'owner', botKind: 'top-level', parentBotId: null, parentBotName: null },
+      bot: { relationship: 'leader', botKind: 'top-level', parentBotId: null, parentBotName: null },
     })
     expect(queryBotForGet({ callerBotId: 'bot-child-1', targetBotId: 'bot-child-2', bots, groups })).toMatchObject({
       ok: true,
-      bot: { relationship: 'channel-member', botKind: 'sub-bot', parentBotId: 'bot-lead', parentBotName: 'Lead' },
+      bot: { relationship: 'team-member', botKind: 'sub-bot', parentBotId: 'bot-lead', parentBotName: 'Lead' },
     })
 
     // Orphan sub-bot inspecting self falls back safely to parentBotName: null and Ungrouped.
@@ -2465,7 +2470,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
     expect(results.subOwner.isError).toBe(false)
     expect((results.subOwner.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
       id: leadId,
-      relationship: 'owner',
+      relationship: 'leader',
       botKind: 'top-level',
       parentBotId: null,
       parentBotName: null,
@@ -2475,7 +2480,7 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
     expect(results.subSibling.isError).toBe(false)
     expect((results.subSibling.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
       id: leadSiblingId,
-      relationship: 'channel-member',
+      relationship: 'team-member',
       botKind: 'sub-bot',
       parentBotId: leadId,
       parentBotName: 'Triage Lead',

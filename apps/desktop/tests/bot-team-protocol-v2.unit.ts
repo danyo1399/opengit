@@ -11,13 +11,13 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
 import {
-  formatChannelEventForReadTool,
-  formatChannelEventSummary,
-  resolveChannelMessageMentions,
-  validateChannelPostArgs,
-  validateRespondToChannelArgs,
-} from '../src/shared/botChannels'
-import { sanitizeBotChannelEventForWeb } from '../src/shared/remoteWeb'
+  formatTeamEventForReadTool,
+  formatTeamEventSummary,
+  resolveTeamMessageMentions,
+  validateTeamPostArgs,
+  validateRespondToTeamArgs,
+} from '../src/shared/botTeams'
+import { sanitizeBotTeamEventForWeb } from '../src/shared/remoteWeb'
 import type {
   AgentBeforeSettleOutcome,
   AgentChatSessionHandle,
@@ -255,9 +255,9 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     { id: 'foreign-sub', name: 'Secret Sub', parentBotId: 'peer-root' },
   ]
 
-  it('rejects removed botId, mention, and recipientBotId params on post_channel_message and replyToSeq/recipient params on respond_to_channel_message', () => {
+  it('rejects removed botId, mention, and recipientBotId params on post_team_message and replyToSeq/recipient params on respond_to_team_message', () => {
     for (const removed of [{ botId: 'qa-bot' }, { mention: '@QA' }, { recipientBotId: 'qa-bot' }]) {
-      const res = validateChannelPostArgs({ ...removed, text: 'Hello' })
+      const res = validateTeamPostArgs({ ...removed, text: 'Hello' })
       expect(res.ok).toBe(false)
       if (!res.ok) {
         expect(res.code).toBe('invalid_args')
@@ -272,23 +272,23 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
       { mention: '@QA' },
       { recipientBotId: 'qa-bot' },
     ]) {
-      const res = validateRespondToChannelArgs({ ...disallowed, text: 'Reply' })
+      const res = validateRespondToTeamArgs({ ...disallowed, text: 'Reply' })
       expect(res.ok).toBe(false)
       if (!res.ok) {
         expect(res.code).toBe('invalid_args')
-        expect(res.reason).toContain('post_channel_message')
+        expect(res.reason).toContain('post_team_message')
       }
     }
 
-    expect(validateRespondToChannelArgs({ noResponse: true, text: 'conflict' }).ok).toBe(false)
-    expect(validateRespondToChannelArgs({}).ok).toBe(false)
-    expect(validateRespondToChannelArgs({ noResponse: true }).ok).toBe(true)
-    expect(validateChannelPostArgs({ text: 'Announcement with no mentions' }).ok).toBe(true)
+    expect(validateRespondToTeamArgs({ noResponse: true, text: 'conflict' }).ok).toBe(false)
+    expect(validateRespondToTeamArgs({}).ok).toBe(false)
+    expect(validateRespondToTeamArgs({ noResponse: true }).ok).toBe(true)
+    expect(validateTeamPostArgs({ text: 'Announcement with no mentions' }).ok).toBe(true)
   })
 
   it('extracts 0, 1, and N deduplicated body mentions preserving first-appearance order, precedence, code/email/hyphen exclusions, and scope-first security', () => {
     // 0 mentions (ignoring inline code, fenced code, emails, and double-@@)
-    const zero = resolveChannelMessageMentions({
+    const zero = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: [
         'Status update for user@example.com and @@literal.',
@@ -299,11 +299,11 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
       ].join('\n'),
       allBots,
     })
-    expect(zero).toEqual({ ok: true, channelId: 'lead-1', mentions: [], targets: [] })
+    expect(zero).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [] })
 
     // Multiple mentions deduplicated by canonical ID preserving first-appearance order,
     // including hyphen non-boundary (@qa-helper != @qa) and quoted display name (@"Docs Worker").
-    const multi = resolveChannelMessageMentions({
+    const multi = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Sync @qa-helper, @"Docs Worker", @qa, @docs-1, and @QA Helper please.',
       allBots,
@@ -314,7 +314,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     }
 
     // Self-mention rejected
-    const selfRes = resolveChannelMessageMentions({
+    const selfRes = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Note to @lead-1 and @qa',
       allBots,
@@ -322,7 +322,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     expect(selfRes).toMatchObject({ ok: false, code: 'self_message' })
 
     // Ambiguous mention returns structured candidate @<id> handles
-    const ambigRes = resolveChannelMessageMentions({
+    const ambigRes = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Please check @Helper',
       allBots,
@@ -337,7 +337,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     }
 
     // Unknown token includes backtick escaping hint
-    const unknownRes = resolveChannelMessageMentions({
+    const unknownRes = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Ping @ghost-token',
       allBots,
@@ -348,8 +348,8 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
       expect(unknownRes.reason).toContain('`@ghost-token`')
     }
 
-    // Scope-first security: owner mentioning visible top-level peer -> access_denied + Use message_bot hint
-    const peerHint = resolveChannelMessageMentions({
+    // Scope-first security: leader mentioning visible top-level peer -> access_denied + Use message_bot hint
+    const peerHint = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Ask @support-peer about this',
       allBots,
@@ -361,7 +361,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     }
 
     // Scope-first security: foreign sub-bot -> generic unknown_mention with ZERO leakage of name/ID
-    const foreignLeak = resolveChannelMessageMentions({
+    const foreignLeak = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Ask @foreign-sub about this',
       allBots,
@@ -396,41 +396,41 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
         if (sessionId === ownerId && message === 'POST_ZERO_WITH_ATTACHMENT') {
           const samplePath = path.join(dir, 'release-notes.txt')
           await fs.writeFile(samplePath, 'Release notes v2', 'utf8')
-          toolResults.zeroPost = await callTool('post_channel_message', {
+          toolResults.zeroPost = await callTool('post_team_message', {
             text: 'FYI: release window opens at 17:00 UTC.',
             attachments: [{ path: samplePath }],
           })
-          firstSeq = Number((toolResults.zeroPost.details as { channelSeq?: number })?.channelSeq ?? 0)
+          firstSeq = Number((toolResults.zeroPost.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === ownerId && message === 'TEST_INVALID_REPLIES') {
           // Missing seq
-          toolResults.missingReply = await callTool('post_channel_message', {
+          toolResults.missingReply = await callTool('post_team_message', {
             text: 'Replying to missing',
             replyToSeq: 9999,
           })
-          // Non-message.posted event (#1 is channel.created)
-          toolResults.nonMessageReply = await callTool('post_channel_message', {
+          // Non-message.posted event (#1 is team.created)
+          toolResults.nonMessageReply = await callTool('post_team_message', {
             text: 'Replying to lifecycle event',
             replyToSeq: 1,
           })
           // Self-reply with no mentions -> allowed, preserves replyToSeq, wakes 0 bots!
-          toolResults.selfReply = await callTool('post_channel_message', {
+          toolResults.selfReply = await callTool('post_team_message', {
             text: 'Adding follow-up note to my own announcement.',
             replyToSeq: firstSeq,
           })
         } else if (sessionId === workerAId && message === 'WORKER_A_REPLY_AND_MENTION') {
           // Worker A replies to Owner's post (#firstSeq) AND mentions @Lead (overlap -> deduped!) + @"Worker B"
-          toolResults.replyOverlap = await callTool('post_channel_message', {
+          toolResults.replyOverlap = await callTool('post_team_message', {
             text: 'Reviewing this with @Lead and @"Worker B".',
             replyToSeq: firstSeq,
           })
-          replySeq = Number((toolResults.replyOverlap.details as { channelSeq?: number })?.channelSeq ?? 0)
+          replySeq = Number((toolResults.replyOverlap.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === ownerId && message.includes('Reviewing this with')) {
-          toolResults.ownerRespond = await callTool('respond_to_channel_message', { noResponse: true })
+          toolResults.ownerRespond = await callTool('respond_to_team_message', { noResponse: true })
         } else if (sessionId === workerBId && message.includes('Reviewing this with')) {
-          toolResults.workerBRespond = await callTool('respond_to_channel_message', { noResponse: true })
+          toolResults.workerBRespond = await callTool('respond_to_team_message', { noResponse: true })
         } else if (sessionId === ownerId && message === 'REPLY_TO_DELETED_AUTHOR') {
           // Worker A was deleted; replying to Worker A's event still works and wakes 0 bots (or only explicit mentions)!
-          toolResults.deletedAuthorReply = await callTool('post_channel_message', {
+          toolResults.deletedAuthorReply = await callTool('post_team_message', {
             text: 'Closing thread after Worker A left.',
             replyToSeq: replySeq,
           })
@@ -452,13 +452,13 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
     workerBId = workerB.id
     workerCId = workerC.id
 
-    // 1. Zero-recipient post with attachment -> succeeds, 0 wakes, 0 channel_wait tasks, metadata-only attachment, no recipient copies
+    // 1. Zero-recipient post with attachment -> succeeds, 0 wakes, 0 team_wait tasks, metadata-only attachment, no recipient copies
     await mgr.api.prompt(owner.id, 'POST_ZERO_WITH_ATTACHMENT')
     await waitFor(() => Boolean(toolResults.zeroPost), Boolean)
     expect(toolResults.zeroPost.isError).toBe(false)
     expect(firstSeq).toBeGreaterThan(0)
     const db = mgr.getDb()!
-    const zeroEvent = db.getChannelEvent(owner.id, firstSeq)!
+    const zeroEvent = db.getTeamEvent(owner.id, firstSeq)!
     expect(zeroEvent.type).toBe('message.posted')
     if (zeroEvent.type === 'message.posted') {
       expect(zeroEvent.payload.mentions).toEqual([])
@@ -471,21 +471,21 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
     expect(db.listAttachments(workerAId)).toHaveLength(0)
 
     // 2. Invalid reply targets fail atomically; self-reply succeeds with 0 wakes & preserved reply context
-    const seqBeforeInvalid = db.getChannelLatestSeq(owner.id)
+    const seqBeforeInvalid = db.getTeamLatestSeq(owner.id)
     await mgr.api.prompt(owner.id, 'TEST_INVALID_REPLIES')
     await waitFor(() => Boolean(toolResults.selfReply), Boolean)
     expect(toolResults.missingReply.isError).toBe(true)
     expect(toolResults.nonMessageReply.isError).toBe(true)
     expect(toolResults.selfReply.isError).toBe(false)
-    const selfReplySeq = Number((toolResults.selfReply.details as { channelSeq?: number })?.channelSeq ?? 0)
+    const selfReplySeq = Number((toolResults.selfReply.details as { teamSeq?: number })?.teamSeq ?? 0)
     expect(selfReplySeq).toBe(seqBeforeInvalid + 1)
-    const selfReplyEv = db.getChannelEvent(owner.id, selfReplySeq)!
+    const selfReplyEv = db.getTeamEvent(owner.id, selfReplySeq)!
     expect(selfReplyEv.type === 'message.posted' && selfReplyEv.payload.replyToSeq).toBe(firstSeq)
     expect(selfReplyEv.type === 'message.posted' && selfReplyEv.payload.replyToAuthorBotId).toBe(ownerId)
     expect(selfReplyEv.type === 'message.posted' && selfReplyEv.payload.replyToPreview).toContain('17:00 UTC')
     expect(db.listWaitTasksForOwner(owner.id)).toHaveLength(0)
 
-    // 3. Reply waking author (Lead) + overlapping body @Lead + @Worker B -> deduplicated: Lead woken ONCE, Worker B woken ONCE, 2 independent channel_wait tasks!
+    // 3. Reply waking author (Lead) + overlapping body @Lead + @Worker B -> deduplicated: Lead woken ONCE, Worker B woken ONCE, 2 independent team_wait tasks!
     await mgr.api.prompt(workerA.id, 'WORKER_A_REPLY_AND_MENTION')
     await waitFor(() => Boolean(toolResults.ownerRespond && toolResults.workerBRespond), Boolean)
     expect(toolResults.replyOverlap.isError).toBe(false)
@@ -495,7 +495,7 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
     }
     expect(overlapDetails.recipientCount).toBe(2)
     expect(overlapDetails.deliveries.map((d) => d.targetBotId)).toEqual([ownerId, workerBId])
-    const workerAWaits = db.listWaitTasksByChannelEvent(owner.id, replySeq)
+    const workerAWaits = db.listWaitTasksByTeamEvent(owner.id, replySeq)
     expect(workerAWaits).toHaveLength(2)
     expect(workerAWaits.map((w) => w.targetBotId).sort()).toEqual([ownerId, workerBId].sort())
     expect(workerAWaits.every((w) => w.status === 'completed' && w.outcome === 'no_response')).toBe(true)
@@ -506,9 +506,9 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
     await mgr.api.prompt(owner.id, 'REPLY_TO_DELETED_AUTHOR')
     await waitFor(() => Boolean(toolResults.deletedAuthorReply), Boolean)
     expect(toolResults.deletedAuthorReply.isError).toBe(false)
-    const delDetails = toolResults.deletedAuthorReply.details as { channelSeq: number; recipientCount: number }
+    const delDetails = toolResults.deletedAuthorReply.details as { teamSeq: number; recipientCount: number }
     expect(delDetails.recipientCount).toBe(0)
-    const delEv = db.getChannelEvent(owner.id, delDetails.channelSeq)!
+    const delEv = db.getTeamEvent(owner.id, delDetails.teamSeq)!
     expect(delEv.type === 'message.posted' && delEv.payload.replyToSeq).toBe(replySeq)
     expect(delEv.type === 'message.posted' && delEv.payload.replyToAuthorBotId).toBe(workerAId)
     expect(delEv.type === 'message.posted' && delEv.payload.replyToAuthorNameAtSend).toBe('Worker A')
@@ -521,7 +521,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
       maxHops: 5,
       maxCallsPerHour: 3,
       maxTokensPerHour: 500,
-      maxChannelFanout: 2,
+      maxTeamFanout: 2,
     })
 
     // Fan-out > maxChannelFanout rejected with zero debit
@@ -588,7 +588,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
         if (sessionId === ownerId && message === 'FANOUT_ONE_BROKEN') {
           const attPath = path.join(dir, 'plan.txt')
           await fs.writeFile(attPath, 'Plan content', 'utf8')
-          postResult = await callTool('post_channel_message', {
+          postResult = await callTool('post_team_message', {
             text: '@"Good Sub" @"Broken Sub" review plan',
             attachments: [{ path: attPath }],
           })
@@ -609,7 +609,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     brokenSubId = brokenSub.id
 
     const db = mgr.getDb()!
-    const seqBefore = db.getChannelLatestSeq(owner.id)
+    const seqBefore = db.getTeamLatestSeq(owner.id)
 
     await mgr.api.prompt(owner.id, 'FANOUT_ONE_BROKEN')
     await waitFor(() => Boolean(postResult), Boolean)
@@ -617,7 +617,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     expect(postResult!.isError).toBe(true)
     expect(postResult!.details).toMatchObject({ delivered: false, code: 'no_model' })
     // Zero side effects!
-    expect(db.getChannelLatestSeq(owner.id)).toBe(seqBefore)
+    expect(db.getTeamLatestSeq(owner.id)).toBe(seqBefore)
     expect(db.listAttachments(goodSubId)).toHaveLength(0)
     expect(db.listAttachments(brokenSubId)).toHaveLength(0)
     expect(db.listWaitTasksForOwner(owner.id)).toHaveLength(0)
@@ -635,7 +635,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
         if (sessionId === ownerId && message === 'MID_FANOUT_FAIL') {
           const attPath = path.join(dir, 'diagram.txt')
           await fs.writeFile(attPath, 'Architecture diagram notes', 'utf8')
-          postResult = await callTool('post_channel_message', {
+          postResult = await callTool('post_team_message', {
             text: '@"First Sub" @"Second Sub" inspect attached diagram',
             attachments: [{ path: attPath }],
           })
@@ -662,13 +662,13 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     await fs.writeFile(sub2AttachmentsBlocker, 'blocker', 'utf8')
 
     const db = mgr.getDb()!
-    const seqBefore = db.getChannelLatestSeq(owner.id)
+    const seqBefore = db.getTeamLatestSeq(owner.id)
 
     await mgr.api.prompt(owner.id, 'MID_FANOUT_FAIL')
     await waitFor(() => Boolean(postResult), Boolean)
 
     expect(postResult!.isError).toBe(true)
-    expect(db.getChannelLatestSeq(owner.id)).toBe(seqBefore)
+    expect(db.getTeamLatestSeq(owner.id)).toBe(seqBefore)
     // Recipient #1's newly created attachment row AND disk files MUST already be rolled back synchronously before dispatchChannelPost returns!
     expect(db.listAttachments(sub1Id)).toHaveLength(0)
     expect(db.listAttachments(sub2Id)).toHaveLength(0)
@@ -693,7 +693,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
         if (sessionId === ownerId && message === 'POST_OVER_TOKEN_BUDGET') {
           const attPath = path.join(dir, 'large-notes.txt')
           await fs.writeFile(attPath, 'Detailed release notes '.repeat(80), 'utf8')
-          guardBlockedResult = await callTool('post_channel_message', {
+          guardBlockedResult = await callTool('post_team_message', {
             text: '@"Alpha Sub" @"Beta Sub" review large notes',
             attachments: [{ path: attPath }],
           })
@@ -726,7 +726,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     sub2Id = sub2.id
 
     const db = mgr.getDb()!
-    const seqBefore = db.getChannelLatestSeq(owner.id)
+    const seqBefore = db.getTeamLatestSeq(owner.id)
 
     await mgr.api.prompt(owner.id, 'POST_OVER_TOKEN_BUDGET')
     await waitFor(() => Boolean(guardBlockedResult), Boolean)
@@ -736,7 +736,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
     expect(diskEntriesImmediatelyAfterFailure).toEqual([])
     expect(db.listAttachments(sub1Id)).toHaveLength(0)
     expect(db.listAttachments(sub2Id)).toHaveLength(0)
-    expect(db.getChannelLatestSeq(owner.id)).toBe(seqBefore)
+    expect(db.getTeamLatestSeq(owner.id)).toBe(seqBefore)
     expect(db.listWaitTasksForOwner(owner.id)).toHaveLength(0)
   })
 })
@@ -757,27 +757,27 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, stepIndex, emit, callTool }) => {
         if (sessionId === ownerId && message === 'START_FANOUT') {
-          const res = await callTool('post_channel_message', {
+          const res = await callTool('post_team_message', {
             text: '@"Sub A" @"Sub B" please confirm readiness',
           })
           expect(res.isError).toBe(false)
-          postSeq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+          postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === subAId) {
           subAPrompts.push(message)
           if (stepIndex === 0) {
-            // Plain text + post_channel_message do NOT satisfy the obligation -> must trigger reminder 1!
-            await callTool('post_channel_message', { text: 'Side note with no mentions' })
+            // Plain text + post_team_message do NOT satisfy the obligation -> must trigger reminder 1!
+            await callTool('post_team_message', { text: 'Side note with no mentions' })
             emit({ type: 'text', delta: 'PRIVATE_SUB_A_TEXT_DO_NOT_LEAK' })
             emit({ type: 'message_end' })
             return
           }
-          // Step 1 (after reminder 1): call respond_to_channel_message with text -> auto-replies to #postSeq, waking Owner!
-          const resp = await callTool('respond_to_channel_message', {
-            text: 'SUB_A_OFFICIAL_CHANNEL_REPLY: all checks green.',
+          // Step 1 (after reminder 1): call respond_to_team_message with text -> auto-replies to #postSeq, waking Leader!
+          const resp = await callTool('respond_to_team_message', {
+            text: 'SUB_A_OFFICIAL_TEAM_REPLY: all checks green.',
           })
           expect(resp.isError).toBe(false)
-          // Calling respond_to_channel_message a second time fails with already_responded
-          const dup = await callTool('respond_to_channel_message', { noResponse: true })
+          // Calling respond_to_team_message a second time fails with already_responded
+          const dup = await callTool('respond_to_team_message', { noResponse: true })
           expect(dup.isError).toBe(true)
           expect(dup.details).toMatchObject({ responded: false, code: 'already_responded' })
           emit({ type: 'text', delta: 'PRIVATE_SUB_A_AFTER_REPLY_DO_NOT_LEAK' })
@@ -785,19 +785,19 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
           return
         } else if (sessionId === subBId) {
           subBPrompts.push(message)
-          // Sub B NEVER calls respond_to_channel_message -> gets 2 reminders, settles fail-safe, wait fails with no_reply!
+          // Sub B NEVER calls respond_to_team_message -> gets 2 reminders, settles fail-safe, wait fails with no_reply!
           emit({ type: 'text', delta: 'PRIVATE_SUB_B_UNRESPONDED_TEXT' })
           emit({ type: 'message_end' })
           return
-        } else if (sessionId === ownerId && message.includes('SUB_A_OFFICIAL_CHANNEL_REPLY')) {
+        } else if (sessionId === ownerId && message.includes('SUB_A_OFFICIAL_TEAM_REPLY')) {
           ownerRepliedToSubA = true
-          // Owner closes its obligation on Sub A's reply with noResponse: true
-          const close = await callTool('respond_to_channel_message', { noResponse: true })
+          // Leader closes its obligation on Sub A's reply with noResponse: true
+          const close = await callTool('respond_to_team_message', { noResponse: true })
           expect(close.isError).toBe(false)
-        } else if (sessionId === ownerId && message.includes('System message (Channel')) {
+        } else if (sessionId === ownerId && message.includes('System message (Team')) {
           ownerSystemWakes.push(message)
-          // Informational channel-settle wake carries NO respond_to_channel_message obligation!
-          const errCall = await callTool('respond_to_channel_message', { noResponse: true })
+          // Informational team-settle wake carries NO respond_to_team_message obligation!
+          const errCall = await callTool('respond_to_team_message', { noResponse: true })
           expect(errCall.isError).toBe(true)
           expect(errCall.details).toMatchObject({ responded: false, code: 'no_obligation' })
         }
@@ -826,7 +826,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const db = mgr.getDb()!
     await waitFor(
       () => {
-        const waits = db.listWaitTasksByChannelEvent(owner.id, postSeq)
+        const waits = db.listWaitTasksByTeamEvent(owner.id, postSeq)
         return (
           waits.length === 2 &&
           waits.every((w) => w.status === 'completed' || w.status === 'failed') &&
@@ -838,46 +838,46 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       8_000,
     )
 
-    // Sub A got 1 reminder then replied -> channel_wait completed with outcome='replied' and responseChannelSeq!
+    // Sub A got 1 reminder then replied -> team_wait completed with outcome='replied' and responseTeamSeq!
     expect(subAPrompts).toHaveLength(2)
     expect(subAPrompts[1]).toContain('Reminder (1/2)')
-    const waitA = db.getWaitTaskByChannelEvent(owner.id, postSeq, subAId)!
+    const waitA = db.getWaitTaskByTeamEvent(owner.id, postSeq, subAId)!
     expect(waitA.status).toBe('completed')
     expect(waitA.outcome).toBe('replied')
-    expect(typeof waitA.responseChannelSeq).toBe('number')
+    expect(typeof waitA.responseTeamSeq).toBe('number')
 
-    // Sub B got 2 reminders (3 total steps) and never responded -> channel_wait failed with outcome='no_reply'!
+    // Sub B got 2 reminders (3 total steps) and never responded -> team_wait failed with outcome='no_reply'!
     expect(subBPrompts).toHaveLength(3)
     expect(subBPrompts[1]).toContain('Reminder (1/2)')
     expect(subBPrompts[2]).toContain('Reminder (2/2)')
-    const waitB = db.getWaitTaskByChannelEvent(owner.id, postSeq, subBId)!
+    const waitB = db.getWaitTaskByTeamEvent(owner.id, postSeq, subBId)!
     expect(waitB.status).toBe('failed')
     expect(waitB.outcome).toBe('no_reply')
 
     // Verify bot.turn.settled events NEVER contain private final assistant text!
-    const channel = await mgr.api.getChannel(owner.id)
-    const settledEvents = channel.events.filter(
+    const team = await mgr.api.getTeam(owner.id)
+    const settledEvents = team.events.filter(
       (e): e is Extract<typeof e, { type: 'bot.turn.settled' }> => e.type === 'bot.turn.settled',
     )
     const subASettle = settledEvents.find((e) => e.payload.botId === subAId)!
     const subBSettle = settledEvents.find((e) => e.payload.botId === subBId)!
     expect(subASettle.payload.responseOutcome).toBe('replied')
-    expect(subASettle.payload.responseChannelSeq).toBe(waitA.responseChannelSeq)
+    expect(subASettle.payload.responseTeamSeq).toBe(waitA.responseTeamSeq)
     expect(subASettle.payload.summary).not.toContain('PRIVATE_SUB_A')
     expect(subBSettle.payload.responseOutcome).toBe('no_reply')
     expect(subBSettle.payload.summary).not.toContain('PRIVATE_SUB_B')
 
-    // Owner was NOT sent a duplicate channel-settle wake for Sub A (Sub A already woke Owner via message.posted),
+    // Leader was NOT sent a duplicate team-settle wake for Sub A (Sub A already woke Leader via message.posted),
     // ONLY for Sub B (unsatisfied obligation)!
-    expect(ownerSystemWakes.every((w) => !w.includes(`sub-bot "Sub A"`))).toBe(true)
+    expect(ownerSystemWakes.every((w) => !w.includes(`team member "Sub A"`))).toBe(true)
     expect(ownerSystemWakes.some((w) => w.includes('Sub B'))).toBe(true)
   })
 
-  it('reconciles active channel_wait records on startup strictly from persisted response evidence, never from bot.turn.settled alone', async () => {
+  it('reconciles active team_wait records on startup strictly from persisted response evidence, never from bot.turn.settled alone', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
 
-    // 1. Seed a real v30 database and verify forward v30 -> v31 migration + FTS5 backfill + integrity!
+    // 1. Seed a real v30 database and verify forward v30 -> v31 -> v33 migration + FTS5 backfill + integrity!
     const raw = openSqliteConnection(dbPath)
     migrateDatabase(raw, {
       name: 'bots',
@@ -919,19 +919,19 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const migratedDb = openBotsDb(dbPath)
     expect(migratedDb.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
     // Backfilled FTS5 finds pre-migration event immediately!
-    const preHits = migratedDb.searchChannelEvents('root-1', { query: 'LEGACY_PRE_MIGRATION_KEYWORD' })
+    const preHits = migratedDb.searchTeamEvents('root-1', { query: 'LEGACY_PRE_MIGRATION_KEYWORD' })
     expect(preHits).toHaveLength(1)
     expect(preHits[0].event.seq).toBe(1)
 
-    // Widened unique index permits two independent channel_wait tasks for the same (owner, channel, seq) targeting sub-1 & sub-2!
+    // Widened unique index permits two independent team_wait tasks for the same (owner, team, seq) targeting sub-1 & sub-2!
     const wt1 = migratedDb.createWaitTask({
       id: 'wt-replied',
       ownerBotId: 'root-1',
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: 'sub-1',
       targetBotName: 'Alpha',
-      channelId: 'root-1',
-      channelSeq: 1,
+      teamId: 'root-1',
+      teamSeq: 1,
       targetTurnId: 'turn-sub-1',
       status: 'running',
       createdAt: nowMs,
@@ -939,11 +939,11 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const wt2 = migratedDb.createWaitTask({
       id: 'wt-settle-only',
       ownerBotId: 'root-1',
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: 'sub-2',
       targetBotName: 'Beta',
-      channelId: 'root-1',
-      channelSeq: 1,
+      teamId: 'root-1',
+      teamSeq: 1,
       targetTurnId: 'turn-sub-2',
       status: 'running',
       createdAt: nowMs,
@@ -952,8 +952,8 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     expect(wt2.created).toBe(true)
 
     // Persist exact message.posted reply evidence for sub-1's turn-sub-1
-    const replyEv = migratedDb.appendChannelEvent({
-      channelId: 'root-1',
+    const replyEv = migratedDb.appendTeamEvent({
+      teamId: 'root-1',
       type: 'message.posted',
       actorBotId: 'sub-1',
       payload: {
@@ -967,9 +967,9 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       at: nowMs + 100,
     })
 
-    // Persist ONLY bot.turn.settled (NO reply / NO respond_to_channel_message tool result) for sub-2's turn-sub-2!
-    migratedDb.appendChannelEvent({
-      channelId: 'root-1',
+    // Persist ONLY bot.turn.settled (NO reply / NO respond_to_team_message tool result) for sub-2's turn-sub-2!
+    migratedDb.appendTeamEvent({
+      teamId: 'root-1',
       type: 'bot.turn.settled',
       actorBotId: 'sub-2',
       payload: {
@@ -977,7 +977,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
         botNameAtSend: 'Beta',
         parentBotId: 'root-1',
         status: 'completed',
-        summary: 'Channel turn settled.',
+        summary: 'Team turn settled.',
         sourceTurnId: 'turn-sub-2',
       },
       at: nowMs + 120,
@@ -996,7 +996,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const w1After = dbAfter.getWaitTask('wt-replied')!
     expect(w1After.status).toBe('completed')
     expect(w1After.outcome).toBe('replied')
-    expect(w1After.responseChannelSeq).toBe(replyEv.seq)
+    expect(w1After.responseTeamSeq).toBe(replyEv.seq)
 
     // sub-2 MUST NOT be completed from bot.turn.settled alone -> failed as interrupted!
     const w2After = dbAfter.getWaitTask('wt-settle-only')!
@@ -1004,7 +1004,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     expect(w2After.outcome).toBe('interrupted')
   })
 
-  it('coalesces multiple queued channel-settle owner wakes into one durable inbox item while preserving every bot.turn.settled event', async () => {
+  it('coalesces multiple queued team-settle leader wakes into one durable inbox item while preserving every bot.turn.settled event', async () => {
     const dir = await makeTempDir()
     let ownerId = ''
     let subAId = ''
@@ -1023,12 +1023,12 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'POST_AND_HOLD') {
-          await callTool('post_channel_message', { text: '@"Sub A" @"Sub B" FYI status update' })
+          await callTool('post_team_message', { text: '@"Sub A" @"Sub B" FYI status update' })
           ownerBusyResolve()
           await ownerGate
         } else if (sessionId === subAId || sessionId === subBId) {
-          await callTool('respond_to_channel_message', { noResponse: true })
-        } else if (sessionId === ownerId && message.includes('System message (Channel')) {
+          await callTool('respond_to_team_message', { noResponse: true })
+        } else if (sessionId === ownerId && message.includes('System message (Team')) {
           ownerSettleWakePrompts.push(message)
         }
         emit({ type: 'text', delta: 'ok' })
@@ -1049,22 +1049,22 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
     const ownerRunPromise = mgr.api.prompt(owner.id, 'POST_AND_HOLD')
     await ownerBusy
 
-    // Wait until BOTH Sub A and Sub B have appended their canonical bot.turn.settled events while Owner is still busy!
+    // Wait until BOTH Sub A and Sub B have appended their canonical bot.turn.settled events while Leader is still busy!
     const db = mgr.getDb()!
     await waitFor(
       () =>
         db
-          .listChannelEventsPage(owner.id, { limit: 50 })
+          .listTeamEventsPage(owner.id, { limit: 50 })
           .events.filter((e) => e.type === 'bot.turn.settled').length === 2,
       Boolean,
     )
-    // Give async wake enqueue/coalesce a tick while Owner is held busy.
+    // Give async wake enqueue/coalesce a tick while Leader is held busy.
     await new Promise((r) => setTimeout(r, 80))
 
-    // Owner should have AT MOST 1 coalesced queued channel-settle wake!
+    // Leader should have AT MOST 1 coalesced queued team-settle wake!
     const ownerQueued = (await mgr.api.open(owner.id)).transcript.queued ?? []
     expect(ownerQueued).toHaveLength(1)
-    expect(ownerQueued[0].text).toContain('2 sub-bot turns settled')
+    expect(ownerQueued[0].text).toContain('2 team member turns settled')
 
     releaseOwner()
     await ownerRunPromise
@@ -1074,8 +1074,8 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
   })
 })
 
-describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_channel_event, and FTS5 search_channel', () => {
-  it('returns full untruncated (>140 char) projected text in read_channel, bounds batches atomically, paginates oversized events via get_channel_event, and searches via FTS5 without moving cursor or leaking private history', async () => {
+describe('8. Full read_team projection, batch budgeting, cursor-neutral get_team_event, and FTS5 search_team', () => {
+  it('returns full untruncated (>140 char) projected text in read_team, bounds batches atomically, paginates oversized events via get_team_event, and searches via FTS5 without moving cursor or leaking private history', async () => {
     const dir = await makeTempDir()
     const toolResults: Record<string, FakeToolResult> = {}
     let ownerId = ''
@@ -1088,21 +1088,21 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     const fake = createFakeChannelV2Backend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'RUN_RETRIEVAL_TESTS') {
-          // 1. read_channel with tight 700-char budget returns first event with full >140 text,
+          // 1. read_team with tight 700-char budget returns first event with full >140 text,
           // stops before second event, and advances cursor ONLY to the last returned event!
-          toolResults.read1 = await callTool('read_channel', {})
-          toolResults.read2 = await callTool('read_channel', {})
+          toolResults.read1 = await callTool('read_team', {})
+          toolResults.read2 = await callTool('read_team', {})
 
-          // 2. Cursor-neutral get_channel_event with offset/maxChars chunking
-          toolResults.chunk1 = await callTool('get_channel_event', { seq: longSeq, offset: 0, maxChars: 120 })
-          toolResults.chunk2 = await callTool('get_channel_event', { seq: longSeq, offset: 120, maxChars: 120 })
+          // 2. Cursor-neutral get_team_event with offset/maxChars chunking
+          toolResults.chunk1 = await callTool('get_team_event', { seq: longSeq, offset: 0, maxChars: 120 })
+          toolResults.chunk2 = await callTool('get_team_event', { seq: longSeq, offset: 120, maxChars: 120 })
 
-          // 3. Cursor-neutral search_channel: FTS5 query, actor filter (by renamed name!), replyToSeq filter, and filter-only mode
-          toolResults.searchFts = await callTool('search_channel', { query: 'MIDDLE_UNIQUE_TOKEN' })
-          toolResults.searchRenamedActor = await callTool('search_channel', { actor: '@renamed-analyst' })
-          toolResults.searchByReply = await callTool('search_channel', { replyToSeq: longSeq })
-          toolResults.searchPrivateLeak = await callTool('search_channel', { query: 'PRIVATE_CHAT_SECRET_XYZ' })
-          toolResults.searchCrossChannel = await callTool('search_channel', { query: 'FOREIGN_CHANNEL_SECRET_999' })
+          // 3. Cursor-neutral search_team: FTS5 query, actor filter (by renamed name!), replyToSeq filter, and filter-only mode
+          toolResults.searchFts = await callTool('search_team', { query: 'MIDDLE_UNIQUE_TOKEN' })
+          toolResults.searchRenamedActor = await callTool('search_team', { actor: '@renamed-analyst' })
+          toolResults.searchByReply = await callTool('search_team', { replyToSeq: longSeq })
+          toolResults.searchPrivateLeak = await callTool('search_team', { query: 'PRIVATE_CHAT_SECRET_XYZ' })
+          toolResults.searchCrossTeam = await callTool('search_team', { query: 'FOREIGN_TEAM_SECRET_999' })
         }
         emit({ type: 'text', delta: 'ok' })
         emit({ type: 'message_end' })
@@ -1112,7 +1112,7 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     const mgr = createBotsApi({
       backend: fake.backend,
       dataDir: () => dir,
-      readChannelMaxChars: 700,
+      readTeamMaxChars: 700,
       emitEvent: () => undefined,
     })
     closeables.push(() => mgr.shutdown())
@@ -1125,25 +1125,25 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     otherRootId = otherRoot.id
 
     const db = mgr.getDb()!
-    // Seed private history that MUST NEVER appear in search_channel
+    // Seed private history that MUST NEVER appear in search_team
     db.insertMessage(owner.id, { kind: 'user', text: 'PRIVATE_CHAT_SECRET_XYZ' }, Date.now())
-    // Seed foreign channel event that MUST NEVER appear in owner's search_channel
-    db.appendChannelEvent({
-      channelId: otherRootId,
+    // Seed foreign team event that MUST NEVER appear in owner's search_team
+    db.appendTeamEvent({
+      teamId: otherRootId,
       type: 'message.posted',
       actorBotId: otherRootId,
       payload: {
         senderBotId: otherRootId,
         senderNameAtSend: 'Foreign Lead',
         mentions: [],
-        text: 'FOREIGN_CHANNEL_SECRET_999',
+        text: 'FOREIGN_TEAM_SECRET_999',
       },
       at: Date.now(),
     })
 
-    // Seed two channel events (>140 chars each) so batch char budget (700) splits them across two read_channel calls
-    const ev1 = db.appendChannelEvent({
-      channelId: owner.id,
+    // Seed two team events (>140 chars each) so batch char budget (700) splits them across two read_team calls
+    const ev1 = db.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: owner.id,
       payload: {
@@ -1156,8 +1156,8 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     })
     longSeq = ev1.seq
 
-    const ev2 = db.appendChannelEvent({
-      channelId: owner.id,
+    const ev2 = db.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: workerId,
       payload: {
@@ -1178,12 +1178,12 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     await mgr.api.update(worker.id, { name: 'Renamed Analyst' })
 
     // Set owner's cursor right before ev1
-    db.setChannelCursor(owner.id, owner.id, longSeq - 1)
+    db.setTeamCursor(owner.id, owner.id, longSeq - 1)
 
     await mgr.api.prompt(owner.id, 'RUN_RETRIEVAL_TESTS')
-    await waitFor(() => Boolean(toolResults.searchCrossChannel), Boolean)
+    await waitFor(() => Boolean(toolResults.searchCrossTeam), Boolean)
 
-    // 1. read_channel returned FULL projected text (>140 chars!) with renamed display name and split batch accurately
+    // 1. read_team returned FULL projected text (>140 chars!) with renamed display name and split batch accurately
     expect(toolResults.read1.isError).toBe(false)
     expect(toolResults.read1.text).toContain('FULL_START_MARKER')
     expect(toolResults.read1.text).toContain('MIDDLE_UNIQUE_TOKEN')
@@ -1197,8 +1197,8 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     expect(toolResults.read2.isError).toBe(false)
     expect(toolResults.read2.text).toContain('SECOND_EVENT_TEXT')
 
-    // 2. get_channel_event deterministic chunking without moving cursor
-    const cursorBeforeNeutral = db.getChannelCursor(owner.id, owner.id)?.lastSeenSeq
+    // 2. get_team_event deterministic chunking without moving cursor
+    const cursorBeforeNeutral = db.getTeamCursor(owner.id, owner.id)?.lastSeenSeq
     const c1Details = toolResults.chunk1.details as {
       offset: number
       returnedChars: number
@@ -1217,9 +1217,9 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     expect(c1Details.nextOffset).toBe(120)
     expect(c2Details.offset).toBe(120)
     expect(c1Details.content + c2Details.content).toContain('FULL_START_MARKER')
-    expect(db.getChannelCursor(owner.id, owner.id)?.lastSeenSeq).toBe(cursorBeforeNeutral)
+    expect(db.getTeamCursor(owner.id, owner.id)?.lastSeenSeq).toBe(cursorBeforeNeutral)
 
-    // 3. FTS5 search_channel results + strict isolation
+    // 3. FTS5 search_team results + strict isolation
     const ftsDetails = toolResults.searchFts.details as { hits: Array<{ seq: number }> }
     expect(ftsDetails.hits.map((h) => h.seq)).toEqual([longSeq])
 
@@ -1232,10 +1232,10 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
     const privateDetails = toolResults.searchPrivateLeak.details as { hits: Array<{ seq: number }> }
     expect(privateDetails.hits).toHaveLength(0)
 
-    const foreignDetails = toolResults.searchCrossChannel.details as { hits: Array<{ seq: number }> }
+    const foreignDetails = toolResults.searchCrossTeam.details as { hits: Array<{ seq: number }> }
     expect(foreignDetails.hits).toHaveLength(0)
 
-    // Verify FTS5 integrity holds even after root bot deletion (cascade delete of bot_channel_events)!
+    // Verify FTS5 integrity holds even after root bot deletion (cascade delete of bot_team_events)!
     await mgr.api.delete(otherRoot.id)
     const rawCheck = openSqliteConnection(path.join(dir, 'bots.sqlite'))
     try {
@@ -1247,7 +1247,7 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
 
   it('sanitizes replyToPreview local paths for Remote Web and renders 0/1/N mentions in summary & read formatters', () => {
     const ev = {
-      channelId: 'c1',
+      teamId: 'c1',
       seq: 5,
       type: 'message.posted' as const,
       actorBotId: 'b1',
@@ -1266,24 +1266,24 @@ describe('8. Full read_channel projection, batch budgeting, cursor-neutral get_c
       },
       at: 1_700_000_000_000,
     }
-    const sanitized = sanitizeBotChannelEventForWeb(ev)
+    const sanitized = sanitizeBotTeamEventForWeb(ev)
     expect(sanitized.type).toBe('message.posted')
     if (sanitized.type === 'message.posted') {
       expect(sanitized.payload.text).not.toContain('/Users/alice')
       expect(sanitized.payload.replyToPreview).not.toContain('/Users/alice')
     }
-    const summary = formatChannelEventSummary(ev)
+    const summary = formatTeamEventSummary(ev)
     expect(summary).toContain('↩ #2')
     expect(summary).toContain('@Alpha, @Beta')
 
-    const full = formatChannelEventForReadTool(ev)
+    const full = formatTeamEventForReadTool(ev)
     expect(full.rendered).toContain('reply to #2 by Alpha')
     expect(full.rendered).toContain('@Alpha (@b2), @Beta (@b3)')
   })
 })
 
-describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
-  it('exposes identical schemas and policy enforcement for post_channel_message, respond_to_channel_message, read_channel, get_channel_event, and search_channel over the local MCP bridge', async () => {
+describe('9. CLI MCP bridge parity for all team v2 tools', () => {
+  it('exposes identical schemas and policy enforcement for post_team_message, respond_to_team_message, read_team, get_team_event, and search_team over the local MCP bridge', async () => {
     const dir = await makeTempDir()
     const sharedCatalog = new BotToolRegistry()
     const fake = createFakeChannelV2Backend({})
@@ -1321,19 +1321,26 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> } }
     const toolMap = new Map(listJson.result.tools.map((t) => [t.name, t]))
 
-    expect(toolMap.has('post_channel_message')).toBe(true)
-    expect(toolMap.has('respond_to_channel_message')).toBe(true)
-    expect(toolMap.has('read_channel')).toBe(true)
-    expect(toolMap.has('get_channel_event')).toBe(true)
-    expect(toolMap.has('search_channel')).toBe(true)
+    expect(toolMap.has('post_team_message')).toBe(true)
+    expect(toolMap.has('respond_to_team_message')).toBe(true)
+    expect(toolMap.has('read_team')).toBe(true)
+    expect(toolMap.has('get_team_event')).toBe(true)
+    expect(toolMap.has('search_team')).toBe(true)
+
+    // Legacy channel tool names must NEVER be advertised in MCP tools/list.
+    expect(toolMap.has('post_channel_message')).toBe(false)
+    expect(toolMap.has('respond_to_channel_message')).toBe(false)
+    expect(toolMap.has('read_channel')).toBe(false)
+    expect(toolMap.has('get_channel_event')).toBe(false)
+    expect(toolMap.has('search_channel')).toBe(false)
 
     // Verify removed properties are absent from MCP schemas
-    const postProps = Object.keys(toolMap.get('post_channel_message')!.inputSchema.properties)
+    const postProps = Object.keys(toolMap.get('post_team_message')!.inputSchema.properties)
     expect(postProps.sort()).toEqual(['attachments', 'replyToSeq', 'text'])
-    const respondProps = Object.keys(toolMap.get('respond_to_channel_message')!.inputSchema.properties)
+    const respondProps = Object.keys(toolMap.get('respond_to_team_message')!.inputSchema.properties)
     expect(respondProps.sort()).toEqual(['attachments', 'noResponse', 'text'])
 
-    // Call post_channel_message with removed `mention` param via MCP -> rejected with invalid_args
+    // Call post_team_message with removed `mention` param via MCP -> rejected with invalid_args
     const badCallRes = await fetch(session.endpointUrl, {
       method: 'POST',
       headers: {
@@ -1344,14 +1351,14 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'post_channel_message', arguments: { mention: '@CliOwner', text: 'hi' } },
+        params: { name: 'post_team_message', arguments: { mention: '@CliOwner', text: 'hi' } },
       }),
     })
     const badJson = (await badCallRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } }
     expect(badJson.result.isError).toBe(true)
     expect(badJson.result.content[0].text).toContain('removed recipient parameter')
 
-    // Zero-recipient post via MCP -> succeeds, then retrievable via get_channel_event and search_channel!
+    // Zero-recipient post via MCP -> succeeds, then retrievable via get_team_event and search_team!
     const okPostRes = await fetch(session.endpointUrl, {
       method: 'POST',
       headers: {
@@ -1362,7 +1369,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'post_channel_message', arguments: { text: 'MCP_ZERO_RECIPIENT_POST_TOKEN' } },
+        params: { name: 'post_team_message', arguments: { text: 'MCP_ZERO_RECIPIENT_POST_TOKEN' } },
       }),
     })
     const okPostJson = (await okPostRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } }
@@ -1379,7 +1386,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: { name: 'search_channel', arguments: { query: 'MCP_ZERO_RECIPIENT_POST_TOKEN' } },
+        params: { name: 'search_team', arguments: { query: 'MCP_ZERO_RECIPIENT_POST_TOKEN' } },
       }),
     })
     const searchJson = (await searchRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } }
@@ -1387,7 +1394,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     expect(searchJson.result.content[0].text).toContain('MCP_ZERO_RECIPIENT_POST_TOKEN')
   })
 
-  it('reconciles active channel_wait from persisted respond_to_channel_message({ noResponse: true }) tool row tied to targetTurnId and rejects unrelated turns', async () => {
+  it('reconciles active team_wait from persisted respond_to_team_message({ noResponse: true }) tool row tied to targetTurnId and rejects unrelated turns', async () => {
     const dir = await makeTempDir()
     const fake = createFakeChannelV2Backend({})
     const mgr = createBotsApi({ backend: fake.backend, dataDir: () => dir, emitEvent: () => undefined })
@@ -1399,8 +1406,8 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     const db = mgr.getDb()!
     const nowMs = Date.now()
 
-    const ev = db.appendChannelEvent({
-      channelId: owner.id,
+    const ev = db.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: owner.id,
       payload: {
@@ -1415,15 +1422,15 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       at: nowMs,
     })
 
-    // Sub A has a persisted respond_to_channel_message tool row tied to its exact turnId -> reconciles as completed (no_response).
+    // Sub A has a persisted respond_to_team_message tool row tied to its exact turnId -> reconciles as completed (no_response).
     db.createWaitTask({
       id: 'wt-noresp-ok',
       ownerBotId: owner.id,
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: subA.id,
       targetBotName: 'Sub A',
-      channelId: owner.id,
-      channelSeq: ev.seq,
+      teamId: owner.id,
+      teamSeq: ev.seq,
       targetTurnId: 'turn-subA-exact',
       status: 'running',
       createdAt: nowMs,
@@ -1433,30 +1440,30 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       {
         kind: 'tool',
         id: 'tc-noresp-1',
-        name: 'respond_to_channel_message',
+        name: 'respond_to_team_message',
         summary: 'no response',
         status: 'done',
-        output: `Closed channel message #${ev.seq} with no response.`,
-        channelResponse: {
+        output: `Closed team message #${ev.seq} with no response.`,
+        teamResponse: {
           responded: true,
           mode: 'no_response',
-          channelId: owner.id,
-          channelSeq: ev.seq,
+          teamId: owner.id,
+          teamSeq: ev.seq,
           turnId: 'turn-subA-exact',
         },
       },
       nowMs + 50,
     )
 
-    // Sub B has a persisted respond_to_channel_message row from an UNRELATED turnId -> MUST NOT complete, fails as interrupted!
+    // Sub B has a persisted respond_to_team_message row from an UNRELATED turnId -> MUST NOT complete, fails as interrupted!
     db.createWaitTask({
       id: 'wt-noresp-wrong-turn',
       ownerBotId: owner.id,
-      kind: 'channel_wait',
+      kind: 'team_wait',
       targetBotId: subB.id,
       targetBotName: 'Sub B',
-      channelId: owner.id,
-      channelSeq: ev.seq,
+      teamId: owner.id,
+      teamSeq: ev.seq,
       targetTurnId: 'turn-subB-expected',
       status: 'running',
       createdAt: nowMs,
@@ -1466,15 +1473,15 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       {
         kind: 'tool',
         id: 'tc-noresp-other',
-        name: 'respond_to_channel_message',
+        name: 'respond_to_team_message',
         summary: 'no response',
         status: 'done',
-        output: `Closed channel message #${ev.seq} with no response.`,
-        channelResponse: {
+        output: `Closed team message #${ev.seq} with no response.`,
+        teamResponse: {
           responded: true,
           mode: 'no_response',
-          channelId: owner.id,
-          channelSeq: ev.seq,
+          teamId: owner.id,
+          teamSeq: ev.seq,
           turnId: 'turn-subB-OTHER',
         },
       },
@@ -1488,7 +1495,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     expect(db.getWaitTask('wt-noresp-wrong-turn')).toMatchObject({ status: 'failed', outcome: 'interrupted' })
   })
 
-  it('allows sibling-safe precision cancellation of one recipient channel_wait without affecting sibling recipients', async () => {
+  it('allows sibling-safe precision cancellation of one recipient team_wait without affecting sibling recipients', async () => {
     const dir = await makeTempDir()
     let ownerId = ''
     let subAId = ''
@@ -1515,15 +1522,15 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'POST_BOTH') {
-          const res = await callTool('post_channel_message', { text: '@"Sub A" @"Sub B" parallel task' })
-          postSeq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+          const res = await callTool('post_team_message', { text: '@"Sub A" @"Sub B" parallel task' })
+          postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === subAId) {
           subAStartedResolve()
           await subAGate
         } else if (sessionId === subBId) {
           subBStartedResolve()
           await subBGate
-          await callTool('respond_to_channel_message', { noResponse: true })
+          await callTool('respond_to_team_message', { noResponse: true })
         }
         emit({ type: 'text', delta: 'done' })
         emit({ type: 'message_end' })
@@ -1545,8 +1552,8 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     await waitFor(() => postSeq > 0, Boolean)
 
     const db = mgr.getDb()!
-    const waitA = db.getWaitTaskByChannelEvent(owner.id, postSeq, subAId)!
-    const waitB = db.getWaitTaskByChannelEvent(owner.id, postSeq, subBId)!
+    const waitA = db.getWaitTaskByTeamEvent(owner.id, postSeq, subAId)!
+    const waitB = db.getWaitTaskByTeamEvent(owner.id, postSeq, subBId)!
     expect(waitA.status).toBe('running')
     expect(waitB.status).toBe('running')
 
@@ -1568,7 +1575,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     expect(db.getWaitTask(waitB.id)).toMatchObject({ status: 'completed', outcome: 'no_response' })
   })
 
-  it('exempts respond_to_channel_message({ noResponse: true }) when hop depth cap is reached while blocking textual replies with guidance', async () => {
+  it('exempts respond_to_team_message({ noResponse: true }) when hop depth cap is reached while blocking textual replies with guidance', async () => {
     const dir = await makeTempDir()
     let ownerId = ''
     let workerId = ''
@@ -1580,15 +1587,15 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'PING_AT_MAX_HOPS') {
-          const res = await callTool('post_channel_message', { text: '@Worker ping at hop limit' })
+          const res = await callTool('post_team_message', { text: '@Worker ping at hop limit' })
           expect(res.isError).toBe(false)
-          postSeq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+          postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === workerId && message.includes('ping at hop limit')) {
           // maxHops = 1 so worker is already at depth 1 >= 1:
-          // Textual respond_to_channel_message is blocked with { noResponse: true } hint!
-          blockedTextRes = await callTool('respond_to_channel_message', { text: 'Cannot post at max hops' })
+          // Textual respond_to_team_message is blocked with { noResponse: true } hint!
+          blockedTextRes = await callTool('respond_to_team_message', { text: 'Cannot post at max hops' })
           // Silent close with { noResponse: true } MUST succeed!
-          silentCloseRes = await callTool('respond_to_channel_message', { noResponse: true })
+          silentCloseRes = await callTool('respond_to_team_message', { noResponse: true })
         }
         emit({ type: 'text', delta: 'ok' })
         emit({ type: 'message_end' })
@@ -1614,31 +1621,31 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     expect(blockedTextRes!.isError).toBe(true)
     expect(blockedTextRes!.text).toContain('noResponse: true')
     expect(silentCloseRes!.isError).toBe(false)
-    const wait = mgr.getDb()!.getWaitTaskByChannelEvent(owner.id, postSeq, workerId)!
+    const wait = mgr.getDb()!.getWaitTaskByTeamEvent(owner.id, postSeq, workerId)!
     expect(wait.status).toBe('completed')
     expect(wait.outcome).toBe('no_response')
   })
 
-  it('returns cross-tool hints when respond_to_message is called on a channel turn or respond_to_channel_message is called on a direct turn', async () => {
+  it('returns cross-tool hints when respond_to_message is called on a team turn or respond_to_team_message is called on a direct turn', async () => {
     const dir = await makeTempDir()
     let ownerId = ''
     let workerId = ''
-    let wrongDirectOnChannel: FakeToolResult | null = null
-    let wrongChannelOnDirect: FakeToolResult | null = null
+    let wrongDirectOnTeam: FakeToolResult | null = null
+    let wrongTeamOnDirect: FakeToolResult | null = null
     let directSendRes: FakeToolResult | null = null
 
     const fake = createFakeChannelV2Backend({
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'SEND_BOTH_KINDS') {
-          await callTool('post_channel_message', { text: '@Worker channel ping' })
+          await callTool('post_team_message', { text: '@Worker team ping' })
         } else if (sessionId === ownerId && message === 'SEND_DIRECT') {
           directSendRes = await callTool('message_bot', { botId: workerId, text: 'direct ping' })
-        } else if (sessionId === workerId && message.includes('channel ping')) {
-          wrongDirectOnChannel = await callTool('respond_to_message', { text: 'wrong tool' })
-          await callTool('respond_to_channel_message', { noResponse: true })
+        } else if (sessionId === workerId && message.includes('team ping')) {
+          wrongDirectOnTeam = await callTool('respond_to_message', { text: 'wrong tool' })
+          await callTool('respond_to_team_message', { noResponse: true })
         } else if (sessionId === workerId && message.includes('direct ping')) {
-          wrongChannelOnDirect = await callTool('respond_to_channel_message', { text: 'wrong tool' })
+          wrongTeamOnDirect = await callTool('respond_to_team_message', { text: 'wrong tool' })
           await callTool('respond_to_message', { noResponse: true })
         }
         emit({ type: 'text', delta: 'ok' })
@@ -1655,18 +1662,18 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
     workerId = worker.id
 
     await mgr.api.prompt(owner.id, 'SEND_BOTH_KINDS')
-    await waitFor(() => ({ wrongDirectOnChannel, calls: fake.promptCalls.length }), (v) => Boolean(v.wrongDirectOnChannel), 2_000)
-    expect(wrongDirectOnChannel!.isError).toBe(true)
-    expect(wrongDirectOnChannel!.text).toContain('respond_to_channel_message')
+    await waitFor(() => ({ wrongDirectOnTeam, calls: fake.promptCalls.length }), (v) => Boolean(v.wrongDirectOnTeam), 2_000)
+    expect(wrongDirectOnTeam!.isError).toBe(true)
+    expect(wrongDirectOnTeam!.text).toContain('respond_to_team_message')
 
     await mgr.api.prompt(owner.id, 'SEND_DIRECT')
-    await waitFor(() => ({ wrongChannelOnDirect, directSendRes }), (v) => Boolean(v.wrongChannelOnDirect), 2_000)
-    expect(wrongChannelOnDirect!.isError).toBe(true)
-    expect(wrongChannelOnDirect!.text).toContain('respond_to_message')
+    await waitFor(() => ({ wrongTeamOnDirect, directSendRes }), (v) => Boolean(v.wrongTeamOnDirect), 2_000)
+    expect(wrongTeamOnDirect!.isError).toBe(true)
+    expect(wrongTeamOnDirect!.text).toContain('respond_to_message')
   })
 
   it(
-    'exercises a live backend: "cli-agent" sub-bot through cliBotBackend beforeSettle channel reminders, MCP bridge beforeToolCall enforcement, persisted respond_to_channel_message evidence/wait completion, and attached CLI conversation reset',
+    'exercises a live backend: "cli-agent" sub-bot through cliBotBackend beforeSettle team reminders, MCP bridge beforeToolCall enforcement, persisted respond_to_team_message evidence/wait completion, and attached CLI conversation reset',
     async () => {
       const dir = await makeTempDir('opengit-ch-v2-cli-')
       const binDir = await makeTempDir('opengit-fake-agy-ch-v2-')
@@ -1683,22 +1690,22 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
         enforceBeforeSettle: true,
         onPrompt: async ({ sessionId, message, emit, callTool }) => {
           if (sessionId === ownerId && message === 'PING_CLI_1') {
-            const res = await callTool('post_channel_message', {
-              text: '@"CLI Worker" run channel audit #1',
+            const res = await callTool('post_team_message', {
+              text: '@"CLI Worker" run team audit #1',
             })
             expect(res.isError).toBe(false)
-            post1Seq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
+            post1Seq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
           } else if (sessionId === ownerId && message === 'PING_CLI_2') {
-            const res = await callTool('post_channel_message', {
+            const res = await callTool('post_team_message', {
               text: '@"CLI Worker" FYI post-reset note',
             })
             expect(res.isError).toBe(false)
-            post2Seq = Number((res.details as { channelSeq?: number })?.channelSeq ?? 0)
-          } else if (sessionId === ownerId && message.includes('CLI_CHANNEL_REPLY_VERIFIED')) {
+            post2Seq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
+          } else if (sessionId === ownerId && message.includes('CLI_TEAM_REPLY_VERIFIED')) {
             ownerReceivedCliReply = true
-            const closeRes = await callTool('respond_to_channel_message', { noResponse: true })
+            const closeRes = await callTool('respond_to_team_message', { noResponse: true })
             expect(closeRes.isError).toBe(false)
-          } else if (sessionId === ownerId && message.includes('System message (Channel')) {
+          } else if (sessionId === ownerId && message.includes('System message (Team')) {
             ownerSystemWakes.push(message)
           }
           emit({ type: 'text', delta: 'ok' })
@@ -1725,26 +1732,26 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       closeables.push(() => mgr.shutdown())
 
       // Script the persistent interactive CLI sub-bot:
-      // - Turn 0 (initial channel message): attempts removed `mention` param on `post_channel_message` AND
+      // - Turn 0 (initial team message): attempts removed `mention` param on `post_team_message` AND
       //   calls wrong tool `respond_to_message` via real MCP bridge (both blocked by beforeToolCall policy!),
       //   then finishes with plain text only -> triggers cliBotBackend beforeSettle Reminder (1/2)!
-      // - Turn 1 (continuation on same PID): calls `respond_to_channel_message` via MCP bridge -> succeeds!
-      // - Turn 2 (after attached CLI newConversation reset): closes second channel message with `{ noResponse: true }`!
+      // - Turn 1 (continuation on same PID): calls `respond_to_team_message` via MCP bridge -> succeeds!
+      // - Turn 2 (after attached CLI newConversation reset): closes second team message with `{ noResponse: true }`!
       await fakeCli.setScript({
-        conversationId: 'agy-channel-v2-parity-1',
+        conversationId: 'agy-team-v2-parity-1',
         turns: [
           {
             mcpCalls: [
-              { name: 'post_channel_message', args: { mention: '@Owner', text: 'legacy param attempt' } },
-              { name: 'respond_to_message', args: { text: 'wrong direct tool on channel turn' } },
+              { name: 'post_team_message', args: { mention: '@Owner', text: 'legacy param attempt' } },
+              { name: 'respond_to_message', args: { text: 'wrong direct tool on team turn' } },
             ],
             response: 'PRIVATE_CLI_SCRATCHPAD_NEVER_LEAK',
           },
           {
             mcpCalls: [
               {
-                name: 'respond_to_channel_message',
-                args: { text: 'CLI_CHANNEL_REPLY_VERIFIED: audit passed via MCP.' },
+                name: 'respond_to_team_message',
+                args: { text: 'CLI_TEAM_REPLY_VERIFIED: audit passed via MCP.' },
               },
             ],
             response: 'PRIVATE_CLI_AFTER_REPLY_NEVER_LEAK',
@@ -1755,7 +1762,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       const owner = await mgr.api.create({ name: 'Owner', about: '' })
       const cliSub = await mgr.api.create({
         name: 'CLI Worker',
-        about: 'CLI-backed channel worker',
+        about: 'CLI-backed team worker',
         parentBotId: owner.id,
         backend: 'cli-agent',
         harnessId: 'antigravity',
@@ -1765,14 +1772,14 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       ownerId = owner.id
       cliSubId = cliSub.id
 
-      // 1. Trigger channel message -> CLI sub-bot runs Turn 0 (MCP policy blocks + plain text -> beforeSettle reminder)
-      //    and Turn 1 (MCP respond_to_channel_message) on the SAME persistent interactive process!
+      // 1. Trigger team message -> CLI sub-bot runs Turn 0 (MCP policy blocks + plain text -> beforeSettle reminder)
+      //    and Turn 1 (MCP respond_to_team_message) on the SAME persistent interactive process!
       await mgr.api.prompt(owner.id, 'PING_CLI_1')
 
       const db = mgr.getDb()!
       await waitFor(
         async () => {
-          const wait1 = post1Seq > 0 ? db.getWaitTaskByChannelEvent(owner.id, post1Seq, cliSubId) : null
+          const wait1 = post1Seq > 0 ? db.getWaitTaskByTeamEvent(owner.id, post1Seq, cliSubId) : null
           const subDetail = await mgr.api.open(cliSubId)
           return Boolean(
             ownerReceivedCliReply &&
@@ -1791,12 +1798,12 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       expect(turnsAfterTurn1).toHaveLength(2)
       expect(new Set(turnsAfterTurn1.map((t) => t.pid)).size).toBe(1)
       expect(turnsAfterTurn1[1].prompt).toContain('Reminder (1/2)')
-      expect(turnsAfterTurn1[1].prompt).toContain('respond_to_channel_message')
+      expect(turnsAfterTurn1[1].prompt).toContain('respond_to_team_message')
 
       // Verify MCP bridge beforeToolCall policy rejections were recorded as tool errors in CLI bot transcript!
       const cliDetail1 = await mgr.api.open(cliSubId)
       const blockedLegacyPost = cliDetail1.transcript.items.find(
-        (i) => i.kind === 'tool' && i.name === 'post_channel_message',
+        (i) => i.kind === 'tool' && i.name === 'post_team_message',
       )
       expect(blockedLegacyPost && blockedLegacyPost.kind === 'tool' && blockedLegacyPost.status === 'error').toBe(true)
       expect(blockedLegacyPost && blockedLegacyPost.kind === 'tool' ? blockedLegacyPost.output : '').toContain(
@@ -1807,61 +1814,61 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       )
       expect(blockedDirectResp && blockedDirectResp.kind === 'tool' && blockedDirectResp.status === 'error').toBe(true)
       expect(blockedDirectResp && blockedDirectResp.kind === 'tool' ? blockedDirectResp.output : '').toContain(
-        'respond_to_channel_message',
+        'respond_to_team_message',
       )
 
-      // Verify channel_wait completed with 'replied' + responseChannelSeq and persisted channelResponse tool evidence!
-      const wait1 = db.getWaitTaskByChannelEvent(owner.id, post1Seq, cliSubId)!
+      // Verify team_wait completed with 'replied' + responseTeamSeq and persisted teamResponse tool evidence!
+      const wait1 = db.getWaitTaskByTeamEvent(owner.id, post1Seq, cliSubId)!
       expect(wait1.status).toBe('completed')
       expect(wait1.outcome).toBe('replied')
-      expect(typeof wait1.responseChannelSeq).toBe('number')
+      expect(typeof wait1.responseTeamSeq).toBe('number')
       expect(wait1.targetTurnId).toBeTruthy()
-      const evidence1 = db.findChannelResponseEvidenceForTurn({
-        channelId: owner.id,
-        channelSeq: post1Seq,
+      const evidence1 = db.findTeamResponseEvidenceForTurn({
+        teamId: owner.id,
+        teamSeq: post1Seq,
         targetBotId: cliSubId,
         targetTurnId: wait1.targetTurnId!,
       })
-      expect(evidence1).toMatchObject({ outcome: 'replied', responseChannelSeq: wait1.responseChannelSeq })
+      expect(evidence1).toMatchObject({ outcome: 'replied', responseTeamSeq: wait1.responseTeamSeq })
       const cliRespTool1 = cliDetail1.transcript.items.find(
-        (i) => i.kind === 'tool' && i.name === 'respond_to_channel_message',
+        (i) => i.kind === 'tool' && i.name === 'respond_to_team_message',
       )
-      expect(cliRespTool1 && cliRespTool1.kind === 'tool' ? cliRespTool1.channelResponse : null).toMatchObject({
+      expect(cliRespTool1 && cliRespTool1.kind === 'tool' ? cliRespTool1.teamResponse : null).toMatchObject({
         responded: true,
         mode: 'replied',
-        channelId: owner.id,
-        channelSeq: post1Seq,
-        responseChannelSeq: wait1.responseChannelSeq,
+        teamId: owner.id,
+        teamSeq: post1Seq,
+        responseTeamSeq: wait1.responseTeamSeq,
         turnId: wait1.targetTurnId,
       })
 
-      // Verify reply event & lifecycle-only bot.turn.settled (zero private scratchpad leakage, zero duplicate owner settle wake!)
-      const replyEv = db.getChannelEvent(owner.id, wait1.responseChannelSeq!)!
+      // Verify reply event & lifecycle-only bot.turn.settled (zero private scratchpad leakage, zero duplicate leader settle wake!)
+      const replyEv = db.getTeamEvent(owner.id, wait1.responseTeamSeq!)!
       expect(replyEv.type).toBe('message.posted')
       if (replyEv.type === 'message.posted') {
         expect(replyEv.payload.replyToSeq).toBe(post1Seq)
-        expect(replyEv.payload.text).toContain('CLI_CHANNEL_REPLY_VERIFIED')
+        expect(replyEv.payload.text).toContain('CLI_TEAM_REPLY_VERIFIED')
       }
-      const chAfter1 = await mgr.api.getChannel(owner.id)
+      const chAfter1 = await mgr.api.getTeam(owner.id)
       const cliSettle1 = chAfter1.events.find(
         (e): e is Extract<typeof e, { type: 'bot.turn.settled' }> =>
           e.type === 'bot.turn.settled' && e.payload.botId === cliSubId,
       )!
       expect(cliSettle1.payload.responseOutcome).toBe('replied')
-      expect(cliSettle1.payload.responseChannelSeq).toBe(wait1.responseChannelSeq)
+      expect(cliSettle1.payload.responseTeamSeq).toBe(wait1.responseTeamSeq)
       expect(cliSettle1.payload.summary).not.toContain('PRIVATE_CLI_')
-      // Because CLI Worker woke Owner via message.posted, Owner must NOT receive a duplicate channel-settle wake!
+      // Because CLI Worker woke Leader via message.posted, Leader must NOT receive a duplicate team-settle wake!
       expect(ownerSystemWakes).toHaveLength(0)
 
       // 2. Attach diagnostic CLI terminal and perform attached CLI `newConversation` reset (keepAttachedCliLive path),
-      //    then send a second channel post that closes with `{ noResponse: true }`:
-      //    confirms activeTurnWokeOwner & pendingChannelResponseMeta were cleared and do not leak across reset!
+      //    then send a second team post that closes with `{ noResponse: true }`:
+      //    confirms activeTurnWokeOwner & pendingTeamResponseMeta were cleared and do not leak across reset!
       await fakeCli.setScript({
-        conversationId: 'agy-channel-v2-parity-2',
+        conversationId: 'agy-team-v2-parity-2',
         defaultTurn: {
           mcpCalls: [
             {
-              name: 'respond_to_channel_message',
+              name: 'respond_to_team_message',
               args: { noResponse: true },
             },
           ],
@@ -1874,7 +1881,7 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
       await mgr.api.prompt(owner.id, 'PING_CLI_2')
       await waitFor(
         async () => {
-          const wait2 = post2Seq > 0 ? db.getWaitTaskByChannelEvent(owner.id, post2Seq, cliSubId) : null
+          const wait2 = post2Seq > 0 ? db.getWaitTaskByTeamEvent(owner.id, post2Seq, cliSubId) : null
           const cliDet = await mgr.api.open(cliSubId)
           return {
             done: Boolean(wait2?.status === 'completed' && ownerSystemWakes.length === 1),
@@ -1883,21 +1890,21 @@ describe('9. CLI MCP bridge parity for all channel v2 tools', () => {
             cliBusy: cliDet.bot.busy,
             cliItems: cliDet.transcript.items.map((i) => ({ kind: i.kind, name: i.kind === 'tool' ? i.name : undefined, text: 'text' in i ? String(i.text).slice(0, 40) : undefined })),
             ownerSystemWakesLen: ownerSystemWakes.length,
-            settledCount: db.listChannelEventsPage(owner.id, { limit: 20 }).events.filter((e) => e.type === 'bot.turn.settled').length,
+            settledCount: db.listTeamEventsPage(owner.id, { limit: 20 }).events.filter((e) => e.type === 'bot.turn.settled').length,
           }
         },
         (v) => v.done,
         5_000,
       )
 
-      const wait2 = db.getWaitTaskByChannelEvent(owner.id, post2Seq, cliSubId)!
+      const wait2 = db.getWaitTaskByTeamEvent(owner.id, post2Seq, cliSubId)!
       expect(wait2.status).toBe('completed')
       expect(wait2.outcome).toBe('no_response')
-      expect(wait2.responseChannelSeq).toBeNull()
-      // Verify persisted respond_to_channel_message({ noResponse: true }) evidence on the post-reset turn!
-      const evidence2 = db.findChannelResponseEvidenceForTurn({
-        channelId: owner.id,
-        channelSeq: post2Seq,
+      expect(wait2.responseTeamSeq).toBeNull()
+      // Verify persisted respond_to_team_message({ noResponse: true }) evidence on the post-reset turn!
+      const evidence2 = db.findTeamResponseEvidenceForTurn({
+        teamId: owner.id,
+        teamSeq: post2Seq,
         targetBotId: cliSubId,
         targetTurnId: wait2.targetTurnId!,
       })

@@ -450,14 +450,14 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       expect(toolTexts.some((t) => t.includes('Standing constraint: check'))).toBe(false)
       expect(await botsPage.getByTestId('bot-message-outgoing').count()).toBe(1)
 
-      // 6. Open Channel sub-view -> click Worker Sub -> read-only participant transcript drawer!
-      await botsPage.getByTestId('bot-channel-toggle').click()
-      await botsPage.getByTestId('bot-channel-view').waitFor()
-      const subParticipantRow = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${subId}"]`)
+      // 6. Open Team sub-view -> click Worker Sub -> read-only participant transcript drawer!
+      await botsPage.getByTestId('bot-team-toggle').click()
+      await botsPage.getByTestId('bot-team-view').waitFor()
+      const subParticipantRow = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
       await subParticipantRow.waitFor()
       await subParticipantRow.click()
 
-      const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
+      const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
       await drawer.waitFor()
       const drawerOutgoing = drawer.getByTestId('bot-message-outgoing')
       await expect.poll(() => drawerOutgoing.count(), { timeout: 10_000 }).toBe(1)
@@ -472,8 +472,8 @@ describe('Outgoing direct bot messages E2E (Issue #180)', () => {
       expect(drawerToolTexts.some((t) => t.includes('respond_to_message'))).toBe(false)
 
       // Close drawer and return to chat view.
-      await botsPage.getByTestId('bot-channel-drawer-close').click()
-      await botsPage.getByTestId('bot-channel-back').click()
+      await botsPage.getByTestId('bot-team-drawer-close').click()
+      await botsPage.getByTestId('bot-team-back').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Parent Coordinator').waitFor()
 
       // 7. New conversation clears outgoing direct message rows and pins cleanly (FR-8)!

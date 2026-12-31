@@ -9,9 +9,10 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
-import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
+import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
+import { migrateDatabase } from '../src/main/db/migrator'
 import { createSharedOpengitDb } from '../src/main/db/opengitDb'
-import { openSqliteConnection } from '../src/main/db/sqlite'
+import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
 import { createQueuesService } from '../src/main/queues'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
@@ -370,8 +371,8 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
         kind: 'bot',
         botId: 'bot-1111111111',
         botName: 'Worker',
-        channelId: 'bot-0000000000',
-        channelSeq: 4,
+        teamId: 'bot-0000000000',
+        teamSeq: 4,
       }),
     ).toBe(true)
 
@@ -383,9 +384,17 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
     expect(
       resetsIdleCompactionAnchor({
         kind: 'system',
+        source: 'team-settle',
+        teamId: 'bot-0000000000',
+        teamSeq: 5,
+      }),
+    ).toBe(false)
+    expect(
+      resetsIdleCompactionAnchor({
+        kind: 'system',
         source: 'channel-settle',
-        channelId: 'bot-0000000000',
-        channelSeq: 5,
+        teamId: 'bot-0000000000',
+        teamSeq: 5,
       }),
     ).toBe(false)
     expect(resetsIdleCompactionAnchor({ kind: 'system', label: 'Other system notice' })).toBe(false)
@@ -395,50 +404,26 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
     const dir = await createTempDir('opengit-bots-v26-mig-')
     const dbPath = path.join(dir, 'bots.sqlite')
 
-    // Seed a real v25 database by opening current schema then rolling back to v25 layout.
-    const seed = openBotsDb(dbPath)
-    seed.insertBot({
-      id: 'bot-aaaaaaaaaa',
-      name: 'Active Bot',
-      createdAt: 1000,
-      updatedAt: 2000,
-      about: '',
-      model: null,
-      reasoningEffort: null,
-      settings: { showThinkingAndTools: false },
-      piSessionFile: null,
-      greeted: true,
-      lastMessage: 'Hello',
-      lastMessageAt: 5_000,
-      unread: 0,
-    })
-    seed.insertBot({
-      id: 'bot-bbbbbbbbbb',
-      name: 'Fresh Bot',
-      createdAt: 1000,
-      updatedAt: 1000,
-      about: '',
-      model: null,
-      reasoningEffort: null,
-      settings: { showThinkingAndTools: false },
-      piSessionFile: null,
-      greeted: false,
-      lastMessage: null,
-      lastMessageAt: null,
-      unread: 0,
-    })
-    seed.close()
-
-    // Strip the v26 column and reset user_version to 25 to simulate an authentic v25 database.
+    // Seed an authentic v25 database using migrations v1..v25.
     const raw = openSqliteConnection(dbPath)
-    raw.exec('ALTER TABLE bots DROP COLUMN idle_compaction_anchor_at;')
-    raw.exec('PRAGMA user_version = 25;')
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'bots',
+      migrations: BOTS_MIGRATIONS.filter((m) => m.version <= 25),
+      backup: { mode: 'none' },
+    })
+    const insertBot = raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, about, settings, greeted, last_message, last_message_at, unread)
+       VALUES (?, ?, ?, ?, '', '{}', ?, ?, ?, 0)`,
+    )
+    insertBot.run('bot-aaaaaaaaaa', 'Active Bot', 1000, 2000, 1, 'Hello', 5_000)
+    insertBot.run('bot-bbbbbbbbbb', 'Fresh Bot', 1000, 1000, 0, null, null)
     raw.close()
 
     const migrated = openBotsDb(dbPath)
     cleanups.push(() => migrated.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
-    expect(migrated.getSchemaVersion()).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(migrated.getSchemaVersion()).toBe(33)
 
     const active = migrated.getBot('bot-aaaaaaaaaa')
     const fresh = migrated.getBot('bot-bbbbbbbbbb')
@@ -526,12 +511,12 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
         if (message.startsWith('SEND_DIRECT:')) {
           const targetId = message.slice('SEND_DIRECT:'.length)
           await executeTool('message_bot', { botId: targetId, text: 'Direct hello from peer' })
-        } else if (message.startsWith('SEND_CHANNEL:')) {
-          await executeTool('post_channel_message', {
-            text: '@TargetBot please check this channel update',
+        } else if (message.startsWith('SEND_TEAM:')) {
+          await executeTool('post_team_message', {
+            text: '@TargetBot please check this team update',
           })
-        } else if (message.includes('please check this channel update')) {
-          await executeTool('respond_to_channel_message', { noResponse: true })
+        } else if (message.includes('please check this team update')) {
+          await executeTool('respond_to_team_message', { noResponse: true })
         } else if (message.includes('Direct hello from peer')) {
           await executeTool('respond_to_message', { noResponse: true })
         }
@@ -652,15 +637,15 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
     expect(store.getBot(target.id)?.idleCompactionAnchorAt).toBe(BASE_TIME)
     expect(store.getBot(target.id)?.lastMessageAt).toBe(BASE_TIME + 40 * MINUTE)
 
-    // t = 50m: channel-settle system wake does NOT reset anchor.
+    // t = 50m: team-settle system wake does NOT reset anchor.
     await flushFakeTime(10 * MINUTE)
-    await manager.api.prompt(target.id, 'Channel settle notice', {
+    await manager.api.prompt(target.id, 'Team settle notice', {
       origin: {
         kind: 'system',
-        source: 'channel-settle',
-        label: 'Channel settle',
-        channelId: target.id,
-        channelSeq: 3,
+        source: 'team-settle',
+        label: 'Team settle',
+        teamId: target.id,
+        teamSeq: 3,
       },
     })
     await flushFakeTime(0)
@@ -690,10 +675,10 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
     await flushFakeTime(30 * MINUTE)
     expect(fake.compactCalls.filter((c) => c.sessionId === target.id)).toHaveLength(1)
 
-    // t = 150m: interactive channel message (`post_channel_message`) resets anchor to t = 150m.
+    // t = 150m: interactive team message (`post_team_message`) resets anchor to t = 150m.
     await flushFakeTime(10 * MINUTE)
     targetTurnGate = deferred<void>()
-    await manager.api.prompt(subBotId, `SEND_CHANNEL:${target.id}`)
+    await manager.api.prompt(subBotId, `SEND_TEAM:${target.id}`)
     await targetTurnGate.promise
     await flushFakeTime(0)
     expect(store.getBot(target.id)?.idleCompactionAnchorAt).toBe(BASE_TIME + 150 * MINUTE)

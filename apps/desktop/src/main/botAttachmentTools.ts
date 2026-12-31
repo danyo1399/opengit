@@ -108,7 +108,7 @@ export interface CreateAttachmentBotToolsOptions {
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; team leaders may specify one of their direct team members.',
 } as const
 
 function formatTargetSuffix(targetBotId: string, targetName: string | undefined, isSelf: boolean): string {
@@ -141,7 +141,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: false,
     promptSnippet: 'Read metadata, extracted Markdown text, image description, or image bytes for a stored attachment',
     description:
-      'Retrieve a stored attachment by its attachmentId (from the prompt manifest, bot_search_history, or get_skill). Also resolves included Skill Library attachment handles (libatt:<id>) and included external skill bundle file handles (extfile:<skillId>:<relativePath>). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand. Channel owners may pass optional botId to inspect an owned direct sub-bot’s stored or included skill attachments.',
+      'Retrieve a stored attachment by its attachmentId (from the prompt manifest, bot_search_history, or get_skill). Also resolves included Skill Library attachment handles (libatt:<id>) and included external skill bundle file handles (extfile:<skillId>:<relativePath>). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand. Team leaders may pass optional botId to inspect a direct team member’s stored or included skill attachments.',
     parameters: {
       type: 'object',
       properties: {
@@ -546,7 +546,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     workflowEligible: false,
     promptSnippet: 'Attach 1–20 stored or local files to your final assistant reply message',
     description:
-      'Stage 1–20 attachments to be attached to your final assistant reply for the current run (multiple calls accumulate up to 20 per message; attachment-only replies are allowed). Each item must specify exactly one of attachmentId (reference an existing stored attachment without copying or duplicating — preferred when you already know the stored file) or path (absolute or relative to the target bot’s home folder), plus optional name override and store boolean (default true copies into the target bot’s durable Attachments store with SHA-256 dedupe; false attaches a path-only reference without adding to the Attachments list). All items validate atomically; if the run aborts before finalizing, newly imported staging files/records are rolled back while existing attachments remain untouched. Channel owners may pass optional botId to target an owned direct sub-bot’s attachment store.',
+      'Stage 1–20 attachments to be attached to your final assistant reply for the current run (multiple calls accumulate up to 20 per message; attachment-only replies are allowed). Each item must specify exactly one of attachmentId (reference an existing stored attachment without copying or duplicating — preferred when you already know the stored file) or path (absolute or relative to the target bot’s home folder), plus optional name override and store boolean (default true copies into the target bot’s durable Attachments store with SHA-256 dedupe; false attaches a path-only reference without adding to the Attachments list). All items validate atomically; if the run aborts before finalizing, newly imported staging files/records are rolled back while existing attachments remain untouched. Team leaders may pass optional botId to target a direct team member’s attachment store.',
     parameters: {
       type: 'object',
       properties: {
@@ -766,7 +766,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Copy a file from disk into this bot’s (or an owned direct sub-bot’s) durable, searchable attachment store',
     description:
-      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to the target bot’s home folder into the target bot’s durable attachment store (deduplicated by SHA-256 content hash by default) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]); when copying an existing message-owned attachment into an unattached entry for a skill, pass dedupe: false so a distinct unattached copy is created instead of reusing the message-owned record. Starts best-effort content extraction/indexing asynchronously. Channel owners may pass optional botId to add files to an owned direct sub-bot’s attachment store.',
+      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to the target bot’s home folder into the target bot’s durable attachment store (deduplicated by SHA-256 content hash by default) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]); when copying an existing message-owned attachment into an unattached entry for a skill, pass dedupe: false so a distinct unattached copy is created instead of reusing the message-owned record. Starts best-effort content extraction/indexing asynchronously. Team leaders may pass optional botId to add files to a direct team member’s attachment store.',
     parameters: {
       type: 'object',
       properties: {

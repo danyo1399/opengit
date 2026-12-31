@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#app", "#notifications", "#preferences", "#settings"]
 created: 2026-12-29
-updated: 2026-12-30
+updated: 2026-12-31
 related: [docs/specs/app/remote-web.md, docs/specs/system-notifications-default-off.md, docs/specs/completion-notification-suppression.md, docs/specs/bots/bots.md, docs/specs/bots/routines.md]
 ---
 
@@ -10,7 +10,7 @@ related: [docs/specs/app/remote-web.md, docs/specs/system-notifications-default-
 
 ## Context
 
-Notification configuration in OpenGit was previously split across two unrelated areas of Preferences: desktop operating system alerts (`System notifications`) lived in **Preferences › General**, while Web Push delivery readiness, the VAPID contact subject, and enlisted Remote Web notification devices lived under **Preferences › Remote Access**. Additionally, every automated completion — scheduled routines, bot-to-bot direct or channel replies, system wakes, and bot-launched CLI agents — created bell entries and OS alerts with no category filtering.
+Notification configuration in OpenGit was previously split across two unrelated areas of Preferences: desktop operating system alerts (`System notifications`) lived in **Preferences › General**, while Web Push delivery readiness, the VAPID contact subject, and enlisted Remote Web notification devices lived under **Preferences › Remote Access**. Additionally, every automated completion — scheduled routines, bot-to-bot direct or team replies, system wakes, and bot-launched CLI agents — created bell entries and OS alerts with no category filtering.
 
 Grouping all notification settings into a single top-level **Preferences › Notifications** section gives users one predictable home for desktop OS alerts, provenance-based notification category filtering, and Web Push device delivery, while keeping **Preferences › General** free of redundant notification controls, **Preferences › Remote Access** focused strictly on server, authentication, tunnel, and PWA controls, and the Notification Bell popover focused on read/unread and OS delivery.
 
@@ -44,7 +44,7 @@ Grouping all notification settings into a single top-level **Preferences › Not
   - **User-initiated replies & completions** (enabled by default): non-failing Agent Chat completions, non-failing user-launched or legacy/hook-discovered CLI agent terminal completions, non-failing user-origin bot replies, and non-failing manual ("Run now") routine runs;
   - **Explicit bot notifications** (enabled by default): explicit bot-requested user notifications (`notify_user`) across all active turn origins, governing Desktop bell entries, OS alerts, and Remote Web Push delivery while keeping durable in-transcript notification cards and bot unread/preview state intact;
   - **Successful routine completions** (disabled by default): non-failing scheduled, retry, catch-up, or legacy routine completions;
-  - **Successful bot-to-bot & automated completions** (disabled by default): non-failing direct bot-to-bot completions, channel-origin bot completions, non-routine system-origin bot wakes (such as channel settle, background job, or CLI agent watch wakes), and non-failing bot-launched CLI agent completions;
+  - **Successful bot-to-bot & automated completions** (disabled by default): non-failing direct bot-to-bot completions, team-origin bot completions, non-routine system-origin bot wakes (such as team settle, background job, or CLI agent watch wakes), and non-failing bot-launched CLI agent completions;
   - **System warnings & errors** (always on, non-disableable): all failed Agent Chat runs, failed CLI agent runs or non-zero exits (user- or bot-launched), failed non-routine bot turns, failed manual routine runs, authoritative final scheduled routine failures, and all database recovery/degraded-mode alerts (both warning and error severity).
 - **FR-7** — Category classification must derive strictly from explicit event provenance metadata (never title or body text) and must gate eligibility centrally at notification creation before any Notification Bell entry, unread badge increment, OS notification, or `notify_user` Web Push dispatch occurs. Suppressing an ineligible category must never alter bot transcripts, durable `notify_user` transcript cards, bot unread badges/previews, routine run history, CLI agent session history, activity logs, or task state, and must preserve `notify_user` turn-settle deduplication so disabling explicit bot notifications does not trigger a fallback settle notification.
 - **FR-8** — Category eligibility must compose ahead of existing delivery controls without replacing them: active-engagement and 60-second quiet-window OS suppression, the `systemNotifications` master switch, active-visibility bot reply skipping, Remote Web push enrollment/per-call `push: false` opt-out, Notification Bell **Show all** read/unread filtering, and notification click navigation must remain intact for eligible notifications.

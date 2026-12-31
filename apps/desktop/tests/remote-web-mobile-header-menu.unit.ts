@@ -41,10 +41,10 @@ function makeBot(overrides: Partial<RemoteWebBotSummary> = {}): RemoteWebBotSumm
     compacting: false,
     waitingApproval: false,
     queuedCount: 0,
-    channel: {
-      channelId: 'bot-1',
-      subBotCount: 2,
-      activeSubBotCount: 1,
+    team: {
+      teamId: 'bot-1',
+      memberCount: 2,
+      activeMemberCount: 1,
       latestSeq: 5,
       latestEventAt: 1_700_000_000_000,
       latestEventType: null,
@@ -62,9 +62,9 @@ function makeSheetProps(overrides: Partial<BotOverflowSheetProps> = {}): BotOver
     isCliBot: false,
     degraded: false,
     activeSubView: 'chat',
-    channelSubBotCount: 2,
-    channelActiveSubBotCount: 1,
-    hasChannelActivity: true,
+    teamMemberCount: 2,
+    teamActiveMemberCount: 1,
+    hasTeamActivity: true,
     activeTasksCount: 2,
     storedAttachmentCount: 3,
     storedKnowledgeCount: 4,
@@ -120,35 +120,35 @@ describe('remote-web open-bot header collapse rules', () => {
 })
 
 describe('remote-web composite bot-menu activity indicator', () => {
-  it('prioritizes amber active tasks over blue channel activity when collapsed in chat view', () => {
+  it('prioritizes amber active tasks over blue team activity when collapsed in chat view', () => {
     const both = resolveBotHeaderActivity({
       activeSubView: 'chat',
       activeTasksCount: 2,
-      hasChannelActivity: true,
+      hasTeamActivity: true,
       headerCollapsed: true,
     })
     expect(both.tone).toBe('amber')
-    expect(both.ariaLabel).toBe('Bot menu (2 active tasks, channel activity)')
+    expect(both.ariaLabel).toBe('Bot menu (2 active tasks, team activity)')
 
     const singleTask = resolveBotHeaderActivity({
       activeSubView: 'chat',
       activeTasksCount: 1,
-      hasChannelActivity: false,
+      hasTeamActivity: false,
       headerCollapsed: true,
     })
     expect(singleTask.tone).toBe('amber')
     expect(singleTask.ariaLabel).toBe('Bot menu (1 active task)')
   })
 
-  it('shows blue channel activity when no active tasks exist and header is collapsed in chat view', () => {
-    const channelOnly = resolveBotHeaderActivity({
+  it('shows blue team activity when no active tasks exist and header is collapsed in chat view', () => {
+    const teamOnly = resolveBotHeaderActivity({
       activeSubView: 'chat',
       activeTasksCount: 0,
-      hasChannelActivity: true,
+      hasTeamActivity: true,
       headerCollapsed: true,
     })
-    expect(channelOnly.tone).toBe('blue')
-    expect(channelOnly.ariaLabel).toBe('Bot menu (channel activity)')
+    expect(teamOnly.tone).toBe('blue')
+    expect(teamOnly.ariaLabel).toBe('Bot menu (team activity)')
   })
 
   it('hides indicator when wide desktop, non-chat sub-view, or no activity', () => {
@@ -156,7 +156,7 @@ describe('remote-web composite bot-menu activity indicator', () => {
       resolveBotHeaderActivity({
         activeSubView: 'chat',
         activeTasksCount: 2,
-        hasChannelActivity: true,
+        hasTeamActivity: true,
         headerCollapsed: false,
       }),
     ).toMatchObject({ tone: null, ariaLabel: 'Bot menu' })
@@ -165,7 +165,7 @@ describe('remote-web composite bot-menu activity indicator', () => {
       resolveBotHeaderActivity({
         activeSubView: 'tasks',
         activeTasksCount: 2,
-        hasChannelActivity: true,
+        hasTeamActivity: true,
         headerCollapsed: true,
       }),
     ).toMatchObject({ tone: null, ariaLabel: 'Bot menu' })
@@ -174,7 +174,7 @@ describe('remote-web composite bot-menu activity indicator', () => {
       resolveBotHeaderActivity({
         activeSubView: 'chat',
         activeTasksCount: 0,
-        hasChannelActivity: false,
+        hasTeamActivity: false,
         headerCollapsed: true,
       }),
     ).toMatchObject({ tone: null, ariaLabel: 'Bot menu' })
@@ -229,8 +229,8 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
     expect(deviceIdx).toBeGreaterThan(chatIdx)
 
     // Views tiles, counts, active state, live indicators
-    expect(html).toContain('data-testid="bot-menu-channel"')
-    expect(html).toContain('data-testid="bot-menu-channel-activity-dot"')
+    expect(html).toContain('data-testid="bot-menu-team"')
+    expect(html).toContain('data-testid="bot-menu-team-activity-dot"')
     expect(html).toContain('data-testid="bot-menu-tasks"')
     expect(html).toContain('data-testid="bot-menu-tasks-active-pill"')
     expect(html).toContain('2 active')
@@ -286,7 +286,7 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
           isCliBot: true,
           degraded: false,
           activeTasksCount: 0,
-          hasChannelActivity: false,
+          hasTeamActivity: false,
           pushDeviceActive: false,
           effectiveTheme: 'light',
           canInstall: false,
@@ -295,7 +295,7 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
       ),
     )
 
-    expect(subHtml).not.toContain('data-testid="bot-menu-channel"')
+    expect(subHtml).not.toContain('data-testid="bot-menu-team"')
     expect(subHtml).not.toContain('data-testid="bot-menu-pin"')
     expect(subHtml).not.toContain('data-testid="bot-menu-move-section"')
     expect(subHtml).not.toContain('data-testid="bot-menu-mark-read"')
@@ -303,8 +303,8 @@ describe('remote-web BotOverflowSheet SSR markup, grouping & guards', () => {
     expect(subHtml).not.toContain('data-testid="bot-menu-tasks-active-pill"')
     expect(subHtml).toContain('Hide thinking &amp; tool calls')
     expect(subHtml).toContain('Compact conversation<')
-    expect(subHtml).toContain('Edit sub-bot…')
-    expect(subHtml).toContain('Delete sub-bot…')
+    expect(subHtml).toContain('Edit team member…')
+    expect(subHtml).toContain('Delete team member…')
     expect(subHtml).toContain('data-push-enabled="false"')
     expect(subHtml).toContain('>Off<')
     expect(subHtml).toContain('>Light<')

@@ -50,13 +50,13 @@ import {
   Pin,
   PinOff,
   Plus,
-  Radio,
   RefreshCw,
   Search,
   Send,
   Square,
   Terminal,
   Trash2,
+  Users,
   WifiOff,
   Workflow,
   X,
@@ -115,7 +115,7 @@ import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotOverflowSheet } from './components/BotOverflowSheet'
 import { BotRowActionMenu } from './components/BotRowActionMenu'
-import { ChannelSubView } from './components/ChannelSubView'
+import { TeamSubView } from './components/TeamSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
 import { SkillLibrarySubView } from './components/SkillLibrarySubView'
@@ -1042,10 +1042,10 @@ function BotListPanel({
     const isMenuOpen = botMenuTargetId === bot.id
     const queuedCount = bot.queuedCount ?? 0
     const activeTasksCount = bot.activeTasks?.activeCount ?? 0
-    const channelSubBotCount = !isSubBot ? (bot.channel?.subBotCount ?? 0) : 0
-    const channelActiveSubBotCount = !isSubBot ? (bot.channel?.activeSubBotCount ?? 0) : 0
+    const teamMemberCount = !isSubBot ? (bot.team?.memberCount ?? 0) : 0
+    const teamActiveMemberCount = !isSubBot ? (bot.team?.activeMemberCount ?? 0) : 0
     const hasBadges =
-      activeTasksCount > 0 || channelSubBotCount > 0 || queuedCount > 0 || bot.unread > 0
+      activeTasksCount > 0 || teamMemberCount > 0 || queuedCount > 0 || bot.unread > 0
     const cliTooltip =
       bot.cliHarnessAvailable === false
         ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
@@ -1118,7 +1118,7 @@ function BotListPanel({
             </span>
             {parentName && (
               <span className="rw-parent-tag" data-testid="bot-parent-badge">
-                Sub-bot of {parentName}
+                Team member of {parentName}
               </span>
             )}
             <span className="rw-bot-row__bottom">
@@ -1148,21 +1148,21 @@ function BotListPanel({
                       <span>{activeTasksCount > 99 ? '99+' : activeTasksCount}</span>
                     </span>
                   )}
-                  {channelSubBotCount > 0 && (
+                  {teamMemberCount > 0 && (
                     <span
                       className={cx(
-                        'rw-bot-row__channel-pill',
-                        channelActiveSubBotCount > 0 && 'rw-bot-row__channel-pill--active',
+                        'rw-bot-row__team-pill',
+                        teamActiveMemberCount > 0 && 'rw-bot-row__team-pill--active',
                       )}
-                      data-testid="bot-row-channel-indicator"
+                      data-testid="bot-row-team-indicator"
                       title={
-                        channelActiveSubBotCount > 0
-                          ? `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'} (${channelActiveSubBotCount} active)`
-                          : `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'}`
+                        teamActiveMemberCount > 0
+                          ? `Team (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'}, ${teamActiveMemberCount} active)`
+                          : `Team (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'})`
                       }
                     >
-                      <Radio className="rw-icon-2xs" aria-hidden />
-                      <span>{channelSubBotCount}</span>
+                      <Users className="rw-icon-2xs" aria-hidden />
+                      <span>{teamMemberCount}</span>
                     </span>
                   )}
                   {queuedCount > 0 && (
@@ -1528,7 +1528,7 @@ function BotListPanel({
           bot={botMenuTarget}
           degraded={Boolean(degraded)}
           onOpenChat={(targetId) => void openBot(targetId)}
-          onOpenChannel={(targetId) => void openBot(targetId, { subView: 'channel' })}
+          onOpenTeam={(targetId) => void openBot(targetId, { subView: 'team' })}
           onMarkRead={(targetId) => void markRead(targetId)}
           onTogglePin={(target) => void setBotPinned(target.id, !target.pinned)}
           onMoveToSection={onMoveBotToSection}
@@ -1685,7 +1685,7 @@ function BotChatPanel({
   const conversationClearedAt = useRemoteBots((state) => state.conversationClearedAtByBot[bot.id] ?? null)
   const groups = useRemoteBots((state) => state.groups)
   const pendingSubView = useRemoteBots((state) => state.pendingSubView)
-  const channelLastViewedSeq = useRemoteBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
+  const teamLastViewedSeq = useRemoteBots((state) => state.teamLastViewedSeqById[bot.id] ?? 0)
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const zoomPercent = useRemoteBots((state) => state.zoomPercent)
   const themePreference = useRemoteBots((state) => state.themePreference)
@@ -1733,7 +1733,7 @@ function BotChatPanel({
   }, [isSubBot, parentBot?.groupId, groups])
   const handleBackNavigation = useCallback(() => {
     if (isSubBot && parentBot) {
-      void openBot(parentBot.id, { subView: 'channel' })
+      void openBot(parentBot.id, { subView: 'team' })
       return
     }
     showList()
@@ -1817,7 +1817,7 @@ function BotChatPanel({
     jumpSeqRef.current++
     const requested = consumePendingSubView()
     const initialView =
-      requested && (requested !== 'channel' || bot.parentBotId === null) ? requested : 'chat'
+      requested && (requested !== 'team' || bot.parentBotId === null) ? requested : 'chat'
     activeSubViewRef.current = initialView
     setActiveSubView(initialView)
     if (highlightTimerRef.current !== null) {
@@ -1843,7 +1843,7 @@ function BotChatPanel({
   useEffect(() => {
     if (!pendingSubView) return
     const requested = consumePendingSubView()
-    if (requested && (requested !== 'channel' || bot.parentBotId === null)) {
+    if (requested && (requested !== 'team' || bot.parentBotId === null)) {
       if (requested !== 'chat') {
         setPinsOpen(false)
         setSearchOpen(false)
@@ -1944,7 +1944,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks') => {
+    (next: 'chat' | 'team' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks') => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -2550,17 +2550,17 @@ function BotChatPanel({
     bot.model && !models.some((m) => m.provider === bot.model!.provider && m.id === bot.model!.id),
   )
 
-  const channelSubBotCount = isRootBot ? (bot.channel?.subBotCount ?? 0) : 0
-  const channelActiveSubBotCount = isRootBot ? (bot.channel?.activeSubBotCount ?? 0) : 0
-  const channelLatestSeq = isRootBot ? (bot.channel?.latestSeq ?? 0) : 0
-  const hasChannelActivity =
+  const teamMemberCount = isRootBot ? (bot.team?.memberCount ?? 0) : 0
+  const teamActiveMemberCount = isRootBot ? (bot.team?.activeMemberCount ?? 0) : 0
+  const teamLatestSeq = isRootBot ? (bot.team?.latestSeq ?? 0) : 0
+  const hasTeamActivity =
     isRootBot &&
-    activeSubView !== 'channel' &&
-    (channelActiveSubBotCount > 0 || channelLatestSeq > Math.max(2, channelLastViewedSeq))
+    activeSubView !== 'team' &&
+    (teamActiveMemberCount > 0 || teamLatestSeq > Math.max(2, teamLastViewedSeq))
   const headerActivity = resolveBotHeaderActivity({
     activeSubView,
     activeTasksCount,
-    hasChannelActivity,
+    hasTeamActivity,
     headerCollapsed: isHeaderCollapsed,
   })
 
@@ -2577,8 +2577,8 @@ function BotChatPanel({
         <button
           type="button"
           className={cx('rw-icon-btn', !isSubBot && 'rw-mobile-only')}
-          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name} channel` : 'Back to bots'}
-          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s channel` : 'Back to bots'}
+          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots'}
+          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s team` : 'Back to bots'}
           data-testid="bot-back"
           onClick={handleBackNavigation}
         >
@@ -2600,27 +2600,27 @@ function BotChatPanel({
             <Search className="rw-icon" aria-hidden />
           </button>
           <div className="rw-topbar__inline-subviews" data-testid="bot-header-inline-subviews">
-            {isRootBot && (channelSubBotCount > 0 || activeSubView === 'channel') && (
-              <span className="rw-topbar__channel-wrap">
+            {isRootBot && (
+              <span className="rw-topbar__team-wrap">
                 <button
                   type="button"
-                  className={cx('rw-icon-btn', activeSubView === 'channel' && 'rw-icon-btn--active')}
+                  className={cx('rw-icon-btn', activeSubView === 'team' && 'rw-icon-btn--active')}
                   aria-label={
-                    channelSubBotCount > 0
-                      ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
-                      : 'Channel & Sub-bots'
+                    teamMemberCount > 0
+                      ? `Team (${teamMemberCount} ${teamMemberCount === 1 ? 'team member' : 'team members'})`
+                      : 'Team'
                   }
-                  aria-pressed={activeSubView === 'channel'}
-                  data-testid="bot-channel-toggle"
-                  data-channel-activity={hasChannelActivity ? 'true' : 'false'}
-                  onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
+                  aria-pressed={activeSubView === 'team'}
+                  data-testid="bot-team-toggle"
+                  data-team-activity={hasTeamActivity ? 'true' : 'false'}
+                  onClick={() => switchSubView(activeSubView === 'team' ? 'chat' : 'team')}
                 >
-                  <Radio className="rw-icon" aria-hidden />
+                  <Users className="rw-icon" aria-hidden />
                 </button>
-                {hasChannelActivity && (
+                {hasTeamActivity && (
                   <span
-                    className="rw-topbar__channel-dot"
-                    data-testid="bot-channel-activity-dot"
+                    className="rw-topbar__team-dot"
+                    data-testid="bot-team-activity-dot"
                     aria-hidden
                   />
                 )}
@@ -2735,9 +2735,9 @@ function BotChatPanel({
             data-testid="bot-subbot-parent-badge"
             onClick={handleBackNavigation}
           >
-            <Radio className="rw-icon-xs" aria-hidden />
+            <Users className="rw-icon-xs" aria-hidden />
             <span>
-              Sub-bot of <strong>{parentBot?.name ?? bot.parentBotId}</strong>
+              Team member of <strong>{parentBot?.name ?? bot.parentBotId}</strong>
             </span>
           </button>
           {inheritedSectionName && (
@@ -2877,8 +2877,8 @@ function BotChatPanel({
         </div>
       )}
 
-      {activeSubView === 'channel' && isRootBot ? (
-        <ChannelSubView
+      {activeSubView === 'team' && isRootBot ? (
+        <TeamSubView
           bot={bot}
           onBack={() => switchSubView('chat')}
           onNewConversation={onNewConversation}
@@ -3587,9 +3587,9 @@ function BotChatPanel({
           isCliBot={isCliBot}
           degraded={Boolean(degraded)}
           activeSubView={activeSubView}
-          channelSubBotCount={channelSubBotCount}
-          channelActiveSubBotCount={channelActiveSubBotCount}
-          hasChannelActivity={hasChannelActivity}
+          teamMemberCount={teamMemberCount}
+          teamActiveMemberCount={teamActiveMemberCount}
+          hasTeamActivity={hasTeamActivity}
           activeTasksCount={activeTasksCount}
           storedAttachmentCount={storedAttachmentCount}
           storedKnowledgeCount={storedKnowledgeCount}
@@ -3948,19 +3948,19 @@ export function App() {
   const requestDeleteBot = (bot: RemoteWebBotSummary) => {
     if (bot.parentBotId !== null) {
       setConfirmState({
-        title: `Delete sub-bot "${bot.name}"?`,
+        title: `Delete team member "${bot.name}"?`,
         description:
-          'Any active session will be stopped and the sub-bot’s home folder, transcript, and channel cursor will be permanently deleted. Channel event history will be retained.',
-        confirmLabel: 'Delete sub-bot',
+          'Any active session will be stopped and the team member’s home folder, transcript, and team cursor will be permanently deleted. Team activity history will be retained.',
+        confirmLabel: 'Delete team member',
         onConfirm: () => deleteBot(bot.id),
       })
       return
     }
-    const subBotCount =
-      bot.channel?.subBotCount ?? bots.filter((candidate) => candidate.parentBotId === bot.id).length
+    const memberCount =
+      bot.team?.memberCount ?? bots.filter((candidate) => candidate.parentBotId === bot.id).length
     const description =
-      subBotCount > 0
-        ? `Any active session will be stopped, all conversation history and attachments will be permanently deleted, and ${subBotCount} ${subBotCount === 1 ? 'sub-bot' : 'sub-bots'} plus the channel history will also be permanently deleted.`
+      memberCount > 0
+        ? `Any active session will be stopped, all conversation history and attachments will be permanently deleted, and ${memberCount} ${memberCount === 1 ? 'team member' : 'team members'} plus the team activity history will also be permanently deleted.`
         : 'Any active session will be stopped, and all conversation history and attachments will be permanently deleted.'
     setConfirmState({
       title: `Delete "${bot.name}"?`,

@@ -431,7 +431,7 @@ describe('Shared Bot Templates validators & selector resolution (TR-2)', () => {
       const guidanceStart = md.indexOf('## Conversation history and rules')
       const cleaned = md
         .slice(guidanceStart)
-        .replace(/You are a sub-bot[\s\S]*?(?=\n\n## OpenGit tools)/, '')
+        .replace(/You are a team member[\s\S]*?(?=\n\n## OpenGit tools)/, '')
       const words = cleaned.trim().split(/\s+/).filter(Boolean)
       expect(words.length).toBeLessThanOrEqual(275)
     }
@@ -461,10 +461,10 @@ describe('bots.sqlite forward-only migration v31 -> v32 (TR-1)', () => {
     raw.close()
 
     // Open with v32 migrator
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(32)
+    expect(db.getSchemaVersion()).toBe(33)
 
     // Verify legacy bot preserved with null instructions & null provenance
     const legacy = db.getBot('legacy-v31')
@@ -1002,7 +1002,7 @@ describe('Tool contract, MCP bridge parity, atomic instantiation, rollback, and 
     const exec = env.fakePi.sessionTools.get(parent.id)!
     const botsRoot = path.join(env.dataDir, 'bots')
     const dirsBefore = (await fs.readdir(botsRoot)).sort()
-    const channelBefore = (await env.botsSvc.api.getChannel(parent.id)).events.length
+    const teamBefore = (await env.botsSvc.api.getTeam(parent.id)).events.length
 
     // 1. Simulated AGENTS.md write failure -> full rollback
     failAgentsWrite = true
@@ -1011,7 +1011,7 @@ describe('Tool contract, MCP bridge parity, atomic instantiation, rollback, and 
     expect(writeFailRes.isError).toBe(true)
     expect(env.botsSvc.getDb()!.listBots()).toHaveLength(1)
     expect((await fs.readdir(botsRoot)).sort()).toEqual(dirsBefore)
-    expect((await env.botsSvc.api.getChannel(parent.id)).events).toHaveLength(channelBefore)
+    expect((await env.botsSvc.api.getTeam(parent.id)).events).toHaveLength(teamBefore)
     expect(env.jobs.listSummaries()).toHaveLength(0)
 
     // 2. Simulated jobs.schedule failure on 2nd routine -> cancels 1st job + rolls back DB + channel event + FS!
@@ -1029,7 +1029,7 @@ describe('Tool contract, MCP bridge parity, atomic instantiation, rollback, and 
     expect(jobsFailRes.isError).toBe(true)
     expect(env.botsSvc.getDb()!.listBots()).toHaveLength(1)
     expect((await fs.readdir(botsRoot)).sort()).toEqual(dirsBefore)
-    expect((await env.botsSvc.api.getChannel(parent.id)).events).toHaveLength(channelBefore)
+    expect((await env.botsSvc.api.getTeam(parent.id)).events).toHaveLength(teamBefore)
     // All non-cancelled queued routine jobs must be 0 (1st job was cancelled during rollback)
     expect(env.jobs.listSummaries().filter((j) => j.state === 'queued')).toHaveLength(0)
 

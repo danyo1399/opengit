@@ -232,8 +232,8 @@ describe('bots.sqlite migration v22 -> v23', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
 
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
-    expect(db.getSchemaVersion()).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(db.getSchemaVersion()).toBe(33)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     const checkRaw = openSqliteConnection(dbPath)
@@ -1697,16 +1697,16 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
           model: 'gpt-test',
         })
 
-        // 2. Sub-bot uses post_channel_message -> allowed and recorded as ok!
+        // 2. Sub-bot uses post_team_message -> allowed and recorded as ok!
         const allowedRes = await beforeToolCall({
           toolCallId: 'call-sub-postch',
-          toolName: 'post_channel_message',
-          input: { text: '@"Channel Owner" Status update via channel' },
+          toolName: 'post_team_message',
+          input: { text: '@"Channel Owner" Status update via team' },
         })
         expect(allowedRes?.block).toBeFalsy()
         traceSink.recordToolCall?.({
           toolCallId: 'call-sub-postch',
-          toolName: 'post_channel_message',
+          toolName: 'post_team_message',
           startedAt: nowMs + 20,
           completedAt: nowMs + 35,
           durationMs: 15,
@@ -1719,11 +1719,13 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
 
     await harness.promptAndWait(sub.id, 'Report status')
 
-    // Under #169, message_bot (parent-only), respond_to_message, post_channel_message, and read_channel are offered.
+    // Canonical team tools are offered (never legacy channel tool names).
     expect(capturedSubOffered).toContain('message_bot')
     expect(capturedSubOffered).toContain('respond_to_message')
-    expect(capturedSubOffered).toContain('post_channel_message')
-    expect(capturedSubOffered).toContain('read_channel')
+    expect(capturedSubOffered).toContain('post_team_message')
+    expect(capturedSubOffered).toContain('read_team')
+    expect(capturedSubOffered).not.toContain('post_channel_message')
+    expect(capturedSubOffered).not.toContain('read_channel')
 
     const subToolsDash = await harness.bots.api.getToolsMetricsDashboard({
       from: nowMs - 60_000,
@@ -1744,16 +1746,16 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       blockedCount: 1,
     })
 
-    const postChannelRow = subToolsDash.tools.find((r) => r.toolName === 'post_channel_message')
-    expect(postChannelRow).toMatchObject({
-      toolName: 'post_channel_message',
+    const postTeamRow = subToolsDash.tools.find((r) => r.toolName === 'post_team_message')
+    expect(postTeamRow).toMatchObject({
+      toolName: 'post_team_message',
       category: 'communication',
       calls: 1,
       okCount: 1,
       blockedCount: 0,
     })
 
-    // Confirm bot_turn_offered_tools recorded message_bot, respond_to_message, post_channel_message, and read_channel.
+    // Confirm bot_turn_offered_tools recorded message_bot, respond_to_message, post_team_message, and read_team.
     const raw = openSqliteConnection(path.join(harness.dataDir, 'bots.sqlite'))
     cleanups.push(() => raw.close())
     const offeredNames = (
@@ -1763,8 +1765,8 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     ).map((r) => r.tool_name)
     expect(offeredNames).toContain('message_bot')
     expect(offeredNames).toContain('respond_to_message')
-    expect(offeredNames).toContain('post_channel_message')
-    expect(offeredNames).toContain('read_channel')
+    expect(offeredNames).toContain('post_team_message')
+    expect(offeredNames).toContain('read_team')
   })
 
   it('handles degraded bots.sqlite cleanly without throwing on Tools and Skills dashboard queries', async () => {

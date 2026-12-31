@@ -12,9 +12,9 @@ import {
   Pencil,
   Pin,
   PinOff,
-  Radio,
   RotateCcw,
   Trash2,
+  Users,
   X,
 } from 'lucide-react'
 import type { RemoteWebBotSummary } from '@shared/remoteWeb'
@@ -23,7 +23,7 @@ export interface BotRowActionMenuProps {
   bot: RemoteWebBotSummary
   degraded: boolean
   onOpenChat: (botId: string) => void
-  onOpenChannel: (botId: string) => void
+  onOpenTeam: (botId: string) => void
   onMarkRead: (botId: string) => void
   onTogglePin: (bot: RemoteWebBotSummary) => void
   onMoveToSection: (bot: RemoteWebBotSummary) => void
@@ -37,7 +37,7 @@ export function BotRowActionMenu({
   bot,
   degraded,
   onOpenChat,
-  onOpenChannel,
+  onOpenTeam,
   onMarkRead,
   onTogglePin,
   onMoveToSection,
@@ -48,7 +48,7 @@ export function BotRowActionMenu({
 }: BotRowActionMenuProps) {
   const sheetRef = useRef<HTMLDivElement>(null)
   const isSubBot = bot.parentBotId !== null
-  const channelSubBotCount = !isSubBot ? (bot.channel?.subBotCount ?? 0) : 0
+  const teamMemberCount = !isSubBot ? (bot.team?.memberCount ?? 0) : 0
   const disableNewConversation =
     degraded || bot.busy || bot.compacting || Boolean(bot.cliManualControl)
 
@@ -117,15 +117,15 @@ export function BotRowActionMenu({
               type="button"
               role="menuitem"
               className="rw-menu-item"
-              data-testid="bot-context-channel"
+              data-testid="bot-context-team"
               onClick={() => {
                 onClose({ restoreFocus: false })
-                onOpenChannel(bot.id)
+                onOpenTeam(bot.id)
               }}
             >
-              <Radio className="rw-icon" aria-hidden />
+              <Users className="rw-icon" aria-hidden />
               <span className="rw-menu-item__label">
-                Channel &amp; Sub-bots{channelSubBotCount > 0 ? ` (${channelSubBotCount})` : ''}
+                Team{teamMemberCount > 0 ? ` (${teamMemberCount})` : ''}
               </span>
             </button>
           )}
@@ -195,7 +195,7 @@ export function BotRowActionMenu({
             }}
           >
             <Pencil className="rw-icon" aria-hidden />
-            <span className="rw-menu-item__label">{isSubBot ? 'Edit sub-bot…' : 'Edit bot…'}</span>
+            <span className="rw-menu-item__label">{isSubBot ? 'Edit team member…' : 'Edit bot…'}</span>
           </button>
 
           <hr className="rw-menu-sep" />
@@ -227,7 +227,7 @@ export function BotRowActionMenu({
             }}
           >
             <Trash2 className="rw-icon" aria-hidden />
-            <span className="rw-menu-item__label">{isSubBot ? 'Delete sub-bot…' : 'Delete bot…'}</span>
+            <span className="rw-menu-item__label">{isSubBot ? 'Delete team member…' : 'Delete bot…'}</span>
           </button>
         </div>
       </div>

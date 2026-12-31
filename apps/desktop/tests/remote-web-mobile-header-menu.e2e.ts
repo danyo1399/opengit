@@ -206,7 +206,7 @@ function createFakeBotsHarness(initial: {
         updatedAt: Date.now(),
       }
     },
-    async getChannel(botId: string) {
+    async getTeam(botId: string) {
       const bot = findBot(botId)
       const subs = bots.filter((b) => b.parentBotId === botId)
       const participants = [
@@ -215,7 +215,7 @@ function createFakeBotsHarness(initial: {
               {
                 botId: bot.id,
                 name: bot.name,
-                role: 'owner' as const,
+                role: 'leader' as const,
                 status: 'idle' as const,
                 busy: bot.busy,
                 compacting: bot.compacting,
@@ -226,7 +226,7 @@ function createFakeBotsHarness(initial: {
                 avatarColor: bot.avatarColor,
                 avatarEmoji: bot.avatarEmoji,
                 avatarImageVersion: bot.avatarImageVersion,
-                highWaterMark: bot.channel?.latestSeq ?? 0,
+                highWaterMark: bot.team?.latestSeq ?? 0,
                 leftAt: null,
               },
             ]
@@ -234,7 +234,7 @@ function createFakeBotsHarness(initial: {
         ...subs.map((s) => ({
           botId: s.id,
           name: s.name,
-          role: 'sub-bot' as const,
+          role: 'member' as const,
           status: 'idle' as const,
           busy: s.busy,
           compacting: s.compacting,
@@ -245,19 +245,19 @@ function createFakeBotsHarness(initial: {
           avatarColor: s.avatarColor,
           avatarEmoji: s.avatarEmoji,
           avatarImageVersion: s.avatarImageVersion,
-          highWaterMark: bot?.channel?.latestSeq ?? 0,
+          highWaterMark: bot?.team?.latestSeq ?? 0,
           leftAt: null,
         })),
       ]
       return {
-        channelId: botId,
-        ownerBotId: botId,
+        teamId: botId,
+        leaderBotId: botId,
         participants,
         events: [],
         hasMore: false,
         oldestSeq: null,
         newestSeq: null,
-        latestSeq: bot?.channel?.latestSeq ?? 0,
+        latestSeq: bot?.team?.latestSeq ?? 0,
         totalEvents: 0,
       }
     },
@@ -406,10 +406,10 @@ function makeBot(id: string, name: string, overrides: Partial<BotSummary> = {}):
     compacting: false,
     waitingApproval: false,
     queuedCount: 0,
-    channel: {
-      channelId: id,
-      subBotCount: 0,
-      activeSubBotCount: 0,
+    team: {
+      teamId: id,
+      memberCount: 0,
+      activeMemberCount: 0,
       latestSeq: 0,
       latestEventAt: null,
       latestEventType: null,
@@ -505,10 +505,10 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
                 },
               ],
             },
-            channel: {
-              channelId: 'bot-owner',
-              subBotCount: 2,
-              activeSubBotCount: 1,
+            team: {
+              teamId: 'bot-owner',
+              memberCount: 2,
+              activeMemberCount: 1,
               latestSeq: 6,
               latestEventAt: Date.now() - 30_000,
               latestEventType: 'message.posted',
@@ -558,7 +558,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => mobilePage.getByTestId('bot-chat-title').textContent()).toBe('Open Git Product Owner')
 
         const inlineToggleIds = [
-          'bot-channel-toggle',
+          'bot-team-toggle',
           'bot-attachments-toggle',
           'bot-knowledge-toggle',
           'bot-routines-toggle',
@@ -626,12 +626,12 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         expect(await dot.getAttribute('data-tone')).toBe('amber')
         expect(await mobilePage.getByTestId('bot-menu').getAttribute('aria-label')).toContain('2 active tasks')
 
-        // Live SSE: clear active tasks -> transitions to blue channel activity dot
+        // Live SSE: clear active tasks -> transitions to blue team activity dot
         harness.updateBot('bot-owner', {
           activeTasks: { activeCount: 0, waitingCount: 0, runningCount: 0, topTasks: [] },
         })
         await expect.poll(() => dot.getAttribute('data-tone')).toBe('blue')
-        expect(await mobilePage.getByTestId('bot-menu').getAttribute('aria-label')).toContain('channel activity')
+        expect(await mobilePage.getByTestId('bot-menu').getAttribute('aria-label')).toContain('team activity')
 
         // Switching to a non-chat sub-view hides the composite activity dot on ⋮
         await mobilePage.getByTestId('bot-menu').click()
@@ -641,12 +641,12 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await mobilePage.getByTestId('bot-tasks-back').click()
         await expect.poll(() => dot.isVisible()).toBe(true)
 
-        // Clearing channel activity removes the dot and restores plain "Bot menu" aria-label
+        // Clearing team activity removes the dot and restores plain "Bot menu" aria-label
         harness.updateBot('bot-owner', {
-          channel: {
-            channelId: 'bot-owner',
-            subBotCount: 2,
-            activeSubBotCount: 0,
+          team: {
+            teamId: 'bot-owner',
+            memberCount: 2,
+            activeMemberCount: 0,
             latestSeq: 1,
             latestEventAt: null,
             latestEventType: null,
@@ -734,7 +734,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         // Wide desktop at 100%: inline icons visible, root Back hidden, composite dot hidden (inline tasks dot visible)
         expect(await deskPage.getByTestId('bot-back').isVisible()).toBe(false)
         for (const id of [
-          'bot-channel-toggle',
+          'bot-team-toggle',
           'bot-attachments-toggle',
           'bot-knowledge-toggle',
           'bot-routines-toggle',
@@ -769,15 +769,15 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => deskPage.getByTestId('bot-attachments-toggle').isVisible()).toBe(false)
         await expect.poll(() => deskPage.getByTestId('bot-menu-activity-dot').isVisible()).toBe(true)
 
-        // Back to 1280x800 and open sub-bot via Channel -> Back button visible on wide desktop for sub-bots
+        // Back to 1280x800 and open sub-bot via Team -> Back button visible on wide desktop for sub-bots
         await deskPage.setViewportSize({ width: 1280, height: 800 })
-        await expect.poll(() => deskPage.getByTestId('bot-channel-toggle').isVisible()).toBe(true)
-        await deskPage.getByTestId('bot-channel-toggle').click()
-        await deskPage.locator('[data-testid="bot-channel-participant"][data-bot-id="bot-sub"] [data-testid="channel-subbot-open"]').click()
+        await expect.poll(() => deskPage.getByTestId('bot-team-toggle').isVisible()).toBe(true)
+        await deskPage.getByTestId('bot-team-toggle').click()
+        await deskPage.locator('[data-testid="bot-team-participant"][data-bot-id="bot-sub"] [data-testid="team-member-open"]').click()
         await expect.poll(() => deskPage.getByTestId('bot-chat-title').textContent()).toBe('Release Sub-bot')
         expect(await deskPage.getByTestId('bot-back').isVisible()).toBe(true)
         expect(await deskPage.getByTestId('bot-subbot-banner').isVisible()).toBe(true)
-        expect(await deskPage.getByTestId('bot-channel-toggle').count()).toBe(0)
+        expect(await deskPage.getByTestId('bot-team-toggle').count()).toBe(0)
 
         expect(deskErrors.consoleErrors).toEqual([])
         expect(deskErrors.pageErrors).toEqual([])
@@ -797,10 +797,10 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
       const harness = createFakeBotsHarness({
         bots: [
           makeBot('bot-pi', 'DeepSeek Assistant', {
-            channel: {
-              channelId: 'bot-pi',
-              subBotCount: 1,
-              activeSubBotCount: 0,
+            team: {
+              teamId: 'bot-pi',
+              memberCount: 1,
+              activeMemberCount: 0,
               latestSeq: 2,
               latestEventAt: null,
               latestEventType: null,
@@ -885,7 +885,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
 
         // Verify .rw-controls-bar is hidden on EVERY non-chat sub-view
         for (const [menuId, viewId, backId] of [
-          ['bot-menu-channel', 'bot-channel-view', 'bot-channel-back'],
+          ['bot-menu-team', 'bot-team-view', 'bot-team-back'],
           ['bot-menu-attachments', 'bot-attachments-view', 'bot-attachments-back'],
           ['bot-menu-knowledge', 'bot-knowledge-view', 'bot-knowledge-back'],
           ['bot-menu-routines', 'bot-routines-view', 'bot-routines-back'],
@@ -968,10 +968,10 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
                 },
               ],
             },
-            channel: {
-              channelId: 'bot-root',
-              subBotCount: 1,
-              activeSubBotCount: 1,
+            team: {
+              teamId: 'bot-root',
+              memberCount: 1,
+              activeMemberCount: 1,
               latestSeq: 5,
               latestEventAt: Date.now() - 10_000,
               latestEventType: 'message.posted',
@@ -1065,7 +1065,7 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         expect(sheetMetrics.inlineStyles).toBe(0)
 
         // Live status indicators in Views grid
-        expect(await page.getByTestId('bot-menu-channel-activity-dot').isVisible()).toBe(true)
+        expect(await page.getByTestId('bot-menu-team-activity-dot').isVisible()).toBe(true)
         expect(await page.getByTestId('bot-menu-tasks-active-pill').textContent()).toContain('2 active')
 
         // Escape closes sheet and restores focus to bot-menu trigger
@@ -1134,24 +1134,24 @@ describe('Remote Web mobile & narrow open-bot header, controls bar, and grouped 
         await expect.poll(() => page.getByTestId('confirm-dialog').isVisible()).toBe(true)
         await page.getByTestId('confirm-cancel').click()
 
-        // Sub-bot exclusions: open sub-bot via Channel and verify Channel/Pin/Move hidden
+        // Sub-bot exclusions: open sub-bot via Team and verify Team/Pin/Move hidden
         await page.getByTestId('bot-menu').click()
-        await page.getByTestId('bot-menu-channel').click()
-        await page.locator('[data-testid="bot-channel-participant"][data-bot-id="bot-sub"] [data-testid="channel-subbot-open"]').click()
+        await page.getByTestId('bot-menu-team').click()
+        await page.locator('[data-testid="bot-team-participant"][data-bot-id="bot-sub"] [data-testid="team-member-open"]').click()
         await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Worker Sub-bot')
         await page.getByTestId('bot-menu').click()
-        expect(await page.getByTestId('bot-menu-channel').count()).toBe(0)
+        expect(await page.getByTestId('bot-menu-team').count()).toBe(0)
         expect(await page.getByTestId('bot-menu-pin').count()).toBe(0)
         expect(await page.getByTestId('bot-menu-move-section').count()).toBe(0)
-        expect(await page.getByTestId('bot-edit').textContent()).toContain('Edit sub-bot')
-        expect(await page.getByTestId('bot-delete').textContent()).toContain('Delete sub-bot')
+        expect(await page.getByTestId('bot-edit').textContent()).toContain('Edit team member')
+        expect(await page.getByTestId('bot-delete').textContent()).toContain('Delete team member')
         await page.keyboard.press('Escape')
 
         // Busy-bot guards: Compact & New conversation disabled while bot is busy; Views & Device remain active
         await page.getByTestId('bot-back').click()
         await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Open Git Product Owner')
-        await expect.poll(() => page.getByTestId('bot-channel-view').isVisible()).toBe(true)
-        await page.getByTestId('bot-channel-back').click()
+        await expect.poll(() => page.getByTestId('bot-team-view').isVisible()).toBe(true)
+        await page.getByTestId('bot-team-back').click()
         await expect.poll(() => page.getByTestId('bot-controls-bar').isVisible()).toBe(true)
         harness.updateBot('bot-root', { busy: true })
         await page.getByTestId('bot-menu').click()

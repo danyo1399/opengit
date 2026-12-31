@@ -540,13 +540,13 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
     await fs.writeFile(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8')
 
     const listBroadcasts: AppEvents['bots:list'][] = []
-    const channelBroadcasts: AppEvents['bots:channel'][] = []
+    const teamBroadcasts: AppEvents['bots:team'][] = []
     const eventBus = createEventBus({ onLog: () => undefined })
     eventBus.subscribe('bot.list', (p) => {
       listBroadcasts.push(p)
     })
-    eventBus.subscribe('bot.channel', (p) => {
-      channelBroadcasts.push(p)
+    eventBus.subscribe('bot.team', (p) => {
+      teamBroadcasts.push(p)
     })
 
     const toolCallsToRun: Array<{
@@ -760,11 +760,11 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
     expect(subCliAgentsMd).toContain('Updated CLI specialist.')
     expect(subCliAgentsMd).toContain('gemini-2.5-pro')
 
-    // Verify bot.renamed channel event emitted
+    // Verify bot.renamed team event emitted
     expect(
-      channelBroadcasts.some(
+      teamBroadcasts.some(
         (ev) =>
-          ev.channelId === owner.id &&
+          ev.teamId === owner.id &&
           ev.event.type === 'bot.renamed' &&
           ev.event.payload.botId === subPi.id &&
           ev.event.payload.previousName === 'Pi Worker' &&

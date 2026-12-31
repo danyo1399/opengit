@@ -180,39 +180,39 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiReply
   }
 }
 
-describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
-  test('hides sub-bots from Desktop Bots list, streams live channel events, opens debug transcript drawer, and confirms sub-bot & root cascade deletes', async () => {
+describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
+  test('hides sub-bots from Desktop Bots list, supports solo and populated teams, streams live team events, opens debug transcript drawer, and confirms team member & leader cascade deletes', async () => {
     const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# bot channels demo\n')
+      await f.write('README.md', '# bot teams demo\n')
       f.commit('Initial', '2026-12-20T10:00:00Z')
     })
-    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bot-channels-e2e-'))
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bot-teams-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
     let toolSeq = 0
     const analystOfferedToolSets: string[][] = []
     const ownerOfferedToolSets: string[][] = []
-    let ownerSawAnalystReplyViaReadChannel = false
+    let ownerSawAnalystReplyViaReadTeam = false
     let analystCalledRead = false
     let analystResponded = false
-    const LONG_ANALYST_REPLY = `ANALYST_CHANNEL_REPLY_42: ${'checklist-item '.repeat(12)}all release gates verified.`
+    const LONG_ANALYST_REPLY = `ANALYST_TEAM_REPLY_42: ${'checklist-item '.repeat(12)}all release gates verified.`
     const endpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
-      if (req.system.includes('You are "Channel Owner"')) {
+      if (req.system.includes('You are "Team Leader"')) {
         ownerOfferedToolSets.push([...req.tools])
-        if (last?.role === 'tool' && last.text.includes('ANALYST_CHANNEL_REPLY_42')) {
-          ownerSawAnalystReplyViaReadChannel = true
+        if (last?.role === 'tool' && last.text.includes('ANALYST_TEAM_REPLY_42')) {
+          ownerSawAnalystReplyViaReadTeam = true
         }
-        if (req.lastUser.includes('ANALYST_CHANNEL_REPLY_42')) {
+        if (req.lastUser.includes('ANALYST_TEAM_REPLY_42')) {
           if (last?.role === 'tool') {
-            if (last.text.includes('Closed channel message')) {
-              return 'Owner acknowledged Analyst completion.'
+            if (last.text.includes('Closed team message')) {
+              return 'Leader acknowledged Analyst completion.'
             }
             toolSeq++
             return {
               type: 'tool_call',
               id: `call-owner-close-${toolSeq}`,
-              name: 'respond_to_channel_message',
+              name: 'respond_to_team_message',
               args: { noResponse: true },
             }
           }
@@ -220,19 +220,19 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
           return {
             type: 'tool_call',
             id: `call-owner-read-${toolSeq}`,
-            name: 'read_channel',
+            name: 'read_team',
             args: {},
           }
         }
-        if (req.lastUser.includes('Call read_channel')) {
+        if (req.lastUser.includes('Call read_team')) {
           if (last?.role === 'tool') {
-            return 'Owner noted channel settle.'
+            return 'Leader noted team settle.'
           }
           toolSeq++
           return {
             type: 'tool_call',
             id: `call-owner-settle-read-${toolSeq}`,
-            name: 'read_channel',
+            name: 'read_team',
             args: {},
           }
         }
@@ -244,9 +244,9 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
           return {
             type: 'tool_call',
             id: `call-mention-${toolSeq}`,
-            name: 'post_channel_message',
+            name: 'post_team_message',
             args: {
-              text: '@Analyst @Scribe CHANNEL_TASK_TOKEN_77: review release checklist.',
+              text: '@Analyst @Scribe TEAM_TASK_TOKEN_77: review release checklist.',
             },
           }
         }
@@ -255,7 +255,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
           return {
             type: 'tool_call',
             id: `call-announce-${toolSeq}`,
-            name: 'post_channel_message',
+            name: 'post_team_message',
             args: {
               text: 'ZERO_MENTION_ANNOUNCEMENT: release window starts now.',
             },
@@ -264,14 +264,14 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       }
       if (req.system.includes('You are "Analyst"')) {
         analystOfferedToolSets.push([...req.tools])
-        if (req.lastUser.includes('CHANNEL_TASK_TOKEN_77')) {
+        if (req.lastUser.includes('TEAM_TASK_TOKEN_77')) {
           if (!analystCalledRead) {
             analystCalledRead = true
             toolSeq++
             return {
               type: 'tool_call',
               id: `call-read-${toolSeq}`,
-              name: 'read_channel',
+              name: 'read_team',
               args: {},
             }
           }
@@ -281,7 +281,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
             return {
               type: 'tool_call',
               id: `call-resp-analyst-${toolSeq}`,
-              name: 'respond_to_channel_message',
+              name: 'respond_to_team_message',
               args: { text: LONG_ANALYST_REPLY },
             }
           }
@@ -289,12 +289,12 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
         }
       }
       if (req.system.includes('You are "Scribe"')) {
-        if (req.lastUser.includes('CHANNEL_TASK_TOKEN_77') && last?.role !== 'tool') {
+        if (req.lastUser.includes('TEAM_TASK_TOKEN_77') && last?.role !== 'tool') {
           toolSeq++
           return {
             type: 'tool_call',
             id: `call-resp-scribe-${toolSeq}`,
-            name: 'respond_to_channel_message',
+            name: 'respond_to_team_message',
             args: { noResponse: true },
           }
         }
@@ -309,13 +309,30 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Create owner + 2 direct sub-bots via IPC
+    // Create leader first and verify solo-team Team view & low-clutter Bots list pill before adding members!
     const createdOwner = (await page.evaluate(() =>
-      window.opengit.invoke('bots.create', [{ name: 'Channel Owner', about: 'Coordinates sub-bots.' }]),
+      window.opengit.invoke('bots.create', [{ name: 'Team Leader', about: 'Coordinates team members.' }]),
     )) as { ok: boolean; value: { id: string; homeDir: string } }
     expect(createdOwner.ok).toBe(true)
     const ownerId = createdOwner.value.id
 
+    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+    await botsPage.getByTestId('bots-list').waitFor()
+    const ownerRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
+    await ownerRow.waitFor()
+    // Solo leader has zero members and no unseen activity -> list pill stays low-clutter (absent)
+    expect(await ownerRow.getByTestId('bot-row-team-indicator').count()).toBe(0)
+    // Clicking solo leader and opening Team sub-view shows Team leader row + empty members state!
+    await ownerRow.click()
+    await botsPage.getByTestId('bot-team-toggle').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Team (1)')
+    expect(await botsPage.getByTestId('bot-team-participants').textContent()).toContain('Team leader')
+    await botsPage.getByTestId('bot-team-empty-members').waitFor()
+    expect(await botsPage.getByTestId('bot-team-empty-members').textContent()).toContain('No team members yet')
+    await botsPage.getByTestId('bot-team-back').click()
+
+    // Add 2 direct team members via IPC
     const createdAnalyst = (await page.evaluate(
       (pid: string) =>
         window.opengit.invoke('bots.create', [{ name: 'Analyst', about: 'Checks releases.', parentBotId: pid }]),
@@ -332,35 +349,30 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(createdScribe.ok).toBe(true)
     const scribeId = createdScribe.value.id
 
-    // 1. Desktop Bots list shows ONLY top-level Channel Owner; sub-bots are hidden from list rows.
-    const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
-    await botsPage.getByTestId('bots-list').waitFor()
-
-    const ownerRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
-    await ownerRow.waitFor()
+    // 1. Desktop Bots list shows ONLY top-level Team Leader; team members are hidden from list rows.
+    await expect.poll(() => ownerRow.getByTestId('bot-row-team-indicator').textContent()).toContain('Team (2)')
     expect(await botsPage.getByTestId('bot-row').count()).toBe(1)
     expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${analystId}"]`).count()).toBe(0)
     expect(await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${scribeId}"]`).count()).toBe(0)
-    expect(await ownerRow.getByTestId('bot-row-channel-indicator').textContent()).toContain('2')
 
-    // 2. Open owner chat and trigger an @mention to Analyst -> live channel message + settle event.
+    // 2. Open leader chat and trigger an @mention to Analyst -> live team message + settle event.
     await ownerRow.click()
-    await botsPage.getByTestId('bot-chat-title').getByText('Channel Owner').waitFor()
+    await botsPage.getByTestId('bot-chat-title').getByText('Team Leader').waitFor()
     await botsPage.getByTestId('bot-input').fill('Ask Analyst to check release')
     await botsPage.getByTestId('bot-input').press('Enter')
-    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Owner acknowledged Analyst completion.' }).waitFor({
+    await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Leader acknowledged Analyst completion.' }).waitFor({
       timeout: 15_000,
     })
 
-    // Verify both owner and sub-bot have channel v2 tools + direct messaging tools,
-    // and channel communication flowed cleanly via post_channel_message / respond_to_channel_message / read_channel.
-    expect(ownerSawAnalystReplyViaReadChannel).toBe(true)
+    // Verify both leader and team member have canonical team tools (and NEVER legacy channel tool names!) + direct messaging tools.
+    expect(ownerSawAnalystReplyViaReadTeam).toBe(true)
     expect(ownerOfferedToolSets.length).toBeGreaterThan(0)
-    expect(ownerOfferedToolSets[0]).toContain('post_channel_message')
-    expect(ownerOfferedToolSets[0]).toContain('respond_to_channel_message')
-    expect(ownerOfferedToolSets[0]).toContain('read_channel')
-    expect(ownerOfferedToolSets[0]).toContain('get_channel_event')
-    expect(ownerOfferedToolSets[0]).toContain('search_channel')
+    expect(ownerOfferedToolSets[0]).toContain('post_team_message')
+    expect(ownerOfferedToolSets[0]).toContain('respond_to_team_message')
+    expect(ownerOfferedToolSets[0]).toContain('read_team')
+    expect(ownerOfferedToolSets[0]).toContain('get_team_event')
+    expect(ownerOfferedToolSets[0]).toContain('search_team')
+    expect(ownerOfferedToolSets[0]).not.toContain('post_channel_message')
     expect(ownerOfferedToolSets[0]).toContain('message_bot')
     expect(ownerOfferedToolSets[0]).toContain('respond_to_message')
 
@@ -368,11 +380,12 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     for (const offered of analystOfferedToolSets) {
       expect(offered).toContain('message_bot')
       expect(offered).toContain('respond_to_message')
-      expect(offered).toContain('post_channel_message')
-      expect(offered).toContain('respond_to_channel_message')
-      expect(offered).toContain('read_channel')
-      expect(offered).toContain('get_channel_event')
-      expect(offered).toContain('search_channel')
+      expect(offered).toContain('post_team_message')
+      expect(offered).toContain('respond_to_team_message')
+      expect(offered).toContain('read_team')
+      expect(offered).toContain('get_team_event')
+      expect(offered).toContain('search_team')
+      expect(offered).not.toContain('post_channel_message')
     }
 
     // Also post a zero-recipient announcement to verify 0-mention UI rendering!
@@ -396,7 +409,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       expect(ownerRows.some((r) => String(r.payload).includes('sub-bot-settle'))).toBe(false)
       // Private scratchpad text NEVER leaked into bot.turn.settled!
       const settleRows = checkDb
-        .prepare("SELECT payload FROM bot_channel_events WHERE channel_id = ? AND type = 'bot.turn.settled'")
+        .prepare("SELECT payload FROM bot_team_events WHERE team_id = ? AND type = 'bot.turn.settled'")
         .all(ownerId)
       expect(settleRows.length).toBeGreaterThanOrEqual(1)
       for (const row of settleRows) {
@@ -407,81 +420,83 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       checkDb.close()
     }
 
-    // 3. Open the Channel sub-view from the root bot header button.
-    await botsPage.getByTestId('bot-channel-toggle').click()
-    await botsPage.getByTestId('bot-channel-view').waitFor()
-    expect(await botsPage.getByTestId('bot-channel-readonly-badge').textContent()).toContain('Read-only')
+    // 3. Open the Team sub-view from the root bot header button.
+    await botsPage.getByTestId('bot-team-toggle').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
+    expect(await botsPage.getByTestId('bot-team-readonly-badge').textContent()).toContain('Read-only')
 
-    // Participant roster lists Owner + Analyst + Scribe; Show deleted bots toggle is absent when no deleted bots exist.
-    const roster = botsPage.getByTestId('bot-channel-participants')
-    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(3)
-    expect(await roster.textContent()).toContain('Participants (3)')
-    expect(await roster.getByTestId('bot-channel-show-deleted-toggle').count()).toBe(0)
-    expect(await roster.textContent()).toContain('Channel Owner')
+    // Team roster lists Leader + Analyst + Scribe; Show deleted bots toggle is absent when no deleted bots exist.
+    const roster = botsPage.getByTestId('bot-team-participants')
+    await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(3)
+    expect(await roster.textContent()).toContain('Team (3)')
+    expect(await roster.textContent()).toContain('Team leader')
+    expect(await roster.textContent()).toContain('Team member')
+    expect(await roster.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
+    expect(await roster.textContent()).toContain('Team Leader')
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
 
     // Chronological event stream renders multi-mention post (@Analyst + @Scribe), reply context (#replyToSeq + preview),
     // zero-mention announcement (0 mention chips), and lifecycle-only bot.turn.settled.
-    const stream = botsPage.getByTestId('bot-channel-events')
-    await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').first().waitFor()
-    await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').first().waitFor()
+    const stream = botsPage.getByTestId('bot-team-events')
+    await stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').first().waitFor()
+    await stream.locator('[data-testid="bot-team-event"][data-event-type="bot.turn.settled"]').first().waitFor()
     const multiMentionEvent = stream
-      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
-      .filter({ hasText: 'CHANNEL_TASK_TOKEN_77', hasNotText: 'ANALYST_CHANNEL_REPLY_42' })
+      .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'TEAM_TASK_TOKEN_77', hasNotText: 'ANALYST_TEAM_REPLY_42' })
     await multiMentionEvent.waitFor()
-    expect(await multiMentionEvent.getByTestId('bot-channel-mention').allTextContents()).toEqual([
+    expect(await multiMentionEvent.getByTestId('bot-team-mention').allTextContents()).toEqual([
       '@Analyst',
       '@Scribe',
     ])
 
     const replyEvent = stream
-      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
-      .filter({ hasText: 'ANALYST_CHANNEL_REPLY_42' })
+      .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'ANALYST_TEAM_REPLY_42' })
     await replyEvent.waitFor()
-    const replyCtx = replyEvent.getByTestId('bot-channel-reply-context')
+    const replyCtx = replyEvent.getByTestId('bot-team-reply-context')
     await replyCtx.waitFor()
-    expect(await replyCtx.textContent()).toContain('Channel Owner')
-    expect(await replyCtx.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
+    expect(await replyCtx.textContent()).toContain('Team Leader')
+    expect(await replyCtx.textContent()).toContain('TEAM_TASK_TOKEN_77')
 
     const zeroMentionEvent = stream
-      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
       .filter({ hasText: 'ZERO_MENTION_ANNOUNCEMENT' })
     await zeroMentionEvent.waitFor()
-    expect(await zeroMentionEvent.getByTestId('bot-channel-mention').count()).toBe(0)
+    expect(await zeroMentionEvent.getByTestId('bot-team-mention').count()).toBe(0)
 
     // 4. Filter messages vs lifecycle & search.
-    await botsPage.getByTestId('bot-channel-filter-messages').click()
+    await botsPage.getByTestId('bot-team-filter-messages').click()
     await expect
-      .poll(() => stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.joined"]').count())
+      .poll(() => stream.locator('[data-testid="bot-team-event"][data-event-type="bot.joined"]').count())
       .toBe(0)
-    expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count()).toBe(3)
+    expect(await stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').count()).toBe(3)
 
-    await botsPage.getByTestId('bot-channel-filter-lifecycle').click()
+    await botsPage.getByTestId('bot-team-filter-lifecycle').click()
     await expect
-      .poll(() => stream.locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]').count())
+      .poll(() => stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').count())
       .toBe(0)
-    expect(await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.joined"]').count()).toBeGreaterThanOrEqual(3)
+    expect(await stream.locator('[data-testid="bot-team-event"][data-event-type="bot.joined"]').count()).toBeGreaterThanOrEqual(3)
 
-    await botsPage.getByTestId('bot-channel-filter-all').click()
-    await botsPage.getByTestId('bot-channel-search').fill('CHANNEL_TASK_TOKEN_77')
-    await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(1)
-    await botsPage.getByTestId('bot-channel-search').fill('')
-    await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(5)
+    await botsPage.getByTestId('bot-team-filter-all').click()
+    await botsPage.getByTestId('bot-team-search').fill('TEAM_TASK_TOKEN_77')
+    await expect.poll(() => stream.getByTestId('bot-team-event').count()).toBeGreaterThanOrEqual(1)
+    await botsPage.getByTestId('bot-team-search').fill('')
+    await expect.poll(() => stream.getByTestId('bot-team-event').count()).toBeGreaterThanOrEqual(5)
 
     // 5. Clicking Analyst opens its individual read-only transcript drawer using the shared Bot chat row UI.
-    const analystParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${analystId}"]`)
-    await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
-    const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
+    const analystParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${analystId}"]`)
+    await analystParticipant.locator('button.og-bots__team-participant-btn').click()
+    const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
     await drawer.waitFor()
-    expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Analyst')
+    expect(await drawer.getByTestId('bot-team-drawer-name').textContent()).toBe('Analyst')
     expect(await drawer.getAttribute('aria-label')).toBe('Transcript for Analyst')
     await drawer.getByTestId('bot-message-assistant').filter({ hasText: 'PRIVATE_ANALYST_SCRATCHPAD_NEVER_LEAK' }).waitFor()
     // Shared Bot chat row primitives render instead of legacy debug markup.
-    expect(await drawer.getByTestId('bot-channel-drawer-item').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-team-drawer-item').count()).toBe(0)
     expect(await drawer.locator('[data-testid="bot-message-user"][data-origin="bot"]').count()).toBeGreaterThanOrEqual(1)
     expect(await drawer.getByTestId('bot-origin-avatar').count()).toBeGreaterThanOrEqual(1)
-    expect(await drawer.getByTestId('bot-message-origin').first().textContent()).toContain('from Channel Owner')
+    expect(await drawer.getByTestId('bot-message-origin').first().textContent()).toContain('from Team Leader')
     expect(await drawer.getByTestId('bot-copy-btn').count()).toBeGreaterThanOrEqual(1)
     // Shared collapsible tool card expands to show tool output.
     const drawerTool = drawer.getByTestId('bot-tool').first()
@@ -494,25 +509,25 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await drawer.getByTestId('bot-quote-btn').count()).toBe(0)
     expect(await drawer.getByTestId('bot-approval').count()).toBe(0)
     expect((await drawer.textContent()) ?? '').not.toContain('message_bot')
-    await drawer.getByTestId('bot-channel-drawer-close').click()
-    await expect.poll(() => botsPage.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
+    await drawer.getByTestId('bot-team-drawer-close').click()
+    await expect.poll(() => botsPage.getByTestId('bot-team-transcript-drawer').count()).toBe(0)
 
-    // 6. Deleting an individual sub-bot (Analyst) asks confirmation, removes its home, appends bot.left,
-    // hides Analyst from the roster by default behind the local "Show deleted bots" toggle, and retains channel history.
-    await analystParticipant.getByTestId('channel-subbot-delete').click()
+    // 6. Deleting an individual team member (Analyst) asks confirmation, removes its home, appends bot.left,
+    // hides Analyst from the roster by default behind the local "Show deleted bots" toggle, and retains team activity history.
+    await analystParticipant.getByTestId('team-member-delete').click()
     const subDeleteDialog = botsPage.getByRole('dialog')
     await subDeleteDialog.waitFor()
-    expect(await subDeleteDialog.textContent()).toContain('Delete sub-bot "Analyst"?')
-    expect(await subDeleteDialog.textContent()).toContain('Channel event history will be retained')
-    await subDeleteDialog.getByRole('button', { name: 'Delete sub-bot' }).click()
+    expect(await subDeleteDialog.textContent()).toContain('Delete team member "Analyst"?')
+    expect(await subDeleteDialog.textContent()).toContain('Team activity history will be retained')
+    await subDeleteDialog.getByRole('button', { name: 'Delete team member' }).click()
 
     await expect.poll(() => existsSync(createdAnalyst.value.homeDir)).toBe(false)
-    await stream.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor()
-    // Deleted sub-bot is hidden by default; Participants count stays live-only; toggle appears OFF with deleted count.
+    await stream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor()
+    // Deleted team member is hidden by default; Team count stays live-only; toggle appears OFF with deleted count.
     await expect.poll(() => analystParticipant.count()).toBe(0)
-    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(2)
-    expect(await roster.textContent()).toContain('Participants (2)')
-    const showDeletedToggle = roster.getByTestId('bot-channel-show-deleted-toggle')
+    await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(2)
+    expect(await roster.textContent()).toContain('Team (2)')
+    const showDeletedToggle = roster.getByTestId('bot-team-show-deleted-toggle')
     await showDeletedToggle.waitFor()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await showDeletedToggle.textContent()).toBe('Show deleted bots (1)')
@@ -521,25 +536,25 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await roster.locator(`ul[id="${desktopListId}"]`).count()).toBe(1)
 
     // Historical message, deleted mention indicator, and bot.left remain readable while toggle is OFF.
-    expect(await stream.textContent()).toContain('CHANNEL_TASK_TOKEN_77')
+    expect(await stream.textContent()).toContain('TEAM_TASK_TOKEN_77')
     expect(
       await multiMentionEvent
-        .locator(`[data-testid="bot-channel-mention"][data-bot-id="${analystId}"]`)
+        .locator(`[data-testid="bot-team-mention"][data-bot-id="${analystId}"]`)
         .getAttribute('data-deleted'),
     ).toBe('true')
 
-    // Toggling ON reveals Analyst appended after live participants as a disabled Left row without sub-bot actions.
+    // Toggling ON reveals Analyst appended after live participants as a disabled Left row without member actions.
     await showDeletedToggle.click()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
     expect(await showDeletedToggle.textContent()).toBe('Show deleted bots (1)')
-    expect(await roster.textContent()).toContain('Participants (2)')
-    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(3)
+    expect(await roster.textContent()).toContain('Team (2)')
+    await expect.poll(() => roster.getByTestId('bot-team-participant').count()).toBe(3)
     await analystParticipant.waitFor()
     expect(await analystParticipant.getAttribute('data-status')).toBe('left')
-    expect(await analystParticipant.locator('button.og-bots__channel-participant-btn').isDisabled()).toBe(true)
-    expect(await analystParticipant.getByTestId('channel-subbot-open').count()).toBe(0)
-    expect(await analystParticipant.getByTestId('channel-subbot-delete').count()).toBe(0)
-    expect(await roster.getByTestId('bot-channel-participant').last().getAttribute('data-bot-id')).toBe(analystId)
+    expect(await analystParticipant.locator('button.og-bots__team-participant-btn').isDisabled()).toBe(true)
+    expect(await analystParticipant.getByTestId('team-member-open').count()).toBe(0)
+    expect(await analystParticipant.getByTestId('team-member-delete').count()).toBe(0)
+    expect(await roster.getByTestId('bot-team-participant').last().getAttribute('data-bot-id')).toBe(analystId)
 
     // Keyboard activation (Space / Enter) toggles cleanly.
     await showDeletedToggle.focus()
@@ -550,55 +565,55 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
     await analystParticipant.waitFor()
 
-    // Switching directly to a second root bot's Channel (and back, A -> B -> A) resets the toggle OFF without unmounting.
-    const secondChannelSetup = (await page.evaluate(async () => {
+    // Switching directly to a second root bot's Team (and back, A -> B -> A) resets the toggle OFF without unmounting.
+    const secondTeamSetup = (await page.evaluate(async () => {
       const owner2 = (await window.opengit.invoke('bots.create', [
-        { name: 'Second Owner', about: 'Second channel.' },
+        { name: 'Second Leader', about: 'Second team.' },
       ])) as { ok: boolean; value: { id: string } }
       const ghostSub = (await window.opengit.invoke('bots.create', [
-        { name: 'Ghost Sub', about: 'Temporary sub.', parentBotId: owner2.value.id },
+        { name: 'Ghost Sub', about: 'Temporary member.', parentBotId: owner2.value.id },
       ])) as { ok: boolean; value: { id: string } }
       await window.opengit.invoke('bots.delete', [ghostSub.value.id])
       return { owner2Id: owner2.value.id, ghostSubId: ghostSub.value.id }
     })) as { owner2Id: string; ghostSubId: string }
 
-    const owner2Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${secondChannelSetup.owner2Id}"]`)
+    const owner2Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${secondTeamSetup.owner2Id}"]`)
     await owner2Row.waitFor()
-    // Warm cache for Channel B first, then switch back to A, turn toggle ON, and test cached A -> B -> A.
-    await owner2Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    // Warm cache for Team B first, then switch back to A, turn toggle ON, and test cached A -> B -> A.
+    await owner2Row.getByTestId('bot-row-team-btn').click({ force: true })
     await expect
-      .poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id'))
-      .toBe(secondChannelSetup.owner2Id)
+      .poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id'))
+      .toBe(secondTeamSetup.owner2Id)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
-      await botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${secondChannelSetup.ghostSubId}"]`).count(),
+      await botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${secondTeamSetup.ghostSubId}"]`).count(),
     ).toBe(0)
 
     const owner1Row = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`)
-    await owner1Row.getByTestId('bot-row-channel-btn').click({ force: true })
-    await expect.poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(ownerId)
+    await owner1Row.getByTestId('bot-row-team-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(ownerId)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     await showDeletedToggle.click()
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('true')
     await analystParticipant.waitFor()
 
-    // Direct switch Channel A (ON) -> cached Channel B -> Channel A: both B and A start OFF.
-    await owner2Row.getByTestId('bot-row-channel-btn').click({ force: true })
+    // Direct switch Team A (ON) -> cached Team B -> Team A: both B and A start OFF.
+    await owner2Row.getByTestId('bot-row-team-btn').click({ force: true })
     await expect
-      .poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id'))
-      .toBe(secondChannelSetup.owner2Id)
+      .poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id'))
+      .toBe(secondTeamSetup.owner2Id)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
-      await botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${secondChannelSetup.ghostSubId}"]`).count(),
+      await botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${secondTeamSetup.ghostSubId}"]`).count(),
     ).toBe(0)
 
-    await owner1Row.getByTestId('bot-row-channel-btn').click({ force: true })
-    await expect.poll(() => botsPage.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(ownerId)
+    await owner1Row.getByTestId('bot-row-team-btn').click({ force: true })
+    await expect.poll(() => botsPage.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(ownerId)
     expect(await showDeletedToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await analystParticipant.count()).toBe(0)
 
     // Clean up helper root bot before verifying final root deletion.
-    await page.evaluate((id: string) => window.opengit.invoke('bots.delete', [id]), secondChannelSetup.owner2Id)
+    await page.evaluate((id: string) => window.opengit.invoke('bots.delete', [id]), secondTeamSetup.owner2Id)
 
     // Verify narrow dedicated Bots window (~390px) wraps roster header cleanly with zero horizontal overflow.
     const botsBw = await electron.browserWindow(botsPage)
@@ -611,11 +626,11 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(narrowOverflow).toBeLessThanOrEqual(1)
     await botsBw.evaluate((w, b) => w.setSize(b.width, b.height), prevBounds)
 
-    // 7. Deleting the root owner asks confirmation explicitly stating how many sub-bots (1 remaining: Scribe) will be deleted, and cascades deletion.
+    // 7. Deleting the root leader asks confirmation explicitly stating how many team members (1 remaining: Scribe) will be deleted, and cascades deletion.
     await botsPage.getByTestId('bot-delete').click()
     const rootDeleteDialog = botsPage.getByRole('dialog')
     await rootDeleteDialog.waitFor()
-    expect(await rootDeleteDialog.textContent()).toContain('1 sub-bot')
+    expect(await rootDeleteDialog.textContent()).toContain('1 team member')
     await rootDeleteDialog.getByRole('button', { name: 'Delete bot' }).click()
 
     await expect.poll(() => existsSync(createdOwner.value.homeDir)).toBe(false)
@@ -623,7 +638,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await expect.poll(() => botsPage.getByTestId('bot-row').count()).toBe(0)
   })
 
-  test('hides sub-bots from Remote Web Bots list and shows cascaded sub-bot count in root delete confirmation', async () => {
+  test('hides team members from Remote Web Bots list, renders solo & populated Team views, streams bots:team SSE, and shows cascaded team member count in root delete confirmation', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-channels-e2e-'))
     cleanups.push(() => fs.rm(dir, { recursive: true, force: true }))
 
@@ -703,20 +718,20 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${sub2.id}"]`).count()).toBe(0)
     expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${owner2Sub.id}"]`).count()).toBe(0)
 
-    // Root bot delete confirmation in Remote Web explicitly states that 2 sub-bots will be deleted.
+    // Root bot delete confirmation in Remote Web explicitly states that 2 team members will be deleted.
     const row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`)
     await row.getByTestId('bot-row-menu-btn').click()
     await page.getByTestId('bot-row-context-menu').waitFor()
     await page.getByTestId('bot-context-delete').click()
     const dialog = page.getByTestId('confirm-dialog')
     await dialog.waitFor()
-    expect(await dialog.textContent()).toContain('2 sub-bots')
+    expect(await dialog.textContent()).toContain('2 team members')
     await dialog.getByTestId('confirm-cancel').click()
 
     // Seed 0-mention, multi-mention, and reply events (including local paths to verify Remote Web sanitization)
     const remoteDb = botsMgr.getDb()!
-    const zeroEv = remoteDb.appendChannelEvent({
-      channelId: owner.id,
+    const zeroEv = remoteDb.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: owner.id,
       payload: {
@@ -727,8 +742,8 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       },
       at: Date.now() + 10,
     })
-    const multiEv = remoteDb.appendChannelEvent({
-      channelId: owner.id,
+    const multiEv = remoteDb.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: owner.id,
       payload: {
@@ -742,8 +757,8 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       },
       at: Date.now() + 20,
     })
-    remoteDb.appendChannelEvent({
-      channelId: owner.id,
+    remoteDb.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: sub1.id,
       payload: {
@@ -759,37 +774,37 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       at: Date.now() + 30,
     })
 
-    // Open owner chat and switch to Channel sub-view in Remote Web.
+    // Open leader chat and switch to Team sub-view in Remote Web.
     await row.click()
-    await page.getByTestId('bot-channel-toggle').click()
-    await page.getByTestId('bot-channel-view').waitFor()
-    const rwStream = page.getByTestId('bot-channel-events')
+    await page.getByTestId('bot-team-toggle').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    const rwStream = page.getByTestId('bot-team-events')
 
-    const rwZero = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${zeroEv.seq}"]`)
+    const rwZero = rwStream.locator(`[data-testid="bot-team-event"][data-seq="${zeroEv.seq}"]`)
     await rwZero.waitFor()
-    expect(await rwZero.getByTestId('bot-channel-mention').count()).toBe(0)
+    expect(await rwZero.getByTestId('bot-team-mention').count()).toBe(0)
 
-    const rwMulti = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${multiEv.seq}"]`)
+    const rwMulti = rwStream.locator(`[data-testid="bot-team-event"][data-seq="${multiEv.seq}"]`)
     await rwMulti.waitFor()
-    expect(await rwMulti.getByTestId('bot-channel-mention').allTextContents()).toEqual([
+    expect(await rwMulti.getByTestId('bot-team-mention').allTextContents()).toEqual([
       '@Hidden Worker 1',
       '@Hidden Worker 2',
     ])
 
     const rwReply = rwStream
-      .locator('[data-testid="bot-channel-event"][data-event-type="message.posted"]')
+      .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
       .filter({ hasText: 'REMOTE_REPLY_BODY' })
     await rwReply.waitFor()
-    const rwReplyCtx = rwReply.getByTestId('bot-channel-reply-context')
+    const rwReplyCtx = rwReply.getByTestId('bot-team-reply-context')
     await rwReplyCtx.waitFor()
     expect(await rwReplyCtx.textContent()).toContain(`#${multiEv.seq}`)
     expect(await rwReplyCtx.textContent()).toContain('Remote Owner')
     // Local filesystem paths must be stripped in both body and replyToPreview!
     expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
 
-    // Live SSE channel event renders multi-mention + reply context without manual refresh!
-    const liveReplyEv = remoteDb.appendChannelEvent({
-      channelId: owner.id,
+    // Live SSE team event renders multi-mention + reply context without manual refresh!
+    const liveReplyEv = remoteDb.appendTeamEvent({
+      teamId: owner.id,
       type: 'message.posted',
       actorBotId: sub2.id,
       payload: {
@@ -804,35 +819,37 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       },
       at: Date.now() + 40,
     })
-    eventBus.publish('bot.channel', {
-      channelId: owner.id,
+    eventBus.publish('bot.team', {
+      teamId: owner.id,
       event: liveReplyEv,
       latestSeq: liveReplyEv.seq,
     })
-    const rwLive = rwStream.locator(`[data-testid="bot-channel-event"][data-seq="${liveReplyEv.seq}"]`)
+    const rwLive = rwStream.locator(`[data-testid="bot-team-event"][data-seq="${liveReplyEv.seq}"]`)
     await rwLive.waitFor({ timeout: 10_000 })
-    expect(await rwLive.getByTestId('bot-channel-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
-    expect(await rwLive.getByTestId('bot-channel-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
+    expect(await rwLive.getByTestId('bot-team-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
+    expect(await rwLive.getByTestId('bot-team-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
 
-    // Show deleted bots toggle is absent before any sub-bot is deleted on Remote Owner.
-    const rwRoster = page.getByTestId('bot-channel-participants')
-    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
-    expect(await rwRoster.textContent()).toContain('Participants (3)')
-    expect(await rwRoster.getByTestId('bot-channel-show-deleted-toggle').count()).toBe(0)
+    // Show deleted bots toggle is absent before any member is deleted on Remote Owner.
+    const rwRoster = page.getByTestId('bot-team-participants')
+    await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
+    expect(await rwRoster.textContent()).toContain('Team (3)')
+    expect(await rwRoster.textContent()).toContain('Team leader')
+    expect(await rwRoster.textContent()).toContain('Team member')
+    expect(await rwRoster.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
 
     // Delete sub1 via UI delete button in Remote Web roster.
-    const rwSub1Row = rwRoster.locator(`[data-testid="bot-channel-participant"][data-bot-id="${sub1.id}"]`)
-    await rwSub1Row.getByTestId('channel-subbot-delete').click()
+    const rwSub1Row = rwRoster.locator(`[data-testid="bot-team-participant"][data-bot-id="${sub1.id}"]`)
+    await rwSub1Row.getByTestId('team-member-delete').click()
     const rwDelDialog = page.getByTestId('confirm-dialog')
     await rwDelDialog.waitFor()
     await rwDelDialog.getByTestId('confirm-ok').click()
 
-    await rwStream.locator('[data-testid="bot-channel-event"][data-event-type="bot.left"]').waitFor({ timeout: 10_000 })
+    await rwStream.locator('[data-testid="bot-team-event"][data-event-type="bot.left"]').waitFor({ timeout: 10_000 })
     // Deleted sub1 is hidden by default, live count is 2, toggle appears OFF with (1).
     await expect.poll(() => rwSub1Row.count()).toBe(0)
-    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(2)
-    expect(await rwRoster.textContent()).toContain('Participants (2)')
-    const rwToggle = rwRoster.getByTestId('bot-channel-show-deleted-toggle')
+    await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(2)
+    expect(await rwRoster.textContent()).toContain('Team (2)')
+    const rwToggle = rwRoster.getByTestId('bot-team-show-deleted-toggle')
     await rwToggle.waitFor()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
     expect(await rwToggle.textContent()).toBe('Show deleted bots (1)')
@@ -840,55 +857,57 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await rwStream.textContent()).toContain('REMOTE_REPLY_BODY')
     expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
     expect(
-      await rwMulti.locator(`[data-testid="bot-channel-mention"][data-bot-id="${sub1.id}"]`).getAttribute('data-deleted'),
+      await rwMulti.locator(`[data-testid="bot-team-mention"][data-bot-id="${sub1.id}"]`).getAttribute('data-deleted'),
     ).toBe('true')
 
     // Toggle ON reveals sub1 as a disabled Left row without action buttons.
     await rwToggle.click()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await rwRoster.textContent()).toContain('Participants (2)')
+    expect(await rwRoster.textContent()).toContain('Team (2)')
     await rwSub1Row.waitFor()
     expect(await rwSub1Row.getAttribute('data-status')).toBe('left')
-    expect(await rwSub1Row.locator('button.rw-channel__participant-btn').isDisabled()).toBe(true)
-    expect(await rwSub1Row.getByTestId('channel-subbot-open').count()).toBe(0)
-    expect(await rwSub1Row.getByTestId('channel-subbot-delete').count()).toBe(0)
+    expect(await rwSub1Row.locator('button.rw-team__participant-btn').isDisabled()).toBe(true)
+    expect(await rwSub1Row.getByTestId('team-member-open').count()).toBe(0)
+    expect(await rwSub1Row.getByTestId('team-member-delete').count()).toBe(0)
 
     // Concurrent server-side deletion of sub2 while toggle is ON keeps toggle ON, increments count to (2),
-    // and lists deleted sub-bots newest-left-first (sub2 before sub1) after live owner.
+    // and lists deleted members newest-left-first (sub2 before sub1) after live leader.
     await botsMgr.api.delete(sub2.id)
     await expect.poll(() => rwToggle.textContent(), { timeout: 10_000 }).toBe('Show deleted bots (2)')
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await rwRoster.textContent()).toContain('Participants (1)')
-    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
+    expect(await rwRoster.textContent()).toContain('Team (1)')
+    await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
     const revealedIds = await rwRoster
-      .getByTestId('bot-channel-participant')
+      .getByTestId('bot-team-participant')
       .evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id')))
     expect(revealedIds).toEqual([owner.id, sub2.id, sub1.id])
 
-    // Toggling OFF hides both deleted rows immediately.
+    // Toggling OFF hides both deleted rows immediately and displays solo empty-members copy!
     await rwToggle.click()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
-    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(1)
+    await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(1)
+    await page.getByTestId('bot-team-empty-members').waitFor()
+    expect(await page.getByTestId('bot-team-empty-members').textContent()).toContain('No team members yet')
 
-    // Toggling ON then switching channels (owner -> owner2 -> owner) resets toggle OFF on every switch.
+    // Toggling ON then switching teams (owner -> owner2 -> owner) resets toggle OFF on every switch.
     await rwToggle.click()
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('true')
     const owner2Row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner2.id}"]`)
     await owner2Row.getByTestId('bot-row-menu-btn').click()
     await page.getByTestId('bot-row-context-menu').waitFor()
-    await page.getByTestId('bot-context-channel').click()
-    await expect.poll(() => page.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(owner2.id)
+    await page.getByTestId('bot-context-team').click()
+    await expect.poll(() => page.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(owner2.id)
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
     expect(
-      await rwRoster.locator(`[data-testid="bot-channel-participant"][data-bot-id="${owner2Sub.id}"]`).count(),
+      await rwRoster.locator(`[data-testid="bot-team-participant"][data-bot-id="${owner2Sub.id}"]`).count(),
     ).toBe(0)
 
     await row.getByTestId('bot-row-menu-btn').click()
     await page.getByTestId('bot-row-context-menu').waitFor()
-    await page.getByTestId('bot-context-channel').click()
-    await expect.poll(() => page.getByTestId('bot-channel-view').getAttribute('data-channel-id')).toBe(owner.id)
+    await page.getByTestId('bot-context-team').click()
+    await expect.poll(() => page.getByTestId('bot-team-view').getAttribute('data-team-id')).toBe(owner.id)
     expect(await rwToggle.getAttribute('aria-pressed')).toBe('false')
-    expect(await rwRoster.getByTestId('bot-channel-participant').count()).toBe(1)
+    expect(await rwRoster.getByTestId('bot-team-participant').count()).toBe(1)
 
     // Mobile viewport (390x844): verify touch-friendly toggle target height and zero horizontal overflow (OFF and ON).
     await page.setViewportSize({ width: 390, height: 844 })
@@ -899,7 +918,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     const mobileOverflowOff = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(mobileOverflowOff).toBeLessThanOrEqual(1)
     await rwToggle.click()
-    await expect.poll(() => rwRoster.getByTestId('bot-channel-participant').count()).toBe(3)
+    await expect.poll(() => rwRoster.getByTestId('bot-team-participant').count()).toBe(3)
     const mobileOverflowOn = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(mobileOverflowOn).toBeLessThanOrEqual(1)
 
@@ -907,7 +926,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(pageErrors).toEqual([])
   })
 
-  test('renders shared Bot chat rows in read-only channel transcript drawer with live updates, pagination, Markdown, tool full output, attachments/preview, and zero mutating controls (#179)', async () => {
+  test('renders shared Bot chat rows in read-only team transcript drawer with live updates, pagination, Markdown, tool full output, attachments/preview, and zero mutating controls (#179)', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# drawer parity demo\n')
       f.commit('Initial', '2026-12-28T10:00:00Z')
@@ -1133,21 +1152,21 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('repo-view').waitFor()
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
-    // Open Owner chat -> verify root chat message is present, then switch to Channel view.
+    // Open Leader chat -> verify root chat message is present, then switch to Team view.
     const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
     await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`).click()
     await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
-    await botsPage.getByTestId('bot-channel-toggle').click()
-    await botsPage.getByTestId('bot-channel-view').waitFor()
+    await botsPage.getByTestId('bot-team-toggle').click()
+    await botsPage.getByTestId('bot-team-view').waitFor()
 
     // Click Research Sub to open the shared read-only transcript drawer.
-    const workerParticipant = botsPage.locator(`[data-testid="bot-channel-participant"][data-bot-id="${workerId}"]`)
-    await workerParticipant.locator('button.og-bots__channel-participant-btn').click()
-    const drawer = botsPage.getByTestId('bot-channel-transcript-drawer')
+    const workerParticipant = botsPage.locator(`[data-testid="bot-team-participant"][data-bot-id="${workerId}"]`)
+    await workerParticipant.locator('button.og-bots__team-participant-btn').click()
+    const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
     await drawer.waitFor()
-    expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Research Sub')
+    expect(await drawer.getByTestId('bot-team-drawer-name').textContent()).toBe('Research Sub')
 
-    const drawerScroller = drawer.getByTestId('bot-channel-drawer-messages')
+    const drawerScroller = drawer.getByTestId('bot-team-drawer-messages')
 
     // Verify Markdown, thinking block, origin-bot bubble + avatar, pinned indicator, copy button,
     // routine trigger, system-origin, notice, notification, and read-only pending approval status.
@@ -1183,7 +1202,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await drawer.getByTestId('bot-allow').count()).toBe(0)
     expect(await drawer.getByTestId('bot-allow-always').count()).toBe(0)
     expect(await drawer.getByTestId('bot-deny').count()).toBe(0)
-    expect(await drawer.getByTestId('bot-channel-drawer-item').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-team-drawer-item').count()).toBe(0)
 
     // Verify narrow drawer has zero horizontal overflow.
     const overflowPx = await drawerScroller.evaluate((el) => el.scrollWidth - el.clientWidth)
@@ -1240,15 +1259,15 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     expect(await drawer.getByTestId('bot-tool').filter({ hasText: 'bot_search_history' }).count()).toBeGreaterThanOrEqual(1)
 
     // Verify #178 cleared-transcript broadcast immediately clears the open drawer to empty state.
-    await workerParticipant.getByTestId('channel-subbot-new-conversation').click()
+    await workerParticipant.getByTestId('team-member-new-conversation').click()
     const clearDialog = botsPage.getByRole('dialog')
     await clearDialog.waitFor()
     await clearDialog.getByRole('button', { name: 'New conversation' }).click()
-    await drawer.getByTestId('bot-channel-drawer-empty').waitFor()
-    expect(await drawer.getByTestId('bot-channel-drawer-empty').textContent()).toContain('New conversation started')
+    await drawer.getByTestId('bot-team-drawer-empty').waitFor()
+    expect(await drawer.getByTestId('bot-team-drawer-empty').textContent()).toContain('New conversation started')
 
     // Verify returning to root bot chat preserved the root bot's own transcript untouched.
-    await botsPage.getByTestId('bot-channel-back').click()
+    await botsPage.getByTestId('bot-team-back').click()
     await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
   })
 })

@@ -36,7 +36,7 @@ import type {
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
-import { BotCommunicationGuard, createMessageBotTool, createPostChannelMessageTool, createRespondToMessageTool } from '../src/main/botCommunication'
+import { BotCommunicationGuard, createMessageBotTool, createPostTeamMessageTool, createRespondToMessageTool } from '../src/main/botCommunication'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { createPiBackend } from '../src/main/piBackend'
@@ -613,15 +613,15 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(msgTool.description).toMatch(/cycle detection/i)
     expect(msgTool.description).toMatch(/hourly per-bot budget/i)
     expect(msgTool.description).toMatch(/top-level peer/i)
-    expect(msgTool.description).toMatch(/post_channel_message/i)
+    expect(msgTool.description).toMatch(/post_team_message/i)
     expect(msgTool.description).toMatch(/respond_to_message/i)
 
-    const postChannelTool = createPostChannelMessageTool({
-      postChannelMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    const postTeamTool = createPostTeamMessageTool({
+      postTeamMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
     })
-    expect(postChannelTool.description).not.toMatch(/max 5/i)
-    expect(postChannelTool.description).toMatch(/hop limit/i)
-    expect(postChannelTool.description).toMatch(/0\s*=\s*unlimited/i)
+    expect(postTeamTool.description).not.toMatch(/max 5/i)
+    expect(postTeamTool.description).toMatch(/hop limit/i)
+    expect(postTeamTool.description).toMatch(/0\s*=\s*unlimited/i)
 
     const respondTool = createRespondToMessageTool({
       respondToMessage: async () => ({ ok: false, code: 'no_obligation', reason: 'unused' }),
@@ -643,13 +643,13 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(directReplyPrompt).not.toContain('Do NOT call `message_bot`')
     expect(directReplyPrompt).not.toContain('## Bot-to-bot messaging')
 
-    // Channel bot-origin turn instructions require respond_to_channel_message (NOT respond_to_message).
-    const channelReplyPrompt = renderBotTurnInstructions({
-      activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, channelId: 'arch-1', channelSeq: 3 },
+    // Team bot-origin turn instructions require respond_to_team_message (NOT respond_to_message).
+    const teamReplyPrompt = renderBotTurnInstructions({
+      activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, teamId: 'arch-1', teamSeq: 3 },
     })
-    expect(channelReplyPrompt).toContain('read_channel')
-    expect(channelReplyPrompt).toContain('respond_to_channel_message')
-    expect(channelReplyPrompt).not.toContain('`respond_to_message`')
+    expect(teamReplyPrompt).toContain('read_team')
+    expect(teamReplyPrompt).toContain('respond_to_team_message')
+    expect(teamReplyPrompt).not.toContain('`respond_to_message`')
   })
 
   it('tracks bot completions with origin and ignores aborted runs', () => {
@@ -788,7 +788,7 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      emitEvent: <K extends 'bots:event' | 'bots:conversation-cleared' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
+      emitEvent: <K extends 'bots:event' | 'bots:conversation-cleared' | 'bots:team' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
         events.push({ event, payload })
       },
     })
@@ -1799,8 +1799,8 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     const db = manager.getDb()!
     expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
     expect(db.listMessages(parent.id).some((m) => m.payload.includes('Plain text only'))).toBe(false)
-    const chEvents = (await manager.api.getChannel(parent.id)).events
-    expect(chEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+    const teamEvents = (await manager.api.getTeam(parent.id)).events
+    expect(teamEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
 
     // 3. Refusing model is bounded at max 2 reminders (3 total steps: initial + reminder 1 + reminder 2) then fail-safe settles.
     childSteps.length = 0
@@ -1970,12 +1970,12 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     const db = manager.getDb()!
     const parentFinalRow = db.listMessages(parent.id).find((m) => m.id === finalParentReplyMessageId)!
     const parsed = JSON.parse(parentFinalRow.payload) as {
-      origin?: { kind: string; botId?: string; channelId?: string }
+      origin?: { kind: string; botId?: string; teamId?: string }
       chain?: { hops: number; path: string[] }
       quote?: { excerpt: string; sourceBotId?: string; authorBotId?: string }
     }
     expect(parsed.origin).toMatchObject({ kind: 'bot', botId: sub.id })
-    expect(parsed.origin?.channelId).toBeUndefined()
+    expect(parsed.origin?.teamId).toBeUndefined()
     expect(parsed.chain?.hops).toBe(4)
     expect(parsed.chain?.path).toEqual([parent.id, sub.id, parent.id, sub.id, parent.id])
     expect(parsed.quote?.excerpt).toContain('ANSWER: deploy to staging first.')
@@ -1984,8 +1984,8 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
 
     // Zero channel events (no message.posted, no bot.turn.settled) and zero sub-bot-settle system messages.
     expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
-    const chEvents = (await manager.api.getChannel(parent.id)).events
-    expect(chEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+    const teamEvents = (await manager.api.getTeam(parent.id)).events
+    expect(teamEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
 
     // Verify loop cap (5-hop depth cap) still terminates an unbounded direct exchange and allows closing via noResponse: true.
     await manager.api.prompt(parent.id, 'START_HOP_CAP')
@@ -2007,8 +2007,8 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
           if (message === 'POST_CHANNEL_PING') {
-            await callTool('post_channel_message', { text: '@"CI Monitor" Channel check-in' })
-            emit({ type: 'text', delta: 'Posted to channel.' })
+            await callTool('post_team_message', { text: '@"CI Monitor" Team check-in' })
+            emit({ type: 'text', delta: 'Posted to team.' })
             emit({ type: 'message_end' })
             return 'completed'
           }
@@ -2024,14 +2024,14 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
         }
         if (sessionId === monitorId) {
           monitorSteps.push(message)
-          if (message.includes('Channel check-in')) {
-            // Channel turn rejects respond_to_message with a cross-tool hint and requires respond_to_channel_message!
+          if (message.includes('Team check-in')) {
+            // Team turn rejects respond_to_message with a cross-tool hint and requires respond_to_team_message!
             const wrongToolRes = await callTool('respond_to_message', { noResponse: true })
             expect(wrongToolRes.isError).toBe(true)
             channelRespondErr = wrongToolRes.text
-            const okChannelClose = await callTool('respond_to_channel_message', { noResponse: true })
-            expect(okChannelClose.isError).toBe(false)
-            emit({ type: 'text', delta: 'Channel check complete.' })
+            const okTeamClose = await callTool('respond_to_team_message', { noResponse: true })
+            expect(okTeamClose.isError).toBe(false)
+            emit({ type: 'text', delta: 'Team check complete.' })
             emit({ type: 'message_end' })
             return 'completed'
           }
@@ -2124,7 +2124,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
 
     expect(monitorSteps).toHaveLength(1) // No reminder continuations!
     expect(db.listMessages(parent.id)).toHaveLength(0) // No parent notification!
-    expect((await manager.api.getChannel(parent.id)).events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
+    expect((await manager.api.getTeam(parent.id)).events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
 
     // 2. Routine wake WITH failure -> explicitly calls message_bot to parent -> parent receives direct alert and satisfies obligation!
     detectFailure = true
@@ -2164,17 +2164,17 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     })
     expect(['dispatched', 'queued']).toContain(alertRun.status)
     await waitFor(() => alertReceivedByParent, Boolean)
-    // Still zero channel events from the direct alert or routine wake!
-    expect((await manager.api.getChannel(parent.id)).events.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+    // Still zero team events from the direct alert or routine wake!
+    expect((await manager.api.getTeam(parent.id)).events.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
     // Persistent monitoring sub-bot is never auto-deleted.
     expect(db.getBot(monitor.id)).not.toBeNull()
 
-    // 3. Channel mention turn carries NO response obligation (respond_to_message returns error; no reminder continuations).
+    // 3. Team mention turn carries NO direct response obligation (respond_to_message returns error; no reminder continuations).
     const beforeChannelSteps = monitorSteps.length
     await manager.api.prompt(parent.id, 'POST_CHANNEL_PING')
     await waitFor(() => channelRespondErr.length > 0, Boolean)
     await new Promise((r) => setTimeout(r, 40))
-    expect(channelRespondErr).toMatch(/respond_to_channel_message/i)
+    expect(channelRespondErr).toMatch(/respond_to_team_message/i)
     expect(monitorSteps.length - beforeChannelSteps).toBe(1) // Exactly one step, zero reminders!
   })
 
@@ -2340,8 +2340,8 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
             return 'completed'
           }
           if (message === 'SEND_CHANNEL') {
-            await callTool('post_channel_message', { text: '@"Sub Steer" CHANNEL_STEER_MSG' })
-            emit({ type: 'text', delta: 'Sent channel message.' })
+            await callTool('post_team_message', { text: '@"Sub Steer" CHANNEL_STEER_MSG' })
+            emit({ type: 'text', delta: 'Sent team message.' })
             emit({ type: 'message_end' })
             return 'completed'
           }
@@ -2351,11 +2351,11 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
           if (message.includes('DIRECT_HELD_TASK')) {
             subStartedDirect = true
             await subTurnGate
-            // Steered channel message replaced direct obligation with channel obligation; satisfy it cleanly.
-            const res = await callTool('respond_to_channel_message', { noResponse: true })
+            // Steered team message replaced direct obligation with team obligation; satisfy it cleanly.
+            const res = await callTool('respond_to_team_message', { noResponse: true })
             expect(res.isError).toBe(false)
           }
-          emit({ type: 'text', delta: 'Handled steered channel message with respond_to_channel_message.' })
+          emit({ type: 'text', delta: 'Handled steered team message with respond_to_team_message.' })
           emit({ type: 'message_end' })
           return 'completed'
         }
@@ -2396,11 +2396,11 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     await manager.api.steerQueued(sub.id, queuedChannel.id)
     fake.emittersBySession.get(sub.id)!({ type: 'steer_delivered' })
 
-    // Steered channel message carries channel-turn instructions (respond_to_channel_message, no stale respond_to_message).
+    // Steered team message carries team-turn instructions (respond_to_team_message, no stale respond_to_message).
     expect(fake.steerCalls).toHaveLength(1)
     expect(fake.steerCalls[0].message).toContain('<turn-instructions>')
-    expect(fake.steerCalls[0].message).toContain('read_channel')
-    expect(fake.steerCalls[0].message).toContain('respond_to_channel_message')
+    expect(fake.steerCalls[0].message).toContain('read_team')
+    expect(fake.steerCalls[0].message).toContain('respond_to_team_message')
     expect(fake.steerCalls[0].message).not.toContain('`respond_to_message`')
 
     // 3. Release the held turn without calling respond_to_message -> must settle cleanly with ZERO reminder continuations!
@@ -2425,7 +2425,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
     expect(isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker' })).toBe(false)
     expect(isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'request' })).toBe(false)
     expect(
-      isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'reply', channelId: 'ch-1' }),
+      isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'reply', teamId: 'tm-1' }),
     ).toBe(false)
 
     const parsedReplyOrigin = parseMessageOrigin({

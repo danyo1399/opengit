@@ -4,8 +4,8 @@
  */
 import type { AgentApproval, MessageQuote } from '@shared/agentChat'
 import type {
-  BotChannelDetail,
-  BotChannelQueryOptions,
+  BotTeamDetail,
+  BotTeamQueryOptions,
   BotCompactionResult,
   BotGroup,
   BotKnowledgeItem,
@@ -903,15 +903,15 @@ export const remoteApi = {
     )
   },
 
-  async getChannel(botId: string, options?: BotChannelQueryOptions): Promise<BotChannelDetail> {
+  async getTeam(botId: string, options?: BotTeamQueryOptions): Promise<BotTeamDetail> {
     const params = new URLSearchParams()
     if (options?.beforeSeq !== undefined) params.set('beforeSeq', String(options.beforeSeq))
     if (options?.filter) params.set('filter', options.filter)
     if (options?.query) params.set('query', options.query)
     if (options?.limit !== undefined) params.set('limit', String(options.limit))
     const qs = params.toString()
-    return requestJson<BotChannelDetail>(
-      `/api/bots/${encodeURIComponent(botId)}/channel${qs ? `?${qs}` : ''}`,
+    return requestJson<BotTeamDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/team${qs ? `?${qs}` : ''}`,
     )
   },
 }
@@ -926,7 +926,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:list',
   'bots:event',
   'bots:conversation-cleared',
-  'bots:channel',
+  'bots:team',
   'bots:attachments',
   'bots:knowledge',
   'bots:skill-library',

@@ -277,8 +277,8 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
     const terminal = isTerminalBotTaskStatus(status)
     const targetName = targetBot?.name || wait.targetBotName || wait.targetBotId
     const fallbackTitle =
-      wait.kind === 'channel_wait'
-        ? `Channel mention to ${targetName}`
+      wait.kind === 'team_wait'
+        ? `Team mention to ${targetName}`
         : `Waiting on reply from ${targetName}`
     const safeTitle = safeText(wait.summary, 160) || fallbackTitle
     return {
@@ -291,8 +291,8 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
         kind: 'bot',
         id: wait.targetBotId,
         name: targetName,
-        ...(wait.kind === 'channel_wait' && wait.channelSeq !== null
-          ? { secondaryLabel: `Channel #${wait.channelSeq}` }
+        ...(wait.kind === 'team_wait' && wait.teamSeq !== null
+          ? { secondaryLabel: `Team #${wait.teamSeq}` }
           : {}),
         ...(targetBot
           ? {
@@ -316,9 +316,9 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
       refs: {
         sourceId: wait.id,
         targetBotId: wait.targetBotId,
-        channelId: wait.channelId,
-        channelSeq: wait.channelSeq,
-        responseChannelSeq: wait.responseChannelSeq,
+        teamId: wait.teamId,
+        teamSeq: wait.teamSeq,
+        responseTeamSeq: wait.responseTeamSeq,
         outgoingMessageId: wait.sourceMessageId,
         traceId: wait.traceId,
         parentTurnId: wait.parentTurnId,
@@ -635,7 +635,7 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
     const botsDb = options.getBotsDb()
     const botsById = new Map((botsDb?.listBots() ?? []).map((b) => [b.id, b]))
 
-    // 1. Direct & channel waits
+    // 1. Direct & team waits
     if (botsDb) {
       const waits = botsDb.listWaitTasksForOwner(botId, {
         activeOnly: !includeTerminal,

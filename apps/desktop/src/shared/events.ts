@@ -122,7 +122,7 @@ export interface EventMap {
   'bot.conversationCleared': AppEvents['bots:conversation-cleared']
   'bot.cliTerminalData': AppEvents['bots:cli-terminal-data']
   'bot.cliTerminalState': AppEvents['bots:cli-terminal-state']
-  'bot.channel': AppEvents['bots:channel']
+  'bot.team': AppEvents['bots:team']
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']

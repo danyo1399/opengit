@@ -200,8 +200,8 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
 
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
-    expect(db.getSchemaVersion()).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(db.getSchemaVersion()).toBe(33)
     expect(db.getBot('bot-aaaaaaaaaa')?.name).toBe('Legacy Bot')
 
     const verify = openSqliteConnection(dbPath)
@@ -1367,17 +1367,17 @@ describe('correlation/causation lineage propagation across inbox, message_bot, s
                 }
               }
               if (msg.includes('DELEGATE_TO_SUB') && subBotId) {
-                const postChTool = opts.customTools?.find((t) => t.name === 'post_channel_message')
-                if (postChTool) {
-                  emitEv({ type: 'tool_start', id: 'tc-msg-sub', name: 'post_channel_message', summary: 'WorkerSub' })
-                  const res = await postChTool.execute({ text: `@${subBotId} Do sub task and report back` })
+                const postTeamTool = opts.customTools?.find((t) => t.name === 'post_team_message')
+                if (postTeamTool) {
+                  emitEv({ type: 'tool_start', id: 'tc-msg-sub', name: 'post_team_message', summary: 'WorkerSub' })
+                  const res = await postTeamTool.execute({ text: `@${subBotId} Do sub task and report back` })
                   emitEv({ type: 'tool_end', id: 'tc-msg-sub', isError: Boolean(res.isError), output: res.text })
                 }
               }
               if (msg.includes('Do sub task and report back')) {
-                const respondChTool = opts.customTools?.find((t) => t.name === 'respond_to_channel_message')
-                if (respondChTool) {
-                  await respondChTool.execute({ noResponse: true })
+                const respondTeamTool = opts.customTools?.find((t) => t.name === 'respond_to_team_message')
+                if (respondTeamTool) {
+                  await respondTeamTool.execute({ noResponse: true })
                 }
               }
               entry.traceSink?.recordExchange({

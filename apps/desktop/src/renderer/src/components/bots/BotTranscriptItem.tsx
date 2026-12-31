@@ -1,7 +1,7 @@
 /**
  * Shared Bot chat transcript row renderer and metadata helpers used by both
- * the main Bot chat view (`BotsPane`) and the read-only Channel participant
- * transcript drawer (`BotChannelView`).
+ * the main Bot chat view (`BotsPane`) and the read-only Team participant
+ * transcript drawer (`BotTeamView`).
  */
 import { memo } from 'react'
 import { Bell, CalendarClock, CheckCheck, ChevronRight, Clock, Info, Pin, PinOff, Reply } from 'lucide-react'

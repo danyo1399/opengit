@@ -9,7 +9,7 @@
  *
  * Mutating audited tool (`readOnlySafe: false`, `mutating: true`, audited under `scope: 'bot'`):
  * - `cancel_task`: cancel a permitted non-terminal task, dispatching to its owning primitive
- *   with precision-scoped target cancellation for direct/channel waits and watch-only cancel
+ *   with precision-scoped target cancellation for direct/team waits and watch-only cancel
  *   for CLI watches (never stopping the CLI agent).
  */
 import { toolSummary } from '../shared/agentChat'
@@ -104,8 +104,8 @@ function formatTaskDetail(task: BotTaskSummary, nowMs: number): string {
   if (task.metadata?.until) lines.push(`- Watch condition: ${task.metadata.until}`)
   if (task.metadata?.timeoutAt) lines.push(`- Watch timeout at: ${formatIso(task.metadata.timeoutAt)}`)
   const refParts: string[] = []
-  if (task.refs.channelId && task.refs.channelSeq !== null && task.refs.channelSeq !== undefined) {
-    refParts.push(`channel=${task.refs.channelId} seq=#${task.refs.channelSeq}`)
+  if (task.refs.teamId && task.refs.teamSeq !== null && task.refs.teamSeq !== undefined) {
+    refParts.push(`team=${task.refs.teamId} seq=#${task.refs.teamSeq}`)
   }
   if (task.refs.outgoingMessageId) refParts.push(`outgoingMessage=#${task.refs.outgoingMessageId}`)
   if (task.refs.cliAgentId) refParts.push(`cliAgent=${task.refs.cliAgentId}`)
@@ -156,7 +156,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
     botEligible: true,
     workflowEligible: false,
     description:
-      'List active and recent terminal async tasks for this bot (or an owned direct sub-bot via optional botId): direct bot-to-bot message waits, channel mention waits, CLI agent watches, bot-owned background jobs, and bot workflow runs. Use list_tasks/get_task to inspect what this bot or a direct sub-bot is waiting on instead of guessing from bot_status. Source-specific tools (list_jobs, list_cli_agent_watches, list_durable_workflow_runs) remain compatible. Never exposes secrets, raw payloads, command lines, or private paths.',
+      'List active and recent terminal async tasks for this bot (or an owned direct team member via optional botId): direct bot-to-bot message waits, team mention waits, CLI agent watches, bot-owned background jobs, and bot workflow runs. Use list_tasks/get_task to inspect what this bot or a direct team member is waiting on instead of guessing from bot_status. Source-specific tools (list_jobs, list_cli_agent_watches, list_durable_workflow_runs) remain compatible. Never exposes secrets, raw payloads, command lines, or private paths.',
     promptSnippet: 'Inspect active and recent async waits, watches, jobs, and workflow runs for self or direct sub-bot',
     parameters: {
       type: 'object',
@@ -177,7 +177,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         kinds: {
           type: 'array',
           items: { type: 'string', enum: [...BOT_TASK_KINDS] },
-          description: 'Optional filter by task kind: direct_wait, channel_wait, cli_watch, background_job, workflow_run.',
+          description: 'Optional filter by task kind: direct_wait, team_wait, cli_watch, background_job, workflow_run.',
         },
         statuses: {
           type: 'array',
@@ -407,7 +407,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
     botEligible: true,
     workflowEligible: false,
     description:
-      'Cancel a permitted non-terminal task owned by this bot (or an owned direct sub-bot via optional botId), dispatching to its owning primitive. Cancelling a CLI watch cancels only the watch and does NOT stop the CLI agent (use stop_cli_agent separately to stop a CLI agent). Cancelling a direct or channel wait removes the unstarted queued target prompt and stops ONLY the matching active target turn if still running, without cancelling unrelated target work. Already-terminal tasks return an idempotent already_terminal result with no side effects.',
+      'Cancel a permitted non-terminal task owned by this bot (or an owned direct team member via optional botId), dispatching to its owning primitive. Cancelling a CLI watch cancels only the watch and does NOT stop the CLI agent (use stop_cli_agent separately to stop a CLI agent). Cancelling a direct or team wait removes the unstarted queued target prompt and stops ONLY the matching active target turn if still running, without cancelling unrelated target work. Already-terminal tasks return an idempotent already_terminal result with no side effects.',
     promptSnippet: 'Cancel an active wait, CLI watch (without stopping agent), background job, or workflow run',
     parameters: {
       type: 'object',
@@ -514,7 +514,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         summaryText = `Task \`${rawTaskId}\` was marked cancelled, with partial target cleanup issues: ${(result.partialErrors ?? []).join('; ')}.`
       } else if (result.kind === 'cli_watch') {
         summaryText = `Cancelled CLI watch \`${rawTaskId}\`. The CLI agent session itself was NOT stopped (use stop_cli_agent separately if needed).`
-      } else if (result.kind === 'direct_wait' || result.kind === 'channel_wait') {
+      } else if (result.kind === 'direct_wait' || result.kind === 'team_wait') {
         const effectParts: string[] = []
         if (result.effect?.inboxRemoved) effectParts.push('removed queued prompt on target')
         if (result.effect?.targetTurnAborted) effectParts.push('aborted matching active target turn')

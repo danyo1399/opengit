@@ -188,7 +188,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(agentsMd).toContain('\n\n## Conversation history and rules\n\n')
     expect(agentsMd).toContain('\n\n## Attachments\n\n')
     expect(agentsMd).toContain('\n\n## Bot-to-bot messaging\n\n')
-    expect(agentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(agentsMd).toContain('\n\n## Team & sub-bots\n\n')
     expect(agentsMd).toContain('\n\n## OpenGit tools\n\n')
     expect(agentsMd.toLowerCase()).not.toContain('sqlite')
     expect(agentsMd).not.toContain('\nprofile:')
@@ -266,7 +266,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(initialAgentsMd).toContain('\n\n## Conversation history and rules\n\n')
     expect(initialAgentsMd).toContain('\n\n## Attachments\n\n')
     expect(initialAgentsMd).toContain('\n\n## Bot-to-bot messaging\n\n')
-    expect(initialAgentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(initialAgentsMd).toContain('\n\n## Team & sub-bots\n\n')
     expect(initialAgentsMd).toContain('\n\n## OpenGit tools\n\n')
     expect(parseBotAgentsMd(initialAgentsMd)).toMatchObject({
       id: botId,
@@ -382,7 +382,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(refreshedOnStartup).toContain('\n\n## Conversation history and rules\n\n')
     expect(refreshedOnStartup).toContain('\n\n## Attachments\n\n')
     expect(refreshedOnStartup).toContain('\n\n## Bot-to-bot messaging\n\n')
-    expect(refreshedOnStartup).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(refreshedOnStartup).toContain('\n\n## Team & sub-bots\n\n')
 
     botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
     await botsPage.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()

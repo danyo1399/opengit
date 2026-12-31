@@ -267,7 +267,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       const db = openBotsDb(dbPath)
       closeables.push(() => db.close())
       expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(32)
+      expect(BOTS_SCHEMA_VERSION).toBe(33)
       expect(BOTS_MIGRATIONS.find((m) => m.version === 25)?.destructive).toBeUndefined()
 
       // Legacy bot remains Pi-backed with null CLI columns.
@@ -3140,7 +3140,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
                 { name: 'list_bots', args: { scope: 'peers' } },
                 { name: 'get_bot', args: { botId: teamBSub.id } },
                 { name: 'bot_status', args: { botId: `@${teamBOwner.id}` } },
-                { name: 'post_channel_message', args: { text: `Ping @${teamBOwner.id} in channel` } },
+                { name: 'post_team_message', args: { text: `Ping @${teamBOwner.id} in team` } },
                 { name: 'message_bot', args: { botId: '@principal-developer', text: 'CLI_SUB_TO_EXTERNAL_PEER_216' } },
               ],
               response: 'CLI sub-bot finished checks and messaged external peer.',
@@ -3175,15 +3175,15 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           }
         }
         expect(subToolsByName.get('list_bots')?.status).toBe('done')
-        expect(subToolsByName.get('list_bots')?.text).toContain('top-level, channel owner')
+        expect(subToolsByName.get('list_bots')?.text).toContain('top-level, team leader')
         expect(subToolsByName.get('list_bots')?.text).toContain('top-level, peer')
         expect(subToolsByName.get('get_bot')?.status).toBe('error')
         expect(subToolsByName.get('get_bot')?.text).toMatch(/not found or is not visible/i)
         expect(subToolsByName.get('get_bot')?.text).not.toContain('Team B Secret Sub')
         expect(subToolsByName.get('bot_status')?.status).toBe('error')
         expect(subToolsByName.get('bot_status')?.text).toContain('get_bot')
-        expect(subToolsByName.get('post_channel_message')?.status).toBe('error')
-        expect(subToolsByName.get('post_channel_message')?.text).toContain('message_bot')
+        expect(subToolsByName.get('post_team_message')?.status).toBe('error')
+        expect(subToolsByName.get('post_team_message')?.text).toContain('message_bot')
         expect(
           subDetailFinal.transcript.items.some(
             (i) => i.kind === 'outgoing_bot_message' && i.targetBotId === teamBOwner.id && i.targetRole === 'peer',

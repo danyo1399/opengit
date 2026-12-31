@@ -2,12 +2,12 @@
  * Unified `@handle` bot reference layer and single shared target resolver.
  *
  * Pure module free of Node, Electron, and DOM APIs so main-process tools,
- * policy pre-checks, channel helpers, Desktop renderer, and Remote Web share
+ * policy pre-checks, team helpers, Desktop renderer, and Remote Web share
  * identical handle derivation, precedence, ambiguity/shadowing, and scope-first
  * resolution semantics.
  *
  * Storage/reference separation:
- * - Persisted `id`, DB keys, home dirs, `botId` fields, channel events, tasks,
+ * - Persisted `id`, DB keys, home dirs, `botId` fields, team events, tasks,
  *   waits, guards, and media URLs stay unprefixed canonical `bot.id`.
  * - `@<canonical-id>` (stable, rename-proof) and `@<name-slug>` (dynamic from
  *   current display name via shared `slug()`) are reference syntax for tools,
@@ -48,19 +48,19 @@ export interface BotTargetCandidate {
 
 export type BotTargetScope =
   | 'direct_message'
-  | 'channel_message'
+  | 'team_message'
   | 'owner_manage'
   | 'stop_sub_bot'
-  | 'inspect_channel'
+  | 'inspect_team'
   | 'visible'
 
 export type BotHandleMetadataScope =
-  | 'channel'
+  | 'team'
   | 'children'
   | 'descendants'
   | 'peers'
   | 'all'
-  | 'inspect_channel'
+  | 'inspect_team'
   | 'owner_manage'
   | 'direct_message'
   | 'visible'
@@ -78,10 +78,10 @@ export type ResolveBotTargetErrorCode =
   | 'access_denied'
 
 export type ResolveBotTargetVisibleHintKind =
-  | 'use_channel'
+  | 'use_team'
   | 'use_direct'
   | 'use_get_bot'
-  | 'owner_only'
+  | 'leader_only'
   | 'self_only'
 
 export type ResolveBotTargetResult<T extends BotHandleNode = BotHandleNode> =
@@ -198,7 +198,7 @@ function normalizeDisplayNameKey(name: string): string {
   return name.trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
-function resolveChannelIdInternal(
+function resolveTeamIdInternal(
   botId: string,
   bots: ReadonlyArray<Pick<BotHandleNode, 'id' | 'parentBotId'>>,
 ): string | null {
@@ -221,9 +221,9 @@ function resolveChannelIdInternal(
 /**
  * Return every bot visible to `callerBotId` (including self), preserving list order:
  * - Every bot sees itself and all top-level bots.
- * - Top-level caller: self + own direct sub-bots + other top-level peer bots (never foreign sub-bots).
- * - Sub-bot caller: same-channel members (owner + self + fellow direct sub-bots) + all other top-level bots
- *   (deduplicated, preserving list order; never foreign sub-bots).
+ * - Top-level caller (team leader): self + own direct team members + other top-level peer bots (never foreign team members).
+ * - Sub-bot caller (team member): same-team members (leader + self + fellow direct team members) + all other top-level bots
+ *   (deduplicated, preserving list order; never foreign team members).
  */
 export function listVisibleBotsForCaller<T extends BotHandleNode>(
   callerBotId: string,
@@ -231,13 +231,13 @@ export function listVisibleBotsForCaller<T extends BotHandleNode>(
 ): T[] {
   const caller = bots.find((b) => b.id === callerBotId)
   if (!caller) return []
-  const callerChannelId = resolveChannelIdInternal(caller.id, bots)
+  const callerTeamId = resolveTeamIdInternal(caller.id, bots)
   if (caller.parentBotId !== null) {
     return bots.filter(
       (b) =>
         b.parentBotId === null ||
         b.id === caller.id ||
-        (callerChannelId !== null && (b.id === callerChannelId || b.parentBotId === callerChannelId)),
+        (callerTeamId !== null && (b.id === callerTeamId || b.parentBotId === callerTeamId)),
     )
   }
   return bots.filter((b) => b.parentBotId === null || b.parentBotId === caller.id)
@@ -246,8 +246,8 @@ export function listVisibleBotsForCaller<T extends BotHandleNode>(
 /**
  * Return the unfiltered handle-metadata candidate universe and any shadow-only canonical IDs
  * for an operation scope, matching the paired tool's exact resolution behavior:
- * - `'channel'` / `'inspect_channel'`: other channel members, with `caller.id` shadow-only.
- * - `'children'` / `'descendants'` / `'owner_manage'`: caller + owned direct sub-bots (`selfAllowed: true`).
+ * - `'team'` / `'inspect_team'`: other team members, with `caller.id` shadow-only.
+ * - `'children'` / `'descendants'` / `'owner_manage'`: caller + owned direct team members (`selfAllowed: true`).
  * - `'peers'` / `'direct_message'`: caller's non-self `direct_message` permitted set, with `caller.id` shadow-only.
  * - `'all'` / `'visible'`: all visible bots (`listVisibleBotsForCaller`, including `caller`).
  */
@@ -261,17 +261,17 @@ export function listHandleScopeCandidates<T extends BotHandleNode>(
     return { candidates: [], extraShadowIds: [] }
   }
   const callerIsSubBot = caller.parentBotId !== null
-  const callerChannelId = resolveChannelIdInternal(caller.id, bots)
+  const callerTeamId = resolveTeamIdInternal(caller.id, bots)
 
   switch (scope) {
-    case 'channel':
-    case 'inspect_channel': {
-      const otherChannelMembers = callerChannelId
+    case 'team':
+    case 'inspect_team': {
+      const otherTeamMembers = callerTeamId
         ? bots.filter(
-            (b) => b.id !== caller.id && (b.id === callerChannelId || b.parentBotId === callerChannelId),
+            (b) => b.id !== caller.id && (b.id === callerTeamId || b.parentBotId === callerTeamId),
           )
         : []
-      return { candidates: otherChannelMembers, extraShadowIds: [caller.id] }
+      return { candidates: otherTeamMembers, extraShadowIds: [caller.id] }
     }
     case 'children':
     case 'descendants':
@@ -400,7 +400,7 @@ type CandidateMatchResult<T extends BotHandleNode> =
  * Match a parsed reference against `candidates` with strict precedence:
  * 1. Exact canonical bot ID match (case-insensitive) — always wins, prevents hijacking/DoS.
  * 2. Current name slug match (case-insensitive + NFKD, valid slug token).
- * 3. Optional normalized display name match (for channel mentions, preserving `@"Name"` / `@Name`).
+ * 3. Optional normalized display name match (for team mentions, preserving `@"Name"` / `@Name`).
  */
 export function matchBotCandidatesByRef<T extends BotHandleNode>(
   parsed: ParsedBotTargetInput,
@@ -431,7 +431,7 @@ export function matchBotCandidatesByRef<T extends BotHandleNode>(
     }
   }
 
-  // 3. Optional normalized display name match (channel mentions).
+  // 3. Optional normalized display name match (team mentions).
   if (options?.allowDisplayName) {
     const stripped = parsed.stripped.trim()
     const unquoted =
@@ -472,14 +472,14 @@ function formatAllowedOwnerTargetsHint(
     return `Allowed target: self (${callerLabel}).`
   }
   if (ownedSubBots.length === 0) {
-    return `Allowed target: self (${callerLabel}); this bot has no direct sub-bots.`
+    return `Allowed target: self (${callerLabel}); this team leader has no team members.`
   }
   const preview = ownedSubBots
     .slice(0, 10)
     .map((c) => formatBotLabelWithHandle(c))
     .join(', ')
   const suffix = ownedSubBots.length > 10 ? `, …and ${ownedSubBots.length - 10} more` : ''
-  return `Allowed targets: self (${formatBotHandle(caller.id)}) or owned direct sub-bots: ${preview}${suffix}.`
+  return `Allowed targets: self (${formatBotHandle(caller.id)}) or direct team members: ${preview}${suffix}.`
 }
 
 function formatSelfTargetError(scope: BotTargetScope, caller: BotHandleNode): string {
@@ -487,12 +487,12 @@ function formatSelfTargetError(scope: BotTargetScope, caller: BotHandleNode): st
   switch (scope) {
     case 'direct_message':
       return 'Bot-to-bot message refused: a bot cannot send a message to itself.'
-    case 'channel_message':
+    case 'team_message':
       return `Self-mention is not allowed: "${caller.name || caller.id}" (${handle}) cannot mention itself.`
     case 'stop_sub_bot':
-      return `Cannot stop self (${handle}). Only direct sub-bots may be stopped by the channel owner.`
-    case 'inspect_channel':
-      return `Cannot inspect self (${handle}). Specify another channel member’s @handle or botId.`
+      return `Cannot stop self (${handle}). Only direct team members may be stopped by the team leader.`
+    case 'inspect_team':
+      return `Cannot inspect self (${handle}). Specify another team member’s @handle or botId.`
     default:
       return `Cannot target self (${handle}).`
   }
@@ -503,13 +503,12 @@ function formatSelfTargetError(scope: BotTargetScope, caller: BotHandleNode): st
  *
  * 1. Resolves `@<id>`, bare `<id>`, `@<name-slug>`, or bare `<name-slug>` strictly within
  *    the caller's permitted target set for `scope` (plus self checks for clear self-errors).
- * 2. Precedence: canonical ID > current name slug (> optional display name for channel mentions).
+ * 2. Precedence: canonical ID > current name slug (> optional display name for team mentions).
  * 3. Multiple matches return `ambiguous_target` with candidate `@<ids>`.
  * 4. Only if not found in the permitted set, checks the caller's OTHER already-visible set
  *    to return helpful cross-tool routing hints (`access_denied`).
- * 5. Never consults invisible bots (foreign channels' sub-bots, or peers outside a sub-bot's
- *    channel); anything outside the caller's visible universe returns generic `not_found`
- *    without leaking names, IDs, or existence.
+ * 5. Never consults invisible bots (foreign teams' members); anything outside the caller's
+ *    visible universe returns generic `not_found` without leaking names, IDs, or existence.
  */
 export function resolveBotTarget<T extends BotHandleNode>(input: {
   callerBotId: string
@@ -550,18 +549,18 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
   const parsed = parsedResult.value
 
   const callerIsSubBot = caller.parentBotId !== null
-  const callerChannelId = resolveChannelIdInternal(caller.id, input.bots)
-  const channelMembers = callerChannelId
-    ? input.bots.filter((b) => b.id === callerChannelId || b.parentBotId === callerChannelId)
+  const callerTeamId = resolveTeamIdInternal(caller.id, input.bots)
+  const teamMembers = callerTeamId
+    ? input.bots.filter((b) => b.id === callerTeamId || b.parentBotId === callerTeamId)
     : [caller]
   const directSubBots = callerIsSubBot ? [] : input.bots.filter((b) => b.parentBotId === caller.id)
   const allTopLevelBots = input.bots.filter((b) => b.parentBotId === null)
   const externalTopLevelPeers = input.bots.filter(
-    (b) => b.parentBotId === null && b.id !== caller.id && b.id !== callerChannelId,
+    (b) => b.parentBotId === null && b.id !== caller.id && b.id !== callerTeamId,
   )
-  const otherChannelMembers = channelMembers.filter((b) => b.id !== caller.id)
+  const otherTeamMembers = teamMembers.filter((b) => b.id !== caller.id)
   const siblingSubBots = callerIsSubBot
-    ? otherChannelMembers.filter((b) => b.parentBotId !== null)
+    ? otherTeamMembers.filter((b) => b.parentBotId !== null)
     : []
 
   let selfAllowed: boolean
@@ -576,29 +575,29 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
         ? allTopLevelBots
         : [...directSubBots, ...externalTopLevelPeers]
       otherVisible = callerIsSubBot ? siblingSubBots : []
-      visibleHintKind = callerIsSubBot ? 'use_channel' : undefined
+      visibleHintKind = callerIsSubBot ? 'use_team' : undefined
       break
-    case 'channel_message':
+    case 'team_message':
       selfAllowed = false
-      permittedTargets = otherChannelMembers
+      permittedTargets = otherTeamMembers
       otherVisible = externalTopLevelPeers
       visibleHintKind = 'use_direct'
       break
     case 'owner_manage':
       selfAllowed = true
       permittedTargets = callerIsSubBot ? [caller] : [caller, ...directSubBots]
-      otherVisible = callerIsSubBot ? [...otherChannelMembers, ...externalTopLevelPeers] : externalTopLevelPeers
-      visibleHintKind = callerIsSubBot ? 'self_only' : 'owner_only'
+      otherVisible = callerIsSubBot ? [...otherTeamMembers, ...externalTopLevelPeers] : externalTopLevelPeers
+      visibleHintKind = callerIsSubBot ? 'self_only' : 'leader_only'
       break
     case 'stop_sub_bot':
       selfAllowed = false
       permittedTargets = callerIsSubBot ? [] : directSubBots
-      otherVisible = callerIsSubBot ? [...otherChannelMembers, ...externalTopLevelPeers] : externalTopLevelPeers
-      visibleHintKind = 'owner_only'
+      otherVisible = callerIsSubBot ? [...otherTeamMembers, ...externalTopLevelPeers] : externalTopLevelPeers
+      visibleHintKind = 'leader_only'
       break
-    case 'inspect_channel':
+    case 'inspect_team':
       selfAllowed = false
-      permittedTargets = otherChannelMembers
+      permittedTargets = otherTeamMembers
       otherVisible = externalTopLevelPeers
       visibleHintKind = 'use_get_bot'
       break
@@ -677,20 +676,20 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
 
       switch (input.scope) {
         case 'direct_message': {
-          const parentHandle = caller.parentBotId ? formatBotHandle(caller.parentBotId) : 'its channel owner'
+          const parentHandle = caller.parentBotId ? formatBotHandle(caller.parentBotId) : 'its team leader'
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: sub-bot "${caller.name || caller.id}" can only send direct messages via message_bot to its channel owner (${parentHandle}) or top-level peer bots, not sibling sub-bot ${targetDesc}. Use post_channel_message for channel communication.`,
+            reason: `Access denied: team member "${caller.name || caller.id}" can only send direct messages via message_bot to its team leader (${parentHandle}) or top-level peer bots, not sibling team member ${targetDesc}. Use post_team_message for team communication.`,
           }
         }
-        case 'channel_message':
+        case 'team_message':
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: ${targetDesc} is not a member of this channel. Use message_bot to message another top-level peer bot.`,
+            reason: `Access denied: ${targetDesc} is not a member of this team. Use message_bot to message another top-level peer bot.`,
           }
         case 'owner_manage': {
           const allowedHint = formatAllowedOwnerTargetsHint(caller, directSubBots)
@@ -699,14 +698,14 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
               ok: false,
               code: 'access_denied',
               visibleHintKind,
-              reason: `Access denied: sub-bot ${formatBotLabelWithHandle(caller)} can only manage itself, not ${targetDesc}. ${allowedHint}`,
+              reason: `Access denied: team member ${formatBotLabelWithHandle(caller)} can only manage itself, not ${targetDesc}. ${allowedHint}`,
             }
           }
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: cannot manage ${targetDesc} because it is not a direct sub-bot owned by this bot. ${allowedHint}`,
+            reason: `Access denied: cannot manage ${targetDesc} because it is not a direct team member led by this bot. ${allowedHint}`,
           }
         }
         case 'stop_sub_bot':
@@ -715,27 +714,27 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
               ok: false,
               code: 'access_denied',
               visibleHintKind,
-              reason: 'Access denied: sub-bots cannot stop other bots. Only the channel owner may stop sub-bots.',
+              reason: 'Access denied: team members cannot stop other bots. Only the team leader may stop team members.',
             }
           }
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: cannot stop ${targetDesc} because it is not a sub-bot in this channel.`,
+            reason: `Access denied: cannot stop ${targetDesc} because it is not a member of this team.`,
           }
-        case 'inspect_channel':
+        case 'inspect_team':
           return {
             ok: false,
             code: 'access_denied',
             visibleHintKind,
-            reason: `Access denied: cannot inspect ${targetDesc} because it is not a member of this channel. Use get_bot to inspect visible peer bots.`,
+            reason: `Access denied: cannot inspect ${targetDesc} because it is not a member of this team. Use get_bot to inspect visible peer bots.`,
           }
       }
     }
   }
 
-  // Step 3: Outside the caller's visible universe (or nonexistent) -> generic not_found (zero leakage).
+  // Step 5: Outside the caller's visible universe (or nonexistent) -> generic not_found (zero leakage).
   switch (input.scope) {
     case 'visible':
       return {
@@ -749,11 +748,11 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
         code: 'not_found',
         reason: `Target bot "${parsed.raw}" was not found or is not accessible. ${formatAllowedOwnerTargetsHint(caller, directSubBots)}`,
       }
-    case 'channel_message':
+    case 'team_message':
       return {
         ok: false,
         code: 'not_found',
-        reason: `Unknown channel member "${parsed.raw}". Use list_bots (scope: "channel") to see current channel members.`,
+        reason: `Unknown team member "${parsed.raw}". Use list_bots (scope: "team") to see current team members.`,
       }
     default:
       return {

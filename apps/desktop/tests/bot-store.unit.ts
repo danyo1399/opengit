@@ -47,7 +47,7 @@ const botsApiMock = {
   listPinnedMessages: vi.fn(),
   setMessagePinned: vi.fn(),
   searchMessages: vi.fn(),
-  getChannel: vi.fn(),
+  getTeam: vi.fn(),
   listTasks: vi.fn(),
   cancelTask: vi.fn(),
 }
@@ -583,30 +583,30 @@ describe('botStore', () => {
     expect(useBots.getState().bots[0].groupId).toBe('grp-a')
   })
 
-  it('does not mark a channel viewed during background loadChannel reloads triggered by observeChannelEvent', async () => {
+  it('does not mark a team viewed during background loadTeam reloads triggered by observeTeamEvent', async () => {
     const owner = makeBot({
       id: 'bot-owner',
       name: 'Owner',
-      channel: {
-        channelId: 'bot-owner',
-        subBotCount: 0,
-        activeSubBotCount: 0,
+      team: {
+        teamId: 'bot-owner',
+        memberCount: 0,
+        activeMemberCount: 0,
         latestSeq: 1,
         latestEventAt: 1000,
-        latestEventType: 'channel.created',
-        latestEventPreview: 'Channel created',
+        latestEventType: 'team.created',
+        latestEventPreview: 'Team created',
       },
     })
     useBots.getState().syncBots({ bots: [owner], models: [MODEL], defaultModel: MODEL })
 
     const initialDetail = {
-      channelId: owner.id,
-      ownerBotId: owner.id,
+      teamId: owner.id,
+      leaderBotId: owner.id,
       participants: [
         {
           botId: owner.id,
           name: owner.name,
-          role: 'owner' as const,
+          role: 'leader' as const,
           status: 'idle' as const,
           busy: false,
           compacting: false,
@@ -622,11 +622,11 @@ describe('botStore', () => {
       ],
       events: [
         {
-          channelId: owner.id,
+          teamId: owner.id,
           seq: 1,
-          type: 'channel.created' as const,
+          type: 'team.created' as const,
           actorBotId: owner.id,
-          payload: { ownerBotId: owner.id, ownerName: owner.name },
+          payload: { leaderBotId: owner.id, leaderName: owner.name },
           at: 1000,
         },
       ],
@@ -637,24 +637,24 @@ describe('botStore', () => {
       totalEvents: 1,
     }
 
-    botsApiMock.getChannel.mockResolvedValueOnce(initialDetail)
-    await useBots.getState().loadChannel(owner.id)
-    // loadChannel alone does not mark the channel viewed; BotChannelView calls markChannelViewed when mounted.
-    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBeUndefined()
+    botsApiMock.getTeam.mockResolvedValueOnce(initialDetail)
+    await useBots.getState().loadTeam(owner.id)
+    // loadTeam alone does not mark the team viewed; BotTeamView calls markTeamViewed when mounted.
+    expect(useBots.getState().teamLastViewedSeqById[owner.id]).toBeUndefined()
 
-    useBots.getState().markChannelViewed(owner.id, 1)
-    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(1)
+    useBots.getState().markTeamViewed(owner.id, 1)
+    expect(useBots.getState().teamLastViewedSeqById[owner.id]).toBe(1)
 
-    // Simulate Channel sub-view closed while a live bot.joined event arrives and triggers a background reload.
+    // Simulate Team sub-view closed while a live bot.joined event arrives and triggers a background reload.
     const joinedEvent = {
-      channelId: owner.id,
+      teamId: owner.id,
       seq: 2,
       type: 'bot.joined' as const,
       actorBotId: owner.id,
-      payload: { botId: 'bot-sub', botName: 'Worker', role: 'sub-bot' as const },
+      payload: { botId: 'bot-sub', botName: 'Worker', role: 'member' as const },
       at: 2000,
     }
-    botsApiMock.getChannel.mockResolvedValueOnce({
+    botsApiMock.getTeam.mockResolvedValueOnce({
       ...initialDetail,
       events: [...initialDetail.events, joinedEvent],
       newestSeq: 2,
@@ -662,23 +662,23 @@ describe('botStore', () => {
       totalEvents: 2,
     })
 
-    useBots.getState().observeChannelEvent({
-      channelId: owner.id,
+    useBots.getState().observeTeamEvent({
+      teamId: owner.id,
       event: joinedEvent,
       latestSeq: 2,
     })
     await Promise.resolve()
     await Promise.resolve()
 
-    expect(botsApiMock.getChannel).toHaveBeenCalledTimes(2)
-    expect(useBots.getState().channelsById[owner.id]?.latestSeq).toBe(2)
-    expect(useBots.getState().bots[0].channel?.latestSeq).toBe(2)
+    expect(botsApiMock.getTeam).toHaveBeenCalledTimes(2)
+    expect(useBots.getState().teamsById[owner.id]?.latestSeq).toBe(2)
+    expect(useBots.getState().bots[0].team?.latestSeq).toBe(2)
     // Unseen activity indicator remains active (last viewed stays at 1 < latestSeq 2) until explicitly viewed.
-    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(1)
+    expect(useBots.getState().teamLastViewedSeqById[owner.id]).toBe(1)
 
-    // Re-opening Channel view explicitly marks it viewed up to seq 2.
-    useBots.getState().markChannelViewed(owner.id, 2)
-    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(2)
+    // Re-opening Team view explicitly marks it viewed up to seq 2.
+    useBots.getState().markTeamViewed(owner.id, 2)
+    expect(useBots.getState().teamLastViewedSeqById[owner.id]).toBe(2)
   })
 
   it('clears transcript, pagination, pins, pending quote, queued dock, and bot summary on newConversation and bots:conversation-cleared broadcasts', async () => {
@@ -768,7 +768,7 @@ describe('botStore', () => {
     expect(useBots.getState().conversationClearedAtByBot[bot.id]).toBeUndefined()
   })
 
-  it('recovers to parent channel when deleting an open sub-bot or when removed externally, and resets on parent cascade delete', async () => {
+  it('recovers to parent team when deleting an open sub-bot or when removed externally, and resets on parent cascade delete', async () => {
     const parent = makeBot({ id: 'parent-1', name: 'Parent Bot', parentBotId: null })
     const sub = makeBot({ id: 'sub-1', name: 'Worker Sub', parentBotId: parent.id })
 
@@ -787,9 +787,9 @@ describe('botStore', () => {
       reasoningEffort: 'medium',
       models: [MODEL],
     }))
-    botsApiMock.getChannel.mockResolvedValue({
-      channelId: parent.id,
-      ownerBotId: parent.id,
+    botsApiMock.getTeam.mockResolvedValue({
+      teamId: parent.id,
+      leaderBotId: parent.id,
       participants: [],
       events: [],
       hasMore: false,
@@ -804,13 +804,13 @@ describe('botStore', () => {
     await useBots.getState().openBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(sub.id)
 
-    // 1. Deleting the currently open sub-bot navigates back to parent's channel.
+    // 1. Deleting the currently open sub-bot navigates back to parent's team.
     await useBots.getState().deleteBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(parent.id)
     expect(botsApiMock.open).toHaveBeenCalledWith(parent.id)
-    expect(botsApiMock.getChannel).toHaveBeenCalledWith(parent.id, expect.anything())
+    expect(botsApiMock.getTeam).toHaveBeenCalledWith(parent.id, expect.anything())
 
-    // 2. External deletion (syncBots dropping active sub-bot) recovers to parent's channel with notice toast.
+    // 2. External deletion (syncBots dropping active sub-bot) recovers to parent's team with notice toast.
     useBots.getState().syncBots({ bots: [parent, sub] })
     await useBots.getState().openBot(sub.id)
     expect(useBots.getState().activeBotId).toBe(sub.id)
@@ -820,7 +820,7 @@ describe('botStore', () => {
     expect(useBots.getState().activeBotId).toBe(parent.id)
     expect(toastMock).toHaveBeenCalledWith(
       'info',
-      'Sub-bot removed',
+      'Team member removed',
       expect.stringContaining('Worker Sub'),
     )
 
@@ -833,8 +833,8 @@ describe('botStore', () => {
     expect(useBots.getState().activeBotId).toBeNull()
     expect(toastMock).toHaveBeenCalledWith(
       'info',
-      'Sub-bot removed',
-      expect.stringContaining('parent bot were deleted'),
+      'Team member removed',
+      expect.stringContaining('team leader were deleted'),
     )
 
     // 4. Deleting parent locally while child sub-bot is open clears activeBotId cleanly.
@@ -844,20 +844,20 @@ describe('botStore', () => {
     expect(useBots.getState().activeBotId).toBeNull()
   })
 
-  it('loads, live-syncs active task indicators on bot list and channel roster, and cancels tasks', async () => {
+  it('loads, live-syncs active task indicators on bot list and team roster, and cancels tasks', async () => {
     const owner = makeBot({ id: 'bot-owner', name: 'Owner' })
     const sub = makeBot({ id: 'bot-sub', name: 'Sub', parentBotId: 'bot-owner' })
     useBots.getState().syncBots({ bots: [owner, sub], models: [MODEL], defaultModel: MODEL })
     useBots.setState({
-      channelsById: {
+      teamsById: {
         'bot-owner': {
-          channelId: 'bot-owner',
-          ownerBotId: 'bot-owner',
+          teamId: 'bot-owner',
+          leaderBotId: 'bot-owner',
           participants: [
             {
               botId: 'bot-sub',
               name: 'Sub',
-              role: 'sub-bot',
+              role: 'member',
               status: 'idle',
               busy: false,
               compacting: false,
@@ -912,7 +912,7 @@ describe('botStore', () => {
     expect(loaded).toHaveLength(1)
     expect(useBots.getState().countsByBot['bot-sub']?.activeTasks).toBe(1)
 
-    // Live bots:tasks sync updates both bot list activeTasks AND channel participant roster activeTasks!
+    // Live bots:tasks sync updates both bot list activeTasks AND team participant roster activeTasks!
     useBots.getState().syncBotTasks({
       botId: 'bot-sub',
       activeSummary: {
@@ -925,7 +925,7 @@ describe('botStore', () => {
       at: 1100,
     })
     expect(useBots.getState().bots.find((b) => b.id === 'bot-sub')?.activeTasks?.activeCount).toBe(1)
-    expect(useBots.getState().channelsById['bot-owner']?.participants[0]?.activeTasks?.activeCount).toBe(1)
+    expect(useBots.getState().teamsById['bot-owner']?.participants[0]?.activeTasks?.activeCount).toBe(1)
 
     // Cancel task delegates to API and returns structured result
     botsApiMock.cancelTask.mockResolvedValueOnce({

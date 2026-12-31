@@ -1,13 +1,13 @@
 /**
- * Read-only Desktop Bot Channel sub-view for a top-level bot.
+ * Read-only Desktop Bot Team sub-view for a top-level bot (team leader).
  *
  * Displays:
- * - Participant strip/list (owner + direct sub-bots + left/deleted participants)
+ * - Team roster (team leader + direct team members + optional left/deleted members)
  *   with avatars, current names, active/waiting/idle/left status, high-water marks,
- *   and per-sub-bot actions (open transcript, stop, delete).
- * - Search bar and message vs lifecycle event filters.
- * - Chronological, live-updating, paginated stream of immutable channel events
- *   (`channel.created`, `bot.joined`, `bot.left`, `bot.renamed`, `message.posted`, `bot.turn.settled`),
+ *   solo-team empty state, and per-member actions (open, preview transcript, stop, delete).
+ * - Search bar and message vs lifecycle activity filters.
+ * - Chronological, live-updating, paginated stream of immutable team activity events
+ *   (`team.created`, `bot.joined`, `bot.left`, `bot.renamed`, `message.posted`, `bot.turn.settled`),
  *   projecting mentions using current bot names with `nameAtSend` fallback.
  * - Read-only participant transcript drawer reusing the shared Bot chat transcript
  *   renderer (`BotTranscriptItem`) and `botStore` live/paginated transcript pipeline.
@@ -35,7 +35,6 @@ import {
   LoaderCircle,
   MessageSquare,
   Pencil,
-  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -44,6 +43,7 @@ import {
   Trash2,
   UserMinus,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react'
 import type { AgentTranscriptItem } from '@shared/agentChat'
@@ -58,17 +58,17 @@ import {
   fallbackBotAvatarEmoji,
   formatBotActiveTasksTooltip,
   formatBotMessageTime,
-  projectChannelMessageText,
-  resolveChannelDisplayName,
-  resolveChannelEventMentionsForDisplay,
+  projectTeamMessageText,
   resolveQuoteAuthorLabel,
-  selectChannelRosterParticipants,
+  resolveTeamDisplayName,
+  resolveTeamEventMentionsForDisplay,
+  selectTeamRosterParticipants,
   type BotAvatarColorId,
-  type BotChannelEvent,
-  type BotChannelEventFilter,
-  type BotChannelParticipant,
   type BotMessagePin,
   type BotSummary,
+  type BotTeamEvent,
+  type BotTeamEventFilter,
+  type BotTeamParticipant,
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
@@ -99,7 +99,7 @@ const SEARCH_DEBOUNCE_MS = 200
 const EMPTY_TRANSCRIPT_ITEMS: readonly AgentTranscriptItem[] = []
 const EMPTY_PINS: BotMessagePin[] = []
 
-function participantAvatarSubject(p: BotChannelParticipant): BotAvatarSubject {
+function participantAvatarSubject(p: BotTeamParticipant): BotAvatarSubject {
   return {
     id: p.botId,
     name: p.name,
@@ -115,7 +115,7 @@ function participantAvatarSubject(p: BotChannelParticipant): BotAvatarSubject {
 function avatarForBotId(
   botId: string,
   fallbackName: string,
-  participantsById: ReadonlyMap<string, BotChannelParticipant>,
+  participantsById: ReadonlyMap<string, BotTeamParticipant>,
   botsById: ReadonlyMap<string, BotSummary>,
 ): BotAvatarSubject {
   const p = participantsById.get(botId)
@@ -132,7 +132,7 @@ function avatarForBotId(
   }
 }
 
-function statusLabel(status: BotChannelParticipant['status']): string {
+function statusLabel(status: BotTeamParticipant['status']): string {
   switch (status) {
     case 'active':
       return 'Active'
@@ -148,12 +148,12 @@ function statusLabel(status: BotChannelParticipant['status']): string {
 export function ParticipantTranscriptDrawer({
   participant,
   homeDir,
-  onOpenSubBot,
+  onOpenMember,
   onClose,
 }: {
-  participant: BotChannelParticipant
+  participant: BotTeamParticipant
   homeDir: string
-  onOpenSubBot?: () => void
+  onOpenMember?: () => void
   onClose: () => void
 }) {
   const botId = participant.botId
@@ -210,8 +210,8 @@ export function ParticipantTranscriptDrawer({
     const state = useBots.getState()
     const existingTranscript = state.transcripts[botId]
     const existingPage = state.transcriptPagination[botId]
-    // Preserve an already-loaded, non-detached transcript for the active root bot so
-    // inspecting the owner inside Channel never discards its loaded scroll history.
+    // Preserve an already-loaded, non-detached transcript for the active leader bot so
+    // inspecting the leader inside Team never discards its loaded scroll history.
     if (botId === state.activeBotId && existingTranscript && !existingPage?.hasNewer) {
       return
     }
@@ -302,7 +302,7 @@ export function ParticipantTranscriptDrawer({
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
-    mountKey: 'channel-drawer',
+    mountKey: 'team-drawer',
     cssVarPrefix: '--og-vlist-bots',
   })
 
@@ -507,32 +507,32 @@ export function ParticipantTranscriptDrawer({
 
   return (
     <aside
-      className="og-bots__channel-drawer"
+      className="og-bots__team-drawer"
       aria-label={`Transcript for ${participant.name}`}
-      data-testid="bot-channel-transcript-drawer"
+      data-testid="bot-team-transcript-drawer"
       data-bot-id={botId}
     >
-      <div className="og-bots__channel-drawer-head">
-        <div className="og-bots__channel-drawer-title">
+      <div className="og-bots__team-drawer-head">
+        <div className="og-bots__team-drawer-title">
           <BotAvatar bot={participantAvatar} size="sm" />
-          <div className="og-bots__channel-drawer-meta">
-            <span className="og-bots__channel-drawer-name" data-testid="bot-channel-drawer-name">
+          <div className="og-bots__team-drawer-meta">
+            <span className="og-bots__team-drawer-name" data-testid="bot-team-drawer-name">
               {participant.name}
             </span>
-            <span className="og-bots__channel-drawer-sub">
-              {participant.role === 'owner' ? 'Owner' : 'Sub-bot'} · {statusLabel(participant.status)} · Transcript (read-only)
+            <span className="og-bots__team-drawer-sub">
+              {participant.role === 'leader' ? 'Team leader' : 'Team member'} · {statusLabel(participant.status)} · Transcript (read-only)
             </span>
           </div>
         </div>
-        <div className="og-bots__channel-drawer-actions">
-          {participant.role === 'sub-bot' && onOpenSubBot && (
+        <div className="og-bots__team-drawer-actions">
+          {participant.role === 'member' && onOpenMember && (
             <Button
               size="sm"
               icon={ArrowUpRight}
-              onClick={onOpenSubBot}
-              data-testid="bot-channel-drawer-open-subbot"
+              onClick={onOpenMember}
+              data-testid="bot-team-drawer-open-member"
             >
-              Open sub-bot
+              Open member
             </Button>
           )}
           <IconButton
@@ -542,7 +542,7 @@ export function ParticipantTranscriptDrawer({
             size="sm"
             disabled={loadingLatest}
             onClick={handleRefresh}
-            data-testid="bot-channel-drawer-refresh"
+            data-testid="bot-team-drawer-refresh"
           />
           <IconButton
             icon={X}
@@ -550,16 +550,16 @@ export function ParticipantTranscriptDrawer({
             tip="Close transcript drawer"
             size="sm"
             onClick={onClose}
-            data-testid="bot-channel-drawer-close"
+            data-testid="bot-team-drawer-close"
           />
         </div>
       </div>
 
-      <div className="og-chat__transcript-wrap og-bots__channel-drawer-wrap">
+      <div className="og-chat__transcript-wrap og-bots__team-drawer-wrap">
         <div
           ref={scrollerRef}
-          className="og-chat__transcript og-bots__transcript og-bots__channel-drawer-body"
-          data-testid="bot-channel-drawer-messages"
+          className="og-chat__transcript og-bots__transcript og-bots__team-drawer-body"
+          data-testid="bot-team-drawer-messages"
           data-loaded-count={String(visibleItems.length)}
           onScroll={() => {
             handleScroll()
@@ -569,7 +569,7 @@ export function ParticipantTranscriptDrawer({
           onContextMenu={openDrawerContextMenu}
         >
           {loadingInitial ? (
-            <div className="og-bots__channel-empty">
+            <div className="og-bots__team-empty">
               <LoaderCircle className="og-spin" aria-hidden /> Loading transcript…
             </div>
           ) : loadError && !transcript ? (
@@ -617,7 +617,7 @@ export function ParticipantTranscriptDrawer({
               )}
 
               {visibleItems.length === 0 ? (
-                <div className="og-bots__channel-empty" data-testid="bot-channel-drawer-empty">
+                <div className="og-bots__team-empty" data-testid="bot-team-drawer-empty">
                   {conversationClearedAt !== null
                     ? `New conversation started. No transcript messages yet for ${participant.name}.`
                     : `No transcript messages yet for ${participant.name}.`}
@@ -744,19 +744,19 @@ export function ParticipantTranscriptDrawer({
   )
 }
 
-export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () => void }) {
+export function BotTeamView({ bot, onBack }: { bot: BotSummary; onBack: () => void }) {
   const allBots = useBots((state) => state.bots)
   const degraded = useBots((state) => state.degraded)
-  const detail = useBots((state) => state.channelsById[bot.id] ?? null)
-  const loading = useBots((state) => Boolean(state.channelLoadingById[bot.id]))
-  const error = useBots((state) => state.channelErrorById[bot.id] ?? null)
-  const { loadChannel, markChannelViewed, abortBot, openBot } = useBots.getState()
+  const detail = useBots((state) => state.teamsById[bot.id] ?? null)
+  const loading = useBots((state) => Boolean(state.teamLoadingById[bot.id]))
+  const error = useBots((state) => state.teamErrorById[bot.id] ?? null)
+  const { loadTeam, markTeamViewed, abortBot, openBot } = useBots.getState()
 
-  const [filter, setFilter] = useState<BotChannelEventFilter>('all')
+  const [filter, setFilter] = useState<BotTeamEventFilter>('all')
   const [searchInput, setSearchInput] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [drawerBotId, setDrawerBotId] = useState<string | null>(null)
-  const [showDeletedChannelId, setShowDeletedChannelId] = useState<string | null>(null)
+  const [showDeletedTeamId, setShowDeletedTeamId] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const participantListId = useId()
   const streamRef = useRef<HTMLDivElement>(null)
@@ -767,11 +767,11 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
   }, [searchInput])
 
   useEffect(() => {
-    void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
-  }, [bot.id, filter, debouncedSearch, loadChannel])
+    void loadTeam(bot.id, { filter, query: debouncedSearch || undefined })
+  }, [bot.id, filter, debouncedSearch, loadTeam])
 
   // Refresh participant status when bot summaries update (busy/idle/name/backend/unread changes).
-  const subBotsSignature = useMemo(
+  const membersSignature = useMemo(
     () =>
       allBots
         .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
@@ -782,12 +782,12 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         .join('|'),
     [allBots, bot.id],
   )
-  const prevSigRef = useRef(subBotsSignature)
+  const prevSigRef = useRef(membersSignature)
   useEffect(() => {
-    if (prevSigRef.current === subBotsSignature) return
-    prevSigRef.current = subBotsSignature
-    void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
-  }, [subBotsSignature, bot.id, filter, debouncedSearch, loadChannel])
+    if (prevSigRef.current === membersSignature) return
+    prevSigRef.current = membersSignature
+    void loadTeam(bot.id, { filter, query: debouncedSearch || undefined })
+  }, [membersSignature, bot.id, filter, debouncedSearch, loadTeam])
 
   useEffect(() => {
     if (!drawerBotId) return
@@ -802,17 +802,17 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
 
   useEffect(() => {
     if (detail) {
-      markChannelViewed(bot.id, detail.latestSeq)
+      markTeamViewed(bot.id, detail.latestSeq)
     }
-  }, [bot.id, detail?.latestSeq, markChannelViewed])
+  }, [bot.id, detail?.latestSeq, markTeamViewed])
 
-  // Reset drawer and view-local controls when switching bots.
+  // Reset drawer and view-local controls when switching teams.
   useEffect(() => {
     setDrawerBotId(null)
     setFilter('all')
     setSearchInput('')
     setDebouncedSearch('')
-    setShowDeletedChannelId(null)
+    setShowDeletedTeamId(null)
   }, [bot.id])
 
   const botsById = useMemo(() => new Map(allBots.map((b) => [b.id, b])), [allBots])
@@ -831,18 +831,22 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
 
   const participants = detail?.participants ?? []
   const participantsById = useMemo(() => new Map(participants.map((p) => [p.botId, p])), [participants])
-  const showDeletedForChannel = showDeletedChannelId === bot.id
+  const showDeletedForTeam = showDeletedTeamId === bot.id
   const roster = useMemo(
-    () => selectChannelRosterParticipants(participants, { showDeleted: showDeletedForChannel }),
-    [participants, showDeletedForChannel],
+    () => selectTeamRosterParticipants(participants, { showDeleted: showDeletedForTeam }),
+    [participants, showDeletedForTeam],
   )
-  const showDeleted = showDeletedForChannel && roster.hasDeleted
+  const showDeleted = showDeletedForTeam && roster.hasDeleted
+  const hasLiveMembers = useMemo(
+    () => participants.some((p) => p.role === 'member' && p.status !== 'left'),
+    [participants],
+  )
 
   useEffect(() => {
-    if (detail && !roster.hasDeleted && showDeletedChannelId === bot.id) {
-      setShowDeletedChannelId(null)
+    if (detail && !roster.hasDeleted && showDeletedTeamId === bot.id) {
+      setShowDeletedTeamId(null)
     }
-  }, [bot.id, detail, roster.hasDeleted, showDeletedChannelId])
+  }, [bot.id, detail, roster.hasDeleted, showDeletedTeamId])
 
   const drawerParticipant = drawerBotId
     ? (participants.find((p) => p.botId === drawerBotId && p.status !== 'left') ?? null)
@@ -858,7 +862,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     if (!detail || !detail.hasMore || detail.oldestSeq === null || loadingOlder) return
     setLoadingOlder(true)
     try {
-      await loadChannel(bot.id, {
+      await loadTeam(bot.id, {
         beforeSeq: detail.oldestSeq,
         filter,
         query: debouncedSearch || undefined,
@@ -867,37 +871,37 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     } finally {
       setLoadingOlder(false)
     }
-  }, [bot.id, detail, filter, debouncedSearch, loadingOlder, loadChannel])
+  }, [bot.id, detail, filter, debouncedSearch, loadingOlder, loadTeam])
 
-  const handleDeleteSubBot = useCallback(
-    async (participant: BotChannelParticipant) => {
-      if (degraded || participant.role !== 'sub-bot' || participant.status === 'left') return
+  const handleDeleteMember = useCallback(
+    async (participant: BotTeamParticipant) => {
+      if (degraded || participant.role !== 'member' || participant.status === 'left') return
       const deleted = await confirmDeleteBot({
         id: participant.botId,
         name: participant.name,
         parentBotId: bot.id,
-        channel: null,
+        team: null,
       })
       if (deleted) {
         if (drawerBotId === participant.botId) setDrawerBotId(null)
-        await loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
+        await loadTeam(bot.id, { filter, query: debouncedSearch || undefined })
       }
     },
-    [bot.id, degraded, drawerBotId, filter, debouncedSearch, loadChannel],
+    [bot.id, degraded, drawerBotId, filter, debouncedSearch, loadTeam],
   )
 
-  const handleStopSubBot = useCallback(
-    async (participant: BotChannelParticipant) => {
-      if (participant.role !== 'sub-bot' || participant.status === 'left') return
+  const handleStopMember = useCallback(
+    async (participant: BotTeamParticipant) => {
+      if (participant.role !== 'member' || participant.status === 'left') return
       await abortBot(participant.botId)
-      await loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
+      await loadTeam(bot.id, { filter, query: debouncedSearch || undefined })
     },
-    [abortBot, bot.id, filter, debouncedSearch, loadChannel],
+    [abortBot, bot.id, filter, debouncedSearch, loadTeam],
   )
 
-  const handleNewSubBotConversation = useCallback(
-    async (participant: BotChannelParticipant) => {
-      if (degraded || participant.role !== 'sub-bot' || participant.status === 'left' || participant.busy) return
+  const handleNewMemberConversation = useCallback(
+    async (participant: BotTeamParticipant) => {
+      if (degraded || participant.role !== 'member' || participant.status === 'left' || participant.busy) return
       const summary = botsById.get(participant.botId)
       await confirmNewConversation(
         summary ?? {
@@ -909,28 +913,28 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     [botsById, degraded],
   )
 
-  const renderEvent = (ev: BotChannelEvent) => {
+  const renderEvent = (ev: BotTeamEvent) => {
     const timeText = formatBotMessageTime(ev.at)
     switch (ev.type) {
       case 'message.posted': {
-        const senderName = resolveChannelDisplayName(
+        const senderName = resolveTeamDisplayName(
           ev.payload.senderBotId,
           ev.payload.senderNameAtSend,
           currentNameById,
         )
         const senderDeleted = !currentNameById.has(ev.payload.senderBotId)
-        const displayMentions = resolveChannelEventMentionsForDisplay(ev.payload)
+        const displayMentions = resolveTeamEventMentionsForDisplay(ev.payload)
         const hasReply = typeof ev.payload.replyToSeq === 'number'
         const replyAuthorBotId = ev.payload.replyToAuthorBotId
         const replyAuthorName = replyAuthorBotId
-          ? resolveChannelDisplayName(
+          ? resolveTeamDisplayName(
               replyAuthorBotId,
               ev.payload.replyToAuthorNameAtSend ?? replyAuthorBotId,
               currentNameById,
             )
           : ev.payload.replyToAuthorNameAtSend?.trim() || ''
         const replyAuthorDeleted = Boolean(replyAuthorBotId && !currentNameById.has(replyAuthorBotId))
-        const projectedText = projectChannelMessageText(ev.payload.text, ev.payload.mentions, currentNameById)
+        const projectedText = projectTeamMessageText(ev.payload.text, ev.payload.mentions, currentNameById)
         const senderAvatar = avatarForBotId(
           ev.payload.senderBotId,
           senderName,
@@ -940,23 +944,23 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         return (
           <li
             key={ev.seq}
-            className="og-bots__channel-event og-bots__channel-event--message"
-            data-testid="bot-channel-event"
+            className="og-bots__team-event og-bots__team-event--message"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <div className="og-bots__channel-event-head">
+            <div className="og-bots__team-event-head">
               <BotAvatar bot={senderAvatar} size="sm" />
-              <span className="og-bots__channel-event-actor" data-deleted={senderDeleted ? 'true' : 'false'}>
+              <span className="og-bots__team-event-actor" data-deleted={senderDeleted ? 'true' : 'false'}>
                 {senderName}
               </span>
               {displayMentions.length > 0 && (
                 <>
-                  <span className="og-bots__channel-event-arrow" aria-hidden>
+                  <span className="og-bots__team-event-arrow" aria-hidden>
                     →
                   </span>
                   {displayMentions.map((mention) => {
-                    const recipientName = resolveChannelDisplayName(
+                    const recipientName = resolveTeamDisplayName(
                       mention.botId,
                       mention.nameAtSend,
                       currentNameById,
@@ -966,10 +970,10 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       <span
                         key={mention.botId}
                         className={cx(
-                          'og-bots__channel-mention-chip',
-                          recipientDeleted && 'og-bots__channel-mention-chip--deleted',
+                          'og-bots__team-mention-chip',
+                          recipientDeleted && 'og-bots__team-mention-chip--deleted',
                         )}
-                        data-testid="bot-channel-mention"
+                        data-testid="bot-team-mention"
                         data-bot-id={mention.botId}
                         data-deleted={recipientDeleted ? 'true' : 'false'}
                       >
@@ -979,27 +983,27 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                   })}
                 </>
               )}
-              <span className="og-bots__channel-event-meta">
-                <span className="og-bots__channel-seq">#{ev.seq}</span>
-                <span className="og-bots__channel-time">{timeText}</span>
+              <span className="og-bots__team-event-meta">
+                <span className="og-bots__team-seq">#{ev.seq}</span>
+                <span className="og-bots__team-time">{timeText}</span>
               </span>
             </div>
             {hasReply && (
               <div
-                className="og-bots__channel-reply-context"
-                data-testid="bot-channel-reply-context"
+                className="og-bots__team-reply-context"
+                data-testid="bot-team-reply-context"
                 data-reply-to-seq={String(ev.payload.replyToSeq)}
               >
-                <CornerDownRight className="og-bots__channel-reply-icon" aria-hidden />
-                <span className="og-bots__channel-reply-ref">
-                  Replying to <span className="og-bots__channel-seq">#{ev.payload.replyToSeq}</span>
+                <CornerDownRight className="og-bots__team-reply-icon" aria-hidden />
+                <span className="og-bots__team-reply-ref">
+                  Replying to <span className="og-bots__team-seq">#{ev.payload.replyToSeq}</span>
                   {replyAuthorName && (
                     <>
                       {' · '}
                       <span
                         className={cx(
-                          'og-bots__channel-reply-author',
-                          replyAuthorDeleted && 'og-bots__channel-reply-author--deleted',
+                          'og-bots__team-reply-author',
+                          replyAuthorDeleted && 'og-bots__team-reply-author--deleted',
                         )}
                         data-deleted={replyAuthorDeleted ? 'true' : 'false'}
                       >
@@ -1009,14 +1013,14 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                   )}
                 </span>
                 {ev.payload.replyToPreview && (
-                  <span className="og-bots__channel-reply-preview" data-testid="bot-channel-reply-preview">
+                  <span className="og-bots__team-reply-preview" data-testid="bot-team-reply-preview">
                     {ev.payload.replyToPreview}
                   </span>
                 )}
               </div>
             )}
             {projectedText && (
-              <div className="og-bots__channel-event-body selectable" data-testid="bot-channel-event-text">
+              <div className="og-bots__team-event-body selectable" data-testid="bot-team-event-text">
                 <MarkdownView
                   source={projectedText}
                   path=""
@@ -1031,9 +1035,9 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
               </div>
             )}
             {ev.payload.attachments && ev.payload.attachments.length > 0 && (
-              <div className="og-bots__channel-event-atts">
+              <div className="og-bots__team-event-atts">
                 {ev.payload.attachments.map((att, index) => (
-                  <span key={`${att.name}-${index}`} className="og-bots__channel-att-pill">
+                  <span key={`${att.name}-${index}`} className="og-bots__team-att-pill">
                     {att.name}
                   </span>
                 ))}
@@ -1043,101 +1047,101 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         )
       }
       case 'bot.turn.settled': {
-        const botName = resolveChannelDisplayName(ev.payload.botId, ev.payload.botNameAtSend, currentNameById)
+        const botName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botNameAtSend, currentNameById)
         const isError = ev.payload.status === 'error'
         const botAvatar = avatarForBotId(ev.payload.botId, botName, participantsById, botsById)
         return (
           <li
             key={ev.seq}
             className={cx(
-              'og-bots__channel-event og-bots__channel-event--settled',
-              isError && 'og-bots__channel-event--error',
+              'og-bots__team-event og-bots__team-event--settled',
+              isError && 'og-bots__team-event--error',
             )}
-            data-testid="bot-channel-event"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <div className="og-bots__channel-event-head">
+            <div className="og-bots__team-event-head">
               <BotAvatar bot={botAvatar} size="sm" />
-              <span className="og-bots__channel-event-actor">{botName}</span>
-              <span className={cx('og-bots__channel-badge', isError ? 'og-bots__channel-badge--error' : 'og-bots__channel-badge--ok')}>
+              <span className="og-bots__team-event-actor">{botName}</span>
+              <span className={cx('og-bots__team-badge', isError ? 'og-bots__team-badge--error' : 'og-bots__team-badge--ok')}>
                 {isError ? <AlertTriangle aria-hidden /> : <CheckCircle2 aria-hidden />}
                 {isError ? 'Error' : 'Settled'}
               </span>
-              <span className="og-bots__channel-event-meta">
-                <span className="og-bots__channel-seq">#{ev.seq}</span>
-                <span className="og-bots__channel-time">{timeText}</span>
+              <span className="og-bots__team-event-meta">
+                <span className="og-bots__team-seq">#{ev.seq}</span>
+                <span className="og-bots__team-time">{timeText}</span>
               </span>
             </div>
-            <div className="og-bots__channel-event-body selectable" data-testid="bot-channel-event-text">
+            <div className="og-bots__team-event-body selectable" data-testid="bot-team-event-text">
               {ev.payload.summary}
             </div>
           </li>
         )
       }
-      case 'channel.created': {
-        const ownerName = resolveChannelDisplayName(
-          ev.payload.ownerBotId,
-          ev.payload.ownerName,
+      case 'team.created': {
+        const leaderName = resolveTeamDisplayName(
+          ev.payload.leaderBotId,
+          ev.payload.leaderName,
           currentNameById,
         )
         return (
           <li
             key={ev.seq}
-            className="og-bots__channel-event og-bots__channel-event--lifecycle"
-            data-testid="bot-channel-event"
+            className="og-bots__team-event og-bots__team-event--lifecycle"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <Hash className="og-bots__channel-lifecycle-icon" aria-hidden />
-            <span className="og-bots__channel-lifecycle-text">
-              Channel created by <strong>{ownerName}</strong>
+            <Hash className="og-bots__team-lifecycle-icon" aria-hidden />
+            <span className="og-bots__team-lifecycle-text">
+              Team created by <strong>{leaderName}</strong>
             </span>
-            <span className="og-bots__channel-event-meta">
-              <span className="og-bots__channel-seq">#{ev.seq}</span>
-              <span className="og-bots__channel-time">{timeText}</span>
+            <span className="og-bots__team-event-meta">
+              <span className="og-bots__team-seq">#{ev.seq}</span>
+              <span className="og-bots__team-time">{timeText}</span>
             </span>
           </li>
         )
       }
       case 'bot.joined': {
-        const memberName = resolveChannelDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
+        const memberName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
         return (
           <li
             key={ev.seq}
-            className="og-bots__channel-event og-bots__channel-event--lifecycle"
-            data-testid="bot-channel-event"
+            className="og-bots__team-event og-bots__team-event--lifecycle"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <UserPlus className="og-bots__channel-lifecycle-icon" aria-hidden />
-            <span className="og-bots__channel-lifecycle-text">
-              <strong>{memberName}</strong> joined{ev.payload.role === 'owner' ? ' as owner' : ' the channel'}
+            <UserPlus className="og-bots__team-lifecycle-icon" aria-hidden />
+            <span className="og-bots__team-lifecycle-text">
+              <strong>{memberName}</strong> joined{ev.payload.role === 'leader' ? ' as team leader' : ' the team'}
             </span>
-            <span className="og-bots__channel-event-meta">
-              <span className="og-bots__channel-seq">#{ev.seq}</span>
-              <span className="og-bots__channel-time">{timeText}</span>
+            <span className="og-bots__team-event-meta">
+              <span className="og-bots__team-seq">#{ev.seq}</span>
+              <span className="og-bots__team-time">{timeText}</span>
             </span>
           </li>
         )
       }
       case 'bot.left': {
-        const memberName = resolveChannelDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
+        const memberName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
         return (
           <li
             key={ev.seq}
-            className="og-bots__channel-event og-bots__channel-event--lifecycle"
-            data-testid="bot-channel-event"
+            className="og-bots__team-event og-bots__team-event--lifecycle"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <UserMinus className="og-bots__channel-lifecycle-icon" aria-hidden />
-            <span className="og-bots__channel-lifecycle-text">
-              <strong>{memberName}</strong> left the channel ({ev.payload.reason})
+            <UserMinus className="og-bots__team-lifecycle-icon" aria-hidden />
+            <span className="og-bots__team-lifecycle-text">
+              <strong>{memberName}</strong> left the team ({ev.payload.reason})
             </span>
-            <span className="og-bots__channel-event-meta">
-              <span className="og-bots__channel-seq">#{ev.seq}</span>
-              <span className="og-bots__channel-time">{timeText}</span>
+            <span className="og-bots__team-event-meta">
+              <span className="og-bots__team-seq">#{ev.seq}</span>
+              <span className="og-bots__team-time">{timeText}</span>
             </span>
           </li>
         )
@@ -1146,18 +1150,18 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         return (
           <li
             key={ev.seq}
-            className="og-bots__channel-event og-bots__channel-event--lifecycle"
-            data-testid="bot-channel-event"
+            className="og-bots__team-event og-bots__team-event--lifecycle"
+            data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
           >
-            <Pencil className="og-bots__channel-lifecycle-icon" aria-hidden />
-            <span className="og-bots__channel-lifecycle-text">
+            <Pencil className="og-bots__team-lifecycle-icon" aria-hidden />
+            <span className="og-bots__team-lifecycle-text">
               <strong>{ev.payload.previousName}</strong> renamed to <strong>{ev.payload.newName}</strong>
             </span>
-            <span className="og-bots__channel-event-meta">
-              <span className="og-bots__channel-seq">#{ev.seq}</span>
-              <span className="og-bots__channel-time">{timeText}</span>
+            <span className="og-bots__team-event-meta">
+              <span className="og-bots__team-seq">#{ev.seq}</span>
+              <span className="og-bots__team-time">{timeText}</span>
             </span>
           </li>
         )
@@ -1168,7 +1172,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
   const events = detail?.events ?? []
 
   return (
-    <div className="og-bots__subview og-bots__channel" data-testid="bot-channel-view" data-channel-id={bot.id}>
+    <div className="og-bots__subview og-bots__team" data-testid="bot-team-view" data-team-id={bot.id}>
       <div className="og-bots__subview-head">
         <IconButton
           icon={ArrowLeft}
@@ -1176,51 +1180,51 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
           tip="Back to chat"
           size="sm"
           onClick={onBack}
-          data-testid="bot-channel-back"
+          data-testid="bot-team-back"
         />
         <span className="og-bots__subview-title">
-          <Radio className="og-bots__subview-title-icon" aria-hidden />
-          Channel
+          <Users className="og-bots__subview-title-icon" aria-hidden />
+          Team
         </span>
-        <span className="og-bots__channel-readonly-pill" data-testid="bot-channel-readonly-badge">
+        <span className="og-bots__team-readonly-pill" data-testid="bot-team-readonly-badge">
           Read-only
         </span>
         <div className="og-bots__subview-head-actions">
           <IconButton
             icon={RefreshCw}
-            label="Refresh channel"
-            tip="Refresh channel"
+            label="Refresh team"
+            tip="Refresh team"
             size="sm"
-            onClick={() => void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })}
-            data-testid="bot-channel-refresh"
+            onClick={() => void loadTeam(bot.id, { filter, query: debouncedSearch || undefined })}
+            data-testid="bot-team-refresh"
           />
         </div>
       </div>
 
-      {/* Participant roster */}
-      <section className="og-bots__channel-roster" aria-label="Channel participants" data-testid="bot-channel-participants">
-        <div className="og-bots__channel-roster-head">
-          <span>Participants ({roster.liveCount})</span>
-          <div className="og-bots__channel-roster-meta">
-            <span className="og-bots__channel-roster-hint">Select to preview · Open for full sub-bot view</span>
+      {/* Team roster */}
+      <section className="og-bots__team-roster" aria-label="Team roster" data-testid="bot-team-participants">
+        <div className="og-bots__team-roster-head">
+          <span>Team ({roster.liveCount})</span>
+          <div className="og-bots__team-roster-meta">
+            <span className="og-bots__team-roster-hint">Select to preview · Open for full member view</span>
             {roster.hasDeleted && (
               <button
                 type="button"
                 className={cx(
-                  'og-bots__channel-roster-toggle',
-                  showDeleted && 'og-bots__channel-roster-toggle--active',
+                  'og-bots__team-roster-toggle',
+                  showDeleted && 'og-bots__team-roster-toggle--active',
                 )}
                 aria-pressed={showDeleted}
                 aria-controls={participantListId}
-                data-testid="bot-channel-show-deleted-toggle"
-                onClick={() => setShowDeletedChannelId((cur) => (cur === bot.id ? null : bot.id))}
+                data-testid="bot-team-show-deleted-toggle"
+                onClick={() => setShowDeletedTeamId((cur) => (cur === bot.id ? null : bot.id))}
               >
                 Show deleted bots ({roster.deletedCount})
               </button>
             )}
           </div>
         </div>
-        <ul id={participantListId} className="og-bots__channel-participant-list">
+        <ul id={participantListId} className="og-bots__team-participant-list">
           {roster.visibleParticipants.map((p) => {
             const isLeft = p.status === 'left'
             const isSelected = drawerBotId === p.botId
@@ -1231,38 +1235,38 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
               <li
                 key={p.botId}
                 className={cx(
-                  'og-bots__channel-participant',
-                  isLeft && 'og-bots__channel-participant--left',
-                  isSelected && 'og-bots__channel-participant--selected',
+                  'og-bots__team-participant',
+                  isLeft && 'og-bots__team-participant--left',
+                  isSelected && 'og-bots__team-participant--selected',
                 )}
-                data-testid="bot-channel-participant"
+                data-testid="bot-team-participant"
                 data-bot-id={p.botId}
                 data-role={p.role}
                 data-status={p.status}
               >
                 <button
                   type="button"
-                  className="og-bots__channel-participant-btn"
+                  className="og-bots__team-participant-btn"
                   disabled={isLeft}
-                  title={isLeft ? `${p.name} left the channel` : `Inspect ${p.name}’s transcript`}
+                  title={isLeft ? `${p.name} left the team` : `Inspect ${p.name}’s transcript`}
                   onClick={() => {
                     if (!isLeft) setDrawerBotId((cur) => (cur === p.botId ? null : p.botId))
                   }}
                 >
                   <BotAvatar bot={participantAvatarSubject(p)} size="sm" />
-                  <span className="og-bots__channel-participant-info">
-                    <span className="og-bots__channel-participant-name">{p.name}</span>
-                    <span className="og-bots__channel-participant-meta">
-                      <span className="og-bots__channel-role-tag">
-                        {p.role === 'owner' ? 'Owner' : 'Sub-bot'}
+                  <span className="og-bots__team-participant-info">
+                    <span className="og-bots__team-participant-name">{p.name}</span>
+                    <span className="og-bots__team-participant-meta">
+                      <span className="og-bots__team-role-tag">
+                        {p.role === 'leader' ? 'Team leader' : 'Team member'}
                       </span>
                       {isCliParticipant && !isLeft && (
-                        <span className="og-bots__channel-cli-tag" title={cliBotHarnessDisplayName(summary?.cliHarnessId)}>
-                          <Terminal className="og-bots__channel-cli-icon" aria-hidden />
+                        <span className="og-bots__team-cli-tag" title={cliBotHarnessDisplayName(summary?.cliHarnessId)}>
+                          <Terminal className="og-bots__team-cli-icon" aria-hidden />
                           {summary?.cliModel || cliBotHarnessDisplayName(summary?.cliHarnessId)}
                         </span>
                       )}
-                      <span className={cx('og-bots__channel-status', `og-bots__channel-status--${p.status}`)}>
+                      <span className={cx('og-bots__team-status', `og-bots__team-status--${p.status}`)}>
                         {statusLabel(p.status)}
                       </span>
                       {!isLeft && (p.activeTasks?.activeCount ?? summary?.activeTasks?.activeCount ?? 0) > 0 && (() => {
@@ -1270,38 +1274,38 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                         const count = activeTasksSummary?.activeCount ?? 0
                         return (
                           <span
-                            className="og-bots__channel-tasks-pill"
-                            data-testid="channel-participant-active-tasks"
+                            className="og-bots__team-tasks-pill"
+                            data-testid="team-participant-active-tasks"
                             data-active-tasks={String(count)}
                             title={formatBotActiveTasksTooltip(activeTasksSummary)}
                           >
-                            <Hourglass className="og-bots__channel-tasks-icon" aria-hidden />
+                            <Hourglass className="og-bots__team-tasks-icon" aria-hidden />
                             <span>{count} {count === 1 ? 'task' : 'tasks'}</span>
                           </span>
                         )
                       })()}
                       {unreadCount > 0 && !isLeft && (
-                        <span className="og-bots__channel-unread-pill" data-testid="channel-subbot-unread">
+                        <span className="og-bots__team-unread-pill" data-testid="team-member-unread">
                           {unreadCount > 99 ? '99+' : unreadCount} unread
                         </span>
                       )}
                       {p.highWaterMark !== null && (
-                        <span className="og-bots__channel-hwm" title={`High-water mark seq #${p.highWaterMark}`}>
+                        <span className="og-bots__team-hwm" title={`High-water mark seq #${p.highWaterMark}`}>
                           seq #{p.highWaterMark}
                         </span>
                       )}
                     </span>
                   </span>
                 </button>
-                {p.role === 'sub-bot' && !isLeft && (
-                  <div className="og-bots__channel-participant-actions">
+                {p.role === 'member' && !isLeft && (
+                  <div className="og-bots__team-participant-actions">
                     <IconButton
                       icon={ArrowUpRight}
                       label={`Open ${p.name}`}
                       tip={`Open ${p.name} (chat, knowledge, routines, workflows, settings)`}
                       size="sm"
                       onClick={() => void openBot(p.botId)}
-                      data-testid="channel-subbot-open"
+                      data-testid="team-member-open"
                     />
                     <IconButton
                       icon={FileText}
@@ -1310,7 +1314,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       size="sm"
                       active={isSelected}
                       onClick={() => setDrawerBotId((cur) => (cur === p.botId ? null : p.botId))}
-                      data-testid="channel-subbot-transcript"
+                      data-testid="team-member-transcript"
                     />
                     <IconButton
                       icon={Square}
@@ -1318,8 +1322,8 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       tip={p.busy ? `Stop ${p.name}` : `${p.name} is idle`}
                       size="sm"
                       disabled={!p.busy}
-                      onClick={() => void handleStopSubBot(p)}
-                      data-testid="channel-subbot-stop"
+                      onClick={() => void handleStopMember(p)}
+                      data-testid="team-member-stop"
                     />
                     <IconButton
                       icon={RotateCcw}
@@ -1327,8 +1331,8 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       tip="New conversation…"
                       size="sm"
                       disabled={Boolean(degraded) || p.busy || Boolean(summary?.compacting) || Boolean(summary?.cliManualControl)}
-                      onClick={() => void handleNewSubBotConversation(p)}
-                      data-testid="channel-subbot-new-conversation"
+                      onClick={() => void handleNewMemberConversation(p)}
+                      data-testid="team-member-new-conversation"
                     />
                     <IconButton
                       icon={Trash2}
@@ -1336,8 +1340,8 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       tip={`Delete ${p.name}`}
                       size="sm"
                       disabled={Boolean(degraded)}
-                      onClick={() => void handleDeleteSubBot(p)}
-                      data-testid="channel-subbot-delete"
+                      onClick={() => void handleDeleteMember(p)}
+                      data-testid="team-member-delete"
                     />
                   </div>
                 )}
@@ -1345,18 +1349,23 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
             )
           })}
         </ul>
+        {detail && !hasLiveMembers && (
+          <p className="og-bots__team-empty-members" data-testid="bot-team-empty-members">
+            No team members yet.
+          </p>
+        )}
       </section>
 
-      {/* Search & filter controls */}
-      <div className="og-bots__channel-toolbar" data-testid="bot-channel-toolbar">
-        <div className="og-bots__channel-search">
-          <Search className="og-bots__channel-search-icon" aria-hidden />
+      {/* Team activity search & filter controls */}
+      <div className="og-bots__team-toolbar" data-testid="bot-team-toolbar">
+        <div className="og-bots__team-search">
+          <Search className="og-bots__team-search-icon" aria-hidden />
           <input
             type="text"
-            className="og-bots__channel-search-input"
-            placeholder="Search channel events…"
-            aria-label="Search channel events"
-            data-testid="bot-channel-search"
+            className="og-bots__team-search-input"
+            placeholder="Search team activity…"
+            aria-label="Search team activity"
+            data-testid="bot-team-search"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
           />
@@ -1364,14 +1373,14 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
             <button
               type="button"
               className="og-bots__search-clear"
-              aria-label="Clear channel search"
+              aria-label="Clear team activity search"
               onClick={() => setSearchInput('')}
             >
               <X aria-hidden />
             </button>
           )}
         </div>
-        <div className="og-bots__channel-filters" role="group" aria-label="Filter channel events">
+        <div className="og-bots__team-filters" role="group" aria-label="Filter team activity">
           {(
             [
               { id: 'all', label: 'All' },
@@ -1384,7 +1393,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
               type="button"
               className={cx('og-bots__filter-chip', filter === chip.id && 'og-bots__filter-chip--active')}
               aria-pressed={filter === chip.id}
-              data-testid={`bot-channel-filter-${chip.id}`}
+              data-testid={`bot-team-filter-${chip.id}`}
               onClick={() => setFilter(chip.id)}
             >
               {chip.id === 'messages' && <MessageSquare className="og-bots__filter-chip-icon" aria-hidden />}
@@ -1394,58 +1403,58 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         </div>
       </div>
 
-      {/* Event stream & optional read-only participant transcript drawer */}
-      <div className="og-bots__channel-main">
+      {/* Team activity stream & optional read-only participant transcript drawer */}
+      <div className="og-bots__team-main">
         {drawerParticipant ? (
           <ParticipantTranscriptDrawer
             participant={drawerParticipant}
             homeDir={botsById.get(drawerParticipant.botId)?.homeDir ?? bot.homeDir}
-            onOpenSubBot={
-              drawerParticipant.role === 'sub-bot' ? () => void openBot(drawerParticipant.botId) : undefined
+            onOpenMember={
+              drawerParticipant.role === 'member' ? () => void openBot(drawerParticipant.botId) : undefined
             }
             onClose={() => setDrawerBotId(null)}
           />
         ) : (
-          <div ref={streamRef} className="og-bots__channel-stream" data-testid="bot-channel-events">
+          <div ref={streamRef} className="og-bots__team-stream" data-testid="bot-team-events">
             {error && (
               <div className="og-chat__notice og-chat__notice--error">
                 {error}{' '}
                 <button
                   type="button"
                   className="og-link-btn"
-                  onClick={() => void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })}
+                  onClick={() => void loadTeam(bot.id, { filter, query: debouncedSearch || undefined })}
                 >
                   Retry
                 </button>
               </div>
             )}
             {loading && !detail ? (
-              <div className="og-bots__channel-empty">
-                <LoaderCircle className="og-spin" aria-hidden /> Loading channel…
+              <div className="og-bots__team-empty">
+                <LoaderCircle className="og-spin" aria-hidden /> Loading team…
               </div>
             ) : events.length === 0 ? (
               <EmptyState
-                title={debouncedSearch || filter !== 'all' ? 'No matching events' : 'No channel events yet'}
+                title={debouncedSearch || filter !== 'all' ? 'No matching activity' : 'No team activity yet'}
               >
                 {debouncedSearch || filter !== 'all'
-                  ? 'Try clearing your search or switching event filters.'
-                  : 'Channel messages, sub-bot joins/leaves, renames, and settle summaries will appear here live.'}
+                  ? 'Try clearing your search or switching activity filters.'
+                  : 'Team messages, member joins/leaves, renames, and settle summaries will appear here live.'}
               </EmptyState>
             ) : (
               <>
                 {detail?.hasMore && (
-                  <div className="og-bots__channel-more">
+                  <div className="og-bots__team-more">
                     <Button
                       size="sm"
                       disabled={loadingOlder}
                       onClick={() => void handleLoadOlder()}
-                      data-testid="bot-channel-load-older"
+                      data-testid="bot-team-load-older"
                     >
-                      {loadingOlder ? 'Loading older…' : 'Load older events'}
+                      {loadingOlder ? 'Loading older…' : 'Load older activity'}
                     </Button>
                   </div>
                 )}
-                <ul className="og-bots__channel-event-list">{events.map(renderEvent)}</ul>
+                <ul className="og-bots__team-event-list">{events.map(renderEvent)}</ul>
               </>
             )}
           </div>

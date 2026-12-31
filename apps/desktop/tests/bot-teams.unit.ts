@@ -1,14 +1,14 @@
 /**
- * Unit tests for flat, event-sourced Bot Channels (#166):
+ * Unit tests for flat, event-sourced Bot Teams (#166 / #223):
  * - flat membership and server-side `create_bot` guard
- * - v23 -> v24 migration flattening nested sub-bot trees + seeding without chat backfill
+ * - v23 -> v24 -> v33 migration flattening nested sub-bot trees + seeding without chat backfill
  * - mention resolution, ambiguity with candidate bot IDs, unknown/self/fan-out rejection, rename fallback
- * - append-only channel event ordering and live `bots:channel` broadcasts
- * - symmetric same-channel messaging vs cross-channel peer messaging + communication guards
+ * - append-only team event ordering and live `bots:team` broadcasts
+ * - symmetric same-team messaging vs cross-team peer messaging + communication guards
  * - durable high-water mark cursor initialization, atomic monotonic advancement, bounded pagination, no skipping
  * - catch-up across restart/compaction/idle disposal and sender cursor invariance
- * - root cascade deletion vs sub-bot deletion retaining channel history
- * - top-level-only Bots list filtering and `read_channel` tool catalog registration
+ * - root cascade deletion vs sub-bot deletion retaining team history
+ * - top-level-only Bots list filtering and `read_team` tool catalog registration
  */
 import { existsSync, promises as fs } from 'node:fs'
 import os from 'node:os'
@@ -18,13 +18,13 @@ import { toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   buildBotListViewModel,
   defaultBotBuiltinGroupCollapseState,
-  formatChannelEventSummary,
-  projectChannelMessageText,
-  resolveChannelMentionFromText,
-  resolveExplicitChannelMention,
-  selectChannelRosterParticipants,
-  type BotChannelLiveEventPayload,
-  type BotChannelParticipant,
+  formatTeamEventSummary,
+  projectTeamMessageText,
+  resolveTeamMentionFromText,
+  resolveExplicitTeamMention,
+  selectTeamRosterParticipants,
+  type BotTeamLiveEventPayload,
+  type BotTeamParticipant,
   type BotSummary,
 } from '../src/shared/bots'
 import type {
@@ -243,11 +243,11 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
     raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
     raw.close()
 
-    // Open with latest migrator -> runs v24.
+    // Open with latest migrator -> runs v24..v33.
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(32)
+    expect(BOTS_SCHEMA_VERSION).toBe(33)
 
     // All descendants are reparented directly to bot-root.
     expect(db.getBot('bot-root')?.parentBotId).toBeNull()
@@ -260,10 +260,10 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
     expect(db.listMessages('bot-root')).toHaveLength(1)
     expect(db.listMessages('bot-root')[0].searchText).toBe('Old chat message')
 
-    // Channel events seeded: channel.created + bot.joined (owner) + 3 sub-bots = 5 events; zero message.posted backfill.
-    const rootPage = db.listChannelEventsPage('bot-root')
+    // Team events seeded & normalized by v33: team.created + bot.joined (leader) + 3 members = 5 events; zero message.posted backfill.
+    const rootPage = db.listTeamEventsPage('bot-root')
     expect(rootPage.events.map((e) => [e.seq, e.type, e.actorBotId])).toEqual([
-      [1, 'channel.created', 'bot-root'],
+      [1, 'team.created', 'bot-root'],
       [2, 'bot.joined', 'bot-root'],
       [3, 'bot.joined', 'bot-child'],
       [4, 'bot.joined', 'bot-grand'],
@@ -271,23 +271,23 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
     ])
     expect(rootPage.events.some((e) => e.type === 'message.posted')).toBe(false)
 
-    // Every migrated member starts caught up to the channel's migrated latest seq (5), so migration events are NOT replayed as unread work.
+    // Every migrated member starts caught up to the team's migrated latest seq (5), so migration events are NOT replayed as unread work.
     for (const memberId of ['bot-root', 'bot-child', 'bot-grand', 'bot-great']) {
-      expect(db.getChannelCursor('bot-root', memberId)?.lastSeenSeq).toBe(5)
-      const batch = db.consumeChannelEvents('bot-root', memberId)
+      expect(db.getTeamCursor('bot-root', memberId)?.lastSeenSeq).toBe(5)
+      const batch = db.consumeTeamEvents('bot-root', memberId)
       expect(batch.events).toEqual([])
       expect(batch.highWaterMark).toBe(5)
       expect(batch.latestSeq).toBe(5)
       expect(batch.hasMore).toBe(false)
     }
 
-    // Other channel seeded independently (seq starts at 1 per channel).
-    const otherPage = db.listChannelEventsPage('bot-other')
+    // Other team seeded independently (seq starts at 1 per team).
+    const otherPage = db.listTeamEventsPage('bot-other')
     expect(otherPage.events.map((e) => [e.seq, e.type])).toEqual([
-      [1, 'channel.created'],
+      [1, 'team.created'],
       [2, 'bot.joined'],
     ])
-    expect(db.getChannelCursor('bot-other', 'bot-other')?.lastSeenSeq).toBe(2)
+    expect(db.getTeamCursor('bot-other', 'bot-other')?.lastSeenSeq).toBe(2)
 
     // New nesting is disallowed after migration.
     expect(() =>
@@ -307,7 +307,7 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
         lastMessageAt: null,
         unread: 0,
       }),
-    ).toThrow(/sub-bots cannot create/i)
+    ).toThrow(/team members cannot create|sub-bots cannot create/i)
   })
 })
 
@@ -321,7 +321,7 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
 
   it('resolves unique @<name> mentions, rejects unknown, self, ambiguous (with candidate botIds), and multi-recipient fan-out', () => {
     expect(
-      resolveExplicitChannelMention({ rawMention: '@Docs Worker', senderBotId: 'bot-owner', members }),
+      resolveExplicitTeamMention({ rawMention: '@Docs Worker', senderBotId: 'bot-owner', members }),
     ).toEqual({
       ok: true,
       mention: { botId: 'bot-w1', nameAtSend: 'Docs Worker' },
@@ -329,14 +329,14 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
 
     // Case-insensitive match
     expect(
-      resolveExplicitChannelMention({ rawMention: 'docs worker', senderBotId: 'bot-owner', members }),
+      resolveExplicitTeamMention({ rawMention: 'docs worker', senderBotId: 'bot-owner', members }),
     ).toEqual({
       ok: true,
       mention: { botId: 'bot-w1', nameAtSend: 'Docs Worker' },
     })
 
     // Ambiguous duplicate names return candidate bot IDs.
-    const ambig = resolveExplicitChannelMention({ rawMention: '@Helper', senderBotId: 'bot-owner', members })
+    const ambig = resolveExplicitTeamMention({ rawMention: '@Helper', senderBotId: 'bot-owner', members })
     expect(ambig.ok).toBe(false)
     if (!ambig.ok) {
       expect(ambig.code).toBe('ambiguous_mention')
@@ -349,15 +349,15 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
     }
 
     // Unknown name rejected.
-    const unknown = resolveExplicitChannelMention({ rawMention: '@Ghost', senderBotId: 'bot-owner', members })
+    const unknown = resolveExplicitTeamMention({ rawMention: '@Ghost', senderBotId: 'bot-owner', members })
     expect(unknown).toMatchObject({ ok: false, code: 'unknown_mention' })
 
     // Self-mention rejected.
-    const self = resolveExplicitChannelMention({ rawMention: '@Lead', senderBotId: 'bot-owner', members })
+    const self = resolveExplicitTeamMention({ rawMention: '@Lead', senderBotId: 'bot-owner', members })
     expect(self).toMatchObject({ ok: false, code: 'self_mention' })
 
     // Group/fan-out multi-mention rejected.
-    const fanout = resolveExplicitChannelMention({
+    const fanout = resolveExplicitTeamMention({
       rawMention: '@Lead @Docs Worker',
       senderBotId: 'bot-dup1',
       members,
@@ -366,7 +366,7 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
 
     // Inline text extraction supports multi-word names, quoted names, ignores emails, and rejects multi-recipient fan-out.
     expect(
-      resolveChannelMentionFromText({
+      resolveTeamMentionFromText({
         text: 'Hey @Docs Worker please check user@example.com',
         senderBotId: 'bot-owner',
         members,
@@ -377,7 +377,7 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
     })
 
     expect(
-      resolveChannelMentionFromText({
+      resolveTeamMentionFromText({
         text: '@Lead and @Docs Worker please sync',
         senderBotId: 'bot-dup1',
         members,
@@ -389,19 +389,19 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
     const mentions = [{ botId: 'bot-w1', nameAtSend: 'Docs Worker' }]
     // Renamed to "Release Scribe"
     const renamedMap = new Map<string, string>([['bot-w1', 'Release Scribe']])
-    expect(projectChannelMessageText('Please @Docs Worker review this.', mentions, renamedMap)).toBe(
+    expect(projectTeamMessageText('Please @Docs Worker review this.', mentions, renamedMap)).toBe(
       'Please @Release Scribe review this.',
     )
 
     // Deleted bot -> falls back to nameAtSend
     const deletedMap = new Map<string, string>()
-    expect(projectChannelMessageText('Please @Docs Worker review this.', mentions, deletedMap)).toBe(
+    expect(projectTeamMessageText('Please @Docs Worker review this.', mentions, deletedMap)).toBe(
       'Please @Docs Worker review this.',
     )
 
     // Summary formatting also projects current name / falls back to snapshot
     const ev = {
-      channelId: 'bot-owner',
+      teamId: 'bot-owner',
       seq: 7,
       type: 'message.posted' as const,
       actorBotId: 'bot-owner',
@@ -414,14 +414,14 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
       },
       at: 1000,
     }
-    expect(formatChannelEventSummary(ev, new Map([['bot-owner', 'Principal'], ['bot-w1', 'Release Scribe']]))).toContain(
+    expect(formatTeamEventSummary(ev, new Map([['bot-owner', 'Principal'], ['bot-w1', 'Release Scribe']]))).toContain(
       'Principal → @Release Scribe: Check @Release Scribe notes',
     )
-    expect(formatChannelEventSummary(ev, new Map())).toContain('Lead → @Docs Worker: Check @Docs Worker notes')
+    expect(formatTeamEventSummary(ev, new Map())).toContain('Lead → @Docs Worker: Check @Docs Worker notes')
   })
 })
 
-describe('Durable channel event stream, cursors, read_channel catch-up, mentions, and lifecycle', () => {
+describe('Durable team event stream, cursors, read_team catch-up, mentions, and lifecycle', () => {
   it('enforces bounded pagination, atomic monotonic cursor advancement, no skipping, and newly joined sub-bot cursor initialization', async () => {
     const dir = await makeTempDir()
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))
@@ -444,13 +444,13 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       unread: 0,
     })
 
-    // Owner starts at seq 2 (channel.created + owner bot.joined).
-    expect(db.getChannelCursor('owner-1', 'owner-1')?.lastSeenSeq).toBe(2)
+    // Leader starts at seq 2 (team.created + leader bot.joined).
+    expect(db.getTeamCursor('owner-1', 'owner-1')?.lastSeenSeq).toBe(2)
 
     // Append 5 message events before sub-bot joins (seq 3..7).
     for (let i = 1; i <= 5; i++) {
-      const ev = db.appendChannelEvent({
-        channelId: 'owner-1',
+      const ev = db.appendTeamEvent({
+        teamId: 'owner-1',
         type: 'message.posted',
         actorBotId: 'owner-1',
         payload: {
@@ -482,13 +482,13 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       lastMessageAt: null,
       unread: 0,
     })
-    expect(db.getChannelCursor('owner-1', 'sub-1')?.lastSeenSeq).toBe(8)
-    expect(db.consumeChannelEvents('owner-1', 'sub-1').events).toEqual([])
+    expect(db.getTeamCursor('owner-1', 'sub-1')?.lastSeenSeq).toBe(8)
+    expect(db.consumeTeamEvents('owner-1', 'sub-1').events).toEqual([])
 
     // Append 3 more events after sub-1 joined (seq 9, 10, 11).
     for (let i = 1; i <= 3; i++) {
-      db.appendChannelEvent({
-        channelId: 'owner-1',
+      db.appendTeamEvent({
+        teamId: 'owner-1',
         type: 'message.posted',
         actorBotId: 'owner-1',
         payload: {
@@ -503,38 +503,38 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     }
 
     // Bounded pagination with limit=2 reads seq 9, 10 -> advances cursor to 10 (never skips 11, never advances past batch).
-    const page1 = db.consumeChannelEvents('owner-1', 'sub-1', { limit: 2, now: 3000 })
+    const page1 = db.consumeTeamEvents('owner-1', 'sub-1', { limit: 2, now: 3000 })
     expect(page1.events.map((e) => e.seq)).toEqual([9, 10])
     expect(page1.previousHighWaterMark).toBe(8)
     expect(page1.highWaterMark).toBe(10)
     expect(page1.latestSeq).toBe(11)
     expect(page1.hasMore).toBe(true)
-    expect(db.getChannelCursor('owner-1', 'sub-1')?.lastSeenSeq).toBe(10)
+    expect(db.getTeamCursor('owner-1', 'sub-1')?.lastSeenSeq).toBe(10)
 
     // Next batch reads seq 11 -> advances cursor to 11, hasMore = false.
-    const page2 = db.consumeChannelEvents('owner-1', 'sub-1', { limit: 2, now: 3100 })
+    const page2 = db.consumeTeamEvents('owner-1', 'sub-1', { limit: 2, now: 3100 })
     expect(page2.events.map((e) => e.seq)).toEqual([11])
     expect(page2.previousHighWaterMark).toBe(10)
     expect(page2.highWaterMark).toBe(11)
     expect(page2.latestSeq).toBe(11)
     expect(page2.hasMore).toBe(false)
 
-    // Calling setChannelCursor with a lower seq must never move the cursor backward.
-    expect(db.setChannelCursor('owner-1', 'sub-1', 3, 3200).lastSeenSeq).toBe(11)
+    // Calling setTeamCursor with a lower seq must never move the cursor backward.
+    expect(db.setTeamCursor('owner-1', 'sub-1', 3, 3200).lastSeenSeq).toBe(11)
 
     // Subsequent read returns empty without changing highWaterMark.
-    const page3 = db.consumeChannelEvents('owner-1', 'sub-1', { limit: 10, now: 3300 })
+    const page3 = db.consumeTeamEvents('owner-1', 'sub-1', { limit: 10, now: 3300 })
     expect(page3.events).toEqual([])
     expect(page3.highWaterMark).toBe(11)
     expect(page3.hasMore).toBe(false)
   })
 
-  it('delivers @mention & symmetric sibling messages with wake-up seq metadata, preserves sender cursor, survives restart/compaction, and emits live channel events', async () => {
+  it('delivers @mention & symmetric sibling messages with wake-up seq metadata, preserves sender cursor, survives restart/compaction, and emits live team events', async () => {
     const dir = await makeTempDir()
     const bus = createEventBus()
-    const liveChannelEvents: BotChannelLiveEventPayload[] = []
-    bus.subscribe('bot.channel', (payload) => {
-      liveChannelEvents.push(payload)
+    const liveTeamEvents: BotTeamLiveEventPayload[] = []
+    bus.subscribe('bot.team', (payload) => {
+      liveTeamEvents.push(payload)
     })
 
     const toolResults: Record<string, FakeToolResult> = {}
@@ -549,43 +549,43 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
         onPrompt: async ({ sessionId, message, emit, callTool }) => {
           receivedPrompts.push({ sessionId, message })
           if (message === 'MENTION_WORKER_A') {
-            toolResults.mentionA = await callTool('post_channel_message', {
+            toolResults.mentionA = await callTool('post_team_message', {
               text: '@"Worker A" Please analyze module X',
             })
-            // Try invalid self-mention and unknown mention -> must NOT append channel events.
-            toolResults.selfMention = await callTool('post_channel_message', {
+            // Try invalid self-mention and unknown mention -> must NOT append team events.
+            toolResults.selfMention = await callTool('post_team_message', {
               text: '@Coordinator Talking to myself',
             })
-            toolResults.unknownMention = await callTool('post_channel_message', {
+            toolResults.unknownMention = await callTool('post_team_message', {
               text: '@Nobody Hello?',
             })
-            // Cross-channel top-level peer message -> accepted via message_bot, NOT in family channel stream.
+            // Cross-team top-level peer message -> accepted via message_bot, NOT in family team stream.
             toolResults.peerMsg = await callTool('message_bot', {
               botId: peerRootId,
-              text: 'Cross-channel ping',
+              text: 'Cross-team ping',
             })
           } else if (sessionId === workerAId && message.includes('Please analyze module X')) {
-            toolResults.workerACatchUp = await callTool('read_channel', {})
-            // Sibling-to-sibling mention inside same flat channel via post_channel_message!
-            toolResults.siblingMsg = await callTool('post_channel_message', {
+            toolResults.workerACatchUp = await callTool('read_team', {})
+            // Sibling-to-sibling mention inside same flat team via post_team_message!
+            toolResults.siblingMsg = await callTool('post_team_message', {
               text: '@"Worker B" Cross-check module X results',
             })
-            // Satisfy Worker A's channel obligation silently so settle stays clean.
-            await callTool('respond_to_channel_message', { noResponse: true })
+            // Satisfy Worker A's team obligation silently so settle stays clean.
+            await callTool('respond_to_team_message', { noResponse: true })
             // Sub-bot trying to create sub-bot -> rejected server-side!
             toolResults.subCreate = await callTool('create_bot', {
               name: 'Illegal Nested',
               about: 'Should fail.',
             })
-            // Sub-bot trying to stop sibling -> rejected server-side (owner-only)!
+            // Sub-bot trying to stop sibling -> rejected server-side (leader-only)!
             toolResults.subStop = await callTool('stop_bot', { botId: workerBId })
             // Sub-bot inspecting sibling -> allowed!
             toolResults.subStatus = await callTool('bot_status', { botId: workerBId })
           } else if (sessionId === workerBId && message.includes('Cross-check module X results')) {
-            toolResults.workerBCatchUp = await callTool('read_channel', { limit: 10 })
-            await callTool('respond_to_channel_message', { noResponse: true })
+            toolResults.workerBCatchUp = await callTool('read_team', { limit: 10 })
+            await callTool('respond_to_team_message', { noResponse: true })
           } else if (message === 'READ_AFTER_RESTART') {
-            toolResults.afterRestartRead = await callTool('read_channel', {})
+            toolResults.afterRestartRead = await callTool('read_team', {})
           }
           emit({ type: 'text', delta: `Handled by ${sessionId}` })
           emit({ type: 'message_end' })
@@ -603,9 +603,9 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     closeables.push(() => mgr1.shutdown())
 
-    // Verify read_channel and post_channel_message registered in tool catalog with expected category and auditing behavior.
-    const readChannelEntry = sharedCatalog.get('read_channel')
-    expect(readChannelEntry).toMatchObject({
+    // Verify read_team and post_team_message registered in tool catalog with expected category and auditing behavior.
+    const readTeamEntry = sharedCatalog.get('read_team')
+    expect(readTeamEntry).toMatchObject({
       category: 'communication',
       approval: 'none',
       readOnlySafe: true,
@@ -614,8 +614,8 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       botEligible: true,
       workflowEligible: false,
     })
-    const postChannelEntry = sharedCatalog.get('post_channel_message')
-    expect(postChannelEntry).toMatchObject({
+    const postTeamEntry = sharedCatalog.get('post_team_message')
+    expect(postTeamEntry).toMatchObject({
       category: 'communication',
       approval: 'none',
       readOnlySafe: true,
@@ -626,7 +626,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
 
     const owner = await mgr1.api.create({ name: 'Coordinator', about: 'Lead.' })
-    const peer = await mgr1.api.create({ name: 'Other Lead', about: 'Other channel.' })
+    const peer = await mgr1.api.create({ name: 'Other Lead', about: 'Other team.' })
     const workerA = await mgr1.api.create({ name: 'Worker A', about: 'Analyst.', parentBotId: owner.id })
     const workerB = await mgr1.api.create({ name: 'Worker B', about: 'Reviewer.', parentBotId: owner.id })
     ownerId = owner.id
@@ -634,7 +634,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     workerBId = workerB.id
     peerRootId = peer.id
 
-    // Trigger @mention from owner -> Worker A -> sibling @mention Worker B
+    // Trigger @mention from leader -> Worker A -> sibling @mention Worker B
     await mgr1.api.prompt(owner.id, 'MENTION_WORKER_A')
     await waitFor(
       () => Boolean(toolResults.workerBCatchUp && toolResults.peerMsg && toolResults.subStatus),
@@ -648,17 +648,17 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(toolResults.peerMsg.isError).toBe(false)
     expect(toolResults.siblingMsg.isError).toBe(false)
     expect(toolResults.subCreate.isError).toBe(true)
-    expect(toolResults.subCreate.text).toMatch(/sub-bots cannot create/i)
+    expect(toolResults.subCreate.text).toMatch(/team members cannot create|sub-bots cannot create/i)
     expect(toolResults.subStop.isError).toBe(true)
     expect(toolResults.subStatus.isError).toBe(false)
 
-    // Verify mention wake-up prompt included channel/seq metadata and read_channel instruction (without mentioning message_bot).
+    // Verify mention wake-up prompt included team/seq metadata and read_team instruction (without mentioning message_bot).
     const workerAWake = receivedPrompts.find(
       (p) => p.sessionId === workerAId && p.message.includes('Please analyze module X'),
     )
     expect(workerAWake?.message).toContain('<turn-instructions>')
-    expect(workerAWake?.message).toContain(`channel: ${ownerId}`)
-    expect(workerAWake?.message).toContain('read_channel')
+    expect(workerAWake?.message).toContain(`team: ${ownerId}`)
+    expect(workerAWake?.message).toContain('read_team')
     expect(workerAWake?.message).not.toContain('message_bot')
 
     // Verify Worker A's catch-up saw the message.posted event targeting it.
@@ -669,30 +669,30 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(toolResults.workerBCatchUp.isError).toBe(false)
     expect(toolResults.workerBCatchUp.text).toContain('Cross-check module X results')
 
-    // Verify cross-channel peer message did NOT appear in owner's channel stream.
-    const channelBeforeRestart = await mgr1.api.getChannel(owner.id)
-    expect(channelBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Cross-channel ping')).toBe(
+    // Verify cross-team peer message did NOT appear in owner's team stream.
+    const teamBeforeRestart = await mgr1.api.getTeam(owner.id)
+    expect(teamBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Cross-team ping')).toBe(
       false,
     )
-    // Verify rejected self/unknown mentions did NOT emit channel events.
-    expect(channelBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Talking to myself')).toBe(
+    // Verify rejected self/unknown mentions did NOT emit team events.
+    expect(teamBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Talking to myself')).toBe(
       false,
     )
-    expect(channelBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Hello?')).toBe(
+    expect(teamBeforeRestart.events.some((e) => e.type === 'message.posted' && e.payload.text === 'Hello?')).toBe(
       false,
     )
     // Verify bot.turn.settled events were appended when Worker A & Worker B settled.
-    expect(channelBeforeRestart.events.some((e) => e.type === 'bot.turn.settled')).toBe(true)
-    // Verify live event bus published bots:channel events.
-    expect(liveChannelEvents.some((ev) => ev.channelId === owner.id && ev.event.type === 'message.posted')).toBe(true)
+    expect(teamBeforeRestart.events.some((e) => e.type === 'bot.turn.settled')).toBe(true)
+    // Verify live event bus published bots:team events.
+    expect(liveTeamEvents.some((ev) => ev.teamId === owner.id && ev.event.type === 'message.posted')).toBe(true)
 
-    // Sender cursor behavior: posting did NOT advance owner's cursor (owner never called read_channel yet -> still at 2!).
-    const ownerParticipant = channelBeforeRestart.participants.find((p) => p.botId === owner.id)
+    // Sender cursor behavior: posting did NOT advance owner's cursor (owner never called read_team yet -> still at 2!).
+    const ownerParticipant = teamBeforeRestart.participants.find((p) => p.botId === owner.id)
     expect(ownerParticipant?.highWaterMark).toBe(2)
 
     // Rename Worker A -> appends bot.renamed without rewriting historical message.posted event!
     await mgr1.api.update(workerA.id, { name: 'Analyst Prime' })
-    const afterRename = await mgr1.api.getChannel(owner.id)
+    const afterRename = await mgr1.api.getTeam(owner.id)
     const renamedEv = afterRename.events.find((e) => e.type === 'bot.renamed')
     expect(renamedEv).toMatchObject({
       type: 'bot.renamed',
@@ -731,11 +731,11 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(catchUpDetails.highWaterMark).toBe(catchUpDetails.latestSeq)
     expect(catchUpDetails.events.some((e) => e.type === 'message.posted')).toBe(true)
     expect(catchUpDetails.events.some((e) => e.type === 'bot.renamed')).toBe(true)
-    // Projected read_channel text uses the renamed current name "Analyst Prime"!
+    // Projected read_team text uses the renamed current name "Analyst Prime"!
     expect(toolResults.afterRestartRead.text).toContain('Analyst Prime')
   })
 
-  it('handles sub-bot deletion retaining channel history with bot.left, and root cascade deletion wiping sub-bots, homes, events, and cursors', async () => {
+  it('handles sub-bot deletion retaining team history with bot.left, and root cascade deletion wiping sub-bots, homes, events, and cursors', async () => {
     const dir = await makeTempDir()
     const fake = createFakeChannelBackend({})
     const mgr = createBotsApi({
@@ -752,14 +752,14 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(existsSync(subA.homeDir)).toBe(true)
     expect(existsSync(subB.homeDir)).toBe(true)
 
-    // Delete individual sub-bot subA: home/transcript/cursor removed, bot.left appended, channel history retained.
+    // Delete individual sub-bot subA: home/transcript/cursor removed, bot.left appended, team history retained.
     await mgr.api.delete(subA.id)
     expect(existsSync(subA.homeDir)).toBe(false)
     expect(existsSync(subB.homeDir)).toBe(true)
 
-    const channelAfterSubDelete = await mgr.api.getChannel(owner.id)
-    expect(channelAfterSubDelete.events.some((e) => e.type === 'bot.left' && e.payload.botId === subA.id)).toBe(true)
-    const leftParticipant = channelAfterSubDelete.participants.find((p) => p.botId === subA.id)
+    const teamAfterSubDelete = await mgr.api.getTeam(owner.id)
+    expect(teamAfterSubDelete.events.some((e) => e.type === 'bot.left' && e.payload.botId === subA.id)).toBe(true)
+    const leftParticipant = teamAfterSubDelete.participants.find((p) => p.botId === subA.id)
     expect(leftParticipant).toMatchObject({
       botId: subA.id,
       name: 'Sub Alpha',
@@ -768,16 +768,16 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     // Cursor for deleted sub-bot was cascade-removed.
     const db = mgr.getDb()!
-    expect(db.getChannelCursor(owner.id, subA.id)).toBeNull()
+    expect(db.getTeamCursor(owner.id, subA.id)).toBeNull()
 
-    // Delete root owner: cascades deletion of subB (home + DB row), channel events, and cursors.
+    // Delete root leader: cascades deletion of subB (home + DB row), team events, and cursors.
     await mgr.api.delete(owner.id)
     expect(existsSync(owner.homeDir)).toBe(false)
     expect(existsSync(subB.homeDir)).toBe(false)
     expect(db.getBot(owner.id)).toBeNull()
     expect(db.getBot(subB.id)).toBeNull()
-    expect(db.listChannelEventsPage(owner.id).events).toEqual([])
-    expect(db.listChannelCursors(owner.id)).toEqual([])
+    expect(db.listTeamEventsPage(owner.id).events).toEqual([])
+    expect(db.listTeamCursors(owner.id)).toEqual([])
   })
 
   it('filters sub-bots out of buildBotListViewModel (flat list, sections, counts, order, and pinning)', () => {
@@ -827,7 +827,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(grouped.sections[0].hasBusy).toBe(false)
   })
 
-  it('exempts read_channel from communicationLimits (depth >= maxDepth and budgetRemaining === 0) while still blocking message_bot', () => {
+  it('exempts read_team from communicationLimits (depth >= maxDepth and budgetRemaining === 0) while still blocking message_bot', () => {
     const registry = new BotToolRegistry()
     registerCommunicationBotTools(registry, {
       dispatchMessage: async () => ({
@@ -838,10 +838,10 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
         queued: true,
         messageId: 'm1',
       }),
-      postChannelMessage: async () => ({
+      postTeamMessage: async () => ({
         ok: true,
-        channelId: 'root-1',
-        channelSeq: 4,
+        teamId: 'root-1',
+        teamSeq: 4,
         mentions: [{ botId: 'b', nameAtSend: 'B' }],
         deliveries: [
           {
@@ -860,9 +860,9 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
         botName: 'Root',
         at: 1000,
       }),
-      readChannel: async () => ({
+      readTeam: async () => ({
         ok: true as const,
-        channelId: 'root-1',
+        teamId: 'root-1',
         events: [],
         previousHighWaterMark: 0,
         highWaterMark: 0,
@@ -871,29 +871,29 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
       }),
     })
 
-    const readEntry = registry.get('read_channel')
+    const readEntry = registry.get('read_team')
     const msgEntry = registry.get('message_bot')
-    const postEntry = registry.get('post_channel_message')
+    const postEntry = registry.get('post_team_message')
 
-    const atMaxDepth = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', { limit: 20 }, {
+    const atMaxDepth = evaluateRegisteredBotToolPolicy(readEntry, 'read_team', { limit: 20 }, {
       botId: 'sub-1',
       communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
     })
     expect(atMaxDepth.decision).toBe('allow')
 
-    const exhaustedBudget = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', { limit: 20 }, {
+    const exhaustedBudget = evaluateRegisteredBotToolPolicy(readEntry, 'read_team', { limit: 20 }, {
       botId: 'sub-1',
       communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
     })
     expect(exhaustedBudget.decision).toBe('allow')
 
-    const bothExhausted = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', {}, {
+    const bothExhausted = evaluateRegisteredBotToolPolicy(readEntry, 'read_team', {}, {
       botId: 'sub-1',
       communicationLimits: { depth: 6, maxDepth: 5, budgetRemaining: 0 },
     })
     expect(bothExhausted.decision).toBe('allow')
 
-    // Outbound message_bot and post_channel_message remain subject to communicationLimits.
+    // Outbound message_bot and post_team_message remain subject to communicationLimits.
     const msgBlockedDepth = evaluateRegisteredBotToolPolicy(msgEntry, 'message_bot', { botId: 'root-1', text: 'hi' }, {
       botId: 'root-2',
       communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
@@ -906,13 +906,13 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     expect(msgBlockedBudget.decision).toBe('block')
 
-    const postBlockedDepth = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { text: '@Owner hi' }, {
+    const postBlockedDepth = evaluateRegisteredBotToolPolicy(postEntry, 'post_team_message', { text: '@Owner hi' }, {
       botId: 'sub-1',
       communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
     })
     expect(postBlockedDepth.decision).toBe('block')
 
-    const postBlockedBudget = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { text: '@Owner hi' }, {
+    const postBlockedBudget = evaluateRegisteredBotToolPolicy(postEntry, 'post_team_message', { text: '@Owner hi' }, {
       botId: 'sub-1',
       communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
     })
@@ -920,8 +920,8 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
   })
 })
 
-describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no duplicate message.posted, and canonical settle wake', () => {
-  it('omits message_bot from sub-bot tool catalog, rejects sub-bot message_bot calls server-side (policy + direct bypass) with zero delivery/wake, and rejects owner message_bot targeting sub-bots', async () => {
+describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection, no duplicate message.posted, and canonical settle wake', () => {
+  it('omits message_bot from sub-bot tool catalog, rejects sub-bot message_bot calls server-side (policy + direct bypass) with zero delivery/wake, and rejects leader message_bot targeting foreign sub-bots', async () => {
     const dir = await makeTempDir('opengit-ch-only-')
     const sharedCatalog = new BotToolRegistry()
     const toolResults: Record<string, FakeToolResult> = {}
@@ -936,35 +936,34 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         wokenBots.push(sessionId)
         if (sessionId === ownerId && message === 'OWNER_TESTS') {
-          // Owner trying message_bot targeting own sub-bot -> rejected!
+          // Leader calling message_bot targeting own team member -> allowed (no team events)
           toolResults.ownerMsgOwnSub = await callTool('message_bot', {
             botId: subAId,
-            text: 'Should be rejected for own sub-bot',
+            text: 'Direct message to own team member',
           })
-          // Owner trying message_bot targeting another channel's sub-bot -> rejected!
+          // Leader trying message_bot targeting another team's member -> rejected!
           toolResults.ownerMsgOtherSub = await callTool('message_bot', {
             botId: otherSubId,
-            text: 'Should be rejected for foreign sub-bot',
+            text: 'Should be rejected for foreign team member',
           })
-          // Owner trying message_bot with @mention -> rejected!
+          // Leader trying message_bot with @mention -> rejected!
           toolResults.ownerMsgMention = await callTool('message_bot', {
             mention: '@Sub A',
             text: 'Should be rejected mention compat',
           })
-          // Owner trying post_channel_message targeting cross-channel top-level peer -> rejected!
-          toolResults.ownerPostToPeer = await callTool('post_channel_message', {
-            text: `@${otherOwnerId} Should not cross channels`,
+          // Leader trying post_team_message targeting cross-team top-level peer -> rejected!
+          toolResults.ownerPostToPeer = await callTool('post_team_message', {
+            text: `@${otherOwnerId} Should not cross teams`,
           })
-          // Owner calling message_bot targeting top-level peer -> succeeds, zero message.posted!
+          // Leader calling message_bot targeting top-level peer -> succeeds, zero message.posted!
           toolResults.ownerMsgPeer = await callTool('message_bot', {
             botId: otherOwnerId,
             text: 'Hello top-level peer',
           })
         } else if (sessionId === subAId && message === 'SUB_TESTS') {
-          // Sub-bot attempting message_bot (even via policy/hallucinated call) -> rejected server-side!
           toolResults.subMsgOwner = await callTool('message_bot', {
             botId: ownerId,
-            text: 'Sub trying message_bot to owner',
+            text: 'Sub trying message_bot to leader',
           })
           toolResults.subMsgSibling = await callTool('message_bot', {
             botId: subBId,
@@ -974,12 +973,12 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
             botId: otherOwnerId,
             text: 'Sub trying message_bot to peer',
           })
-          // Sub-bot using post_channel_message to sibling -> succeeds!
-          toolResults.subPostSibling = await callTool('post_channel_message', {
-            text: '@"Sub B" Channel-only hello to Sub B',
+          // Team member using post_team_message to sibling -> succeeds!
+          toolResults.subPostSibling = await callTool('post_team_message', {
+            text: '@"Sub B" Team-only hello to Sub B',
           })
-        } else if (sessionId === subBId && message.includes('Channel-only hello to Sub B')) {
-          await callTool('respond_to_channel_message', { noResponse: true })
+        } else if (sessionId === subBId && message.includes('Team-only hello to Sub B')) {
+          await callTool('respond_to_team_message', { noResponse: true })
         }
         emit({ type: 'text', delta: `Done ${sessionId}` })
         emit({ type: 'message_end' })
@@ -1006,76 +1005,76 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     otherOwnerId = otherOwner.id
     otherSubId = otherSub.id
 
-    // Verify AGENTS.md guidance differs cleanly for top-level owner vs sub-bot.
+    // Verify AGENTS.md guidance differs cleanly for top-level team leader vs team member.
     const ownerAgentsMd = await fs.readFile(path.join(owner.homeDir, 'AGENTS.md'), 'utf8')
     const subAgentsMd = await fs.readFile(path.join(subA.homeDir, 'AGENTS.md'), 'utf8')
-    expect(ownerAgentsMd).toContain('post_channel_message')
-    expect(ownerAgentsMd).toContain('Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events)')
+    expect(ownerAgentsMd).toContain('post_team_message')
+    expect(ownerAgentsMd).toContain('Direct requests (`message_bot`, team members or top-level peers, no team events)')
     expect(ownerAgentsMd).toContain('respond_to_message')
-    expect(subAgentsMd).toContain('Direct requests (`message_bot`, channel owner or top-level peers, no channel events)')
+    expect(subAgentsMd).toContain('Direct requests (`message_bot`, team leader or top-level peers, no team events)')
     expect(subAgentsMd).toContain('respond_to_message')
-    expect(subAgentsMd).toContain('post_channel_message')
-    expect(subAgentsMd).toContain('read_channel')
+    expect(subAgentsMd).toContain('post_team_message')
+    expect(subAgentsMd).toContain('read_team')
 
-    // 1. Run owner tests
+    // 1. Run leader tests
     await mgr.api.prompt(owner.id, 'OWNER_TESTS')
     await waitFor(
       () => Boolean(toolResults.ownerMsgPeer && wokenBots.includes(otherOwnerId) && wokenBots.includes(subAId)),
       (v) => v,
     )
 
-    // #169 supersedes #167 direct-messaging bans: parent -> direct sub-bot message_bot is ALLOWED (with zero channel events).
+    // #169 supersedes #167 direct-messaging bans: leader -> direct team member message_bot is ALLOWED (with zero team events).
     expect(toolResults.ownerMsgOwnSub.isError).toBe(false)
-    // Owner -> another channel's sub-bot is still rejected.
+    // Leader -> another team's member is still rejected.
     expect(toolResults.ownerMsgOtherSub.isError).toBe(true)
-    // @<name> mention via message_bot is still rejected (must use post_channel_message).
+    // @<name> mention via message_bot is still rejected (must use post_team_message).
     expect(toolResults.ownerMsgMention.isError).toBe(true)
-    // Cross-channel peer via post_channel_message is still rejected (must use message_bot).
+    // Cross-team peer via post_team_message is still rejected (must use message_bot).
     expect(toolResults.ownerPostToPeer.isError).toBe(true)
     expect(toolResults.ownerPostToPeer.text).toMatch(/message_bot/i)
     // Top-level -> top-level peer message_bot still works.
     expect(toolResults.ownerMsgPeer.isError).toBe(false)
 
-    // Verify owner session toolSet HAS message_bot, respond_to_message, post_channel_message, and read_channel.
+    // Verify leader session toolSet HAS message_bot, respond_to_message, post_team_message, and read_team.
     const ownerSession = fake.createdSessions.find((s) => s.sessionId === owner.id)!
     expect(ownerSession.toolSet?.activeTools).toContain('message_bot')
     expect(ownerSession.toolSet?.activeTools).toContain('respond_to_message')
-    expect(ownerSession.toolSet?.activeTools).toContain('post_channel_message')
-    expect(ownerSession.toolSet?.activeTools).toContain('read_channel')
+    expect(ownerSession.toolSet?.activeTools).toContain('post_team_message')
+    expect(ownerSession.toolSet?.activeTools).toContain('read_team')
     expect(ownerSession.toolSet?.customTools.some((t) => t.name === 'message_bot')).toBe(true)
     expect(ownerSession.toolSet?.customTools.some((t) => t.name === 'respond_to_message')).toBe(true)
 
-    // Neither owner's nor peer's channel has any message.posted or bot.turn.settled from direct message_bot!
-    const ownerChannelAfterPeer = await mgr.api.getChannel(owner.id)
-    const peerChannelAfterPeer = await mgr.api.getChannel(otherOwner.id)
-    expect(ownerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
-    expect(ownerChannelAfterPeer.events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
-    expect(peerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
+    // Neither leader's nor peer's team has any message.posted or bot.turn.settled from direct message_bot!
+    const ownerTeamAfterPeer = await mgr.api.getTeam(owner.id)
+    const peerTeamAfterPeer = await mgr.api.getTeam(otherOwner.id)
+    expect(ownerTeamAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
+    expect(ownerTeamAfterPeer.events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
+    expect(peerTeamAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
     // Foreign Sub was never woken by rejected message_bot calls!
     expect(wokenBots).not.toContain(otherSubId)
 
-    // 2. Run sub-bot tests
+    // 2. Run team member tests
     await mgr.api.prompt(subA.id, 'SUB_TESTS')
     await waitFor(() => Boolean(toolResults.subPostSibling && wokenBots.includes(subBId)), (v) => v)
 
-    // Sub-bot session toolSet includes message_bot (parent-only), respond_to_message, post_channel_message, read_channel, and notify_user.
+    // Team member session toolSet includes message_bot, respond_to_message, post_team_message, read_team, and notify_user.
     const subASession = fake.createdSessions.find((s) => s.sessionId === subA.id)!
     expect(subASession.toolSet?.activeTools).toContain('message_bot')
     expect(subASession.toolSet?.activeTools).toContain('respond_to_message')
-    expect(subASession.toolSet?.activeTools).toContain('post_channel_message')
-    expect(subASession.toolSet?.activeTools).toContain('read_channel')
+    expect(subASession.toolSet?.activeTools).toContain('post_team_message')
+    expect(subASession.toolSet?.activeTools).toContain('read_team')
     expect(subASession.toolSet?.activeTools).toContain('notify_user')
 
-    // Sub-bot -> channel owner and external top-level peer message_bot SUCCEED (no channel event);
-    // sibling is rejected with channel hint; foreign sub-bot returns generic not_found (zero leakage)!
+    // Team member -> team leader and external top-level peer message_bot SUCCEED (no team event);
+    // sibling is rejected with team hint; foreign team member returns generic not_found (zero leakage)!
     expect(toolResults.subMsgOwner.isError).toBe(false)
     expect(toolResults.subMsgSibling.isError).toBe(true)
-    expect(toolResults.subMsgSibling.text).toMatch(/channel owner/i)
+    expect(toolResults.subMsgSibling.text).toMatch(/team leader/i)
     expect(toolResults.subMsgSibling.text).toMatch(/top-level peer/i)
-    expect(toolResults.subMsgSibling.text).toMatch(/post_channel_message/i)
+    expect(toolResults.subMsgSibling.text).toMatch(/post_team_message/i)
     expect(toolResults.subMsgPeer.isError).toBe(false)
 
-    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting foreign sub-bot or owner targeting foreign sub-bot
+    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting foreign sub-bot or leader targeting foreign sub-bot
     // MUST fail server-side with generic not_found (zero discovery/leakage, zero delivery or wake)!
     const wokenBeforeBypass = wokenBots.length
     const directSubBypass = await sharedCatalog.executeCatalogTool(
@@ -1111,14 +1110,14 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     await new Promise((r) => setTimeout(r, 50))
     expect(wokenBots.length).toBe(wokenBeforeBypass)
 
-    // Exactly ONE message.posted event exists in owner's channel (from subA's post_channel_message to subB — direct parent<->sub-bot messages created ZERO channel events!).
-    const ownerChannelFinal = await mgr.api.getChannel(owner.id)
-    const postedEvents = ownerChannelFinal.events.filter((e) => e.type === 'message.posted')
+    // Exactly ONE message.posted event exists in leader's team (from subA's post_team_message to subB — direct leader<->member messages created ZERO team events!).
+    const ownerTeamFinal = await mgr.api.getTeam(owner.id)
+    const postedEvents = ownerTeamFinal.events.filter((e) => e.type === 'message.posted')
     expect(postedEvents).toHaveLength(1)
-    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('@"Sub B" Channel-only hello to Sub B')
+    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('@"Sub B" Team-only hello to Sub B')
   })
 
-  it('emits lifecycle-only bot.turn.settled event (never copying private assistant text) + durable channel-settle owner wake with seq metadata on noResponse and continues cursor catch-up', async () => {
+  it('emits lifecycle-only bot.turn.settled event (never copying private assistant text) + durable team-settle leader wake with seq metadata on noResponse and continues cursor catch-up', async () => {
     const dir = await makeTempDir('opengit-ch-settle-')
     const ownerWakes: Array<{ message: string }> = []
     let ownerReadAfterSettle: FakeToolResult | null = null
@@ -1129,11 +1128,11 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     const fake = createFakeChannelBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'START_TASK') {
-          const postRes = await callTool('post_channel_message', {
+          const postRes = await callTool('post_team_message', {
             text: '@Worker Inspect deployment logs',
           })
           expect(postRes.isError).toBe(false)
-          emit({ type: 'text', delta: 'Delegated via channel.' })
+          emit({ type: 'text', delta: 'Delegated via team.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
@@ -1144,23 +1143,23 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
           emit({ type: 'thinking', delta: 'SECRET_HIDDEN_THINKING_999' })
           emit({ type: 'tool_start', id: 'tc-worker-1', name: 'read', summary: 'deploy.log' })
           emit({ type: 'tool_end', id: 'tc-worker-1', isError: false, output: 'SECRET_FULL_TOOL_OUTPUT_888' })
-          const closeRes = await callTool('respond_to_channel_message', { noResponse: true })
+          const closeRes = await callTool('respond_to_team_message', { noResponse: true })
           expect(closeRes.isError).toBe(false)
           emit({ type: 'text', delta: 'PRIVATE_ASSISTANT_TEXT_777: internal scratchpad.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (sessionId === ownerId && message.includes('Call read_channel')) {
+        if (sessionId === ownerId && message.includes('Call read_team')) {
           ownerWakes.push({ message })
-          ownerReadAfterSettle = await callTool('read_channel', {})
-          emit({ type: 'text', delta: 'Read channel settle event.' })
+          ownerReadAfterSettle = await callTool('read_team', {})
+          emit({ type: 'text', delta: 'Read team settle event.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
           return
         }
         if (sessionId === ownerId && message === 'READ_AGAIN') {
-          ownerReadSecondPass = await callTool('read_channel', {})
+          ownerReadSecondPass = await callTool('read_team', {})
           emit({ type: 'text', delta: 'Checked again.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
@@ -1175,7 +1174,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     })
     closeables.push(() => mgr.shutdown())
 
-    const owner = await mgr.api.create({ name: 'Lead', about: 'Owner.' })
+    const owner = await mgr.api.create({ name: 'Lead', about: 'Leader.' })
     const worker = await mgr.api.create({ name: 'Worker', about: 'Sub.', parentBotId: owner.id })
     ownerId = owner.id
     workerId = worker.id
@@ -1183,9 +1182,9 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     await mgr.api.prompt(owner.id, 'START_TASK')
     await waitFor(() => Boolean(ownerReadAfterSettle), (v) => v)
 
-    // 1. Canonical bot.turn.settled event in channel stream has lifecycle-only summary and NO private text, thinking, or tool output.
-    const channel = await mgr.api.getChannel(owner.id)
-    const settleEvent = channel.events.find((e) => e.type === 'bot.turn.settled')
+    // 1. Canonical bot.turn.settled event in team stream has lifecycle-only summary and NO private text, thinking, or tool output.
+    const team = await mgr.api.getTeam(owner.id)
+    const settleEvent = team.events.find((e) => e.type === 'bot.turn.settled')
     expect(settleEvent).toBeDefined()
     if (settleEvent?.type === 'bot.turn.settled') {
       expect(settleEvent.payload.botId).toBe(worker.id)
@@ -1197,16 +1196,16 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       expect(settleEvent.payload.summary).not.toContain('SECRET_FULL_TOOL_OUTPUT_888')
     }
 
-    // 2. Owner wake carried channel/seq metadata and read_channel instruction, WITHOUT private assistant text!
+    // 2. Leader wake carried team/seq metadata and read_team instruction, WITHOUT private assistant text!
     expect(ownerWakes).toHaveLength(1)
     expect(ownerWakes[0].message).toContain('<turn-instructions>')
-    expect(ownerWakes[0].message).toContain('Active turn: channel settle wake')
-    expect(ownerWakes[0].message).toContain(`channel ${owner.id}`)
+    expect(ownerWakes[0].message).toContain('Active turn: team settle wake')
+    expect(ownerWakes[0].message).toContain(`team ${owner.id}`)
     expect(ownerWakes[0].message).toContain(`seq #${settleEvent!.seq}`)
-    expect(ownerWakes[0].message).toContain('read_channel')
+    expect(ownerWakes[0].message).toContain('read_team')
     expect(ownerWakes[0].message).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
 
-    // 3. No direct `sub-bot-settle` system message exists in owner's bot_messages!
+    // 3. No direct `sub-bot-settle` system message exists in leader's bot_messages!
     const db = mgr.getDb()!
     const ownerMessages = db.listMessages(owner.id)
     expect(ownerMessages.some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
@@ -1214,13 +1213,13 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(systemRows).toHaveLength(1)
     expect(systemRows[0].payload).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
     const wakePayload = JSON.parse(systemRows[0].payload) as {
-      origin?: { kind: string; source?: string; channelId?: string; channelSeq?: number }
+      origin?: { kind: string; source?: string; teamId?: string; teamSeq?: number }
     }
     expect(wakePayload.origin).toMatchObject({
       kind: 'system',
-      source: 'channel-settle',
-      channelId: owner.id,
-      channelSeq: settleEvent!.seq,
+      source: 'team-settle',
+      teamId: owner.id,
+      teamSeq: settleEvent!.seq,
     })
 
     // 4. Catch-up/read cursor behavior continues cleanly after settle wake!
@@ -1229,11 +1228,11 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(ownerReadAfterSettle!.text).not.toContain('PRIVATE_ASSISTANT_TEXT_777')
     const readDetails = ownerReadAfterSettle!.details as { highWaterMark: number; latestSeq: number }
     expect(readDetails.highWaterMark).toBe(settleEvent!.seq)
-    expect(db.getChannelCursor(owner.id, owner.id)?.lastSeenSeq).toBe(settleEvent!.seq)
+    expect(db.getTeamCursor(owner.id, owner.id)?.lastSeenSeq).toBe(settleEvent!.seq)
 
-    // Append another channel event after catch-up and verify cursor resumes from settleEvent.seq without replaying earlier events.
-    const nextEv = db.appendChannelEvent({
-      channelId: owner.id,
+    // Append another team event after catch-up and verify cursor resumes from settleEvent.seq without replaying earlier events.
+    const nextEv = db.appendTeamEvent({
+      teamId: owner.id,
       type: 'bot.renamed',
       actorBotId: worker.id,
       payload: { botId: worker.id, previousName: 'Worker', newName: 'Worker V2' },
@@ -1251,12 +1250,12 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(secondDetails.events.map((e) => e.seq)).toEqual([nextEv.seq])
   })
 
-  it('selectChannelRosterParticipants hides left participants by default, reveals them on toggle, preserves partition order, separates counts, and does not mutate input (#221)', () => {
+  it('selectTeamRosterParticipants hides left participants by default, reveals them on toggle, preserves partition order, separates counts, and does not mutate input (#221)', () => {
     const makeParticipant = (
       botId: string,
-      role: BotChannelParticipant['role'],
-      status: BotChannelParticipant['status'],
-    ): BotChannelParticipant => ({
+      role: BotTeamParticipant['role'],
+      status: BotTeamParticipant['status'],
+    ): BotTeamParticipant => ({
       botId,
       name: botId,
       role,
@@ -1274,7 +1273,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     })
 
     // 1. Empty array
-    const emptyHidden = selectChannelRosterParticipants<BotChannelParticipant>([])
+    const emptyHidden = selectTeamRosterParticipants<BotTeamParticipant>([])
     expect(emptyHidden).toEqual({
       visibleParticipants: [],
       liveParticipants: [],
@@ -1283,17 +1282,17 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       deletedCount: 0,
       hasDeleted: false,
     })
-    const emptyShown = selectChannelRosterParticipants<BotChannelParticipant>([], { showDeleted: true })
+    const emptyShown = selectTeamRosterParticipants<BotTeamParticipant>([], { showDeleted: true })
     expect(emptyShown).toEqual(emptyHidden)
 
     // 2. Live-only participants
     const liveOnly = Object.freeze([
-      makeParticipant('owner', 'owner', 'idle'),
-      makeParticipant('sub-active', 'sub-bot', 'active'),
-      makeParticipant('sub-waiting', 'sub-bot', 'waiting'),
-      makeParticipant('sub-idle', 'sub-bot', 'idle'),
+      makeParticipant('owner', 'leader', 'idle'),
+      makeParticipant('sub-active', 'member', 'active'),
+      makeParticipant('sub-waiting', 'member', 'waiting'),
+      makeParticipant('sub-idle', 'member', 'idle'),
     ])
-    const liveOnlyResult = selectChannelRosterParticipants(liveOnly)
+    const liveOnlyResult = selectTeamRosterParticipants(liveOnly)
     expect(liveOnlyResult.liveCount).toBe(4)
     expect(liveOnlyResult.deletedCount).toBe(0)
     expect(liveOnlyResult.hasDeleted).toBe(false)
@@ -1308,20 +1307,20 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
     // 3. Live + multiple left participants (newest-left-first order preserved)
     const mixed = Object.freeze([
-      makeParticipant('owner', 'owner', 'idle'),
-      makeParticipant('sub-1', 'sub-bot', 'active'),
-      makeParticipant('sub-2', 'sub-bot', 'waiting'),
-      makeParticipant('left-newest', 'sub-bot', 'left'),
-      makeParticipant('left-older', 'sub-bot', 'left'),
+      makeParticipant('owner', 'leader', 'idle'),
+      makeParticipant('sub-1', 'member', 'active'),
+      makeParticipant('sub-2', 'member', 'waiting'),
+      makeParticipant('left-newest', 'member', 'left'),
+      makeParticipant('left-older', 'member', 'left'),
     ])
-    const hiddenRes = selectChannelRosterParticipants(mixed)
+    const hiddenRes = selectTeamRosterParticipants(mixed)
     expect(hiddenRes.liveCount).toBe(3)
     expect(hiddenRes.deletedCount).toBe(2)
     expect(hiddenRes.hasDeleted).toBe(true)
     expect(hiddenRes.visibleParticipants.map((p) => p.botId)).toEqual(['owner', 'sub-1', 'sub-2'])
     expect(hiddenRes.deletedParticipants.map((p) => p.botId)).toEqual(['left-newest', 'left-older'])
 
-    const shownRes = selectChannelRosterParticipants(mixed, { showDeleted: true })
+    const shownRes = selectTeamRosterParticipants(mixed, { showDeleted: true })
     expect(shownRes.liveCount).toBe(3)
     expect(shownRes.deletedCount).toBe(2)
     expect(shownRes.hasDeleted).toBe(true)
@@ -1335,16 +1334,16 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
     // 4. Interleaved input normalizes live-first then left while preserving relative order in each partition
     const interleaved = Object.freeze([
-      makeParticipant('left-a', 'sub-bot', 'left'),
-      makeParticipant('owner', 'owner', 'idle'),
-      makeParticipant('left-b', 'sub-bot', 'left'),
-      makeParticipant('sub-live', 'sub-bot', 'idle'),
+      makeParticipant('left-a', 'member', 'left'),
+      makeParticipant('owner', 'leader', 'idle'),
+      makeParticipant('left-b', 'member', 'left'),
+      makeParticipant('sub-live', 'member', 'idle'),
     ])
-    const interleavedHidden = selectChannelRosterParticipants(interleaved, { showDeleted: false })
+    const interleavedHidden = selectTeamRosterParticipants(interleaved, { showDeleted: false })
     expect(interleavedHidden.liveCount).toBe(2)
     expect(interleavedHidden.deletedCount).toBe(2)
     expect(interleavedHidden.visibleParticipants.map((p) => p.botId)).toEqual(['owner', 'sub-live'])
-    const interleavedShown = selectChannelRosterParticipants(interleaved, { showDeleted: true })
+    const interleavedShown = selectTeamRosterParticipants(interleaved, { showDeleted: true })
     expect(interleavedShown.visibleParticipants.map((p) => p.botId)).toEqual([
       'owner',
       'sub-live',
@@ -1356,15 +1355,15 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
     // 5. Left-only defensive case
     const leftOnly = Object.freeze([
-      makeParticipant('left-1', 'sub-bot', 'left'),
-      makeParticipant('left-2', 'sub-bot', 'left'),
+      makeParticipant('left-1', 'member', 'left'),
+      makeParticipant('left-2', 'member', 'left'),
     ])
-    const leftOnlyHidden = selectChannelRosterParticipants(leftOnly)
+    const leftOnlyHidden = selectTeamRosterParticipants(leftOnly)
     expect(leftOnlyHidden.liveCount).toBe(0)
     expect(leftOnlyHidden.deletedCount).toBe(2)
     expect(leftOnlyHidden.hasDeleted).toBe(true)
     expect(leftOnlyHidden.visibleParticipants).toEqual([])
-    const leftOnlyShown = selectChannelRosterParticipants(leftOnly, { showDeleted: true })
+    const leftOnlyShown = selectTeamRosterParticipants(leftOnly, { showDeleted: true })
     expect(leftOnlyShown.liveCount).toBe(0)
     expect(leftOnlyShown.deletedCount).toBe(2)
     expect(leftOnlyShown.visibleParticipants.map((p) => p.botId)).toEqual(['left-1', 'left-2'])

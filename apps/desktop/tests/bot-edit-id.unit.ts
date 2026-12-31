@@ -238,7 +238,7 @@ describe('Desktop openEditBotDialog / openCreateBotDialog (#213)', () => {
 
     const saved = await openEditBotDialog(sub)
     expect(saved?.id).toBe('mottled-crab')
-    expect(capturedDialog!.title).toBe('Edit sub-bot')
+    expect(capturedDialog!.title).toBe('Edit team member')
     expect(capturedDialog!.fields?.map((f) => f.name)).toEqual(['name', 'about', 'instructions'])
 
     const nameField = capturedDialog!.fields![0]
@@ -315,7 +315,7 @@ describe('Remote Web BotFormDialog & menu scope (#213)', () => {
         onRemoveAvatarImage: async () => sub,
       }),
     )
-    expect(editSubHtml).toContain('aria-label="Edit sub-bot"')
+    expect(editSubHtml).toContain('aria-label="Edit team member"')
     expect(editSubHtml).toContain('data-testid="bot-edit-id-row"')
     expect(editSubHtml).toContain('>mottled-crab</code>')
     expect(editSubHtml).toContain('data-testid="bot-edit-id-copy"')
@@ -346,7 +346,7 @@ describe('Remote Web BotFormDialog & menu scope (#213)', () => {
         bot,
         degraded: false,
         onOpenChat: () => {},
-        onOpenChannel: () => {},
+        onOpenTeam: () => {},
         onMarkRead: () => {},
         onTogglePin: () => {},
         onMoveToSection: () => {},

@@ -53,7 +53,7 @@ const botsApiMock = {
   listPinnedMessages: vi.fn(),
   setMessagePinned: vi.fn(),
   searchMessages: vi.fn(),
-  getChannel: vi.fn(),
+  getTeam: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -352,14 +352,14 @@ describe('Shared BotTranscriptItem & readOnly mode (Issue #179)', () => {
         item: {
           kind: 'user',
           id: '14',
-          text: 'Channel settled',
-          origin: { kind: 'system', source: 'channel-settle', label: 'Channel' },
+          text: 'Team settled',
+          origin: { kind: 'system', source: 'team-settle', label: 'Team' },
           at: 1400,
         },
       }),
     )
     expect(systemHtml).toContain('data-testid="bot-message-system"')
-    expect(systemHtml).toContain('System · Channel')
+    expect(systemHtml).toContain('System · Team')
     expect(systemHtml).toContain('data-testid="bot-copy-btn"')
 
     const routineHtml = renderToStaticMarkup(

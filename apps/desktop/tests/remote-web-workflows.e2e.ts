@@ -249,9 +249,9 @@ async function setupRemoteWebWorkflowsHarness() {
     listPinnedMessages: async () => [],
     setMessagePinned: async () => [],
     searchMessages: async () => [],
-    getChannel: async (channelId) => ({
-      channelId,
-      ownerBotId: channelId,
+    getTeam: async (teamId) => ({
+      teamId,
+      leaderBotId: teamId,
       participants: [],
       events: [],
       hasMore: false,

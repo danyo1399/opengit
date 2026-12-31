@@ -308,7 +308,7 @@ export interface CreateWorkflowBotToolsOptions {
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; team leaders may specify one of their direct team members.',
 } as const
 
 type WorkflowTargetResolution =
@@ -435,7 +435,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: false,
     promptSnippet: 'Discover owned durable workflows (name, description, owner, draft/enabled state, revision, permissions) with optional search/filter',
     description:
-      'Discover durable code-mode workflows owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), plus any legacy workspace workflows configured to run as that bot. Returns each workflow’s id, name, description, ownerBotId/ownerBotName, enabled/draft state, authorKind, currentRevision, and declared permissions. Supports optional filters: mineOnly, query (matches name/description), enabled, and ownerBotId.',
+      'Discover durable code-mode workflows owned by this bot (or an owned direct team member when botId is passed by its team leader), plus any legacy workspace workflows configured to run as that bot. Returns each workflow’s id, name, description, ownerBotId/ownerBotName, enabled/draft state, authorKind, currentRevision, and declared permissions. Supports optional filters: mineOnly, query (matches name/description), enabled, and ownerBotId.',
     parameters: {
       type: 'object',
       properties: {
@@ -595,7 +595,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: true,
     promptSnippet: 'Create a bot-owned durable JavaScript workflow (requires name + description; starts disabled draft)',
     description:
-      'Create a new durable JavaScript workflow owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), locking `ownerBotId` and `runAsBotId` to the target bot. Requires non-empty `name`, non-empty `description`, and valid JavaScript `code` running in QuickJS-WASI with `ctx` and `input`. Bot-authored workflows start as disabled drafts until enabled by the user, and can be tested directly with `run_workflow`.',
+      'Create a new durable JavaScript workflow owned by this bot (or an owned direct team member when botId is passed by its team leader), locking `ownerBotId` and `runAsBotId` to the target bot. Requires non-empty `name`, non-empty `description`, and valid JavaScript `code` running in QuickJS-WASI with `ctx` and `input`. Bot-authored workflows start as disabled drafts until enabled by the user, and can be tested directly with `run_workflow`.',
     parameters: {
       type: 'object',
       properties: {
@@ -801,7 +801,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: true,
     promptSnippet: 'Delete a durable workflow owned by this bot (or an owned direct sub-bot via botId)',
     description:
-      'Permanently delete a durable workflow owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), cancelling any active runs and removing its revisions, bound actions, and run history. System workflows, workspace workflows, and workflows owned by other bots cannot be deleted.',
+      'Permanently delete a durable workflow owned by this bot (or an owned direct team member when botId is passed by its team leader), cancelling any active runs and removing its revisions, bound actions, and run history. System workflows, workspace workflows, and workflows owned by other bots cannot be deleted.',
     parameters: {
       type: 'object',
       properties: {

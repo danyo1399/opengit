@@ -327,18 +327,18 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
       avatarImageVersion: null,
       settings: { ...defaultBotSettings(), showThinkingAndTools: true },
     })
-    db.appendChannelEvent({
-      channelId: rootBotId,
-      type: 'channel.created',
+    db.appendTeamEvent({
+      teamId: rootBotId,
+      type: 'team.created',
       actorBotId: rootBotId,
-      payload: { ownerBotId: rootBotId, ownerName: 'Inspect Bot' },
+      payload: { leaderBotId: rootBotId, leaderName: 'Inspect Bot' },
       at: now + 301,
     })
-    db.appendChannelEvent({
-      channelId: rootBotId,
+    db.appendTeamEvent({
+      teamId: rootBotId,
       type: 'bot.joined',
       actorBotId: subBotId,
-      payload: { botId: subBotId, botName: 'Sub Inspector', role: 'sub-bot' },
+      payload: { botId: subBotId, botName: 'Sub Inspector', role: 'member' },
       at: now + 302,
     })
     db.insertMessage(
@@ -497,13 +497,13 @@ describe('Bot tool-call full details, copy actions, and Full view modal (Issue #
       expect(copied).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
     })
 
-    // 4. Read-only Channel participant transcript drawer: Full view & Copy work read-only, Escape keeps drawer open!
-    await botsPage2.getByTestId('bot-channel-toggle').click()
-    await botsPage2.getByTestId('bot-channel-view').waitFor()
+    // 4. Read-only Team participant transcript drawer: Full view & Copy work read-only, Escape keeps drawer open!
+    await botsPage2.getByTestId('bot-team-toggle').click()
+    await botsPage2.getByTestId('bot-team-view').waitFor()
     await botsPage2
-      .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subBotId}"] button.og-bots__channel-participant-btn`)
+      .locator(`[data-testid="bot-team-participant"][data-bot-id="${subBotId}"] button.og-bots__team-participant-btn`)
       .click()
-    const drawer = botsPage2.getByTestId('bot-channel-transcript-drawer')
+    const drawer = botsPage2.getByTestId('bot-team-transcript-drawer')
     await drawer.waitFor()
     const subTool = drawer.getByTestId('bot-tool').filter({ hasText: 'sub-output.txt' }).first()
     await subTool.waitFor()
