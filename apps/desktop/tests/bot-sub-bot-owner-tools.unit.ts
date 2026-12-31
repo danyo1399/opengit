@@ -63,6 +63,44 @@ async function makeTempDir(prefix = 'opengit-owner-tools-unit-'): Promise<string
   return dir
 }
 
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 5_000, label = 'condition'): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`)
+}
+
+async function promptAndWaitForSettled(
+  bots: ReturnType<typeof createBotsApi>,
+  eventBus: ReturnType<typeof createEventBus>,
+  botId: string,
+  text: string,
+  timeoutMs = 5_000,
+): Promise<{ aborted: boolean }> {
+  let settledResolve!: (payload: { aborted: boolean }) => void
+  let settledReject!: (error: Error) => void
+  const settled = new Promise<{ aborted: boolean }>((resolve, reject) => {
+    settledResolve = resolve
+    settledReject = reject
+  })
+  const timer = setTimeout(() => {
+    settledReject(new Error(`Timed out after ${timeoutMs}ms waiting for bot ${botId} turn to settle`))
+  }, timeoutMs)
+  const unsubscribe = eventBus.subscribe('bot.settled', (payload) => {
+    if (payload.botId !== botId) return
+    settledResolve({ aborted: payload.aborted })
+  })
+  try {
+    await bots.api.prompt(botId, text)
+    return await settled
+  } finally {
+    clearTimeout(timer)
+    unsubscribe()
+  }
+}
+
 beforeEach(() => {
   clearActivity('bot')
 })
@@ -635,8 +673,7 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
     const foreignSub = await bots.api.create({ name: 'Foreign Sub', about: 'Other channel.', parentBotId: peer.id })
 
     // Prime subPi live session so we verify live model/reasoning/MCP reload!
-    await bots.api.prompt(subPi.id, 'Hello subPi')
-    await new Promise((r) => setTimeout(r, 30))
+    await promptAndWaitForSettled(bots, eventBus, subPi.id, 'Hello subPi')
 
     // 1. Owner updates Pi sub-bot: name, about, emoji, color, image, model, reasoningEffort, mcpServers
     const ownerResults: FakeToolResult[] = []
@@ -711,8 +748,9 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
       results: ownerResults,
     })
 
-    await bots.api.prompt(owner.id, 'Update my sub-bots')
-    await new Promise((r) => setTimeout(r, 50))
+    const ownerSettled = await promptAndWaitForSettled(bots, eventBus, owner.id, 'Update my sub-bots')
+    expect(ownerSettled.aborted).toBe(false)
+    expect(ownerResults).toHaveLength(10)
 
     expect(ownerResults[0].isError).toBe(false)
     expect(ownerResults[0].text).toContain('Pi Specialist')
@@ -837,8 +875,17 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
     })
 
     const prevSetModelCount = fake.setModelCalls.length
-    await bots.api.prompt(subPi.id, 'Self update please')
-    await new Promise((r) => setTimeout(r, 50))
+    const prevSetReasoningCount = fake.setReasoningCalls.length
+    const subSettled = await promptAndWaitForSettled(bots, eventBus, subPi.id, 'Self update please')
+    expect(subSettled.aborted).toBe(false)
+    expect(subResults).toHaveLength(3)
+    await waitFor(
+      () =>
+        fake.setModelCalls.length > prevSetModelCount &&
+        fake.setReasoningCalls.length > prevSetReasoningCount,
+      5_000,
+      'deferred post-turn model and reasoning sync',
+    )
 
     expect(subResults[0].isError).toBe(false)
     expect(subResults[1].isError).toBe(true)
@@ -864,6 +911,71 @@ describe('update_bot full service integration (FR-1..FR-6, TR-2)', () => {
     expect(db.getBot(owner.id)?.name).toBe('Channel Owner')
     expect(db.getBot(subCli.id)?.name).toBe('CLI Worker')
     expect(listBroadcasts.length).toBeGreaterThan(0)
+  })
+
+  it('waits for settled turns and preserves all sequential update_bot results when avatar processing is slow', async () => {
+    const dataDir = await makeTempDir('opengit-updatebot-slow-')
+    const imgDir = await makeTempDir('opengit-updatebot-slow-imgs-')
+    const imgPath = path.join(imgDir, 'avatar.png')
+    const svgPath = path.join(imgDir, 'bad.svg')
+    await fs.writeFile(imgPath, TINY_PNG_BYTES)
+    await fs.writeFile(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8')
+
+    const eventBus = createEventBus({ onLog: () => undefined })
+    const ownerResults: FakeToolResult[] = []
+    const plannedCalls: Array<{ name: string; args: Record<string, unknown> }> = []
+
+    const fake = createFakeBotBackend({
+      async onPrompt({ sessionId, callTool, emit }) {
+        if (sessionId === owner.id) {
+          for (const call of plannedCalls) {
+            ownerResults.push(await callTool(call.name, call.args))
+          }
+        }
+        emit({ type: 'text', delta: 'done' })
+        emit({ type: 'message_end' })
+      },
+    })
+
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      eventBus,
+      avatarImageProcessor: async (rawBytes) => {
+        // Exceed the former 50ms fixed sleep to ensure slow I/O/avatar work never drops trailing tool results.
+        await new Promise((r) => setTimeout(r, 75))
+        if (rawBytes.toString('utf8').includes('<svg')) {
+          throw new Error('SVG avatar images are not supported.')
+        }
+        return {
+          bytes: TINY_PNG_BYTES,
+          ext: '.png',
+          mimeType: 'image/png',
+          width: 1,
+          height: 1,
+        }
+      },
+    })
+    closeables.push(() => bots.shutdown())
+    await bots.ready
+
+    const owner = await bots.api.create({ name: 'Slow Owner', about: 'Owner' })
+    const sub = await bots.api.create({ name: 'Slow Sub', about: 'Sub', parentBotId: owner.id })
+    const peer = await bots.api.create({ name: 'Slow Peer', about: 'Peer' })
+
+    plannedCalls.push(
+      { name: 'update_bot', args: { botId: sub.id, avatarImagePath: imgPath } },
+      { name: 'update_bot', args: { botId: sub.id, avatarImagePath: svgPath } },
+      { name: 'update_bot', args: { botId: peer.id, name: 'Blocked Peer' } },
+    )
+
+    const settled = await promptAndWaitForSettled(bots, eventBus, owner.id, 'Run slow updates')
+    expect(settled.aborted).toBe(false)
+    expect(ownerResults).toHaveLength(3)
+    expect(ownerResults[0].isError).toBe(false)
+    expect(ownerResults[1].isError).toBe(true)
+    expect(ownerResults[2].isError).toBe(true)
+    expect(ownerResults[2].blocked).toBe(true)
   })
 
   it('rejects update_bot cleanly when Bots DB is degraded', async () => {
