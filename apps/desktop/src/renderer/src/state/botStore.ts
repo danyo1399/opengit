@@ -437,11 +437,14 @@ export const useBots = create<BotStoreState>()((set, get) => {
     }
     if (lastAutoExpandedActiveBotId !== activeBotId) {
       const byId = new Map(botsList.map((b) => [b.id, b]))
-      if (byId.has(activeBotId)) {
-        lastAutoExpandedActiveBotId = activeBotId
+      const activeBot = byId.get(activeBotId)
+      if (activeBot) {
         const rootParentId = resolveBotRootParentId(activeBotId, byId)
-        if (rootParentId && !next[rootParentId]) {
-          next = next === current ? { ...current, [rootParentId]: true } : { ...next, [rootParentId]: true }
+        if (activeBot.parentBotId === null || rootParentId !== null) {
+          lastAutoExpandedActiveBotId = activeBotId
+          if (rootParentId && !next[rootParentId]) {
+            next = next === current ? { ...current, [rootParentId]: true } : { ...next, [rootParentId]: true }
+          }
         }
       }
     }

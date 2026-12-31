@@ -356,4 +356,58 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     useRemoteBots.getState().handleUnauthorized('Expired')
     expect(useRemoteBots.getState().expandedParentIds).toEqual({})
   })
+
+  it('auto-expands parent when openBot(subId) completes before hydrate()/bots:list loads the parent, then still respects manual collapse (#227)', async () => {
+    const parent = makeWebBot({ id: 'parent-late', name: 'Late Parent' })
+    const sub = makeWebBot({ id: 'sub-late', name: 'Late Sub', parentBotId: parent.id })
+
+    useRemoteBots.setState({
+      bots: [],
+      activeBotId: null,
+      expandedParentIds: {},
+      subBotEntryOrigin: 'members',
+    })
+
+    // Simulate openBot(sub.id) resolving before listBots() has delivered the parent.
+    remoteApiMock.openBot.mockResolvedValueOnce({
+      bot: sub,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useRemoteBots.getState().openBot(sub.id, { pushHistory: false })
+    expect(useRemoteBots.getState().activeBotId).toBe(sub.id)
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({})
+
+    // Subsequent hydrate() delivers [parent, sub] -> parent auto-expands!
+    remoteApiMock.listBots.mockResolvedValueOnce({
+      bots: [parent, sub],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      mcpServers: [],
+      degraded: null,
+    })
+    await useRemoteBots.getState().hydrate()
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ [parent.id]: true })
+
+    // Manual collapse is then preserved across subsequent hydrate() / list refreshes.
+    useRemoteBots.getState().toggleParentExpanded(parent.id)
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({})
+    remoteApiMock.listBots.mockResolvedValueOnce({
+      bots: [parent, { ...sub, busy: true }],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      mcpServers: [],
+      degraded: null,
+    })
+    await useRemoteBots.getState().hydrate()
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({})
+  })
 })

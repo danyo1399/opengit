@@ -1131,4 +1131,40 @@ describe('botStore', () => {
     expect(useBots.getState().expandedParentIds).toEqual({})
     expect(useBots.getState().subBotEntryOrigin).toBe('members')
   })
+
+  it('auto-expands parent when openBot(subId) completes before hydrate()/syncBots() loads the parent, then still respects manual collapse (#227)', async () => {
+    const parent = makeBot({ id: 'parent-late', name: 'Late Parent' })
+    const sub = makeBot({ id: 'sub-late', name: 'Late Sub', parentBotId: parent.id })
+
+    // Simulate BotsWindowApp bots:navigate firing openBot(sub.id) before hydrate() resolves.
+    botsApiMock.open.mockResolvedValueOnce({
+      bot: sub,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useBots.getState().openBot(sub.id)
+    expect(useBots.getState().activeBotId).toBe(sub.id)
+    // Parent is not in bots yet, so expansion cannot happen yet — and latch must NOT prevent later expansion.
+    expect(useBots.getState().expandedParentIds).toEqual({})
+
+    // Now hydrate() returns the full list containing the parent -> parent auto-expands!
+    botsApiMock.list.mockResolvedValueOnce({
+      bots: [parent, sub],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+    })
+    await useBots.getState().hydrate()
+    expect(useBots.getState().expandedParentIds).toEqual({ [parent.id]: true })
+
+    // Once resolved and latched, manual collapse is still preserved across subsequent syncBots updates.
+    useBots.getState().toggleParentExpanded(parent.id)
+    expect(useBots.getState().expandedParentIds).toEqual({})
+    useBots.getState().syncBots({ bots: [parent, { ...sub, busy: true }] })
+    expect(useBots.getState().expandedParentIds).toEqual({})
+  })
 })
