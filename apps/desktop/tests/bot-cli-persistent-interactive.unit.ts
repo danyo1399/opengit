@@ -4788,4 +4788,416 @@ describe('Local MCP bridge readiness gating on cold and restarted launches (Issu
       await p2
     }
   })
+
+  it('7. handles manual writeTerminal input, Esc, and abort during MCP wait without interleaving automated prompt bytes, wedging manualControlActive, or losing queued inbox prompts (Review finding #1)', async () => {
+    // 7a. Full Bots service: manual prompt typed during MCP wait cancels pre-dispatch automated Turn 1
+    // cleanly (zero automated Turn 1 bytes), reconciles the manual turn via PreInvocation, and preserves
+    // + drains queued inbox Prompt 2 after manual control settles!
+    {
+      const dir = await makeTempDir('opengit-cli-mcp-239-manual-svc-')
+      const binDir = await makeTempDir('opengit-fake-agy-239-manual-svc-')
+      const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+      await fakeCli.setScript({
+        conversationId: 'agy-conv-239-manual',
+        mcpStartupDelayMs: 650,
+        turns: [
+          { response: 'Manual turn reply during MCP wait.' },
+          { response: 'Queued Prompt 2 drained cleanly after manual turn.' },
+        ],
+      })
+
+      const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+      const svc = createBotsApi({
+        backend: createMinimalPiBackend(),
+        dataDir: () => dir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli.binPath,
+        onCliLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+        cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 5_000 },
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svc.shutdown())
+
+      const bot = await svc.api.create({
+        name: 'Manual MCP Wait Bot',
+        about: 'Tests manual takeover during MCP wait.',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      // Start Prompt 1 (enters MCP wait after PTY ready) and enqueue Prompt 2 in durable inbox.
+      await svc.api.prompt(bot.id, 'Automated Turn 1 should be cancelled before write')
+      await vi.waitFor(
+        () => expect(diagnostics.some((d) => d.launchAttempt === 1 && d.type === 'readiness_resolved')).toBe(true),
+        { timeout: 5_000 },
+      )
+      await svc.api.attachCliTerminal(bot.id, { attachmentId: 'diag-manual-239' })
+      await svc.api.prompt(bot.id, 'Queued Prompt 2 must be preserved')
+      expect((await svc.api.open(bot.id)).bot.queuedCount).toBe(1)
+
+      // Before MCP tools/list arrives, submit a manual prompt via writeCliTerminal!
+      await svc.api.writeCliTerminal(bot.id, 'Manual check during MCP wait\r')
+
+      // Wait for BOTH the manual turn and the preserved queued Prompt 2 to finish.
+      await vi.waitFor(
+        async () => {
+          const d = await svc.api.open(bot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(d.bot.cliManualControl).toBe(false)
+          expect(d.bot.queuedCount).toBe(0)
+          expect(
+            d.transcript.items.some(
+              (i) => i.kind === 'assistant' && i.text.includes('Manual turn reply during MCP wait.'),
+            ),
+          ).toBe(true)
+          expect(
+            d.transcript.items.some(
+              (i) => i.kind === 'assistant' && i.text.includes('Queued Prompt 2 drained cleanly after manual turn.'),
+            ),
+          ).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
+
+      // Verify ZERO automated Turn 1 bytes were ever written to the CLI!
+      const turns = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+      expect(turns).toHaveLength(2)
+      expect(turns[0].prompt).toBe('Manual check during MCP wait')
+      expect(turns[1].prompt).toContain('Queued Prompt 2 must be preserved')
+      expect(turns.some((t) => t.prompt.includes('Automated Turn 1 should be cancelled before write'))).toBe(false)
+
+      // Verify the manual user prompt was reconciled cleanly (not dropped by PreInvocation).
+      const finalDetail = await svc.api.open(bot.id)
+      expect(
+        finalDetail.transcript.items.some((i) => i.kind === 'user' && i.text.includes('Manual check during MCP wait')),
+      ).toBe(true)
+    }
+
+    // 7b. Unsubmitted manual draft during MCP wait cancels MCP waiter, never writes automated prompt
+    // even when tools/list later arrives, and releases cleanly on abort() without wedging.
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 5_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const p1 = f.handle.prompt('Automated Turn 1 interrupted by draft')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+      const cfg = await readBotMcpConfig(f.homeDir)
+
+      f.handle.writeTerminal('unsubmitted draft')
+      await p1
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.manualControlActive).toBe(true)
+      expect(f.handle.cliSessionStatus).toBe('manual')
+      expect(f.handle.lastAbortWasManualTerminalCancel).toBe(true)
+
+      // Even after MCP tools/list completes, zero automated prompt bytes may be written onto the draft!
+      expect((await postMcpRpc(cfg.url, cfg.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(200)
+      await new Promise((r) => setTimeout(r, 60))
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+
+      // Calling abort() clears the draft and releases manualControlActive cleanly so next prompt works.
+      await f.handle.abort()
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('idle')
+      expect(f.spawned[0].writes).toContain('\x1b')
+
+      const p2 = f.handle.prompt('Clean next prompt after abort')
+      await vi.waitFor(() => expect(f.spawned[0].promptWrites).toHaveLength(1), { timeout: 2_000 })
+      await f.spawned[0].appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Clean reply.',
+      })
+      await p2
+    }
+
+    // 7c. Standalone Esc during MCP wait cancels immediately with zero automated prompt bytes and idle state.
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Cancelled by Esc during MCP wait')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+
+      f.handle.writeTerminal('\x1b')
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('idle')
+      expect(f.handle.lastAbortWasManualTerminalCancel).toBe(true)
+    }
+
+    // 7d. Same-tick unsubmitted manual draft followed immediately by abort() during MCP wait never wedges manualControlActive.
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Same-tick draft then abort during MCP wait')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+
+      f.handle.writeTerminal('partial draft')
+      await f.handle.abort()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.handle.manualControlActive).toBe(false)
+      expect(f.handle.cliSessionStatus).toBe('idle')
+    }
+  })
+
+  it('8. revokes rotated MCP binding exactly once and leaks zero watchers on pre-spawn abort before createPty or dispose during prepareWorkspaceMcp (Review finding #2)', async () => {
+    // 8a. Abort during loadPersistedSyncState (after ensureMcpAndHooksWired, before createPty):
+    // revokes the newly rotated binding exactly once, never spawns PTY, and allows a clean subsequent launch.
+    {
+      const homeDir = await makeTempDir('opengit-cli-mcp-239-prespawn-abort-')
+      const agentsDir = path.join(homeDir, '.agents')
+      await fs.mkdir(agentsDir, { recursive: true })
+      await fs.writeFile(
+        path.join(agentsDir, 'cli-sync-state.json'),
+        JSON.stringify({ conversationId: 'conv-prespawn-239', transcriptPath: null, byteOffset: 0, lineCount: 0 }),
+        'utf8',
+      )
+
+      const baseBridge = createBotMcpBridgeServer()
+      closeables.push(() => baseBridge.close())
+      const trackedBindings: Array<{ sessionId: string; revokeCount: number }> = []
+      const spyBridge: typeof baseBridge = {
+        ...baseBridge,
+        async registerSession(opts) {
+          const binding = await baseBridge.registerSession(opts)
+          const tracker = { sessionId: binding.sessionId, revokeCount: 0 }
+          trackedBindings.push(tracker)
+          return {
+            ...binding,
+            revoke() {
+              tracker.revokeCount += 1
+              binding.revoke()
+            },
+          }
+        },
+      }
+
+      let pauseFirstSyncRead = true
+      const syncGate = { release: () => {} }
+      let syncReadStartedResolve: (() => void) | null = null
+      const syncReadStarted = new Promise<void>((r) => {
+        syncReadStartedResolve = r
+      })
+      const origReadFile = fs.readFile.bind(fs)
+      const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+        if (pauseFirstSyncRead && String(args[0]).endsWith('cli-sync-state.json')) {
+          pauseFirstSyncRead = false
+          syncReadStartedResolve?.()
+          await new Promise<void>((r) => {
+            syncGate.release = r
+          })
+        }
+        return origReadFile(...args)
+      }) as typeof fs.readFile)
+
+      let createPtyCalls = 0
+      const promptWrites: string[] = []
+      let activeSpoolPath = ''
+      try {
+        const handle = await createCliBotSessionHandle({
+          botId: 'bot-239-prespawn-abort',
+          getBotName: () => 'Prespawn Abort Bot',
+          homeDir,
+          harnessId: 'antigravity',
+          adapter: createAntigravityCliBotAdapter({ antigravityBin: process.execPath }),
+          mcpBridge: spyBridge,
+          registry: new BotToolRegistry(),
+          getProfileIdentity: () => defaultBotProfileIdentity(),
+          initialModel: null,
+          initialReasoningEffort: null,
+          initialConversationId: 'conv-prespawn-239',
+          timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 5_000, promptAcceptanceTimeoutMs: 2_000 },
+          createPty: (launchOpts) => {
+            createPtyCalls += 1
+            activeSpoolPath = launchOpts.env?.OPENGIT_CLI_BOT_SPOOL ?? ''
+            let live = true
+            const dataCbs = new Set<(d: string, s: number) => void>()
+            const exitCbs = new Set<(i: SessionExitInfo) => void>()
+            setTimeout(() => {
+              for (const cb of dataCbs) cb('Antigravity ready\r\n❯ ', 1)
+            }, 10)
+            return {
+              pid: 81_000 + createPtyCalls,
+              cols: 120,
+              rows: 36,
+              isLive: () => live,
+              write: () => {},
+              writePrompt: async (text: string) => {
+                promptWrites.push(text)
+                return true
+              },
+              resize: () => {},
+              getScrollback: () => '',
+              getScrollbackSnapshot: () => ({ data: '', seq: 0 }),
+              onData: (cb) => {
+                dataCbs.add(cb)
+                return () => dataCbs.delete(cb)
+              },
+              onExit: (cb) => {
+                exitCbs.add(cb)
+                return () => exitCbs.delete(cb)
+              },
+              kill: async () => {
+                if (!live) return
+                live = false
+                for (const cb of exitCbs) cb({ exitCode: 0 })
+              },
+            }
+          },
+        })
+        closeables.push(() => handle.dispose())
+
+        const p1 = handle.prompt('Aborted before createPty')
+        await syncReadStarted
+        expect(trackedBindings).toHaveLength(1)
+        expect(baseBridge.hasActiveSession(trackedBindings[0].sessionId)).toBe(true)
+
+        const abortPromise = handle.abort()
+        syncGate.release()
+        await Promise.all([abortPromise, p1])
+
+        expect(createPtyCalls).toBe(0)
+        expect(trackedBindings[0].revokeCount).toBe(1)
+        expect(baseBridge.hasActiveSession(trackedBindings[0].sessionId)).toBe(false)
+        expect(handle.isStreaming).toBe(false)
+
+        // Subsequent launch rotates to a fresh binding and succeeds cleanly!
+        const p2 = handle.prompt('Clean second launch')
+        await vi.waitFor(() => expect(createPtyCalls).toBe(1), { timeout: 2_000 })
+        expect(trackedBindings).toHaveLength(2)
+        expect(trackedBindings[1].sessionId).not.toBe(trackedBindings[0].sessionId)
+        expect(baseBridge.hasActiveSession(trackedBindings[1].sessionId)).toBe(true)
+
+        const cfg2 = await readBotMcpConfig(homeDir)
+        expect(cfg2.sessionId).toBe(trackedBindings[1].sessionId)
+        expect((await postMcpRpc(cfg2.url, cfg2.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(200)
+        await vi.waitFor(() => expect(promptWrites).toHaveLength(1), { timeout: 2_000 })
+        await fs.appendFile(
+          activeSpoolPath,
+          `${JSON.stringify({
+            hookEventName: 'Stop',
+            conversationId: 'conv-prespawn-239',
+            terminationReason: 'NO_TOOL_CALL',
+            fullyIdle: true,
+            lastAssistantMessage: 'Recovered after pre-spawn abort.',
+          })}\n`,
+          'utf8',
+        )
+        await p2
+      } finally {
+        readSpy.mockRestore()
+      }
+    }
+
+    // 8b. Dispose during prepareWorkspaceMcp: revokes rotated binding exactly once,
+    // never starts a spool watcher, and never calls createPty.
+    {
+      const homeDir = await makeTempDir('opengit-cli-mcp-239-prep-dispose-')
+      const baseBridge = createBotMcpBridgeServer()
+      closeables.push(() => baseBridge.close())
+      const trackedBindings: Array<{ sessionId: string; revokeCount: number }> = []
+      const spyBridge: typeof baseBridge = {
+        ...baseBridge,
+        async registerSession(opts) {
+          const binding = await baseBridge.registerSession(opts)
+          const tracker = { sessionId: binding.sessionId, revokeCount: 0 }
+          trackedBindings.push(tracker)
+          return {
+            ...binding,
+            revoke() {
+              tracker.revokeCount += 1
+              binding.revoke()
+            },
+          }
+        },
+      }
+
+      const baseAdapter = createAntigravityCliBotAdapter({ antigravityBin: process.execPath })
+      let prepEnteredResolve: (() => void) | null = null
+      const prepEntered = new Promise<void>((r) => {
+        prepEnteredResolve = r
+      })
+      const prepGate = { release: () => {} }
+      let preparedSpoolPath = ''
+      const wrappedAdapter: typeof baseAdapter = {
+        ...baseAdapter,
+        async prepareWorkspaceMcp(prepOpts) {
+          const res = await baseAdapter.prepareWorkspaceMcp(prepOpts)
+          preparedSpoolPath = res.spoolPath
+          prepEnteredResolve?.()
+          await new Promise<void>((r) => {
+            prepGate.release = r
+          })
+          return res
+        },
+      }
+
+      let createPtyCalls = 0
+      const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+      const handle = await createCliBotSessionHandle({
+        botId: 'bot-239-prep-dispose',
+        getBotName: () => 'Prep Dispose Bot',
+        homeDir,
+        harnessId: 'antigravity',
+        adapter: wrappedAdapter,
+        mcpBridge: spyBridge,
+        registry: new BotToolRegistry(),
+        getProfileIdentity: () => defaultBotProfileIdentity(),
+        initialModel: null,
+        initialReasoningEffort: null,
+        initialConversationId: null,
+        onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 5_000, promptAcceptanceTimeoutMs: 2_000 },
+        createPty: () => {
+          createPtyCalls += 1
+          throw new Error('createPty must not be called after dispose during prepareWorkspaceMcp')
+        },
+      })
+      closeables.push(() => handle.dispose())
+
+      const p = handle.prompt('Disposed during prepareWorkspaceMcp')
+      await prepEntered
+      expect(trackedBindings).toHaveLength(1)
+      expect(baseBridge.hasActiveSession(trackedBindings[0].sessionId)).toBe(true)
+
+      handle.dispose()
+      expect(trackedBindings[0].revokeCount).toBe(1)
+      expect(baseBridge.hasActiveSession(trackedBindings[0].sessionId)).toBe(false)
+
+      prepGate.release()
+      await p
+
+      expect(createPtyCalls).toBe(0)
+      // Must remain revoked exactly once (no double revoke after prepareWorkspaceMcp resolves).
+      expect(trackedBindings[0].revokeCount).toBe(1)
+      expect(baseBridge.hasActiveSession(trackedBindings[0].sessionId)).toBe(false)
+
+      // Appending to the spool file after dispose triggers zero readiness/hook diagnostics (no leaked watcher).
+      const diagCountBefore = diagnostics.length
+      if (preparedSpoolPath && existsSync(path.dirname(preparedSpoolPath))) {
+        await fs.appendFile(
+          preparedSpoolPath,
+          `${JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'leaked-conv' })}\n`,
+          'utf8',
+        )
+      }
+      await new Promise((r) => setTimeout(r, 80))
+      expect(diagnostics).toHaveLength(diagCountBefore)
+    }
+  })
 })

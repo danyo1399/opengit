@@ -1825,7 +1825,7 @@ export async function createCliBotSessionHandle(
 
   interface ActiveMcpReadinessWaiter {
     launchAttempt: number
-    resolve: (result: { outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }) => void
+    resolve: (result: { outcome: 'ready' | 'timeout' | 'cancelled' | 'manual' | 'exited'; reason?: string }) => void
     timer: NodeJS.Timeout | null
   }
   let activeMcpReadinessWaiter: ActiveMcpReadinessWaiter | null = null
@@ -2119,7 +2119,7 @@ export async function createCliBotSessionHandle(
   }
 
   function settleMcpReadinessWaiter(
-    outcome: 'ready' | 'timeout' | 'cancelled' | 'exited',
+    outcome: 'ready' | 'timeout' | 'cancelled' | 'manual' | 'exited',
     reason?: string,
   ): void {
     const waiter = activeMcpReadinessWaiter
@@ -2181,12 +2181,18 @@ export async function createCliBotSessionHandle(
     pty: HiddenPtySession,
     launchAttempt: number,
     corr: { turnId: string; requestId: string; dispatchAttempt: number },
-  ): Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }> {
+  ): Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'manual' | 'exited'; reason?: string }> {
     if (mcpReadinessTimeoutMs <= 0) {
       return { outcome: 'ready' }
     }
     if (disposed || abortRequested) {
       return { outcome: 'cancelled' }
+    }
+    if (manualControlActive || manualInterventionActive || manualTurnActive || manualCompactionActive) {
+      return {
+        outcome: 'manual',
+        reason: 'Manual terminal control became active before MCP bridge readiness completed.',
+      }
     }
     if (activePty !== pty || !pty.isLive() || !ptyReady || launchAttempt !== currentLaunchAttempt) {
       return {
@@ -2229,31 +2235,33 @@ export async function createCliBotSessionHandle(
       return { outcome: 'timeout' }
     }
 
-    return await new Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }>((resolve) => {
-      const waiter: ActiveMcpReadinessWaiter = {
-        launchAttempt,
-        resolve,
-        timer: null,
-      }
-      activeMcpReadinessWaiter = waiter
-      waiter.timer = setTimeout(() => {
-        waiter.timer = null
-        if (
-          disposed ||
-          abortRequested ||
-          activeMcpReadinessWaiter !== waiter ||
-          launchAttempt !== currentLaunchAttempt ||
-          currentLaunchMcpToolsListObserved
-        ) {
-          return
+    return await new Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'manual' | 'exited'; reason?: string }>(
+      (resolve) => {
+        const waiter: ActiveMcpReadinessWaiter = {
+          launchAttempt,
+          resolve,
+          timer: null,
         }
-        const elapsedMs =
-          currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : mcpReadinessTimeoutMs
-        emitMcpReadinessTimeout(elapsedMs)
-        settleMcpReadinessWaiter('timeout')
-      }, remainingMs)
-      waiter.timer.unref?.()
-    })
+        activeMcpReadinessWaiter = waiter
+        waiter.timer = setTimeout(() => {
+          waiter.timer = null
+          if (
+            disposed ||
+            abortRequested ||
+            activeMcpReadinessWaiter !== waiter ||
+            launchAttempt !== currentLaunchAttempt ||
+            currentLaunchMcpToolsListObserved
+          ) {
+            return
+          }
+          const elapsedMs =
+            currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : mcpReadinessTimeoutMs
+          emitMcpReadinessTimeout(elapsedMs)
+          settleMcpReadinessWaiter('timeout')
+        }, remainingMs)
+        waiter.timer.unref?.()
+      },
+    )
   }
 
   function clearManualTimers(): void {
@@ -2418,6 +2426,7 @@ export async function createCliBotSessionHandle(
 
   function startTranscriptWatcher(resolved: string): void {
     stopTranscriptWatcher()
+    if (disposed) return
     try {
       const watchTarget = existsSync(resolved) ? resolved : path.dirname(resolved)
       if (existsSync(watchTarget)) {
@@ -3268,7 +3277,9 @@ export async function createCliBotSessionHandle(
       }
       // Startup PreInvocation while `prompt()` is awaiting launch readiness (before writePrompt):
       // readiness was already marked above; do not treat it as manual input or prompt acceptance.
-      if (streaming) {
+      // If a manual turn already took ownership before `prompt()`'s finally cleared `streaming`,
+      // allow PreInvocation to reconcile the manual user message normally.
+      if (streaming && !manualTurnActive) {
         return
       }
       // If a turn started while not dispatched by `prompt()`, it's a manual user turn from the interactive terminal —
@@ -3541,6 +3552,7 @@ export async function createCliBotSessionHandle(
 
   function startSpoolWatcher(targetSpool: string): void {
     stopSpoolWatcher()
+    if (disposed) return
     try {
       spoolWatcher = watchFs(targetSpool, () => {
         if (!disposed) void drainSpool()
@@ -3830,12 +3842,24 @@ export async function createCliBotSessionHandle(
       getTurnSignal: () => activeTurnAbortController?.signal,
     })
     sessionIdForCallback = nextBinding.sessionId
+    const isPreSpawnAborted = (): boolean =>
+      abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()
     if (disposed || attemptNo !== currentLaunchAttempt) {
       nextBinding.revoke()
-      throw new Error('CLI bot session has been disposed.')
+      throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+    }
+    if (isPreSpawnAborted()) {
+      nextBinding.revoke()
+      throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
     }
     mcpBinding = nextBinding
     lastMcpToken = nextBinding.token
+    const revokeBindingIfStillActive = (): void => {
+      if (mcpBinding === nextBinding) {
+        mcpBinding = null
+        nextBinding.revoke()
+      }
+    }
     const prevSpoolPath = spoolPath
     stopSpoolWatcher()
     spoolOffset = 0
@@ -3848,16 +3872,31 @@ export async function createCliBotSessionHandle(
         spoolPath: launchSpoolPath,
       })
     } catch (err) {
-      if (mcpBinding === nextBinding) {
-        mcpBinding = null
-      }
-      nextBinding.revoke()
+      revokeBindingIfStillActive()
       throw err
+    }
+    if (disposed || attemptNo !== currentLaunchAttempt) {
+      revokeBindingIfStillActive()
+      throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+    }
+    if (isPreSpawnAborted()) {
+      revokeBindingIfStillActive()
+      throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
     }
     spoolPath = prepared.spoolPath
     startSpoolWatcher(spoolPath)
     if (prevSpoolPath && prevSpoolPath !== spoolPath) {
       await fs.rm(prevSpoolPath, { force: true }).catch(() => undefined)
+      if (disposed || attemptNo !== currentLaunchAttempt) {
+        stopSpoolWatcher()
+        revokeBindingIfStillActive()
+        throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+      }
+      if (isPreSpawnAborted()) {
+        stopSpoolWatcher()
+        revokeBindingIfStillActive()
+        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+      }
     }
     return { binding: nextBinding, spoolPath }
   }
@@ -4121,6 +4160,14 @@ export async function createCliBotSessionHandle(
       }
       currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
       await fs.mkdir(path.dirname(logFilePath), { recursive: true })
+      const isPreSpawnAborted = (): boolean =>
+        abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()
+      if (disposed || attemptNo !== currentLaunchAttempt) {
+        throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+      }
+      if (isPreSpawnAborted()) {
+        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+      }
       const launchSpoolPath = path.join(
         options.homeDir,
         '.agents',
@@ -4129,81 +4176,101 @@ export async function createCliBotSessionHandle(
         `hooks.spool.${process.pid}.${attemptNo}.jsonl`,
       )
       const wired = await ensureMcpAndHooksWired(launchSpoolPath, attemptNo)
-      if (disposed) throw new Error('CLI bot session has been disposed.')
-      if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
-        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
-      }
-
-      if (conversationId) {
-        await loadPersistedSyncState(conversationId)
-        if (disposed) throw new Error('CLI bot session has been disposed.')
-        if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
-          throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
-        }
-        if (transcriptPath && !transcriptWatcher) {
-          startTranscriptWatcher(transcriptPath)
+      const cleanupPreSpawnResources = (): void => {
+        stopSpoolWatcher()
+        stopTranscriptWatcher()
+        if (mcpBinding === wired.binding) {
+          mcpBinding = null
+          wired.binding.revoke()
         }
       }
 
-      if (disposed) throw new Error('CLI bot session has been disposed.')
-      if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
-        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
-      }
-
-      setStatus('starting')
-      const spec = options.adapter.buildInteractiveLaunch({
-        commandPath: avail.commandPath,
-        homeDir: options.homeDir,
-        conversationId,
-        model: cliModel,
-        reasoningEffort: cliReasoningEffort,
-        logFilePath,
-        spoolPath: wired.spoolPath,
-        botId: options.botId,
-        platform: options.platform,
-      })
-      if (avail.version !== undefined) spec.cliVersion = avail.version
-      if (avail.versionStatus !== undefined) spec.cliVersionStatus = avail.versionStatus
-      launchedModel = spec.effectiveModel
-      launchedReasoningEffort = spec.effectiveReasoningEffort
-      pendingConfigRestart = false
-      currentLaunchResumed = spec.resumed
-
-      const snapshot = options.adapter.buildRedactedLaunchSnapshot(spec, now())
-      options.onLaunchConfig?.(snapshot)
-
-      const activeToken = wired.binding.token
-      const sanitizeOutput = (chunk: string): string => {
-        if (!activeToken || !chunk.includes(activeToken)) return chunk
-        return chunk.replaceAll(activeToken, '[REDACTED]')
-      }
-
+      let spec: CliBotInteractiveLaunchSpec
       let pty: HiddenPtySession
       try {
-        pty = createPty({
-          command: spec.command,
-          args: spec.args,
-          cwd: spec.cwd,
-          env: spec.env,
-          cols: ptyCols,
-          rows: ptyRows,
-          sanitizeOutput,
+        if (disposed || attemptNo !== currentLaunchAttempt) {
+          throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+        }
+        if (isPreSpawnAborted()) {
+          throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+        }
+
+        if (conversationId) {
+          await loadPersistedSyncState(conversationId)
+          if (disposed || attemptNo !== currentLaunchAttempt) {
+            throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+          }
+          if (isPreSpawnAborted()) {
+            throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+          }
+          if (transcriptPath && !transcriptWatcher) {
+            startTranscriptWatcher(transcriptPath)
+          }
+        }
+
+        if (disposed || attemptNo !== currentLaunchAttempt) {
+          throw new Error(disposed ? 'CLI bot session has been disposed.' : 'CLI bot launch superseded.')
+        }
+        if (isPreSpawnAborted()) {
+          throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+        }
+
+        setStatus('starting')
+        spec = options.adapter.buildInteractiveLaunch({
+          commandPath: avail.commandPath,
+          homeDir: options.homeDir,
+          conversationId,
+          model: cliModel,
+          reasoningEffort: cliReasoningEffort,
+          logFilePath,
+          spoolPath: wired.spoolPath,
+          botId: options.botId,
+          platform: options.platform,
         })
+        if (avail.version !== undefined) spec.cliVersion = avail.version
+        if (avail.versionStatus !== undefined) spec.cliVersionStatus = avail.versionStatus
+        launchedModel = spec.effectiveModel
+        launchedReasoningEffort = spec.effectiveReasoningEffort
+        pendingConfigRestart = false
+        currentLaunchResumed = spec.resumed
+
+        const snapshot = options.adapter.buildRedactedLaunchSnapshot(spec, now())
+        options.onLaunchConfig?.(snapshot)
+
+        const activeToken = wired.binding.token
+        const sanitizeOutput = (chunk: string): string => {
+          if (!activeToken || !chunk.includes(activeToken)) return chunk
+          return chunk.replaceAll(activeToken, '[REDACTED]')
+        }
+
+        try {
+          pty = createPty({
+            command: spec.command,
+            args: spec.args,
+            cwd: spec.cwd,
+            env: spec.env,
+            cols: ptyCols,
+            rows: ptyRows,
+            sanitizeOutput,
+          })
+        } catch (err) {
+          const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`
+          emitLifecycleDiagnostic({
+            type: 'terminal_failure',
+            launchAttempt: attemptNo,
+            turnId: launchCorr.turnId,
+            requestId: launchCorr.requestId,
+            resumed: spec.resumed,
+            conversationId: spec.conversationId,
+            failureKind: 'launch_failed',
+            reason: msg,
+          })
+          setStatus('error')
+          throw new CliBotLaunchError(msg, 'launch_failed', { diagnosticAlreadyEmitted: true })
+        }
       } catch (err) {
-        revokeActiveMcpBinding()
-        const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`
-        emitLifecycleDiagnostic({
-          type: 'terminal_failure',
-          launchAttempt: attemptNo,
-          turnId: launchCorr.turnId,
-          requestId: launchCorr.requestId,
-          resumed: spec.resumed,
-          conversationId: spec.conversationId,
-          failureKind: 'launch_failed',
-          reason: msg,
-        })
-        setStatus('error')
-        throw new CliBotLaunchError(msg, 'launch_failed', { diagnosticAlreadyEmitted: true })
+        cleanupPreSpawnResources()
+        throw err
       }
 
       // TR-1: Assign activePty and arm readyPromise + bounded readinessTimeoutTimer
@@ -4428,6 +4495,26 @@ export async function createCliBotSessionHandle(
         requestId,
         dispatchAttempt,
       })
+      if (mcpWait.outcome === 'manual') {
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          pid: pty.isLive() ? pty.pid : null,
+          conversationId,
+          failureKind: 'aborted',
+          reason: mcpWait.reason || 'Automated prompt cancelled by manual terminal input before dispatch.',
+        })
+        return {
+          aborted: true,
+          error: null,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+          promptNotSent: true,
+        }
+      }
       if (mcpWait.outcome === 'cancelled' || disposed || abortRequested) {
         emitLifecycleDiagnostic({
           type: 'terminal_failure',
@@ -4523,6 +4610,29 @@ export async function createCliBotSessionHandle(
       return {
         aborted: false,
         error: msg,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+        promptNotSent: true,
+      }
+    }
+
+    // Final guard immediately before writePrompt: never write automated prompt bytes if
+    // manual terminal control/intervention took ownership during MCP wait or pre-write flush.
+    if (manualControlActive || manualInterventionActive || manualTurnActive || manualCompactionActive) {
+      emitLifecycleDiagnostic({
+        type: 'terminal_failure',
+        launchAttempt: currentLaunchAttempt,
+        turnId,
+        requestId,
+        dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        conversationId,
+        failureKind: 'aborted',
+        reason: 'Automated prompt skipped because manual terminal control became active before dispatch.',
+      })
+      return {
+        aborted: true,
+        error: null,
         receivedConversationId: conversationId,
         emittedAnyAssistantOutput: false,
         promptNotSent: true,
@@ -5083,14 +5193,29 @@ export async function createCliBotSessionHandle(
         const hadManualIntervention = manualInterventionActive
         manualInterventionActive = false
         lastAbortWasManualTerminalCancel = aborted && !abortRequested && hadManualIntervention
-        if (hadManualIntervention) {
+        if (abortRequested && !manualTurnActive && !manualCompactionActive) {
+          if (
+            manualControlActive ||
+            manualInputBuffer.length > 0 ||
+            manualBracketedPasteActive ||
+            pendingQueuedManualInputs > 0
+          ) {
+            manualInputBuffer = ''
+            manualBracketedPasteActive = false
+            pendingQueuedManualInputs = 0
+            clearManualTimers()
+            setManualControl(false)
+          }
+        } else if (hadManualIntervention) {
           const hasRemainingManualInput =
             manualInputBuffer.length > 0 ||
             manualBracketedPasteActive ||
             pendingQueuedManualInputs > 0 ||
             manualTurnActive ||
-            manualCompactionActive
+            manualCompactionActive ||
+            Boolean(manualSlashSettleTimer)
           if (!hasRemainingManualInput) {
+            clearManualTimers()
             setManualControl(false)
           } else if (
             pendingQueuedManualInputs > 0 &&
@@ -5167,8 +5292,19 @@ export async function createCliBotSessionHandle(
         return
       }
 
-      if (activeMcpReadinessWaiter) {
-        settleMcpReadinessWaiter('cancelled')
+      if (
+        activeMcpReadinessWaiter ||
+        (streaming &&
+          !activeTurnAttempt &&
+          !activeTurnWaiter &&
+          !activeCompactionWaiter &&
+          !manualTurnActive &&
+          !manualCompactionActive &&
+          !compacting)
+      ) {
+        if (activeMcpReadinessWaiter) {
+          settleMcpReadinessWaiter('cancelled')
+        }
         if (
           !activeTurnWaiter &&
           !activeCompactionWaiter &&
@@ -5176,6 +5312,23 @@ export async function createCliBotSessionHandle(
           !manualCompactionActive &&
           !compacting
         ) {
+          const hadManualDraft =
+            manualControlActive ||
+            manualInterventionActive ||
+            manualInputBuffer.length > 0 ||
+            manualBracketedPasteActive ||
+            pendingQueuedManualInputs > 0
+          if (hadManualDraft) {
+            if ((manualInputBuffer.length > 0 || manualBracketedPasteActive) && activePty?.isLive()) {
+              activePty.write('\x1b')
+            }
+            manualInputBuffer = ''
+            manualBracketedPasteActive = false
+            pendingQueuedManualInputs = 0
+            manualInterventionActive = false
+            clearManualTimers()
+            setManualControl(false)
+          }
           return
         }
       }
@@ -5424,6 +5577,23 @@ export async function createCliBotSessionHandle(
           preReadyPendingEcho = `${preReadyPendingEcho}${echoNorm}`.slice(-MAX_PTY_SIGNAL_WINDOW_CHARS)
           preReadyPendingEchoAt = currentAt
         }
+        activePty.write(data)
+        return
+      }
+      if (streaming && !activeTurnAttempt) {
+        // Manual input arrived after PTY readiness but before automated prompt dispatch
+        // (e.g., while awaiting local MCP bridge readiness). Because no automated prompt
+        // has been written to the PTY yet, the TUI is still idle: immediately cancel the
+        // pre-dispatch MCP wait so automated bytes are never written, and handle the input
+        // under normal idle manual-input semantics.
+        manualInterventionActive = true
+        if (activeMcpReadinessWaiter) {
+          settleMcpReadinessWaiter(
+            'manual',
+            'Manual terminal input received while waiting for MCP bridge readiness.',
+          )
+        }
+        handleManualInput(data, 'idle')
         activePty.write(data)
         return
       }
