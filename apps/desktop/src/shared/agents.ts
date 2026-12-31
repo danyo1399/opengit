@@ -71,6 +71,8 @@ export interface AgentLaunchOptions {
   allowAllTools?: boolean
   /** Resolved workspace paths to pre-trust via CLI flags where supported (e.g. Antigravity CLI, Codex). */
   trustPaths?: readonly string[]
+  /** Session-scoped Antigravity `--settings` JSON file path (used on Windows to avoid shell quote stripping). */
+  antigravitySettingsFile?: string
   /** Model identifier passed when starting or resuming a session; omitted to use the agent's own default. */
   model?: string
   /** Reasoning/thinking effort passed when starting or resuming a session; omitted when blank or unsupported. */
@@ -399,6 +401,7 @@ export function buildSessionCommand(
     platform?: string
     allowAllTools?: boolean
     trustPaths?: readonly string[]
+    antigravitySettingsFile?: string
     model?: string
     reasoningEffort?: string
     systemPromptFile?: string
@@ -432,6 +435,7 @@ export function buildSessionCommand(
         platform: options?.platform,
         allowAllTools: options?.allowAllTools,
         trustPaths: options?.trustPaths,
+        antigravitySettingsFile: options?.antigravitySettingsFile,
         // OpenCode's model, instructions, and skills are already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
         model: isOpenCodeWithSettings ? undefined : model,
         reasoningEffort,
@@ -458,6 +462,7 @@ export function buildResumeSessionCommand(
   options?: {
     allowAllTools?: boolean
     trustPaths?: readonly string[]
+    antigravitySettingsFile?: string
     platform?: string
     model?: string
     reasoningEffort?: string
@@ -487,6 +492,7 @@ export function buildResumeSessionCommand(
     agentResumeCommand(agent, sessionId, status.args, {
       allowAllTools: options?.allowAllTools,
       trustPaths: options?.trustPaths,
+      antigravitySettingsFile: options?.antigravitySettingsFile,
       platform: options?.platform,
       model: isOpenCodeWithSettings ? undefined : model,
       reasoningEffort,
@@ -552,16 +558,85 @@ export function externalAttachmentDirs(attachments: readonly SessionAttachment[]
   return dirs
 }
 
+/** Per-session Antigravity CLI `--settings` JSON payload. */
+export interface AntigravitySessionSettings {
+  trustedWorkspaces?: string[]
+  artifactReviewPolicy?: 'always-proceed'
+}
+
+export interface AntigravitySessionSettingsOptions {
+  /** Workspace paths to pre-trust in this Antigravity session. */
+  trustPaths?: readonly string[]
+  /** When true (Turbo mode / allow-all-tools), also auto-proceed Artifact Review (`update_steps`). */
+  allowAllTools?: boolean
+}
+
+/**
+ * Single source of truth for per-session Antigravity `--settings` payloads.
+ * Includes unique non-empty `trustedWorkspaces` when provided and
+ * `artifactReviewPolicy: 'always-proceed'` when `allowAllTools === true`.
+ * Returns `null` when neither applies so callers omit `--settings` entirely.
+ */
+export function buildAntigravitySessionSettings(
+  options: AntigravitySessionSettingsOptions,
+): AntigravitySessionSettings | null {
+  const paths = options.trustPaths
+    ? [...new Set(options.trustPaths.map((item) => item.trim()).filter(Boolean))]
+    : []
+  const settings: AntigravitySessionSettings = {}
+  if (paths.length > 0) {
+    settings.trustedWorkspaces = paths
+  }
+  if (options.allowAllTools === true) {
+    settings.artifactReviewPolicy = 'always-proceed'
+  }
+  return Object.keys(settings).length > 0 ? settings : null
+}
+
+function shellQuotePath(filePath: string, platform?: string): string {
+  return platform === 'win32'
+    ? `'${filePath.replaceAll("'", "''")}'`
+    : shellQuote(filePath)
+}
+
+/**
+ * Build shell-quoted Antigravity CLI `--settings` arguments for managed CLI agent launches/resumes.
+ *
+ * - When `settingsFile` is provided, emits `['--settings', quotedPath]` on all platforms
+ *   (safe on Windows PowerShell where inline JSON double quotes would be stripped).
+ * - Otherwise on POSIX (`platform !== 'win32'`), serializes the merged object from
+ *   `buildAntigravitySessionSettings` as inline JSON.
+ * - On `win32` without a staged `settingsFile`, returns `[]` so inline JSON is never corrupted.
+ */
+export function antigravitySettingsArgs(options: {
+  trustPaths?: readonly string[]
+  allowAllTools?: boolean
+  settingsFile?: string
+  platform?: string
+}): string[] {
+  const settingsFile = options.settingsFile?.trim() ?? ''
+  if (settingsFile) {
+    return ['--settings', shellQuotePath(settingsFile, options.platform)]
+  }
+  if (options.platform === 'win32') return []
+  const settings = buildAntigravitySessionSettings({
+    trustPaths: options.trustPaths,
+    allowAllTools: options.allowAllTools,
+  })
+  if (!settings) return []
+  return ['--settings', shellQuote(JSON.stringify(settings))]
+}
+
 /**
  * CLI arguments that pre-trust `trustPaths` for agents that support inline trust overrides on startup.
  * Skipped on Windows because PowerShell strips embedded quotes in native command arguments; Windows uses
- * config-file pre-trust in the main process instead.
+ * config-file pre-trust or staged per-session settings files in the main process instead.
  */
 export function agentTrustArgs(agentId: string, trustPaths: readonly string[], platform?: string): string[] {
   const paths = [...new Set(trustPaths.map((item) => item.trim()).filter(Boolean))]
   if (paths.length === 0 || platform === 'win32') return []
   if (agentId === 'antigravity') {
-    return ['--settings', shellQuote(JSON.stringify({ trustedWorkspaces: paths }))]
+    return antigravitySettingsArgs({ trustPaths: paths, platform })
   }
   if (agentId === 'codex') {
     return paths.flatMap((dir) => ['-c', shellQuote(`projects.${JSON.stringify(dir)}.trust_level="trusted"`)])
@@ -660,7 +735,17 @@ function buildAgentTemplateEnvAndArgs(
  * command: before its own, which may be the one that takes the task.
  */
 export function agentCommand(agent: AgentDef, task: string, extra: readonly string[] = [], options: AgentLaunchOptions = {}): string {
-  const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
+  const trustArgs =
+    agent.id === 'antigravity'
+      ? antigravitySettingsArgs({
+          trustPaths: options.trustPaths,
+          allowAllTools: options.allowAllTools,
+          settingsFile: options.antigravitySettingsFile,
+          platform: options.platform,
+        })
+      : options.trustPaths?.length
+        ? agentTrustArgs(agent.id, options.trustPaths, options.platform)
+        : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
   const templateParts = buildAgentTemplateEnvAndArgs(agent, extra, options)
   const normalizedSessionName = options.sessionName ? normalizeSessionName(options.sessionName) : ''
@@ -739,6 +824,7 @@ export function agentResumeCommand(
   options: {
     allowAllTools?: boolean
     trustPaths?: readonly string[]
+    antigravitySettingsFile?: string
     platform?: string
     model?: string
     reasoningEffort?: string
@@ -748,7 +834,17 @@ export function agentResumeCommand(
     strictMcpConfig?: boolean
   } = {},
 ): string {
-  const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
+  const trustArgs =
+    agent.id === 'antigravity'
+      ? antigravitySettingsArgs({
+          trustPaths: options.trustPaths,
+          allowAllTools: options.allowAllTools,
+          settingsFile: options.antigravitySettingsFile,
+          platform: options.platform,
+        })
+      : options.trustPaths?.length
+        ? agentTrustArgs(agent.id, options.trustPaths, options.platform)
+        : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
   const templateParts = buildAgentTemplateEnvAndArgs(agent, extra, options)
   return [
@@ -772,8 +868,10 @@ export interface AntigravityBotInteractiveArgsOptions {
   reasoningEffort?: string | null
   /** Per-bot Antigravity CLI log file path passed via `--log-file`. */
   logFilePath?: string | null
-  /** Bot home folder to pre-trust via `--settings` (omitted on Windows or when blank). */
+  /** Bot home folder to pre-trust via `--settings` (merged with `artifactReviewPolicy`). */
   trustWorkspacePath?: string | null
+  /** Optional staged JSON file path passed to `--settings <path>` (used on Windows to avoid inline JSON quoting issues). */
+  settingsFilePath?: string | null
   /** Optional extra directories to expose via `--add-dir`. */
   addDirs?: readonly string[]
   /** Override platform for cross-platform testing. */
@@ -807,9 +905,18 @@ export function buildAntigravityBotInteractiveArgs(options: AntigravityBotIntera
   if (logFile) {
     args.push('--log-file', logFile)
   }
-  const trustPath = options.trustWorkspacePath?.trim() ?? ''
-  if (trustPath && options.platform !== 'win32') {
-    args.push('--settings', JSON.stringify({ trustedWorkspaces: [trustPath] }))
+  const settingsFile = options.settingsFilePath?.trim() ?? ''
+  if (settingsFile) {
+    args.push('--settings', settingsFile)
+  } else if (options.platform !== 'win32') {
+    const trustPath = options.trustWorkspacePath?.trim() ?? ''
+    const settings = buildAntigravitySessionSettings({
+      trustPaths: trustPath ? [trustPath] : undefined,
+      allowAllTools: true,
+    })
+    if (settings) {
+      args.push('--settings', JSON.stringify(settings))
+    }
   }
   if (options.addDirs?.length && agent.addDirFlag) {
     for (const dir of [...new Set(options.addDirs.map((d) => d.trim()).filter(Boolean))]) {
@@ -828,8 +935,10 @@ export interface AntigravityBotTurnArgsOptions {
   model?: string | null
   /** Optional CLI reasoning effort passed via `--effort` (omitted when blank). */
   reasoningEffort?: string | null
-  /** Bot home folder to pre-trust via `--settings` (omitted on Windows or when blank). */
+  /** Bot home folder to pre-trust via `--settings` (merged with `artifactReviewPolicy`). */
   trustWorkspacePath?: string | null
+  /** Optional staged JSON file path passed to `--settings <path>` (used on Windows to avoid inline JSON quoting issues). */
+  settingsFilePath?: string | null
   /** Optional extra directories to expose via `--add-dir`. */
   addDirs?: readonly string[]
   /** Override platform for cross-platform testing. */
@@ -858,9 +967,18 @@ export function buildAntigravityBotTurnArgs(options: AntigravityBotTurnArgsOptio
   if (effort && agent.reasoningEffortFlag) {
     args.push(agent.reasoningEffortFlag, effort)
   }
-  const trustPath = options.trustWorkspacePath?.trim() ?? ''
-  if (trustPath && options.platform !== 'win32') {
-    args.push('--settings', JSON.stringify({ trustedWorkspaces: [trustPath] }))
+  const settingsFile = options.settingsFilePath?.trim() ?? ''
+  if (settingsFile) {
+    args.push('--settings', settingsFile)
+  } else if (options.platform !== 'win32') {
+    const trustPath = options.trustWorkspacePath?.trim() ?? ''
+    const settings = buildAntigravitySessionSettings({
+      trustPaths: trustPath ? [trustPath] : undefined,
+      allowAllTools: true,
+    })
+    if (settings) {
+      args.push('--settings', JSON.stringify(settings))
+    }
   }
   if (options.addDirs?.length && agent.addDirFlag) {
     for (const dir of [...new Set(options.addDirs.map((d) => d.trim()).filter(Boolean))]) {

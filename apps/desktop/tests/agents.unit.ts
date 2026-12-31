@@ -12,6 +12,10 @@ import {
   agentCommand,
   agentResumeCommand,
   agentTrustArgs,
+  antigravitySettingsArgs,
+  buildAntigravitySessionSettings,
+  buildResumeSessionCommand,
+  buildSessionCommand,
   cleanSessionTitle,
   customAgentCommand,
   externalAttachmentDirs,
@@ -597,7 +601,11 @@ describe('per-agent allowAllTools configuration', () => {
     claude: ['--dangerously-skip-permissions'],
     cursor: ['--force'],
     codex: ['--dangerously-bypass-approvals-and-sandbox'],
-    antigravity: ['--dangerously-skip-permissions'],
+    antigravity: [
+      '--settings',
+      JSON.stringify({ artifactReviewPolicy: 'always-proceed' }),
+      '--dangerously-skip-permissions',
+    ],
     pi: [],
     opencode: ['--auto'],
     copilot: ['--allow-all-tools'],
@@ -740,18 +748,30 @@ describe('agentTrustArgs and CLI trust overrides', () => {
   it('places trust args before allowAllTools and prompt/resume args and survives POSIX shell quoting', () => {
     const dir = `/tmp/work trees/it's "ready"`
     const agy = byId.get('antigravity')!
-    const agySettings = JSON.stringify({ trustedWorkspaces: [dir] })
+    const agyTurboSettings = JSON.stringify({
+      trustedWorkspaces: [dir],
+      artifactReviewPolicy: 'always-proceed',
+    })
+    const agyTrustOnlySettings = JSON.stringify({ trustedWorkspaces: [dir] })
     const agyStart = agentCommand(agy, 'Fix bug', [], { allowAllTools: true, trustPaths: [dir] })
     expect(shell(agyStart)).toBe(
-      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions', '--prompt-interactive', 'Fix bug']),
+      shellOutput(['--settings', agyTurboSettings, '--dangerously-skip-permissions', '--prompt-interactive', 'Fix bug']),
     )
 
     expect(shell(agentCommand(agy, '', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
-      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions']),
+      shellOutput(['--settings', agyTurboSettings, '--dangerously-skip-permissions']),
     )
 
     expect(shell(agentResumeCommand(agy, 'conv-1', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
-      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions', '--conversation', 'conv-1']),
+      shellOutput(['--settings', agyTurboSettings, '--dangerously-skip-permissions', '--conversation', 'conv-1']),
+    )
+
+    // With allowAllTools disabled, Antigravity omits artifactReviewPolicy and keeps trustedWorkspaces only.
+    expect(shell(agentCommand(agy, 'Fix bug', [], { allowAllTools: false, trustPaths: [dir] }))).toBe(
+      shellOutput(['--settings', agyTrustOnlySettings, '--prompt-interactive', 'Fix bug']),
+    )
+    expect(shell(agentResumeCommand(agy, 'conv-1', [], { allowAllTools: false, trustPaths: [dir] }))).toBe(
+      shellOutput(['--settings', agyTrustOnlySettings, '--conversation', 'conv-1']),
     )
 
     const codex = byId.get('codex')!
@@ -798,7 +818,14 @@ describe('per-agent defaultModel configuration', () => {
       expect(shell(agentCommand(agent, 'Fix it', ['--extra', 'val'], { model })), `${agent.id} with extra`).toBe(
         shellOutput(['--extra', 'val', '--model', model, ...options, 'Fix it']),
       )
-      const permissionArgs = agent.allowAllToolsArgs ?? []
+      const permissionArgs =
+        agent.id === 'antigravity'
+          ? [
+              '--settings',
+              JSON.stringify({ artifactReviewPolicy: 'always-proceed' }),
+              ...(agent.allowAllToolsArgs ?? []),
+            ]
+          : (agent.allowAllToolsArgs ?? [])
       expect(
         shell(agentCommand(agent, 'Fix it', [], { allowAllTools: true, model: '  claude-sonnet-4-5  ' })),
         `${agent.id} with allowAllTools`,
@@ -810,7 +837,7 @@ describe('per-agent defaultModel configuration', () => {
     expect(shell(agentCommand(agy, 'Fix it', [], { allowAllTools: true, trustPaths: [dir], model: 'gemini-2.5-pro' }))).toBe(
       shellOutput([
         '--settings',
-        JSON.stringify({ trustedWorkspaces: [dir] }),
+        JSON.stringify({ trustedWorkspaces: [dir], artifactReviewPolicy: 'always-proceed' }),
         '--dangerously-skip-permissions',
         '--model',
         'gemini-2.5-pro',
@@ -818,6 +845,84 @@ describe('per-agent defaultModel configuration', () => {
         'Fix it',
       ]),
     )
+  })
+
+  it('builds merged Antigravity per-session settings without duplicate flags and handles Windows staged settings files safely', () => {
+    expect(buildAntigravitySessionSettings({})).toBeNull()
+    expect(buildAntigravitySessionSettings({ allowAllTools: false, trustPaths: ['  ', ''] })).toBeNull()
+    expect(buildAntigravitySessionSettings({ allowAllTools: false, trustPaths: ['/a', ' /a ', '/b'] })).toEqual({
+      trustedWorkspaces: ['/a', '/b'],
+    })
+    expect(buildAntigravitySessionSettings({ allowAllTools: true })).toEqual({
+      artifactReviewPolicy: 'always-proceed',
+    })
+    expect(buildAntigravitySessionSettings({ allowAllTools: true, trustPaths: ['/a', '/a'] })).toEqual({
+      trustedWorkspaces: ['/a'],
+      artifactReviewPolicy: 'always-proceed',
+    })
+
+    // Windows without staged settings file must never emit inline JSON.
+    expect(antigravitySettingsArgs({ allowAllTools: true, trustPaths: ['C:\\repo'], platform: 'win32' })).toEqual([])
+
+    // Windows with staged settings file quotes path safely for PowerShell (single quotes doubled).
+    const winSettingsPath = "C:\\Users\\O'Connor\\AppData\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json"
+    expect(
+      antigravitySettingsArgs({
+        allowAllTools: true,
+        trustPaths: ['C:\\repo'],
+        settingsFile: winSettingsPath,
+        platform: 'win32',
+      }),
+    ).toEqual(['--settings', "'C:\\Users\\O''Connor\\AppData\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json'"])
+
+    const agy = byId.get('antigravity')!
+    const winStart = buildSessionCommand(
+      { task: 'Check build', agent: 'antigravity', command: '', setup: '' },
+      undefined,
+      {
+        platform: 'win32',
+        allowAllTools: true,
+        trustPaths: ['C:\\repo'],
+        antigravitySettingsFile: winSettingsPath,
+        model: 'gemini-2.5-pro',
+      },
+    )
+    expect(winStart).toBe(
+      "agy --settings 'C:\\Users\\O''Connor\\AppData\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json' --dangerously-skip-permissions --model 'gemini-2.5-pro' --prompt-interactive 'Check build'",
+    )
+    expect(winStart.match(/--settings/g)).toHaveLength(1)
+
+    const winResume = buildResumeSessionCommand('antigravity', 'conv-9', undefined, {
+      platform: 'win32',
+      allowAllTools: true,
+      trustPaths: ['C:\\repo'],
+      antigravitySettingsFile: winSettingsPath,
+      model: 'gemini-2.5-pro',
+    })
+    expect(winResume).toBe(
+      "agy --settings 'C:\\Users\\O''Connor\\AppData\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json' --dangerously-skip-permissions --model 'gemini-2.5-pro' --conversation 'conv-9'",
+    )
+    expect(winResume?.match(/--settings/g)).toHaveLength(1)
+
+    // POSIX start/resume emit exactly one --settings flag even with both trustPaths and allowAllTools.
+    const posixStart = buildSessionCommand(
+      { task: 'Check build', agent: 'antigravity', command: '', setup: '' },
+      undefined,
+      { platform: 'darwin', allowAllTools: true, trustPaths: ['/tmp/wt'], model: 'gemini-2.5-pro' },
+    )
+    expect(posixStart.match(/--settings/g)).toHaveLength(1)
+    expect(posixStart).toContain(
+      `--settings '${JSON.stringify({ trustedWorkspaces: ['/tmp/wt'], artifactReviewPolicy: 'always-proceed' })}'`,
+    )
+    // With allowAllTools: false and no trustPaths, no --settings flag is emitted.
+    const posixPlain = buildSessionCommand(
+      { task: 'Check build', agent: 'antigravity', command: '', setup: '' },
+      undefined,
+      { platform: 'darwin', allowAllTools: false },
+    )
+    expect(posixPlain).not.toContain('--settings')
+    expect(posixPlain).not.toContain('artifactReviewPolicy')
+    expect(agentCommand(agy, 'Check build', [], { allowAllTools: false })).not.toContain('artifactReviewPolicy')
   })
 
   it('passes OpenCode model via OPENCODE_CONFIG_CONTENT and --standalone without duplicating --standalone', () => {

@@ -76,7 +76,14 @@ export interface Session {
 export function sessionCommand(
   session: Session,
   settings?: string,
-  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[]; model?: string },
+  options?: {
+    cwd?: string
+    platform?: string
+    allowAllTools?: boolean
+    trustPaths?: readonly string[]
+    antigravitySettingsFile?: string
+    model?: string
+  },
 ): string {
   return buildSessionCommand(session, settings, options)
 }
@@ -86,7 +93,12 @@ export function resumeSessionCommand(
   agentId: string,
   sessionId: string,
   settings?: string,
-  options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
+  options?: {
+    allowAllTools?: boolean
+    trustPaths?: readonly string[]
+    antigravitySettingsFile?: string
+    platform?: string
+  },
 ): string | null {
   return buildResumeSessionCommand(agentId, sessionId, settings, options)
 }

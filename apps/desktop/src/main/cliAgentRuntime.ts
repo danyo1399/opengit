@@ -15,6 +15,7 @@ import {
   AGENTS,
   CUSTOM_AGENT,
   MAX_SESSION_NAME_LENGTH,
+  buildAntigravitySessionSettings,
   buildResumeSessionCommand,
   buildSessionCommand,
   cleanSessionTitle,
@@ -59,6 +60,7 @@ import { linkedRemoteBranches, refNameError, refNameTaken } from '../shared/refs
 import { normalizeRepoPinKey } from '../shared/repoPins'
 import { findRepoAlias } from '../shared/settings'
 import type { AgentInfo, AppSettings, RepoInfo, SavedAgentSession } from '../shared/types'
+import { generateUuidV7 } from '../shared/uuid'
 import type { CliAgentsService, HookNoteInput } from './cliAgents'
 import {
   TemplatePreflightError,
@@ -67,6 +69,7 @@ import {
   preflightTemplateRevision,
   sweepOrphanedSessionRuntimeDirs,
   templateNeedsSessionArtifacts,
+  writeAntigravitySessionSettingsFile,
   type MaterializedTemplateArtifacts,
   type PreflightedTemplatePlan,
   type TemplateResourceResolvers,
@@ -1587,8 +1590,24 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       (rawTask ? cleanSessionTitle(rawTask) || undefined : undefined)
 
     const hasInitialTask = Boolean(rawTask || promptFile || stagedAttachments.length > 0)
+    const winAntigravitySettings =
+      agentSelection.harnessId === 'antigravity' && platform === 'win32' && allowAllTools
+        ? buildAntigravitySessionSettings({ trustPaths, allowAllTools })
+        : null
+    let preallocatedCliAgentId: string | undefined
+    let antigravitySettingsFile: string | undefined
+    if (winAntigravitySettings && deps.profileDataDir) {
+      preallocatedCliAgentId = generateUuidV7(now())
+      antigravitySettingsFile = writeAntigravitySessionSettingsFile(
+        deps.profileDataDir(),
+        preallocatedCliAgentId,
+        winAntigravitySettings,
+      )
+    }
+
     const openOptions: TerminalAgentOpenOptions = {
       ...(agentSelection.hooks ? { hooks: agentSelection.hooks } : {}),
+      ...(preallocatedCliAgentId ? { cliAgentId: preallocatedCliAgentId } : {}),
       harnessId: agentSelection.harnessId,
       repoPath: resolvedRepo.mainRepoPath,
       worktreePath: targetWorktreePath,
@@ -1606,6 +1625,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         model: model ?? null,
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(trustPaths ? { trustPaths: [...trustPaths] } : {}),
+        ...(antigravitySettingsFile ? { antigravitySettingsFile } : {}),
         ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
         ...(promptFile ? { promptFile } : {}),
         resumed: false,
@@ -1616,10 +1636,21 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       },
     }
 
-    const handle = await deps.terminal.api.open(targetCwd, { cols: 80, rows: 24 }, openOptions)
+    let handle: Awaited<ReturnType<typeof deps.terminal.api.open>>
+    try {
+      handle = await deps.terminal.api.open(targetCwd, { cols: 80, rows: 24 }, openOptions)
+    } catch (error) {
+      if (preallocatedCliAgentId && deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), preallocatedCliAgentId)
+      }
+      throw error
+    }
     const cliAgentId = handle.cliAgentId ?? deps.cliAgents.getAgentIdForTerminal(handle.id)
     if (!cliAgentId) {
       deps.terminal.closeWithReason(handle.id, 'registration_failed', { broadcastExit: false })
+      if (preallocatedCliAgentId && deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), preallocatedCliAgentId)
+      }
       throw new CliAgentRuntimeError('operation_failed', 'Failed to register CLI agent session in opengit.sqlite.')
     }
 
@@ -1641,6 +1672,21 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       }
     }
 
+    // Re-stage Antigravity Windows settings file if template materialization recreated sessionDir
+    // or if the terminal mock assigned a different cliAgentId than preallocatedCliAgentId.
+    if (winAntigravitySettings && deps.profileDataDir) {
+      if (preallocatedCliAgentId && preallocatedCliAgentId !== cliAgentId) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), preallocatedCliAgentId)
+      }
+      if (artifacts || preallocatedCliAgentId !== cliAgentId) {
+        antigravitySettingsFile = writeAntigravitySessionSettingsFile(
+          deps.profileDataDir(),
+          cliAgentId,
+          winAntigravitySettings,
+        )
+      }
+    }
+
     const startupCommand = buildSessionCommand(
       {
         task: effectiveTask,
@@ -1657,6 +1703,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         platform,
         allowAllTools,
         trustPaths,
+        ...(antigravitySettingsFile ? { antigravitySettingsFile } : {}),
         model,
         reasoningEffort,
         ...(artifacts?.systemPromptFile ? { systemPromptFile: artifacts.systemPromptFile } : {}),
@@ -2170,8 +2217,26 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       ? (frozenTemplatePlan.reasoningEffort ?? undefined)
       : (targetRecord?.config?.reasoningEffort ?? undefined)
 
+    const winAntigravitySettings =
+      known.id === 'antigravity' && platform === 'win32' && allowAllTools
+        ? buildAntigravitySessionSettings({ trustPaths, allowAllTools })
+        : null
+    let preallocatedCliAgentId: string | undefined
+    let stagedSettingsSessionId: string | undefined
+    let antigravitySettingsFile: string | undefined
+    if (winAntigravitySettings && deps.profileDataDir) {
+      stagedSettingsSessionId = targetRecord?.id ?? generateUuidV7(now())
+      if (!targetRecord) preallocatedCliAgentId = stagedSettingsSessionId
+      antigravitySettingsFile = writeAntigravitySessionSettingsFile(
+        deps.profileDataDir(),
+        stagedSettingsSessionId,
+        winAntigravitySettings,
+      )
+    }
+
     const openOptions: TerminalAgentOpenOptions = {
       ...(known.hooks ? { hooks: known.hooks } : {}),
+      ...(preallocatedCliAgentId ? { cliAgentId: preallocatedCliAgentId } : {}),
       harnessId: known.id,
       repoPath,
       worktreePath,
@@ -2189,6 +2254,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         model: effectiveModel ?? null,
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         trustPaths: [...trustPaths],
+        ...(antigravitySettingsFile ? { antigravitySettingsFile } : {}),
         resumed: true,
         origin: effectiveOrigin,
         ...(effectiveLaunchedByBotId !== null ? { launchedByBotId: effectiveLaunchedByBotId } : {}),
@@ -2200,10 +2266,21 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     const baselineTurnSeq = targetRecord ? ((await latestTurnCompletionOf(targetRecord.id))?.eventSeq ?? 0) : 0
-    const handle = await deps.terminal.api.open(cwd, { cols: 80, rows: 24 }, openOptions)
+    let handle: Awaited<ReturnType<typeof deps.terminal.api.open>>
+    try {
+      handle = await deps.terminal.api.open(cwd, { cols: 80, rows: 24 }, openOptions)
+    } catch (error) {
+      if (stagedSettingsSessionId && deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), stagedSettingsSessionId)
+      }
+      throw error
+    }
     const cliAgentId = handle.cliAgentId ?? deps.cliAgents.getAgentIdForTerminal(handle.id)
     if (!cliAgentId) {
       deps.terminal.closeWithReason(handle.id, 'registration_failed', { broadcastExit: false })
+      if (stagedSettingsSessionId && deps.profileDataDir) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), stagedSettingsSessionId)
+      }
       throw new CliAgentRuntimeError('operation_failed', 'Failed to register resumed CLI agent session.')
     }
 
@@ -2225,9 +2302,23 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       }
     }
 
+    if (winAntigravitySettings && deps.profileDataDir) {
+      if (stagedSettingsSessionId && stagedSettingsSessionId !== cliAgentId) {
+        cleanupSessionRuntimeDir(deps.profileDataDir(), stagedSettingsSessionId)
+      }
+      if (artifacts || stagedSettingsSessionId !== cliAgentId) {
+        antigravitySettingsFile = writeAntigravitySessionSettingsFile(
+          deps.profileDataDir(),
+          cliAgentId,
+          winAntigravitySettings,
+        )
+      }
+    }
+
     const resumeCommand = buildResumeSessionCommand(known.id, harnessSessionId, handle.agentStatus?.settings, {
       allowAllTools,
       trustPaths,
+      ...(antigravitySettingsFile ? { antigravitySettingsFile } : {}),
       platform,
       model: effectiveModel,
       reasoningEffort: effectiveReasoningEffort,

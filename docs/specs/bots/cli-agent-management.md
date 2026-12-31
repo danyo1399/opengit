@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#agents", "#tools", "#terminal", "#worktrees", "#cleanup"]
 created: 2026-12-26
-updated: 2026-12-30
+updated: 2026-12-31
 related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-templates.md, docs/specs/bots/tasks.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/bots/metrics-dashboard.md, docs/specs/cli-agent-event-persistence.md, docs/specs/app/cli-agent-conversations.md, docs/specs/app/cli-sessions-view.md, docs/specs/bots/repository-metadata.md, docs/specs/worktree-removal-tab-settlement.md]
 ---
 
@@ -34,7 +34,7 @@ This spec defines a shared main-process CLI agent lifecycle runtime used by both
 ## Functional requirements
 
 - **FR-1** — Both the desktop UI and bots must launch, resume, stop, and clean up managed CLI agents through one shared main-process runtime that resolves repositories by path, linked worktree path, or configured repository alias.
-- **FR-2** — Launching a CLI agent must validate installed known agents and support custom commands (with `{task}` placeholder or trailing task) for owner desktop launches and owner-exempt workspace workflows, inheriting user Preferences without per-call `model` or `allowAllTools` overrides: per-agent default model, per-agent allow-all-tools mode, repository setup commands for new worktrees, workspace pre-trust, and automatic status plugin installation. Bot callers (and bot-bound/bot-authored workflows) are governed by `docs/specs/bots/cli-agent-templates.md`, launching exclusively from assigned profile-scoped CLI Agent Templates rather than raw harness IDs or custom commands.
+- **FR-2** — Launching a CLI agent must validate installed known agents and support custom commands (with `{task}` placeholder or trailing task) for owner desktop launches and owner-exempt workspace workflows, inheriting user Preferences without per-call `model` or `allowAllTools` overrides: per-agent default model, per-agent allow-all-tools mode, repository setup commands for new worktrees, workspace pre-trust, and automatic status plugin installation. When per-agent allow-all-tools mode (Turbo mode) is enabled for Antigravity CLI, both start and resume must also pass a per-session Artifact Review auto-proceed policy merged with any pre-trusted workspace paths in a single per-session settings override (delivered via a session-scoped settings file on Windows without corrupting shell quoting and cleaned up with the session runtime directory) without ever modifying the user's global Antigravity settings file; when allow-all-tools is disabled, the Artifact Review override must be omitted. Bot callers (and bot-bound/bot-authored workflows) are governed by `docs/specs/bots/cli-agent-templates.md`, launching exclusively from assigned profile-scoped CLI Agent Templates rather than raw harness IDs or custom commands.
 - **FR-3** — `start_cli_agent` must support two workspace modes matching the desktop Start Agent Session workflow:
   1. New worktree mode (default when no existing target is provided and local branches exist): branches from an explicit `baseBranch`/`baseCommit` or the repository's canonical effective default branch, creates a new unique branch (`newBranch` or generated) and sibling `<repo>.worktrees/<branch>` worktree, and fails cleanly on invalid refs, branch collisions, or existing folders.
   2. Existing checkout mode (`worktreePath`): validates the path exists and belongs to the repository (main checkout or any linked worktree) and runs on its currently checked-out branch without silently switching branches.
@@ -93,7 +93,7 @@ This spec defines a shared main-process CLI agent lifecycle runtime used by both
 | Requirement | How it is shown |
 | --- | --- |
 | FR-1 | Unit tests verifying shared main-process runtime path/alias resolution and Electron E2E tests exercising both UI and bot flows through the runtime |
-| FR-2 | Unit tests and Electron E2E test confirming known/custom agent validation, Preferences inheritance (model, allowAllTools, setup commands, pre-trust, plugin auto-install), and rejection of per-call overrides |
+| FR-2 | Unit tests and Electron E2E test confirming known/custom agent validation, Preferences inheritance (model, allowAllTools including Antigravity per-session Artifact Review auto-proceed merged with workspace trust on start/resume and session-file delivery on Windows without mutating global Antigravity settings, setup commands, pre-trust, plugin auto-install), and rejection of per-call overrides |
 | FR-3 | Unit tests against real `git` and Electron E2E test covering effective default-branch override worktree creation, explicit `baseBranch`/`newBranch`, collisions/invalid refs, existing main/linked checkout execution, and refusal to silently switch branches |
 | FR-4 | Unit tests verifying redacted config + `origin`/`launchedByBotId` persistence, pre-command `starting` phase, awaitable shell-ready startup (delayed PTY output, silent-shell fallback, and shell-exit startup error carrying `cliAgentId`/terminal details), adoption broadcast, and renderer adoption with or without an open repo tab, plus E2E verification |
 | FR-5 | Unit tests verifying main-process saved-session persistence on headless session exit, cleanup on resume/worktree removal, and event-bus broadcast |

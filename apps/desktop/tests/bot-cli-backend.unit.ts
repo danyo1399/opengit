@@ -421,8 +421,10 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(freshArgs).toContain('--effort')
       expect(freshArgs[freshArgs.indexOf('--effort') + 1]).toBe('high')
       expect(freshArgs).toContain('--settings')
+      expect(freshArgs.filter((a) => a === '--settings')).toHaveLength(1)
       expect(JSON.parse(freshArgs[freshArgs.indexOf('--settings') + 1])).toEqual({
         trustedWorkspaces: ['/tmp/bots/bot-1'],
+        artifactReviewPolicy: 'always-proceed',
       })
       expect(freshArgs).not.toContain('--conversation')
       // --output-format and other flags MUST precede --print <prompt>.
@@ -439,7 +441,29 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(resumeArgs[resumeArgs.indexOf('--conversation') + 1]).toBe('conv-uuid-123')
       expect(resumeArgs).not.toContain('--model')
       expect(resumeArgs).not.toContain('--effort')
+      expect(resumeArgs.filter((a) => a === '--settings')).toHaveLength(1)
+      expect(JSON.parse(resumeArgs[resumeArgs.indexOf('--settings') + 1])).toEqual({
+        artifactReviewPolicy: 'always-proceed',
+      })
       expect(resumeArgs.slice(-2)).toEqual(['--print', 'Follow-up question'])
+
+      // Windows without settingsFilePath omits inline JSON; with settingsFilePath passes the file path directly.
+      const winNoFile = buildAntigravityBotTurnArgs({
+        prompt: 'Win check',
+        trustWorkspacePath: 'C:\\bots\\bot-1',
+        platform: 'win32',
+      })
+      expect(winNoFile).not.toContain('--settings')
+      const winWithFile = buildAntigravityBotTurnArgs({
+        prompt: 'Win check',
+        trustWorkspacePath: 'C:\\bots\\bot-1',
+        settingsFilePath: 'C:\\bots\\bot-1\\.agents\\plugins\\opengit-bot\\antigravity-settings.json',
+        platform: 'win32',
+      })
+      expect(winWithFile.filter((a) => a === '--settings')).toHaveLength(1)
+      expect(winWithFile[winWithFile.indexOf('--settings') + 1]).toBe(
+        'C:\\bots\\bot-1\\.agents\\plugins\\opengit-bot\\antigravity-settings.json',
+      )
 
       // Shared managed-CLI command builders support optional model/reasoning for Antigravity without breaking defaults.
       const agyDef = findAgentById('antigravity')!
@@ -464,6 +488,46 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(redacted.commandLine).not.toContain('sk-live-secret1234567890')
       expect(redacted.commandLine).toContain('[REDACTED]')
       expect(redacted.commandLine.length).toBeLessThanOrEqual(1024)
+    })
+
+    it('stages a per-bot Antigravity settings file on Windows for interactive and turn launches and cleans it up with workspace MCP', async () => {
+      const botHome = await makeTempDir('opengit-win-bot-settings-')
+      const adapter = createAntigravityCliBotAdapter({ antigravityBin: 'agy.exe', platform: 'win32' })
+
+      const interactiveSpec = adapter.buildInteractiveLaunch({
+        commandPath: 'agy.exe',
+        homeDir: botHome,
+        conversationId: 'conv-win-bot',
+        model: 'gemini-2.5-pro',
+        reasoningEffort: 'high',
+        logFilePath: path.join(botHome, 'logs', 'antigravity.log'),
+        spoolPath: path.join(botHome, '.agents', 'plugins', 'opengit-bot', 'hooks.spool.jsonl'),
+        botId: 'bot-win-1',
+        platform: 'win32',
+      })
+      expect(interactiveSpec.args.filter((a) => a === '--settings')).toHaveLength(1)
+      const settingsPath = interactiveSpec.args[interactiveSpec.args.indexOf('--settings') + 1]
+      expect(settingsPath).toBe(path.join(botHome, '.agents', 'plugins', 'opengit-bot', 'antigravity-settings.json'))
+      expect(existsSync(settingsPath)).toBe(true)
+      expect(JSON.parse(await fs.readFile(settingsPath, 'utf8'))).toEqual({
+        trustedWorkspaces: [botHome],
+        artifactReviewPolicy: 'always-proceed',
+      })
+
+      const turnSpec = adapter.buildTurnLaunch({
+        commandPath: 'agy.exe',
+        homeDir: botHome,
+        prompt: 'Check status',
+        conversationId: null,
+        model: 'gemini-2.5-pro',
+        reasoningEffort: null,
+        platform: 'win32',
+      })
+      expect(turnSpec.args.filter((a) => a === '--settings')).toHaveLength(1)
+      expect(turnSpec.args[turnSpec.args.indexOf('--settings') + 1]).toBe(settingsPath)
+
+      await adapter.cleanupWorkspaceMcp(botHome)
+      expect(existsSync(settingsPath)).toBe(false)
     })
 
     it('normalizes Antigravity call_mcp_tool calls for opengit bot tools and third-party MCP tools', () => {

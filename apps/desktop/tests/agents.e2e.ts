@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
@@ -1941,8 +1941,21 @@ describe('per-agent configuration', () => {
     const canonicalDir = await fs.realpath(fixture.dir)
     const agyArgs = (await readArgs('agy-args.jsonl'))[0]
     expect(agyArgs[0]).toBe('--settings')
-    expect(JSON.parse(agyArgs[1])).toEqual({ trustedWorkspaces: expect.arrayContaining([canonicalDir]) })
+    const agySettingsParsed =
+      process.platform === 'win32'
+        ? JSON.parse(await fs.readFile(agyArgs[1], 'utf8'))
+        : JSON.parse(agyArgs[1])
+    expect(agySettingsParsed).toEqual({
+      trustedWorkspaces: expect.arrayContaining([canonicalDir]),
+      artifactReviewPolicy: 'always-proceed',
+    })
     expect(agyArgs.slice(2)).toEqual(['--dangerously-skip-permissions'])
+    // Global ~/.gemini/antigravity-cli/settings.json must never be given artifactReviewPolicy.
+    const globalAgySettingsPath = path.join(fixture.path('home'), '.gemini', 'antigravity-cli', 'settings.json')
+    if (existsSync(globalAgySettingsPath)) {
+      const globalAgy = JSON.parse(await fs.readFile(globalAgySettingsPath, 'utf8')) as Record<string, unknown>
+      expect(globalAgy.artifactReviewPolicy).toBeUndefined()
+    }
 
     // Claude Code still has allow-all-tools disabled: started without --dangerously-skip-permissions.
     await startAgentFromCard('Claude Code')

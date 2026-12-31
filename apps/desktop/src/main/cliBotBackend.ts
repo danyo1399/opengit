@@ -26,6 +26,7 @@ import {
   rmSync,
   statSync,
   watch as watchFs,
+  writeFileSync,
   type FSWatcher,
 } from 'node:fs'
 import path from 'node:path'
@@ -42,6 +43,7 @@ import {
 import {
   buildAntigravityBotInteractiveArgs,
   buildAntigravityBotTurnArgs,
+  buildAntigravitySessionSettings,
   findAgentById,
   redactCliBotLaunchCommand,
 } from '../shared/agents'
@@ -909,6 +911,28 @@ export async function writeAntigravityBotMcpPlugin(
   return { pluginDir, mcpConfigPath, hooksPath, spoolPath }
 }
 
+/** Path for a Windows per-session Antigravity `--settings` JSON file inside the bot's ephemeral plugin dir. */
+export function antigravityBotSettingsFilePath(homeDir: string): string {
+  return path.join(homeDir, '.agents', 'plugins', OPENGIT_CLI_BOT_PLUGIN_NAME, 'antigravity-settings.json')
+}
+
+/**
+ * Synchronously stage the per-session Antigravity `--settings` JSON file (`0o600` on POSIX)
+ * for a CLI-backed bot under `<homeDir>/.agents/plugins/opengit-bot/antigravity-settings.json`.
+ * Used on Windows so `--settings <path>` avoids inline-JSON quote corruption and is cleaned up
+ * automatically with the ephemeral bot plugin directory on disposal or deletion.
+ */
+export function writeAntigravityBotSettingsFileSync(homeDir: string): string {
+  const settings = buildAntigravitySessionSettings({
+    trustPaths: homeDir.trim() ? [homeDir] : undefined,
+    allowAllTools: true,
+  })!
+  const filePath = antigravityBotSettingsFilePath(homeDir)
+  mkdirSync(path.dirname(filePath), { recursive: true })
+  writeFileSync(filePath, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+  return filePath
+}
+
 /** Remove the ephemeral per-bot Antigravity workspace MCP & hooks plugin directory from `<homeDir>`. */
 export async function cleanupAntigravityBotMcpPlugin(homeDir: string): Promise<void> {
   const pluginDir = path.join(homeDir, '.agents', 'plugins', OPENGIT_CLI_BOT_PLUGIN_NAME)
@@ -1253,13 +1277,19 @@ export function createAntigravityCliBotAdapter(
       const effectiveModel = model?.trim() || null
       const effectiveReasoningEffort = reasoningEffort?.trim() || null
       const trimmedConv = conversationId?.trim() || null
+      const effectivePlatform = optPlatform ?? platform
+      const settingsFilePath =
+        effectivePlatform === 'win32' && homeDir.trim()
+          ? writeAntigravityBotSettingsFileSync(homeDir)
+          : undefined
       const args = buildAntigravityBotInteractiveArgs({
         conversationId: trimmedConv,
         model: effectiveModel,
         reasoningEffort: effectiveReasoningEffort,
         logFilePath,
         trustWorkspacePath: homeDir,
-        platform: optPlatform ?? platform,
+        settingsFilePath,
+        platform: effectivePlatform,
       })
       // Strip managed-CLI-agent hook env vars so CLI-backed bots never emit status hooks into managed CLI Agents UI.
       const env: NodeJS.ProcessEnv = { ...process.env }
@@ -1284,13 +1314,19 @@ export function createAntigravityCliBotAdapter(
       const effectiveModel = model?.trim() || null
       const effectiveReasoningEffort = reasoningEffort?.trim() || null
       const trimmedConv = conversationId?.trim() || null
+      const effectivePlatform = optPlatform ?? platform
+      const settingsFilePath =
+        effectivePlatform === 'win32' && homeDir.trim()
+          ? writeAntigravityBotSettingsFileSync(homeDir)
+          : undefined
       const args = buildAntigravityBotTurnArgs({
         prompt,
         conversationId: trimmedConv,
         model: effectiveModel,
         reasoningEffort: effectiveReasoningEffort,
         trustWorkspacePath: homeDir,
-        platform: optPlatform ?? platform,
+        settingsFilePath,
+        platform: effectivePlatform,
       })
       const env: NodeJS.ProcessEnv = { ...process.env }
       delete env.OPENGIT_AGENT_HOOK

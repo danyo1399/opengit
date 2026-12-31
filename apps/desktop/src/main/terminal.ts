@@ -554,6 +554,7 @@ export function captureLaunchConfigForTerminal(
       launchCommand = buildResumeSessionCommand(harnessId, agent.harnessSessionId, statusSettings, {
         allowAllTools: launch.allowAllTools,
         trustPaths: launch.trustPaths,
+        antigravitySettingsFile: launch.antigravitySettingsFile,
         platform,
         model: launch.model ?? undefined,
         reasoningEffort: launch.reasoningEffort ?? undefined,
@@ -575,6 +576,7 @@ export function captureLaunchConfigForTerminal(
           platform,
           allowAllTools: launch?.allowAllTools,
           trustPaths: launch?.trustPaths,
+          antigravitySettingsFile: launch?.antigravitySettingsFile,
           model: launch?.model ?? undefined,
           reasoningEffort: launch?.reasoningEffort ?? undefined,
         },
@@ -788,6 +790,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           const config = captureLaunchConfigForTerminal(cwd, agent, status?.settings)
           const registrationInput = {
             ...terminalContext,
+            ...(agent.cliAgentId ? { cliAgentId: agent.cliAgentId } : {}),
             harnessId: agent.harnessId ?? 'custom',
             task: agent.task ?? null,
             sessionName: agent.sessionName ?? null,

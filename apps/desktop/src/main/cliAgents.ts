@@ -77,6 +77,8 @@ export interface TerminalContext {
 }
 
 export interface CreateCliAgentTerminalInput extends TerminalContext {
+  /** Optional pre-allocated UUIDv7 stream id for this new session. */
+  cliAgentId?: string | null
   harnessId: string
   task?: string | null
   sessionName?: string | null
@@ -935,7 +937,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (!store) return null
 
     const at = now()
-    const agentId = generateUuidV7(at)
+    const agentId = input.cliAgentId?.trim() || generateUuidV7(at)
     const startWorking = input.initialStatus !== 'idle'
     const normalizedTask = normalizeOptionalText(input.task)
     const normalizedSessionId = normalizeOptionalText(input.harnessSessionId)

@@ -991,6 +991,8 @@ export interface TerminalAgentLaunchOptions {
   reasoningEffort?: string | null
   /** Pre-trusted workspace paths passed to the agent. */
   trustPaths?: string[]
+  /** Session-scoped Antigravity `--settings` JSON file path (used on Windows to avoid shell quote stripping). */
+  antigravitySettingsFile?: string
   /** Initial file/image attachments staged for this session. */
   attachments?: SessionAttachment[]
   /** Temporary prompt file path used when the prompt is multi-line/long. */
@@ -1033,6 +1035,8 @@ export interface TerminalAgentOpenOptions {
   initialActivity?: string | null
   /** Existing `cli_agents` id to reopen and bind to this terminal instead of inserting a new record. */
   resumeCliAgentId?: string | null
+  /** Optional pre-allocated UUIDv7 id for a new `cli_agents` stream (used when session runtime files are staged before registration). */
+  cliAgentId?: string | null
   /** Frozen launch configuration metadata captured at terminal open time. */
   launch?: TerminalAgentLaunchOptions
   /** Optional command written to the PTY once the login shell prints its first output (or fallback timeout). */

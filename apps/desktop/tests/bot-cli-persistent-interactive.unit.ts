@@ -132,6 +132,42 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     expect(args).toContain('high')
     expect(args).toContain('--log-file')
     expect(args).toContain('/tmp/bot/logs/antigravity.log')
+    expect(args.filter((a) => a === '--settings')).toHaveLength(1)
+    expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual({
+      trustedWorkspaces: ['/tmp/bot'],
+      artifactReviewPolicy: 'always-proceed',
+    })
+
+    // Even without a trust path, CLI-backed bots always emit artifactReviewPolicy: 'always-proceed'.
+    const noTrustArgs = buildAntigravityBotInteractiveArgs({
+      conversationId: null,
+      model: null,
+      reasoningEffort: null,
+      logFilePath: null,
+      trustWorkspacePath: null,
+      platform: 'darwin',
+    })
+    expect(noTrustArgs.filter((a) => a === '--settings')).toHaveLength(1)
+    expect(JSON.parse(noTrustArgs[noTrustArgs.indexOf('--settings') + 1])).toEqual({
+      artifactReviewPolicy: 'always-proceed',
+    })
+
+    // Windows passes staged settings file path safely without inline JSON.
+    const winArgs = buildAntigravityBotInteractiveArgs({
+      conversationId: 'conv-win-1',
+      trustWorkspacePath: 'C:\\bots\\bot-1',
+      settingsFilePath: 'C:\\bots\\bot-1\\.agents\\plugins\\opengit-bot\\antigravity-settings.json',
+      platform: 'win32',
+    })
+    expect(winArgs.filter((a) => a === '--settings')).toHaveLength(1)
+    expect(winArgs[winArgs.indexOf('--settings') + 1]).toBe(
+      'C:\\bots\\bot-1\\.agents\\plugins\\opengit-bot\\antigravity-settings.json',
+    )
+    const winNoFileArgs = buildAntigravityBotInteractiveArgs({
+      trustWorkspacePath: 'C:\\bots\\bot-1',
+      platform: 'win32',
+    })
+    expect(winNoFileArgs).not.toContain('--settings')
 
     const redacted = redactCliBotLaunchCommand('agy', [...args, '--token=Bearer secret_token_1234567890'])
     expect(redacted.commandLine).not.toContain('secret_token_1234567890')
@@ -203,6 +239,16 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     expect(procs[0].argv).not.toContain('--disable-slash-commands')
     expect(procs[0].argv).toContain('--log-file')
     expect(procs[0].logFileArg).toBe(path.join(bot.homeDir, 'logs', 'antigravity.log'))
+    expect(procs[0].argv.filter((a) => a === '--settings')).toHaveLength(1)
+    const settingsArg = procs[0].argv[procs[0].argv.indexOf('--settings') + 1]
+    const parsedBotSettings =
+      process.platform === 'win32'
+        ? JSON.parse(await fs.readFile(settingsArg, 'utf8'))
+        : JSON.parse(settingsArg)
+    expect(parsedBotSettings).toEqual({
+      trustedWorkspaces: [bot.homeDir],
+      artifactReviewPolicy: 'always-proceed',
+    })
     expect(procs[0].envHookPresent).toBe(false)
     expect(procs[0].botSpoolPresent).toBe(true)
     expect(procs[0].hasHooks).toBe(true)

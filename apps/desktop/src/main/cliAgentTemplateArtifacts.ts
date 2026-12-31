@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { findAgentById } from '../shared/agents'
+import { findAgentById, type AntigravitySessionSettings } from '../shared/agents'
 import {
   MAX_CLI_AGENT_TEMPLATE_SYSTEM_PROMPT_BYTES,
   utf8ByteLength,
@@ -39,6 +39,7 @@ const log = logger('cli-agent-template-artifacts')
 
 export const CLI_AGENT_RUNTIME_DIRNAME = 'cli-agent-runtime'
 export const CLI_AGENT_SESSIONS_DIRNAME = 'sessions'
+export const ANTIGRAVITY_SESSION_SETTINGS_FILENAME = 'antigravity-settings.json'
 
 export interface ManagedSkillAttachmentSource {
   id: string
@@ -158,6 +159,23 @@ export function cliAgentRuntimeSessionsRoot(profileDataDir: string): string {
 /** Session-scoped runtime directory `<profileDataDir>/cli-agent-runtime/sessions/<cliAgentId>`. */
 export function cliAgentSessionRuntimeDir(profileDataDir: string, cliAgentId: string): string {
   return path.join(cliAgentRuntimeSessionsRoot(profileDataDir), sanitizeSessionIdSegment(cliAgentId))
+}
+
+/**
+ * Write a session-scoped Antigravity `--settings` JSON file (`0o600` on POSIX) under
+ * `<profileDataDir>/cli-agent-runtime/sessions/<cliAgentId>/antigravity-settings.json`.
+ * Used on Windows so `--settings <path>` avoids PowerShell stripping embedded double quotes.
+ */
+export function writeAntigravitySessionSettingsFile(
+  profileDataDir: string,
+  cliAgentId: string,
+  settings: AntigravitySessionSettings,
+): string {
+  const sessionDir = cliAgentSessionRuntimeDir(profileDataDir, cliAgentId)
+  ensurePrivateDir(sessionDir)
+  const filePath = path.join(sessionDir, ANTIGRAVITY_SESSION_SETTINGS_FILENAME)
+  writePrivateFile(filePath, `${JSON.stringify(settings, null, 2)}\n`)
+  return filePath
 }
 
 /** Remove all session-scoped runtime artifacts for `cliAgentId` (idempotent). */

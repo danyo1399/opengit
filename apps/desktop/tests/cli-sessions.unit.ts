@@ -307,6 +307,67 @@ describe('launch config snapshot capture & secret redaction', () => {
     expect(withDefaultModel.allowAllTools).toBe(false)
     expect(withDefaultModel.hooksKind).toBeNull()
     expect(withDefaultModel.hookSettingsCreated).toBe(false)
+
+    // Antigravity Turbo mode merges artifactReviewPolicy: always-proceed on POSIX, omits it when disabled,
+    // and reflects staged antigravitySettingsFile on Windows for start and resume.
+    const agyTurboPosix = captureLaunchConfigForTerminal(
+      '/repos/demo',
+      {
+        harnessId: 'antigravity',
+        repoPath: '/repos/demo',
+        task: 'Audit',
+        launch: {
+          agentName: 'Antigravity CLI',
+          allowAllTools: true,
+          trustPaths: ['/repos/demo'],
+        },
+      },
+      undefined,
+      'darwin',
+    )
+    expect(agyTurboPosix.launchCommand).toContain(
+      `--settings '${JSON.stringify({ trustedWorkspaces: ['/repos/demo'], artifactReviewPolicy: 'always-proceed' })}'`,
+    )
+
+    const agyNormalPosix = captureLaunchConfigForTerminal(
+      '/repos/demo',
+      {
+        harnessId: 'antigravity',
+        repoPath: '/repos/demo',
+        task: 'Audit',
+        launch: {
+          agentName: 'Antigravity CLI',
+          allowAllTools: false,
+          trustPaths: ['/repos/demo'],
+        },
+      },
+      undefined,
+      'darwin',
+    )
+    expect(agyNormalPosix.launchCommand).toContain(`--settings '${JSON.stringify({ trustedWorkspaces: ['/repos/demo'] })}'`)
+    expect(agyNormalPosix.launchCommand).not.toContain('artifactReviewPolicy')
+
+    const agyWinResume = captureLaunchConfigForTerminal(
+      'C:\\repos\\demo',
+      {
+        harnessId: 'antigravity',
+        repoPath: 'C:\\repos\\demo',
+        harnessSessionId: 'conv-win-1',
+        launch: {
+          agentName: 'Antigravity CLI',
+          allowAllTools: true,
+          resumed: true,
+          trustPaths: ['C:\\repos\\demo'],
+          antigravitySettingsFile: 'C:\\profile\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json',
+        },
+      },
+      undefined,
+      'win32',
+    )
+    expect(agyWinResume.launchCommand).toContain(
+      "--settings 'C:\\profile\\cli-agent-runtime\\sessions\\s1\\antigravity-settings.json'",
+    )
+    expect(agyWinResume.launchCommand).toContain("--conversation 'conv-win-1'")
   })
 
   it('parses custom agent command & arguments without duplicating {task} and redacts secrets', () => {

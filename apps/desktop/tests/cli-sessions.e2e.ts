@@ -560,4 +560,109 @@ if (!isResume) {
       10_000,
     )
   }, 120_000)
+
+  test('records merged Antigravity --settings with artifactReviewPolicy: always-proceed in CLI Sessions launch command when Turbo mode is enabled without modifying global Antigravity settings', async () => {
+    const argsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-sessions-agy-'))
+    cleanups.push(() => fs.rm(argsDir, { recursive: true, force: true }))
+    const argsFile = path.join(argsDir, 'agy-invocations.jsonl')
+
+    const standInAgy = `#!/usr/bin/env node
+const fs = require('node:fs')
+fs.appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+process.exit(0)
+`
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# antigravity turbo cli sessions demo\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'agy'), standInAgy)
+      await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-sessions-agy-data-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await page.evaluate(async () => {
+      await window.opengit.invoke('app.updateSettings', [
+        {
+          agents: {
+            defaultAgent: 'antigravity',
+            configs: {
+              antigravity: { allowAllTools: true, defaultModel: 'gemini-2.5-pro' },
+            },
+          },
+        },
+      ])
+    })
+
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByTestId('start-agent-session').click()
+    await page.getByTestId('session-prompt').waitFor()
+    await page.getByTestId('session-prompt').fill('Verify Turbo launch command')
+    await page.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    await waitFor(
+      async () => {
+        try {
+          const text = await fs.readFile(argsFile, 'utf8')
+          return text.trim().split('\n').filter(Boolean).length >= 1
+        } catch {
+          return false
+        }
+      },
+      (ok) => ok,
+      'stand-in agy to be invoked',
+      20_000,
+    )
+
+    const invocations = (await fs.readFile(argsFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[])
+    const agyArgs = invocations[0]
+    expect(agyArgs.filter((a) => a === '--settings')).toHaveLength(1)
+    const settingsIdx = agyArgs.indexOf('--settings')
+    const settingsVal = agyArgs[settingsIdx + 1]
+    const parsedSettings =
+      process.platform === 'win32'
+        ? JSON.parse(await fs.readFile(settingsVal, 'utf8'))
+        : JSON.parse(settingsVal)
+    expect(parsedSettings).toEqual({
+      trustedWorkspaces: expect.arrayContaining([expect.stringContaining('.worktrees')]),
+      artifactReviewPolicy: 'always-proceed',
+    })
+    expect(agyArgs).toContain('--dangerously-skip-permissions')
+
+    // Open CLI Sessions view and verify frozen launch command reflects the actual launch.
+    await openCliSessionsFromMenu(app)
+    await page.getByTestId('cli-session-row').first().waitFor()
+    await page.getByTestId('cli-session-row').first().click()
+    await page.getByTestId('cli-session-header').waitFor()
+
+    expect(await page.getByTestId('cli-session-config-allow-all').innerText()).toBe('Enabled')
+    const launchCmd = await page.getByTestId('cli-session-launch-command').innerText()
+    expect(launchCmd).toContain('--dangerously-skip-permissions')
+    expect(launchCmd).toContain('--settings')
+    if (process.platform === 'win32') {
+      expect(launchCmd).toContain('antigravity-settings.json')
+    } else {
+      expect(launchCmd).toContain('"artifactReviewPolicy":"always-proceed"')
+      expect(launchCmd).toContain('"trustedWorkspaces"')
+    }
+
+    // Global ~/.gemini/antigravity-cli/settings.json must never be mutated with artifactReviewPolicy.
+    const globalSettingsPath = path.join(fixture.path('home'), '.gemini', 'antigravity-cli', 'settings.json')
+    if (existsSync(globalSettingsPath)) {
+      const globalSettings = JSON.parse(await fs.readFile(globalSettingsPath, 'utf8')) as Record<string, unknown>
+      expect(globalSettings.artifactReviewPolicy).toBeUndefined()
+    }
+  }, 120_000)
 })

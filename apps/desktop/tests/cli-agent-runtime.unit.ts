@@ -79,7 +79,7 @@ afterEach(async () => {
 /** Fake in-memory terminal controller that feeds `CliAgentTerminalHooks` and captures PTY writes. */
 function createFakeTerminalController(
   cliAgents: ReturnType<typeof createCliAgentsService>,
-  options?: { deferRunWhenReady?: boolean },
+  options?: { deferRunWhenReady?: boolean; platform?: string },
 ) {
   let seq = 0
   const sessions = new Map<
@@ -136,8 +136,9 @@ function createFakeTerminalController(
         sessions.set(id, session)
         let cliAgentId: string | undefined
         if (agent?.harnessId || agent?.hooks) {
-          const config = captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin')
+          const config = captureLaunchConfigForTerminal(cwd, agent, statusSettings, options?.platform ?? 'darwin')
           const registrationInput = {
+            ...(agent.cliAgentId ? { cliAgentId: agent.cliAgentId } : {}),
             cwd,
             repoPath: agent.repoPath ?? cwd,
             worktreePath: agent.worktreePath ?? null,
@@ -242,6 +243,7 @@ async function createRuntimeHarness(options?: {
   maxConcurrentPerBot?: number
   repoDir?: string
   deferRunWhenReady?: boolean
+  platform?: string
   timings?: {
     runWhenReadyFallbackMs?: number
     runWhenReadySettleMs?: number
@@ -260,7 +262,10 @@ async function createRuntimeHarness(options?: {
   const eventBus = createEventBus({ sharedDb })
   const cliAgents = createCliAgentsService({ dataDir: () => dataDir, sharedDb, eventBus })
   cliAgents.open()
-  const terminal = createFakeTerminalController(cliAgents, { deferRunWhenReady: options?.deferRunWhenReady })
+  const terminal = createFakeTerminalController(cliAgents, {
+    deferRunWhenReady: options?.deferRunWhenReady,
+    platform: options?.platform,
+  })
   const repos = new RepoManager(() => undefined)
   const git = createGitApi({ repos, onProgress: () => undefined })
   const repoPins = createRepoPinsStore({ dataDir: () => dataDir })
@@ -380,7 +385,7 @@ async function createRuntimeHarness(options?: {
     repoPins,
     savedSessions,
     eventBus,
-    platform: 'darwin',
+    platform: options?.platform ?? 'darwin',
     maxConcurrentPerBot: options?.maxConcurrentPerBot ?? 5,
     timings: {
       runWhenReadyFallbackMs: options?.timings?.runWhenReadyFallbackMs ?? 20,
@@ -2648,5 +2653,190 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     ).rejects.toMatchObject({ code: 'invalid_input' })
     // Session was never stopped by invalid calls.
     expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+  })
+
+  it('merges Antigravity artifactReviewPolicy: always-proceed on POSIX when Turbo mode is enabled, omits it when disabled, and stages a per-session settings file on Windows with lifecycle cleanup', async () => {
+    const botCaller: CliAgentCaller = { kind: 'bot', botId: 'bot-agy-turbo' }
+
+    // 1. POSIX with allowAllTools: true (Turbo mode) on start and resume.
+    const posixTurbo = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      platform: 'darwin',
+      settingsPatch: {
+        agents: {
+          configs: {
+            antigravity: { allowAllTools: true, defaultModel: 'gemini-3-pro' },
+          },
+        },
+      },
+    })
+    const startedPosix = await posixTurbo.runtime.startSession(
+      {
+        repoPath: posixTurbo.repo.dir,
+        worktreePath: posixTurbo.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Verify Turbo settings',
+      },
+      botCaller,
+    )
+    const posixStartCmd = posixTurbo.terminal.sessions.get(startedPosix.terminalId)!.startupCommands[0]
+    expect(posixStartCmd.match(/--settings/g)).toHaveLength(1)
+    expect(posixStartCmd).toContain(
+      `--settings '${JSON.stringify({ trustedWorkspaces: [posixTurbo.repo.dir], artifactReviewPolicy: 'always-proceed' })}'`,
+    )
+    expect(posixStartCmd).toContain('--dangerously-skip-permissions')
+    const persistedPosix = await posixTurbo.cliAgents.cliAgentsApi.get(startedPosix.cliAgentId)
+    expect(persistedPosix?.config?.launchCommand).toContain('"artifactReviewPolicy":"always-proceed"')
+    expect(persistedPosix?.config?.launchCommand).toContain('"trustedWorkspaces"')
+
+    // Record harness session id, end, and resume -> resume command + frozen config also contain merged --settings.
+    posixTurbo.cliAgents.handleHookNote(startedPosix.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-turbo-1',
+    })
+    await posixTurbo.runtime.stopSession(startedPosix.cliAgentId, {}, botCaller)
+    const resumedPosix = await posixTurbo.runtime.resumeSession(
+      { cliAgentId: startedPosix.cliAgentId },
+      botCaller,
+    )
+    const posixResumeCmd = posixTurbo.terminal.sessions.get(resumedPosix.terminalId)!.startupCommands[0]
+    expect(posixResumeCmd.match(/--settings/g)).toHaveLength(1)
+    expect(posixResumeCmd).toContain(
+      `--settings '${JSON.stringify({ trustedWorkspaces: [posixTurbo.repo.dir], artifactReviewPolicy: 'always-proceed' })}'`,
+    )
+    expect(posixResumeCmd).toContain("--conversation 'agy-conv-turbo-1'")
+    const persistedPosixResumed = await posixTurbo.cliAgents.cliAgentsApi.get(startedPosix.cliAgentId)
+    expect(persistedPosixResumed?.config?.launchCommand).toContain('"artifactReviewPolicy":"always-proceed"')
+
+    // 2. POSIX with allowAllTools: false -> omits artifactReviewPolicy while preserving trustedWorkspaces.
+    const posixNormal = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      platform: 'darwin',
+      settingsPatch: {
+        agents: {
+          configs: {
+            antigravity: { allowAllTools: false },
+          },
+        },
+      },
+    })
+    const startedNormal = await posixNormal.runtime.startSession(
+      {
+        repoPath: posixNormal.repo.dir,
+        worktreePath: posixNormal.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Verify non-Turbo settings',
+      },
+      botCaller,
+    )
+    const normalCmd = posixNormal.terminal.sessions.get(startedNormal.terminalId)!.startupCommands[0]
+    expect(normalCmd).toContain(`--settings '${JSON.stringify({ trustedWorkspaces: [posixNormal.repo.dir] })}'`)
+    expect(normalCmd).not.toContain('artifactReviewPolicy')
+    expect(normalCmd).not.toContain('--dangerously-skip-permissions')
+
+    // 3. Windows with allowAllTools: true -> stages per-session antigravity-settings.json, passes --settings '<path>'
+    //    on start and resume, reflects it in frozen config, and cleans it up on stop/exit.
+    const winTurbo = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      platform: 'win32',
+      settingsPatch: {
+        agents: {
+          configs: {
+            antigravity: { allowAllTools: true },
+          },
+        },
+      },
+    })
+    const startedWin = await winTurbo.runtime.startSession(
+      {
+        repoPath: winTurbo.repo.dir,
+        worktreePath: winTurbo.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Verify Windows Turbo settings',
+      },
+      botCaller,
+    )
+    const winSettingsPath = path.join(
+      winTurbo.dataDir,
+      'cli-agent-runtime',
+      'sessions',
+      startedWin.cliAgentId,
+      'antigravity-settings.json',
+    )
+    expect(existsSync(winSettingsPath)).toBe(true)
+    expect(JSON.parse(await fs.readFile(winSettingsPath, 'utf8'))).toEqual({
+      trustedWorkspaces: [winTurbo.repo.dir],
+      artifactReviewPolicy: 'always-proceed',
+    })
+    const winStartCmd = winTurbo.terminal.sessions.get(startedWin.terminalId)!.startupCommands[0]
+    expect(winStartCmd.match(/--settings/g)).toHaveLength(1)
+    expect(winStartCmd).toContain(`--settings '${winSettingsPath.replaceAll("'", "''")}'`)
+    expect(winStartCmd).not.toContain('{"')
+    expect(winStartCmd).toContain('--dangerously-skip-permissions')
+    const persistedWin = await winTurbo.cliAgents.cliAgentsApi.get(startedWin.cliAgentId)
+    expect(persistedWin?.config?.launchCommand).toContain(`--settings '${winSettingsPath.replaceAll("'", "''")}'`)
+
+    // Stop cleans up the session runtime directory (and its staged settings file).
+    winTurbo.cliAgents.handleHookNote(startedWin.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-win-1',
+    })
+    await winTurbo.runtime.stopSession(startedWin.cliAgentId, {}, botCaller)
+    expect(existsSync(winSettingsPath)).toBe(false)
+
+    // Resume recreates the staged settings file and passes --settings '<path>' cleanly.
+    const resumedWin = await winTurbo.runtime.resumeSession(
+      { cliAgentId: startedWin.cliAgentId },
+      botCaller,
+    )
+    expect(existsSync(winSettingsPath)).toBe(true)
+    expect(JSON.parse(await fs.readFile(winSettingsPath, 'utf8'))).toEqual({
+      trustedWorkspaces: [winTurbo.repo.dir],
+      artifactReviewPolicy: 'always-proceed',
+    })
+    const winResumeCmd = winTurbo.terminal.sessions.get(resumedWin.terminalId)!.startupCommands[0]
+    expect(winResumeCmd.match(/--settings/g)).toHaveLength(1)
+    expect(winResumeCmd).toContain(`--settings '${winSettingsPath.replaceAll("'", "''")}'`)
+    expect(winResumeCmd).toContain("--conversation 'agy-conv-win-1'")
+    const persistedWinResumed = await winTurbo.cliAgents.cliAgentsApi.get(startedWin.cliAgentId)
+    expect(persistedWinResumed?.config?.launchCommand).toContain(`--settings '${winSettingsPath.replaceAll("'", "''")}'`)
+
+    await winTurbo.runtime.stopSession(startedWin.cliAgentId, {}, botCaller)
+    expect(existsSync(winSettingsPath)).toBe(false)
+
+    // 4. Windows with allowAllTools: false -> no staged settings file and no --settings flag.
+    const winNormal = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      platform: 'win32',
+      settingsPatch: {
+        agents: {
+          configs: {
+            antigravity: { allowAllTools: false },
+          },
+        },
+      },
+    })
+    const startedWinNormal = await winNormal.runtime.startSession(
+      {
+        repoPath: winNormal.repo.dir,
+        worktreePath: winNormal.repo.dir,
+        template: 'Antigravity Runtime Template',
+        task: 'Verify Windows non-Turbo',
+      },
+      botCaller,
+    )
+    const winNormalSettingsPath = path.join(
+      winNormal.dataDir,
+      'cli-agent-runtime',
+      'sessions',
+      startedWinNormal.cliAgentId,
+      'antigravity-settings.json',
+    )
+    expect(existsSync(winNormalSettingsPath)).toBe(false)
+    const winNormalCmd = winNormal.terminal.sessions.get(startedWinNormal.terminalId)!.startupCommands[0]
+    expect(winNormalCmd).not.toContain('--settings')
+    expect(winNormalCmd).not.toContain('artifactReviewPolicy')
   })
 })
