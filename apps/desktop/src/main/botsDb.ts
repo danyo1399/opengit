@@ -1770,6 +1770,7 @@ export interface BotsDb {
       actorRaw?: string
       mentionBotId?: string
       mentionRaw?: string
+      mentionAllOnly?: boolean
       replyToSeq?: number
       afterSeq?: number
       beforeSeq?: number
@@ -8634,7 +8635,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               matchesIdentityFilter(options.actorBotId, options.actorRaw, ev.payload.botId, ev.payload.previousName))
           if (!actorMatched) return false
         }
-        if (options.mentionBotId || options.mentionRaw) {
+        if (options.mentionAllOnly) {
+          if (ev.type !== 'message.posted' || ev.payload.mentionAll !== true) return false
+        } else if (options.mentionBotId || options.mentionRaw) {
           if (ev.type !== 'message.posted') return false
           const mentions = resolveTeamEventMentionsForDisplay(ev.payload)
           const anyMentionMatched = mentions.some((m) =>

@@ -299,7 +299,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
       ].join('\n'),
       allBots,
     })
-    expect(zero).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [] })
+    expect(zero).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [], mentionAll: false })
 
     // Multiple mentions deduplicated by canonical ID preserving first-appearance order,
     // including hyphen non-boundary (@qa-helper != @qa) and case-insensitive slugs (@QA-Helper, @Docs-Worker).

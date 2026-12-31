@@ -707,12 +707,16 @@ export function matchBotCandidatesByRef<T extends BotHandleNode>(
     }
   }
 
-  // 2. Current name slug match.
-  if (parsed.normalizedSlug && SLUG_TOKEN_PATTERN.test(parsed.normalizedSlug)) {
+  // 2. Current name slug match (reserved slugs like `all` never match a bot by slug).
+  if (
+    parsed.normalizedSlug &&
+    SLUG_TOKEN_PATTERN.test(parsed.normalizedSlug) &&
+    !isReservedTeamMemberSlug(parsed.normalizedSlug)
+  ) {
     const slugMatches: T[] = []
     for (const bot of candidates) {
       const botSlug = deriveBotNameSlug(bot.name)
-      if (botSlug && botSlug === parsed.normalizedSlug) {
+      if (botSlug && !isReservedTeamMemberSlug(botSlug) && botSlug === parsed.normalizedSlug) {
         slugMatches.push(bot)
       }
     }
@@ -840,6 +844,16 @@ export function resolveBotTarget<T extends BotHandleNode>(input: {
     }
   }
   const parsed = parsedResult.value
+
+  // Direct `message_bot` never supports reserved `@all` broadcasts (use `post_team_message` instead).
+  if (input.scope === 'direct_message' && parsed.normalizedLower === 'all') {
+    return {
+      ok: false,
+      code: 'invalid_args',
+      reason:
+        'Direct message_bot does not support @all broadcasts. Target a specific bot via @<id> or @<name-slug>, or use post_team_message with @all to broadcast to your team.',
+    }
+  }
 
   const callerIsSubBot = caller.parentBotId !== null
   const callerTeamId = resolveTeamIdInternal(caller.id, input.bots)

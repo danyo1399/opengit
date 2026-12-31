@@ -410,16 +410,21 @@ describe('Slug-only team chat addressing, @all compatibility, reminders, and pro
     })
     expect(broadcast.ok).toBe(true)
     if (broadcast.ok) {
+      expect(broadcast.mentionAll).toBe(true)
       expect(broadcast.mentions.map((m) => m.botId)).toEqual(['brisk-owl', 'swift-lynx'])
     }
 
-    // Case-insensitive @ALL also works; solo team leader gets zero recipients
+    // Solo team leader @ALL is rejected with a clear validation error (#241)
     const soloBroadcast = resolveTeamMessageMentions({
       senderBotId: 'solo-lead',
       text: 'Hey @ALL solo check',
       allBots: [{ id: 'solo-lead', name: 'Solo Lead', parentBotId: null }],
     })
-    expect(soloBroadcast).toEqual({ ok: true, teamId: 'solo-lead', mentions: [], targets: [] })
+    expect(soloBroadcast.ok).toBe(false)
+    if (!soloBroadcast.ok) {
+      expect(soloBroadcast.code).toBe('invalid_args')
+      expect(soloBroadcast.reason).toMatch(/no other current members/i)
+    }
 
     // Backticked `@all` is ignored as literal code
     const backtickAll = resolveTeamMessageMentions({
@@ -427,7 +432,7 @@ describe('Slug-only team chat addressing, @all compatibility, reminders, and pro
       text: 'Use `@all` in docs',
       allBots,
     })
-    expect(backtickAll).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [] })
+    expect(backtickAll).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [], mentionAll: false })
 
     // Quoted @"all" is rejected (slug-only rules)
     const quotedAll = resolveTeamMessageMentions({
@@ -492,7 +497,7 @@ describe('Slug-only team chat addressing, @all compatibility, reminders, and pro
       createdAt: Date.UTC(2026, 11, 31),
       about: 'Leads team.',
     })
-    expect(agentsMd).toContain('`@<slug>` only')
+    expect(agentsMd).toContain('`@<slug>`/`@all` broadcast')
     expect(agentsMd).not.toContain('list_bots')
     const guidanceStart = agentsMd.indexOf('## Conversation history and rules')
     const guidanceWords = agentsMd.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
@@ -814,7 +819,8 @@ describe('Service enforcement: concurrency, mintBotId slug-avoidance, delete reu
     })
     expect(legacyLeaderMd).toContain('name: All')
     expect(legacyLeaderMd).toContain('Your handle is `@legacy-all-lead` (stable ID).')
-    expect(legacyLeaderMd).not.toContain('`@all`')
+    // Identity intro never advertises `@all` as this legacy bot's own handle
+    expect(legacyLeaderMd.split('## Bot-to-bot messaging')[0]).not.toContain('`@all`')
 
     // Sub-bot under a legacy leader named "All" — leader handle falls back to stable ID only
     const subUnderAllLeaderMd = renderBotAgentsMd({
@@ -829,7 +835,9 @@ describe('Service enforcement: concurrency, mintBotId slug-avoidance, delete reu
       section: null,
     })
     expect(subUnderAllLeaderMd).toContain('Leader handle: `@legacy-all-lead`.')
-    expect(subUnderAllLeaderMd).not.toContain('`@all`')
+    // Identity and leader-handle sections never advertise `@all` as the legacy leader's handle
+    expect(subUnderAllLeaderMd.split('## Bot-to-bot messaging')[0]).not.toContain('`@all`')
+    expect(subUnderAllLeaderMd.split('## Team & sub-bots')[1]).not.toContain('`@all`')
 
     // Legacy emoji-only sub-bot under legacy emoji-only leader
     const emojiSubMd = renderBotAgentsMd({
@@ -924,6 +932,7 @@ describe('Service enforcement: concurrency, mintBotId slug-avoidance, delete reu
     )
     expect(postEv?.type).toBe('message.posted')
     if (postEv?.type === 'message.posted') {
+      expect(postEv.payload.mentionAll).toBe(true)
       expect(postEv.payload.mentions.map((m) => m.botId).sort()).toEqual([worker1.id, worker2.id].sort())
     }
     const replyEv = eventsAfterOk.find(
@@ -932,6 +941,7 @@ describe('Service enforcement: concurrency, mintBotId slug-avoidance, delete reu
     expect(replyEv?.type).toBe('message.posted')
     if (replyEv?.type === 'message.posted') {
       // Triggering leader + worker2 expanded & deduplicated (canonical IDs only, excluding sender worker1)
+      expect(replyEv.payload.mentionAll).toBe(true)
       expect(replyEv.payload.mentions.map((m) => m.botId).sort()).toEqual([leader.id, worker2.id].sort())
     }
 

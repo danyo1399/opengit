@@ -935,7 +935,7 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
     const subAgentsMd = await fs.readFile(path.join(sub.homeDir, 'AGENTS.md'), 'utf8')
     expect(ownerAgentsMd).toContain(`\`@principal-lead\``)
     expect(ownerAgentsMd).toContain(`\`@${owner.id}\``)
-    expect(ownerAgentsMd).toContain('`@<slug>` only')
+    expect(ownerAgentsMd).toContain('`@<slug>`/`@all` broadcast')
     expect(subAgentsMd).toContain(`\`@qa-release\``)
     expect(subAgentsMd).toContain(`\`@${sub.id}\``)
     expect(subAgentsMd).toContain(`Leader handles: \`@principal-lead\` / \`@${owner.id}\``)

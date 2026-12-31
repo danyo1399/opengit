@@ -262,9 +262,29 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
             },
           }
         }
+        if (req.lastUser.includes('Broadcast to team')) {
+          toolSeq++
+          return {
+            type: 'tool_call',
+            id: `call-broadcast-${toolSeq}`,
+            name: 'post_team_message',
+            args: {
+              text: '@all BROADCAST_TOKEN_241: sync before deploy.',
+            },
+          }
+        }
       }
       if (req.system.includes('You are "Analyst"')) {
         analystOfferedToolSets.push([...req.tools])
+        if (req.lastUser.includes('BROADCAST_TOKEN_241') && last?.role !== 'tool') {
+          toolSeq++
+          return {
+            type: 'tool_call',
+            id: `call-resp-analyst-broadcast-${toolSeq}`,
+            name: 'respond_to_team_message',
+            args: { noResponse: true },
+          }
+        }
         if (req.lastUser.includes('TEAM_TASK_TOKEN_77')) {
           if (!analystCalledRead) {
             analystCalledRead = true
@@ -290,7 +310,10 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
         }
       }
       if (req.system.includes('You are "Scribe"')) {
-        if (req.lastUser.includes('TEAM_TASK_TOKEN_77') && last?.role !== 'tool') {
+        if (
+          (req.lastUser.includes('TEAM_TASK_TOKEN_77') || req.lastUser.includes('BROADCAST_TOKEN_241')) &&
+          last?.role !== 'tool'
+        ) {
           toolSeq++
           return {
             type: 'tool_call',
@@ -430,6 +453,15 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
       .nth(1)
       .waitFor({ timeout: 15_000 })
 
+    // Also post an @all broadcast to verify distinct broadcast badge & accessible expanded-recipient details (#241)!
+    await botsPage.getByTestId('bot-input').fill('Broadcast to team now')
+    await botsPage.getByTestId('bot-input').press('Enter')
+    await botsPage
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Dispatched multi-mention to Analyst and Scribe.' })
+      .nth(2)
+      .waitFor({ timeout: 15_000 })
+
     const sqlite = require('node:sqlite') as {
       DatabaseSync: new (file: string) => {
         prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }
@@ -517,12 +549,31 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await zeroMentionEvent.waitFor()
     expect(await zeroMentionEvent.getByTestId('bot-team-mention').count()).toBe(0)
 
+    // Verify @all broadcast renders distinct badge, literal @all text, and accessible expanded-recipient disclosure (#241).
+    const broadcastEvent = stream
+      .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
+      .filter({ hasText: 'BROADCAST_TOKEN_241' })
+    await broadcastEvent.waitFor()
+    expect(await broadcastEvent.getAttribute('data-mention-all')).toBe('true')
+    const broadcastBadge = broadcastEvent.getByTestId('bot-team-broadcast-badge')
+    await broadcastBadge.waitFor()
+    expect(await broadcastBadge.textContent()).toContain('@all')
+    expect(await broadcastBadge.textContent()).toContain('2 members')
+    expect(await broadcastBadge.getAttribute('aria-label')).toContain('@analyst')
+    expect(await broadcastBadge.getAttribute('aria-label')).toContain('@scribe')
+    expect(await broadcastEvent.getByTestId('bot-team-event-text').textContent()).toContain('@all')
+    await broadcastEvent.getByTestId('bot-team-broadcast-recipients-toggle').click()
+    const expandedMentions = await broadcastEvent.getByTestId('bot-team-mention').allTextContents()
+    expect(expandedMentions.some((t) => t.includes('@analyst'))).toBe(true)
+    expect(expandedMentions.some((t) => t.includes('@scribe'))).toBe(true)
+    expect(await botsPage.locator('[data-testid="bot-team-view"] [style]').count()).toBe(0)
+
     // 4. Filter messages vs lifecycle & search.
     await botsPage.getByTestId('bot-team-filter-messages').click()
     await expect
       .poll(() => stream.locator('[data-testid="bot-team-event"][data-event-type="bot.joined"]').count())
       .toBe(0)
-    expect(await stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').count()).toBe(3)
+    expect(await stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').count()).toBe(4)
 
     await botsPage.getByTestId('bot-team-filter-lifecycle').click()
     await expect
@@ -1407,7 +1458,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     const qaBot = await botsMgr.api.create({ name: 'QA Bot', about: 'Runs QA.', parentBotId: leader.id })
     const docsBot = await botsMgr.api.create({ name: 'Docs Bot', about: 'Writes docs.', parentBotId: leader.id })
 
-    // Seed a historical team message mentioning QA Bot via canonical ID.
+    // Seed a historical team message mentioning QA Bot via canonical ID, plus an @all broadcast (#241).
     const db = botsMgr.getDb()!
     const histEv = db.appendTeamEvent({
       teamId: leader.id,
@@ -1420,6 +1471,22 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
         text: '@qa-bot run pre-release checks.',
       },
       at: Date.now() + 10,
+    })
+    const broadcastEv = db.appendTeamEvent({
+      teamId: leader.id,
+      type: 'message.posted',
+      actorBotId: leader.id,
+      payload: {
+        senderBotId: leader.id,
+        senderNameAtSend: 'Release Leader',
+        mentionAll: true,
+        mentions: [
+          { botId: qaBot.id, nameAtSend: 'QA Bot' },
+          { botId: docsBot.id, nameAtSend: 'Docs Bot' },
+        ],
+        text: '@all BROADCAST_RW_241 review /Users/alice/private/release.md.',
+      },
+      at: Date.now() + 20,
     })
 
     // Seed a second team with legacy colliding + unsluggable rows via raw SQL (simulating pre-upgrade DB).
@@ -1470,13 +1537,31 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('remote-login-submit').click()
     await page.getByTestId('bots-list').waitFor()
 
-    // 1. Open Release Leader -> Team -> verify initial projected @qa-bot mention chip.
+    // 1. Open Release Leader -> Team -> verify initial projected @qa-bot mention chip and @all broadcast UI (#241).
     await page.locator(`[data-testid="bot-row"][data-bot-id="${leader.id}"]`).click()
     await page.getByTestId('bot-team-toggle').click()
     await page.getByTestId('bot-team-view').waitFor()
     const histRow = page.locator(`[data-testid="bot-team-event"][data-seq="${histEv.seq}"]`)
     await histRow.waitFor()
     expect(await histRow.getByTestId('bot-team-mention').allTextContents()).toEqual(['@qa-bot'])
+
+    const rwBroadcastRow = page.locator(`[data-testid="bot-team-event"][data-seq="${broadcastEv.seq}"]`)
+    await rwBroadcastRow.waitFor()
+    expect(await rwBroadcastRow.getAttribute('data-mention-all')).toBe('true')
+    const rwBroadcastBadge = rwBroadcastRow.getByTestId('bot-team-broadcast-badge')
+    await rwBroadcastBadge.waitFor()
+    expect(await rwBroadcastBadge.textContent()).toContain('@all')
+    expect(await rwBroadcastBadge.textContent()).toContain('2 members')
+    expect(await rwBroadcastBadge.getAttribute('aria-label')).toContain('@qa-bot')
+    expect(await rwBroadcastBadge.getAttribute('aria-label')).toContain('@docs-bot')
+    const rwBroadcastBody = (await rwBroadcastRow.getByTestId('bot-team-event-text').textContent()) ?? ''
+    expect(rwBroadcastBody).toContain('@all BROADCAST_RW_241')
+    expect(rwBroadcastBody).not.toContain('/Users/alice/private/release.md')
+    await rwBroadcastRow.getByTestId('bot-team-broadcast-recipients-toggle').click()
+    const rwExpandedBefore = await rwBroadcastRow.getByTestId('bot-team-mention').allTextContents()
+    expect(rwExpandedBefore.some((t) => t.includes('@qa-bot'))).toBe(true)
+    expect(rwExpandedBefore.some((t) => t.includes('@docs-bot'))).toBe(true)
+    expect(await page.locator('[data-testid="bot-team-view"] [style]').count()).toBe(0)
 
     // 2. Open QA Bot detail via Members -> Edit dialog rejects duplicate slug, reserved "all", and emoji-only name, then accepts a valid rename.
     await page.getByTestId('bot-members-toggle').click()
@@ -1519,6 +1604,18 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(
       await histRow.getByTestId('bot-team-mention').first().getAttribute('data-bot-id'),
     ).toBe(qaBot.id)
+    // Historical @all broadcast keeps literal @all untouched while projecting renamed recipient to @release-qa!
+    expect(await rwBroadcastRow.getByTestId('bot-team-event-text').textContent()).toContain('@all BROADCAST_RW_241')
+    await rwBroadcastRow.getByTestId('bot-team-broadcast-recipients-toggle').click()
+    await expect
+      .poll(async () => (await rwBroadcastRow.getByTestId('bot-team-mention').allTextContents()).join(' '))
+      .toContain('@release-qa')
+    // Narrow responsive viewport keeps @all broadcast clean with zero horizontal overflow & zero inline styles
+    await page.setViewportSize({ width: 360, height: 800 })
+    const narrowRwOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(narrowRwOverflow).toBeLessThanOrEqual(1)
+    expect(await page.locator('[data-testid="bot-team-view"] [style]').count()).toBe(0)
+    await page.setViewportSize({ width: 1280, height: 800 })
     // Docs Bot untouched
     expect(docsBot.id).toBeTruthy()
 

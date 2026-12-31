@@ -17,6 +17,7 @@ import {
   CornerDownRight,
   Hash,
   LoaderCircle,
+  Megaphone,
   MessageSquare,
   MessagesSquare,
   Pencil,
@@ -200,6 +201,23 @@ export function TeamSubView({
           currentNameById,
         )
         const displayMentions = resolveTeamEventMentionsForDisplay(ev.payload)
+        const isBroadcast = ev.payload.mentionAll === true
+        const resolvedRecipients = displayMentions.map((mention) => ({
+          mention,
+          attr: resolveTeamMemberAttribution(mention.botId, mention.nameAtSend, currentNameById),
+        }))
+        const broadcastCountLabel = `${resolvedRecipients.length} ${resolvedRecipients.length === 1 ? 'member' : 'members'}`
+        const broadcastRecipientNames = resolvedRecipients
+          .map(({ attr }) =>
+            attr.slug
+              ? `${attr.mention} (${attr.displayName}${attr.deleted ? ', removed' : ''})`
+              : `${attr.displayName}${attr.deleted ? ' (removed)' : ''}`,
+          )
+          .join(', ')
+        const broadcastAriaLabel =
+          resolvedRecipients.length > 0
+            ? `Broadcast to all (${broadcastCountLabel}): ${broadcastRecipientNames}`
+            : 'Broadcast to all team members'
         const hasReply = typeof ev.payload.replyToSeq === 'number'
         const replyAuthorBotId = ev.payload.replyToAuthorBotId
         const replyAuthorAttr = replyAuthorBotId
@@ -220,10 +238,14 @@ export function TeamSubView({
         return (
           <li
             key={ev.seq}
-            className="rw-team__event rw-team__event--message"
+            className={cx(
+              'rw-team__event rw-team__event--message',
+              isBroadcast && 'rw-team__event--broadcast',
+            )}
             data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
+            data-mention-all={isBroadcast ? 'true' : 'false'}
           >
             <div className="rw-team__event-head">
               <BotAvatar bot={senderAvatar} size="sm" />
@@ -240,18 +262,31 @@ export function TeamSubView({
                   {senderAttr.displayName}
                 </span>
               )}
-              {displayMentions.length > 0 && (
+              {isBroadcast ? (
                 <>
                   <span className="rw-team__event-arrow" aria-hidden>
                     →
                   </span>
-                  {displayMentions.map((mention) => {
-                    const recipientAttr = resolveTeamMemberAttribution(
-                      mention.botId,
-                      mention.nameAtSend,
-                      currentNameById,
-                    )
-                    return (
+                  <span
+                    className="rw-team__broadcast-badge"
+                    data-testid="bot-team-broadcast-badge"
+                    aria-label={broadcastAriaLabel}
+                    title={broadcastAriaLabel}
+                  >
+                    <Megaphone className="rw-icon-xs rw-team__broadcast-icon" aria-hidden />
+                    <span>@all</span>
+                    {resolvedRecipients.length > 0 && (
+                      <span className="rw-team__broadcast-count">· {broadcastCountLabel}</span>
+                    )}
+                  </span>
+                </>
+              ) : (
+                resolvedRecipients.length > 0 && (
+                  <>
+                    <span className="rw-team__event-arrow" aria-hidden>
+                      →
+                    </span>
+                    {resolvedRecipients.map(({ mention, attr: recipientAttr }) => (
                       <span
                         key={mention.botId}
                         className={cx(
@@ -266,15 +301,64 @@ export function TeamSubView({
                       >
                         {recipientAttr.mention}
                       </span>
-                    )
-                  })}
-                </>
+                    ))}
+                  </>
+                )
               )}
               <span className="rw-team__event-meta">
                 <span className="rw-team__seq">#{ev.seq}</span>
                 <span className="rw-team__time">{timeText}</span>
               </span>
             </div>
+            {isBroadcast && resolvedRecipients.length > 0 && (
+              <details
+                className="rw-team__broadcast-recipients"
+                data-testid="bot-team-broadcast-recipients"
+              >
+                <summary
+                  className="rw-team__broadcast-summary"
+                  data-testid="bot-team-broadcast-recipients-toggle"
+                >
+                  Sent to {broadcastCountLabel}
+                </summary>
+                <div
+                  className="rw-team__broadcast-list"
+                  role="list"
+                  aria-label={`Expanded @all recipients (${broadcastCountLabel})`}
+                >
+                  {resolvedRecipients.map(({ mention, attr: recipientAttr }) => (
+                    <span
+                      key={mention.botId}
+                      role="listitem"
+                      className={cx(
+                        'rw-team__mention-chip',
+                        recipientAttr.deleted && 'rw-team__mention-chip--deleted',
+                      )}
+                      data-testid="bot-team-mention"
+                      data-bot-id={mention.botId}
+                      data-slug={recipientAttr.slug ?? ''}
+                      data-deleted={recipientAttr.deleted ? 'true' : 'false'}
+                      title={
+                        recipientAttr.deleted
+                          ? `${recipientAttr.displayName} (removed)`
+                          : recipientAttr.displayName
+                      }
+                    >
+                      <span>{recipientAttr.mention}</span>
+                      {recipientAttr.slug && (
+                        <span className="rw-team__mention-name">
+                          ({recipientAttr.displayName}
+                          {recipientAttr.deleted ? ' · removed' : ''})
+                        </span>
+                      )}
+                      {!recipientAttr.slug && recipientAttr.deleted && (
+                        <span className="rw-team__mention-name">(removed)</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              </details>
+            )}
             {hasReply && (
               <div
                 className="rw-team__reply-context"

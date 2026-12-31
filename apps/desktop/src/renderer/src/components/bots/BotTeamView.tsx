@@ -18,6 +18,7 @@ import {
   CornerDownRight,
   Hash,
   LoaderCircle,
+  Megaphone,
   MessageSquare,
   MessagesSquare,
   Pencil,
@@ -194,6 +195,23 @@ export function BotTeamView({ bot, onBack }: { bot: BotSummary; onBack: () => vo
           currentNameById,
         )
         const displayMentions = resolveTeamEventMentionsForDisplay(ev.payload)
+        const isBroadcast = ev.payload.mentionAll === true
+        const resolvedRecipients = displayMentions.map((mention) => ({
+          mention,
+          attr: resolveTeamMemberAttribution(mention.botId, mention.nameAtSend, currentNameById),
+        }))
+        const broadcastCountLabel = `${resolvedRecipients.length} ${resolvedRecipients.length === 1 ? 'member' : 'members'}`
+        const broadcastRecipientNames = resolvedRecipients
+          .map(({ attr }) =>
+            attr.slug
+              ? `${attr.mention} (${attr.displayName}${attr.deleted ? ', removed' : ''})`
+              : `${attr.displayName}${attr.deleted ? ' (removed)' : ''}`,
+          )
+          .join(', ')
+        const broadcastAriaLabel =
+          resolvedRecipients.length > 0
+            ? `Broadcast to all (${broadcastCountLabel}): ${broadcastRecipientNames}`
+            : 'Broadcast to all team members'
         const hasReply = typeof ev.payload.replyToSeq === 'number'
         const replyAuthorBotId = ev.payload.replyToAuthorBotId
         const replyAuthorAttr = replyAuthorBotId
@@ -214,10 +232,14 @@ export function BotTeamView({ bot, onBack }: { bot: BotSummary; onBack: () => vo
         return (
           <li
             key={ev.seq}
-            className="og-bots__team-event og-bots__team-event--message"
+            className={cx(
+              'og-bots__team-event og-bots__team-event--message',
+              isBroadcast && 'og-bots__team-event--broadcast',
+            )}
             data-testid="bot-team-event"
             data-seq={String(ev.seq)}
             data-event-type={ev.type}
+            data-mention-all={isBroadcast ? 'true' : 'false'}
           >
             <div className="og-bots__team-event-head">
               <BotAvatar bot={senderAvatar} size="sm" />
@@ -234,18 +256,31 @@ export function BotTeamView({ bot, onBack }: { bot: BotSummary; onBack: () => vo
                   {senderAttr.displayName}
                 </span>
               )}
-              {displayMentions.length > 0 && (
+              {isBroadcast ? (
                 <>
                   <span className="og-bots__team-event-arrow" aria-hidden>
                     →
                   </span>
-                  {displayMentions.map((mention) => {
-                    const recipientAttr = resolveTeamMemberAttribution(
-                      mention.botId,
-                      mention.nameAtSend,
-                      currentNameById,
-                    )
-                    return (
+                  <span
+                    className="og-bots__team-broadcast-badge"
+                    data-testid="bot-team-broadcast-badge"
+                    aria-label={broadcastAriaLabel}
+                    title={broadcastAriaLabel}
+                  >
+                    <Megaphone className="og-bots__team-broadcast-icon" aria-hidden />
+                    <span>@all</span>
+                    {resolvedRecipients.length > 0 && (
+                      <span className="og-bots__team-broadcast-count">· {broadcastCountLabel}</span>
+                    )}
+                  </span>
+                </>
+              ) : (
+                resolvedRecipients.length > 0 && (
+                  <>
+                    <span className="og-bots__team-event-arrow" aria-hidden>
+                      →
+                    </span>
+                    {resolvedRecipients.map(({ mention, attr: recipientAttr }) => (
                       <span
                         key={mention.botId}
                         className={cx(
@@ -260,15 +295,64 @@ export function BotTeamView({ bot, onBack }: { bot: BotSummary; onBack: () => vo
                       >
                         {recipientAttr.mention}
                       </span>
-                    )
-                  })}
-                </>
+                    ))}
+                  </>
+                )
               )}
               <span className="og-bots__team-event-meta">
                 <span className="og-bots__team-seq">#{ev.seq}</span>
                 <span className="og-bots__team-time">{timeText}</span>
               </span>
             </div>
+            {isBroadcast && resolvedRecipients.length > 0 && (
+              <details
+                className="og-bots__team-broadcast-recipients"
+                data-testid="bot-team-broadcast-recipients"
+              >
+                <summary
+                  className="og-bots__team-broadcast-summary"
+                  data-testid="bot-team-broadcast-recipients-toggle"
+                >
+                  Sent to {broadcastCountLabel}
+                </summary>
+                <div
+                  className="og-bots__team-broadcast-list"
+                  role="list"
+                  aria-label={`Expanded @all recipients (${broadcastCountLabel})`}
+                >
+                  {resolvedRecipients.map(({ mention, attr: recipientAttr }) => (
+                    <span
+                      key={mention.botId}
+                      role="listitem"
+                      className={cx(
+                        'og-bots__team-mention-chip',
+                        recipientAttr.deleted && 'og-bots__team-mention-chip--deleted',
+                      )}
+                      data-testid="bot-team-mention"
+                      data-bot-id={mention.botId}
+                      data-slug={recipientAttr.slug ?? ''}
+                      data-deleted={recipientAttr.deleted ? 'true' : 'false'}
+                      title={
+                        recipientAttr.deleted
+                          ? `${recipientAttr.displayName} (removed)`
+                          : recipientAttr.displayName
+                      }
+                    >
+                      <span>{recipientAttr.mention}</span>
+                      {recipientAttr.slug && (
+                        <span className="og-bots__team-mention-name">
+                          ({recipientAttr.displayName}
+                          {recipientAttr.deleted ? ' · removed' : ''})
+                        </span>
+                      )}
+                      {!recipientAttr.slug && recipientAttr.deleted && (
+                        <span className="og-bots__team-mention-name">(removed)</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              </details>
+            )}
             {hasReply && (
               <div
                 className="og-bots__team-reply-context"

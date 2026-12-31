@@ -390,7 +390,7 @@ export class BotCommunicationGuard {
       return {
         allowed: false,
         code: 'fanout_cap',
-        reason: `${prefix}: fan-out limit exceeded (${targets.length} woken recipients; maximum is ${effectiveMaxFanout} per post).`,
+        reason: `${prefix}: fan-out limit exceeded (${targets.length} woken recipients; maximum is ${effectiveMaxFanout} per post). Use targeted @<slug> mentions instead of @all or narrow the recipients.`,
       }
     }
 
@@ -693,6 +693,7 @@ export type PostTeamMessageResult =
       teamId: string
       teamSeq: number
       mentions: BotTeamMention[]
+      mentionAll?: boolean
       replyToSeq?: number
       replyToAuthorBotId?: string
       replyToAuthorName?: string
@@ -724,6 +725,7 @@ export type RespondToTeamMessageResult =
       triggerTeamSeq: number
       responseTeamSeq: number
       mentions: BotTeamMention[]
+      mentionAll?: boolean
       deliveries: TeamDeliveryRecord[]
       attachmentCount?: number
       attachmentNames?: string[]
@@ -763,6 +765,7 @@ export type ReadTeamToolEvent = BotTeamEvent & {
   summary: string
   rendered: string
   projectedText?: string
+  mentionAll?: boolean
   mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
   replyToAuthorName?: string
   replyToAuthorSlug?: string | null
@@ -809,6 +812,7 @@ export type GetTeamEventToolResult =
       truncated: boolean
       hasMore: boolean
       nextOffset: number | null
+      mentionAll?: boolean
       mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
       replyToSeq?: number
       replyToAuthorBotId?: string
@@ -840,6 +844,7 @@ export interface SearchTeamToolHit {
   replyToAuthorName?: string
   replyToAuthorSlug?: string | null
   replyToAuthorMention?: string
+  mentionAll?: boolean
   mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
   attachments?: BotTeamAttachmentMeta[]
   event: BotTeamEvent
@@ -1014,7 +1019,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     promptSnippet:
       'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by @handle or botId (team leader: direct team members or top-level peers; team member: team leader or top-level peers)',
     description:
-      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any team activity stream. Permissions: top-level team leaders may message their direct team members or other top-level peer bots; team members (sub-bots) may message their team leader or any top-level peer bot (sibling team members are rejected with a post_team_message hint; foreign team members are private and invisible). Use post_team_message for shared team collaboration. Use list_bots (scope: "team", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign team member that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a profile-configurable hop limit (default 5; 0 = unlimited), cycle detection, and an hourly per-bot budget.',
+      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug (`@all` broadcasts are NOT supported in direct message_bot — use post_team_message with `@all` for team broadcasts). Direct messages are private and never appended to any team activity stream. Permissions: top-level team leaders may message their direct team members or other top-level peer bots; team members (sub-bots) may message their team leader or any top-level peer bot (sibling team members are rejected with a post_team_message hint; foreign team members are private and invisible). Use post_team_message for shared team collaboration. Use list_bots (scope: "team", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received (including replying back to a foreign team member that messaged a top-level bot), use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a profile-configurable hop limit (default 5; 0 = unlimited), cycle detection, and an hourly per-bot budget.',
     parameters: {
       type: 'object',
       properties: {
@@ -1376,16 +1381,16 @@ export function createPostTeamMessageTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Post a message or reply to your flat bot team using inline @<slug> mentions only and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
+      'Post a message or reply to your flat bot team using inline @<slug> mentions or @all broadcast and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
     description:
-      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot team, appending one canonical message.posted event to team activity. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline `@<slug>` mentions in text (case-insensitive ASCII slug derived from each team member’s unique display name; `@<canonical-id>` when id !== slug, `@Display Name`, and `@"Display Name"` are rejected atomically) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body `@<slug>` mentions) are allowed and append to team activity without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_team_message obligation and team_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), legacy duplicate/unsluggable team members, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Call list_bots (scope: "team") to inspect each team member’s `slug` and `mention` (`@<slug>`). For answering a team message that triggered your current turn, call respond_to_team_message instead (post_team_message does NOT satisfy an active team response obligation). For private direct exchanges with your team leader, direct team members, or external top-level peers without team events, use message_bot and respond_to_message.',
+      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot team, appending one canonical message.posted event to team activity. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline `@<slug>` mentions in text (case-insensitive ASCII slug derived from each team member’s unique display name; `@<canonical-id>` when id !== slug, `@Display Name`, and `@"Display Name"` are rejected atomically), the reserved `@all` broadcast token (case-insensitive, outside backticks/code fences), and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. `@all` expands to every other current team member excluding you (leader + direct sub-bots; rejected on solo teams with no other members); prefer targeted `@<slug>` mentions unless the entire team truly needs to be woken. Zero-recipient posts (no replyToSeq, no `@<slug>` mentions, and no `@all`) remain the silent option and append to team activity without waking any bot. Multi-mention, `@all` broadcast, and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_team_message obligation (reply or { noResponse: true }) and team_wait task. Self-mentions in text, unknown @tokens (wrap literal `@tokens` including `` `@all` `` in backticks), solo-team `@all`, legacy duplicate/unsluggable team members, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients — use targeted `@<slug>` mentions if exceeded), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Call list_bots (scope: "team") to inspect each team member’s `slug` and `mention` (`@<slug>`). For answering a team message that triggered your current turn, call respond_to_team_message instead (post_team_message does NOT satisfy an active team response obligation). For private direct exchanges with your team leader, direct team members, or external top-level peers without team events, use message_bot and respond_to_message.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'The message text to post to the team. Mention zero, one, or more same-team members inline using `@<slug>` only (case-insensitive; call list_bots(scope: "team") to see each teammate’s `@<slug>`; wrap literal @tokens in backticks). May be empty only when attachments are provided.',
+            'The message text to post to the team. Mention zero, one, or more same-team members inline using `@<slug>` (case-insensitive; call list_bots(scope: "team") for teammate slugs), or use reserved `@all` to wake every other current team member (excludes you; rejected on solo teams; prefer targeted `@<slug>` mentions; wrap literal @tokens such as `` `@all` `` in backticks). Omit mentions for a silent team update. May be empty only when attachments are provided.',
         },
         replyToSeq: {
           type: 'integer',
@@ -1444,16 +1449,18 @@ export function createPostTeamMessageTool(options: {
         result.attachmentCount && result.attachmentCount > 0
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
+      const broadcastNote = result.mentionAll ? ' (@all broadcast)' : ''
       const replyNote = result.replyToSeq !== undefined ? ` replying to #${result.replyToSeq}` : ''
       const deliveryDesc = formatTeamDeliveriesSummary(result.deliveries)
       const firstDelivery = result.deliveries[0]
       return {
-        text: `Posted team message #${result.teamSeq}${replyNote}${attNote} (${deliveryDesc}).`,
+        text: `Posted team message #${result.teamSeq}${broadcastNote}${replyNote}${attNote} (${deliveryDesc}).`,
         details: {
           delivered: true,
           teamId: result.teamId,
           teamSeq: result.teamSeq,
           mentions: result.mentions,
+          ...(result.mentionAll ? { mentionAll: true } : {}),
           ...(result.replyToSeq !== undefined ? { replyToSeq: result.replyToSeq } : {}),
           ...(result.replyToAuthorBotId ? { replyToAuthorBotId: result.replyToAuthorBotId } : {}),
           ...(result.replyToAuthorName ? { replyToAuthorName: result.replyToAuthorName } : {}),
@@ -1494,14 +1501,14 @@ export function createRespondToTeamMessageTool(options: {
     promptSnippet:
       'Respond to the team message that triggered your current turn (auto-replies to its seq) or close silently with { noResponse: true }',
     description:
-      'Mandatory response tool for team-triggered turns. Every woken recipient of a team message (replied-to author and every body-mentioned bot, including FYI mentions) MUST call respond_to_team_message before normal settlement — plain assistant text is NEVER auto-published to the team and does NOT satisfy the obligation, and post_team_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering team event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline `@<slug>` mentions in text — call list_bots(scope: "team") for teammate slugs — deduplicated) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different team event during your turn, use post_team_message instead. Returns an error outside an active team-message turn or after already responding on this turn.',
+      'Mandatory response tool for team-triggered turns. Every woken recipient of a team message (replied-to author, body-mentioned bot, or expanded `@all` broadcast recipient, including FYI mentions) MUST call respond_to_team_message before normal settlement — plain assistant text is NEVER auto-published to the team and does NOT satisfy the obligation, and post_team_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering team event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline `@<slug>` mentions or reserved `@all` broadcast in text — call list_bots(scope: "team") for teammate slugs; `@all` wakes all other current team members excluding you, deduplicated with the triggering author, giving each a mandatory response obligation and subject to the default 10-recipient fan-out cap; prefer targeted `@<slug>` mentions unless everyone needs to be woken) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different team event or post a silent zero-mention update during your turn, use post_team_message instead. Returns an error outside an active team-message turn or after already responding on this turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'Team reply text to post (may include inline `@<slug>` mentions only; omit when noResponse is true; may be empty only when attachments are provided).',
+            'Team reply text to post (may include inline `@<slug>` mentions or reserved `@all` broadcast — prefer targeted `@<slug>` mentions and wrap literal `@tokens` in backticks; omit when noResponse is true; may be empty only when attachments are provided).',
         },
         attachments: {
           type: 'array',
@@ -1580,9 +1587,10 @@ export function createRespondToTeamMessageTool(options: {
         result.attachmentCount && result.attachmentCount > 0
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
+      const broadcastNote = result.mentionAll ? ' (@all broadcast)' : ''
       const deliveryDesc = formatTeamDeliveriesSummary(result.deliveries)
       return {
-        text: `Team response posted as #${result.responseTeamSeq} (replying to #${result.triggerTeamSeq})${attNote} (${deliveryDesc}).`,
+        text: `Team response posted as #${result.responseTeamSeq}${broadcastNote} (replying to #${result.triggerTeamSeq})${attNote} (${deliveryDesc}).`,
         details: {
           responded: true,
           delivered: true,
@@ -1593,6 +1601,7 @@ export function createRespondToTeamMessageTool(options: {
           responseTeamSeq: result.responseTeamSeq,
           replyToSeq: result.triggerTeamSeq,
           mentions: result.mentions,
+          ...(result.mentionAll ? { mentionAll: true } : {}),
           deliveries: result.deliveries,
           recipientCount: result.deliveries.length,
           ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
@@ -1808,6 +1817,7 @@ export function createGetTeamEventTool(options: {
           truncated: result.truncated,
           hasMore: result.hasMore,
           nextOffset: result.nextOffset,
+          ...(result.mentionAll ? { mentionAll: true } : {}),
           ...(result.mentions ? { mentions: result.mentions } : {}),
           ...(result.replyToSeq !== undefined ? { replyToSeq: result.replyToSeq } : {}),
           ...(result.replyToAuthorBotId ? { replyToAuthorBotId: result.replyToAuthorBotId } : {}),
@@ -1840,7 +1850,7 @@ export function createSearchTeamTool(options: {
     promptSnippet:
       'Search or filter events in your flat bot team using FTS5 and structured filters without moving your read_team cursor',
     description:
-      `Cursor-neutral, read-only search over your own flat bot team activity history (never scans private bot histories or other teams, and never moves your read_team high-water mark). Provide query (BM25-ranked FTS5 full-text search) and/or structured filters (types, actor, mention, replyToSeq, afterSeq, beforeSeq). When query is omitted, returns newest-first filtered matches. actor and mention resolve via @handle / display name / canonical ID with historical snapshot fallback so renamed bots remain searchable. Bounded by limit (default ${BOT_TEAM_SEARCH_DEFAULT_LIMIT}, max ${BOT_TEAM_SEARCH_MAX_LIMIT}). Use get_team_event({ seq }) to read full content of any hit.`,
+      `Cursor-neutral, read-only search over your own flat bot team activity history (never scans private bot histories or other teams, and never moves your read_team high-water mark). Provide query (BM25-ranked FTS5 full-text search) and/or structured filters (types, actor, mention, replyToSeq, afterSeq, beforeSeq). When query is omitted, returns newest-first filtered matches. actor and mention resolve via @handle / display name / canonical ID with historical snapshot fallback so renamed bots remain searchable; pass mention: "@all" (or "all") to filter specifically for @all broadcast messages, while filtering by a specific member also matches @all broadcasts where that member was an expanded recipient. Bounded by limit (default ${BOT_TEAM_SEARCH_DEFAULT_LIMIT}, max ${BOT_TEAM_SEARCH_MAX_LIMIT}). Use get_team_event({ seq }) to read full content of any hit.`,
     parameters: {
       type: 'object',
       properties: {
@@ -1859,7 +1869,7 @@ export function createSearchTeamTool(options: {
         },
         mention: {
           type: 'string',
-          description: 'Optional mentioned recipient filter (@<id>, @<name-slug>, display name, or canonical ID).',
+          description: 'Optional mentioned recipient filter (@<id>, @<name-slug>, display name, canonical ID, or "@all" / "all" to filter specifically for @all broadcasts).',
         },
         replyToSeq: {
           type: 'integer',
@@ -2019,9 +2029,10 @@ export function createSearchTeamTool(options: {
       const lines = result.hits.map((hit) => {
         const ts = new Date(hit.at).toISOString()
         const replyPart = hit.replyToSeq !== undefined ? ` (reply to #${hit.replyToSeq})` : ''
+        const broadcastPart = hit.mentionAll ? ' → @all' : ''
         const snippet = hit.excerpt.replace(/\s+/g, ' ').trim()
         const actorLabel = hit.actorMention || hit.actorName
-        return `#${hit.seq} [${hit.type}] (${ts}) ${actorLabel}${replyPart}: ${snippet}`
+        return `#${hit.seq} [${hit.type}] (${ts}) ${actorLabel}${replyPart}${broadcastPart}: ${snippet}`
       })
       return {
         text: `Team ${result.teamId} — ${result.totalReturned} matching ${result.totalReturned === 1 ? 'event' : 'events'}:\n${lines.join('\n')}\nUse get_team_event({ seq }) to read full event content.`,

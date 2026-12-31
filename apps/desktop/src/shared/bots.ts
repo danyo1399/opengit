@@ -158,6 +158,7 @@ export {
   formatTeamEventSummary,
   getLegacyAliasesForTeamTool,
   isLegacyChannelToolAlias,
+  isTeamBroadcastAllToken,
   isValidBotTeamEventType,
   LEGACY_CHANNEL_TOOL_ALIASES,
   LEGACY_CHANNEL_WORKFLOW_TOOL_IDENTIFIERS,
@@ -176,6 +177,7 @@ export {
   resolveTeamMessageMentions,
   resolveTeamMessageTarget,
   selectTeamRosterParticipants,
+  TEAM_BROADCAST_ALL_TOKEN,
   validateRespondToTeamArgs,
   validateTeamPostArgs,
   type BotJoinedPayload,
@@ -3428,13 +3430,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, team leader or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Teams: `post_team_message` (`@<slug>` only, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
+          '- Teams: `post_team_message` (`@<slug>`/`@all` broadcast, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, team members or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Teams: `post_team_message` (`@<slug>` only, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
+          '- Teams: `post_team_message` (`@<slug>`/`@all` broadcast, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n'),
   )
   const subBotLines = [
@@ -3755,7 +3757,7 @@ export function formatTeamResponseObligationReminder(input: {
   return [
     `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required team response obligation for team message #${input.teamSeq} from ${senderLabel}.`,
     'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy the obligation.',
-    'Before this turn can settle, call `respond_to_team_message` with either `{ text, attachments? }` (automatically replying to the triggering team event; address teammates inline with `@<slug>` only — check `list_bots(scope: "team")`) or `{ noResponse: true }` to close silently without posting.',
+    'Before this turn can settle, call `respond_to_team_message` with either `{ text, attachments? }` (automatically replying to the triggering team event; address teammates inline with `@<slug>` — check `list_bots(scope: "team")` — or reserved `@all` only when waking every other teammate, since every woken recipient must respond or call `{ noResponse: true }` and the team fan-out cap applies; prefer targeted `@<slug>` mentions and remember zero-mention `post_team_message` posts stay silent) or `{ noResponse: true }` to close silently without posting.',
   ].join(' ')
 }
 
@@ -3879,10 +3881,10 @@ export function renderBotTurnInstructions(
         typeof bot.activeBotOrigin.teamSeq === 'number' ? `team message #${bot.activeBotOrigin.teamSeq}` : 'this team message'
       const lines = [
         '## Active turn: team message (response required)',
-        'Call `read_team` first to catch up on unseen team activity from your high-water mark before acting (use `get_team_event` or `search_team` for full historical lookup without moving your cursor).',
+        'Call `read_team` first to catch up on unseen team activity from your high-water mark before acting (use `get_team_event` or `search_team` — including `search_team({ mention: "@all" })` for broadcasts — for full historical lookup without moving your cursor).',
         'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy your obligation.',
         `Before this turn can settle, you MUST call \`respond_to_team_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@<slug>\` mentions; call \`list_bots(scope: "team")\` to see teammate slugs) or \`{ noResponse: true }\` to close silently without posting.`,
-        'You may still use `post_team_message` during the turn to coordinate with other team members, but `post_team_message` does not satisfy this turn’s `respond_to_team_message` obligation.',
+        'Reserved `@all` wakes every other current team member (excluding you), giving each a mandatory `respond_to_team_message` obligation (reply or `{ noResponse: true }`), and is subject to the team fan-out cap; prefer targeted `@<slug>` mentions unless everyone needs to be woken, and use zero-mention `post_team_message` posts for silent updates. You may still use `post_team_message` during the turn to coordinate with other team members, but `post_team_message` does not satisfy this turn’s `respond_to_team_message` obligation.',
       ]
       sections.push(lines.join('\n'))
     } else if (bot.activeBotOrigin.directKind === 'reply') {

@@ -124,6 +124,7 @@ import {
   isDirectBotReplyOrigin,
   isReservedTeamMemberSlug,
   isSkillScriptFilename,
+  isTeamBroadcastAllToken,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   isValidBotGroupId,
@@ -5452,6 +5453,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         summary: formatTeamEventSummary(ev, currentNameById),
         rendered: formatted.rendered,
         ...(ev.type === 'message.posted' ? { projectedText: formatted.returnedContent } : {}),
+        ...(ev.type === 'message.posted' && ev.payload.mentionAll ? { mentionAll: true } : {}),
         ...(projectedMentions ? { mentions: projectedMentions } : {}),
         ...(replyAuthorAttr
           ? {
@@ -5538,6 +5540,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const extra =
       ev.type === 'message.posted'
         ? {
+            ...(ev.payload.mentionAll ? { mentionAll: true } : {}),
             mentions: resolveTeamEventMentionsForDisplay(ev.payload).map((m) => {
               const attr = resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById)
               return {
@@ -5627,7 +5630,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const actorFilter = resolveFilterMember(input.actor)
-    const mentionFilter = resolveFilterMember(input.mention)
+    const mentionAllOnly = isTeamBroadcastAllToken(input.mention)
+    const mentionFilter = mentionAllOnly ? {} : resolveFilterMember(input.mention)
 
     const rawHits = store.searchTeamEvents(teamId, {
       query: input.query,
@@ -5636,6 +5640,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       actorRaw: actorFilter.raw,
       mentionBotId: mentionFilter.botId,
       mentionRaw: mentionFilter.raw,
+      ...(mentionAllOnly ? { mentionAllOnly: true } : {}),
       replyToSeq: input.replyToSeq,
       afterSeq: input.afterSeq,
       beforeSeq: input.beforeSeq,
@@ -5677,6 +5682,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         summary: formatTeamEventSummary(ev, currentNameById),
         ...(ev.type === 'message.posted'
           ? {
+              ...(ev.payload.mentionAll ? { mentionAll: true } : {}),
               ...(ev.payload.replyToSeq !== undefined ? { replyToSeq: ev.payload.replyToSeq } : {}),
               ...(ev.payload.replyToAuthorBotId ? { replyToAuthorBotId: ev.payload.replyToAuthorBotId } : {}),
               ...(replyAuthorAttr
@@ -6641,6 +6647,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     teamId: string
     senderRecord: BotRecord
     mentions: BotTeamMention[]
+    mentionAll: boolean
     wokenRecipients: BotRecord[]
     replySnapshot?: {
       replyToSeq: number
@@ -6779,6 +6786,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         teamId,
         senderRecord,
         mentions: mentionResult.mentions,
+        mentionAll: mentionResult.mentionAll,
         wokenRecipients,
         ...(replySnapshot ? { replySnapshot } : {}),
       },
@@ -6824,7 +6832,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return planned
     }
 
-    const { teamId, senderRecord, mentions, wokenRecipients, replySnapshot } = planned.plan
+    const { teamId, senderRecord, mentions, mentionAll, wokenRecipients, replySnapshot } = planned.plan
     const senderBotId = senderRecord.id
     const senderName = senderRecord.name
     const senderLive = resolvedLive.get(senderBotId)
@@ -7034,6 +7042,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         senderBotId,
         senderNameAtSend: senderName,
         mentions,
+        ...(mentionAll ? { mentionAll: true } : {}),
         ...(replySnapshot ? replySnapshot : {}),
         text: trimmed,
         ...(teamAttachments.length > 0 ? { attachments: teamAttachments } : {}),
@@ -7238,6 +7247,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       teamId,
       teamSeq: posted.seq,
       mentions,
+      ...(mentionAll ? { mentionAll: true } : {}),
       ...(replySnapshot
         ? {
             replyToSeq: replySnapshot.replyToSeq,
@@ -7400,6 +7410,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       triggerTeamSeq,
       responseTeamSeq: posted.teamSeq,
       mentions: posted.mentions,
+      ...(posted.mentionAll ? { mentionAll: true } : {}),
       deliveries: posted.deliveries,
       ...(posted.attachmentCount !== undefined ? { attachmentCount: posted.attachmentCount } : {}),
       ...(posted.attachmentNames ? { attachmentNames: posted.attachmentNames } : {}),

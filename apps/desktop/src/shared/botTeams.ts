@@ -226,6 +226,8 @@ export interface TeamMessagePostedPayload {
   recipientBotId?: string | null
   /** Zero, one, or more deduplicated body `@handle` mentions preserving first-appearance order. */
   mentions: BotTeamMention[]
+  /** True when this message was posted with the reserved `@all` team broadcast token. */
+  mentionAll?: boolean
   /** Optional reply target referencing an existing `message.posted` event `seq` in the same team. */
   replyToSeq?: number
   /** Immutable snapshot of the referenced event's author bot ID at send time. */
@@ -649,7 +651,16 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
  * Kept distinct from `isReservedTeamMemberSlug` so adding any future reserved slug
  * never accidentally triggers team broadcast expansion.
  */
-const TEAM_BROADCAST_ALL_TOKEN = 'all'
+export const TEAM_BROADCAST_ALL_TOKEN = 'all'
+
+/** Return true iff `raw` is the reserved `@all` / `all` broadcast token (case-insensitive). */
+export function isTeamBroadcastAllToken(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  const stripped = trimmed.startsWith('@') ? trimmed.slice(1) : trimmed
+  return stripped.toLowerCase() === TEAM_BROADCAST_ALL_TOKEN
+}
 
 const TEAM_SLUG_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
@@ -1041,6 +1052,7 @@ export type ResolveTeamMentionsResult<T extends BotTeamMemberRef = BotTeamMember
       teamId: string
       mentions: BotTeamMention[]
       targets: T[]
+      mentionAll: boolean
     }
   | {
       ok: false
@@ -1087,9 +1099,10 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
   const membersById = new Map<string, T>(teamMembers.map((m) => [m.id, m]))
   const foundLabels = extractTeamMentionTokens(input.text, teamMembers)
   if (foundLabels.length === 0) {
-    return { ok: true, teamId, mentions: [], targets: [] }
+    return { ok: true, teamId, mentions: [], targets: [], mentionAll: false }
   }
 
+  let mentionAll = false
   const dedupedMentions: BotTeamMention[] = []
   const dedupedTargets: T[] = []
   const seenBotIds = new Set<string>()
@@ -1099,10 +1112,19 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
 
   for (const label of foundLabels) {
     // Reserved `@all` broadcast token (unquoted, case-insensitive) expands specifically for
-    // `'all'` to all other current team members using canonical bot IDs (coordination with #241).
+    // `'all'` to all other current team members using canonical bot IDs.
     if (!label.startsWith('"') && label.toLowerCase() === TEAM_BROADCAST_ALL_TOKEN) {
-      for (const member of teamMembers) {
-        if (member.id === input.senderBotId) continue
+      mentionAll = true
+      const otherMembers = teamMembers.filter((member) => member.id !== input.senderBotId)
+      if (otherMembers.length === 0) {
+        errors.push({
+          code: 'invalid_args',
+          reason:
+            'Cannot use @all broadcast: this team has no other current members. Omit @all to post a silent team update, or add team members first.',
+        })
+        continue
+      }
+      for (const member of otherMembers) {
         if (!seenBotIds.has(member.id)) {
           seenBotIds.add(member.id)
           dedupedMentions.push({ botId: member.id, nameAtSend: member.name || member.id })
@@ -1186,6 +1208,7 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
     teamId,
     mentions: dedupedMentions,
     targets: dedupedTargets,
+    mentionAll,
   }
 }
 
@@ -1213,7 +1236,7 @@ export function validateTeamPostArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `post_team_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address team members inline in text using @<slug> mentions and/or pass replyToSeq to reply to an existing team message.`,
+      reason: `post_team_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address team members inline in text using @<slug> mentions (or @all to broadcast to every other teammate) and/or pass replyToSeq to reply to an existing team message.`,
     }
   }
 
@@ -1308,7 +1331,7 @@ export function validateRespondToTeamArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `respond_to_team_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering team event seq (and addresses any inline @<slug> mentions in text). To reply to a different team event, use post_team_message.`,
+      reason: `respond_to_team_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering team event seq (and addresses any inline @<slug> mentions or @all broadcast in text). To reply to a different team event, use post_team_message.`,
     }
   }
 
@@ -1804,6 +1827,9 @@ export function extractTeamEventSearchText(event: BotTeamEvent): string {
     case 'message.posted': {
       pushIdentity(event.payload.senderBotId, event.payload.senderNameAtSend)
       if (event.payload.recipientBotId) pushIdentity(event.payload.recipientBotId, undefined)
+      if (event.payload.mentionAll) {
+        parts.push('@all', 'all')
+      }
       for (const m of event.payload.mentions) {
         pushIdentity(m.botId, m.nameAtSend)
       }
@@ -1900,7 +1926,13 @@ export function formatTeamEventSummary(
       )
       const replyPrefix =
         typeof event.payload.replyToSeq === 'number' ? ` ↩ #${event.payload.replyToSeq}` : ''
-      const mentionPrefix = mentionNames.length > 0 ? ` → ${mentionNames.join(', ')}` : ''
+      const mentionPrefix = event.payload.mentionAll
+        ? mentionNames.length > 0
+          ? ` → @all (${mentionNames.join(', ')})`
+          : ' → @all'
+        : mentionNames.length > 0
+          ? ` → ${mentionNames.join(', ')}`
+          : ''
       const body = projectTeamMessageText(event.payload.text, event.payload.mentions, currentNameById)
         .replace(/\s+/g, ' ')
         .trim()
@@ -1976,7 +2008,13 @@ export function formatTeamEventForReadTool(
               : ` (reply to #${event.payload.replyToSeq})`
           })()
         : ''
-    const mentionPart = mentionList.length > 0 ? ` → ${mentionList.join(', ')}` : ''
+    const mentionPart = event.payload.mentionAll
+      ? mentionList.length > 0
+        ? ` → @all (${mentionList.join(', ')})`
+        : ' → @all'
+      : mentionList.length > 0
+        ? ` → ${mentionList.join(', ')}`
+        : ''
     const header = `#${event.seq} [message.posted] (${ts}) ${senderLabel}${replyPart}${mentionPart}`
 
     const projectedText = projectTeamMessageText(event.payload.text, event.payload.mentions, currentNameById)
@@ -2132,6 +2170,7 @@ export function matchesTeamEventSearch(
   switch (event.type) {
     case 'message.posted':
       return (
+        Boolean(event.payload.mentionAll && (needle === '@all' || needle === 'all')) ||
         event.payload.text.toLowerCase().includes(needle) ||
         (event.payload.replyToPreview?.toLowerCase().includes(needle) ?? false) ||
         (event.payload.replyToSeq !== undefined && `#${event.payload.replyToSeq}`.includes(needle)) ||
