@@ -251,7 +251,7 @@ export function MembersSubView({
                             : `${p.name} (team leader)`
                       }
                       onClick={() => {
-                        if (canOpen) void openBot(p.botId)
+                        if (canOpen) void openBot(p.botId, { origin: 'members' })
                       }}
                     >
                       <BotAvatar bot={participantAvatarSubject(p)} size="sm" />
@@ -310,7 +310,7 @@ export function MembersSubView({
                           aria-label={`Open ${p.name}`}
                           title={`Open ${p.name}`}
                           data-testid="team-member-open"
-                          onClick={() => void openBot(p.botId)}
+                          onClick={() => void openBot(p.botId, { origin: 'members' })}
                         >
                           <ArrowUpRight className="rw-icon" aria-hidden />
                         </button>

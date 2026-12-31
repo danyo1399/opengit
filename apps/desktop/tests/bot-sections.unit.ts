@@ -156,18 +156,69 @@ describe('Shared bot section helpers', () => {
     expect(reorderBotGroupIds(groups, 'grp-a', 'grp-b', 'before')).toBeNull()
   })
 
-  it('derives flat list of top-level bots only when no custom sections and no pinned bots exist', () => {
+  it('derives flat list with grouped sub-bot children and recency-only ordering when no custom sections or pinned bots exist', () => {
     const alpha = makeBotSummary({ id: 'a', name: 'Alpha', createdAt: 1000, lastMessageAt: 1000 })
     const beta = makeBotSummary({ id: 'b', name: 'Beta', createdAt: 2000, lastMessageAt: 2000 })
-    const child = makeBotSummary({ id: 'c', name: 'Child', parentBotId: 'a', createdAt: 3000, lastMessageAt: 3000 })
+    const childOlderPinned = makeBotSummary({
+      id: 'c1',
+      name: 'Child Older Pinned',
+      parentBotId: 'a',
+      pinned: true,
+      createdAt: 3000,
+      lastMessageAt: 3000,
+      unread: 2,
+    })
+    const childNewer = makeBotSummary({
+      id: 'c2',
+      name: 'Child Newer',
+      parentBotId: 'a',
+      createdAt: 4000,
+      lastMessageAt: 5000,
+      busy: true,
+    })
+    const legacyGrandchild = makeBotSummary({
+      id: 'c3',
+      name: 'Legacy Grandchild',
+      parentBotId: 'c1',
+      createdAt: 4500,
+      lastMessageAt: 4500,
+      waitingApproval: true,
+      unread: 1,
+    })
+    const orphan = makeBotSummary({
+      id: 'orphan',
+      name: 'Orphan Sub',
+      parentBotId: 'missing-parent',
+      createdAt: 9000,
+      lastMessageAt: 9000,
+    })
 
-    const vm = buildBotListViewModel([alpha, beta, child], [], defaultBotBuiltinGroupCollapseState())
+    const vm = buildBotListViewModel(
+      [alpha, beta, childOlderPinned, childNewer, legacyGrandchild, orphan],
+      [],
+      defaultBotBuiltinGroupCollapseState(),
+    )
     expect(vm.isFlat).toBe(true)
     expect(vm.sections).toEqual([])
     expect(vm.flatBots.map((b) => b.id)).toEqual(['b', 'a'])
+    expect(vm.flatRows.map((r) => r.bot.id)).toEqual(['b', 'a'])
+    expect(vm.flatRows[0].children).toEqual([])
+    // Children sort strictly by recency (ignoring pinned on c1), legacy grandchild attaches flat under root 'a', orphan is omitted
+    expect(vm.flatRows[1].children.map((c) => [c.bot.id, c.depth, c.parentName])).toEqual([
+      ['c2', 1, 'Alpha'],
+      ['c3', 1, 'Child Older Pinned'],
+      ['c1', 1, 'Alpha'],
+    ])
+    expect(vm.flatRows[1].childActivity).toEqual({
+      count: 3,
+      unreadCount: 3,
+      hasBusy: true,
+      hasWaitingApproval: true,
+      activeTaskCount: 0,
+    })
   })
 
-  it('derives Pinned -> custom -> Ungrouped sections with top-level bots only (hiding sub-bots from list and counts)', () => {
+  it('derives Pinned -> custom -> Ungrouped sections with top-level rows carrying sub-bot children and child-inclusive activity aggregation', () => {
     const gWork = makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })
     const gEmpty = makeGroup({ id: 'grp-empty', name: 'Empty', position: 1, collapsed: false })
 
@@ -178,7 +229,7 @@ describe('Shared bot section helpers', () => {
       groupId: 'grp-work',
       lastMessageAt: 1000,
       unread: 2,
-      busy: true,
+      busy: false,
     })
     const pinnedChild = makeBotSummary({
       id: 'bot-pin-child',
@@ -194,7 +245,7 @@ describe('Shared bot section helpers', () => {
       groupId: 'grp-work',
       lastMessageAt: 2000,
       unread: 3,
-      waitingApproval: true,
+      waitingApproval: false,
     })
     const workChild = makeBotSummary({
       id: 'bot-work-child',
@@ -202,6 +253,7 @@ describe('Shared bot section helpers', () => {
       parentBotId: 'bot-work',
       lastMessageAt: 6000,
       waitingApproval: true,
+      unread: 4,
     })
     const ungroupedBot = makeBotSummary({
       id: 'bot-free',
@@ -235,21 +287,30 @@ describe('Shared bot section helpers', () => {
     ])
 
     const [pinnedSec, workSec, emptySec, ungroupedSec] = vm.sections
-    // Pinned section contains only the pinned top-level bot (sub-bots are hidden from Bots list)
+    // Pinned section keeps top-level row only while attaching pinnedChild and aggregating its unread/busy
     expect(pinnedSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([['bot-pin', 0, null]])
-    expect(pinnedSec.unreadCount).toBe(2)
+    expect(pinnedSec.rows[0].children.map((c) => [c.bot.id, c.depth, c.parentName])).toEqual([
+      ['bot-pin-child', 1, 'Pinned Bot'],
+    ])
+    expect(pinnedSec.topLevelCount).toBe(1)
+    expect(pinnedSec.totalBotCount).toBe(2)
+    expect(pinnedSec.unreadCount).toBe(3)
     expect(pinnedSec.hasBusy).toBe(true)
 
-    // Work section shows only top-level workParent (NOT pinnedInWork while pinned, and NOT hidden sub-bots)
+    // Work section keeps top-level count=1 (assignedCount=2 including pinnedInWork), attaches workChild, aggregates unread/waiting
     expect(workSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([['bot-work', 0, null]])
-    expect(workSec.totalBotCount).toBe(1)
+    expect(workSec.rows[0].children.map((c) => [c.bot.id, c.depth, c.parentName])).toEqual([
+      ['bot-work-child', 1, 'Work Parent'],
+    ])
     expect(workSec.topLevelCount).toBe(1)
+    expect(workSec.totalBotCount).toBe(2)
     expect(workSec.assignedCount).toBe(2)
-    expect(workSec.unreadCount).toBe(3)
+    expect(workSec.unreadCount).toBe(7)
     expect(workSec.hasWaitingApproval).toBe(true)
 
     // Empty custom section remains visible
     expect(emptySec.rows).toEqual([])
+    expect(emptySec.topLevelCount).toBe(0)
     expect(emptySec.totalBotCount).toBe(0)
 
     // Ungrouped preserves persisted collapse state
@@ -786,11 +847,14 @@ describe('Desktop BotListView renderer output', () => {
         degraded: null as { reason: 'corrupt'; message: string } | null,
         groups: [] as BotGroup[],
         builtinGroupCollapsed: { pinned: false, ungrouped: false },
+        expandedParentIds: {} as Record<string, true>,
+        teamLastViewedSeqById: {} as Record<string, number>,
         bots: [
           makeBotSummary({ id: 'bot-a', name: 'Alpha' }),
           makeBotSummary({ id: 'bot-b', name: 'Beta' }),
         ],
         openBot: vi.fn(),
+        toggleParentExpanded: vi.fn(),
         setBotPinned: vi.fn(),
         createGroup: vi.fn(),
         renameGroup: vi.fn(),
@@ -835,33 +899,50 @@ describe('Desktop BotListView renderer output', () => {
       expect(groupedHtml).toContain('data-group-id="grp-work"')
       expect(groupedHtml).toContain('data-group-id="grp-empty"')
       expect(groupedHtml).toContain('data-builtin-group="ungrouped"')
-      // Pinned row is visible; collapsed Work row is hidden while header preserves top-level unread (2) & busy (sub-bots are hidden from list)
+      // Pinned row is visible; collapsed Work row is hidden while header keeps top-level count=1 and aggregates child unread (2+3=5) & busy
       expect(groupedHtml).toContain('Pinned Bot')
       expect(groupedHtml).not.toContain('Work Bot')
       expect(groupedHtml).not.toContain('Work Sub')
       expect(groupedHtml).toContain('aria-expanded="false"')
+      expect(groupedHtml).toContain('data-bot-count="1"')
       expect(groupedHtml).toContain('data-testid="bot-group-unread"')
-      expect(groupedHtml).toContain('2 unread')
+      expect(groupedHtml).toContain('5 unread')
       expect(groupedHtml).toContain('data-testid="bot-group-busy"')
       // Empty custom section + empty Ungrouped show empty placeholders
       expect(groupedHtml).toContain('Drop a bot here')
       expect(groupedHtml).toContain('No ungrouped bots')
 
-      // 3. Expanded Work shows only top-level Work Bot (sub-bot stays hidden), and built-in headers omit rename/delete/reorder
+      // 3. Expanded Work shows collapsed parent group by default (leading toggle + collapsed sub-bot activity without mutating parent unread=2)
       storeState.groups = [makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })]
-      const expandedHtml = renderToStaticMarkup(createElement(BotListView))
-      expect(expandedHtml).toContain('Work Bot')
-      expect(expandedHtml).not.toContain('Work Sub')
-      expect(expandedHtml).not.toContain('Sub-bot of Work Bot')
-      expect(expandedHtml).not.toContain('data-sub-bot="true"')
-      expect(expandedHtml.match(/data-testid="bot-group-menu"/g)?.length).toBe(1)
-      expect(expandedHtml.match(/data-testid="bot-group-drag-handle"/g)?.length).toBe(1)
+      const collapsedParentHtml = renderToStaticMarkup(createElement(BotListView))
+      expect(collapsedParentHtml).toContain('Work Bot')
+      expect(collapsedParentHtml).toContain('data-testid="bot-parent-group"')
+      expect(collapsedParentHtml).toContain('data-testid="bot-row-expand-toggle"')
+      expect(collapsedParentHtml).toContain('aria-controls="og-bot-sublist-bot-work"')
+      expect(collapsedParentHtml).toContain('data-testid="bot-row-subbot-activity"')
+      expect(collapsedParentHtml).toContain('data-child-unread="3"')
+      expect(collapsedParentHtml).toContain('data-unread="2"')
+      expect(collapsedParentHtml).not.toContain('Work Sub')
+      expect(collapsedParentHtml).not.toContain('data-sub-bot="true"')
+      expect(collapsedParentHtml.match(/data-testid="bot-group-menu"/g)?.length).toBe(1)
+      expect(collapsedParentHtml.match(/data-testid="bot-group-drag-handle"/g)?.length).toBe(1)
 
-      // 4. Degraded mode disables bot-new-section
+      // 4. Expanding the parent group reveals Work Sub as sibling of parent bot-row with Team member badge and hides collapsed-only sub-bot activity
+      storeState.expandedParentIds = { 'bot-work': true }
+      const expandedParentHtml = renderToStaticMarkup(createElement(BotListView))
+      expect(expandedParentHtml).toContain('data-testid="bot-sublist"')
+      expect(expandedParentHtml).toContain('id="og-bot-sublist-bot-work"')
+      expect(expandedParentHtml).toContain('Work Sub')
+      expect(expandedParentHtml).toContain('Team member of Work Bot')
+      expect(expandedParentHtml).toContain('data-sub-bot="true"')
+      expect(expandedParentHtml).not.toContain('data-testid="bot-row-subbot-activity"')
+
+      // 5. Degraded mode disables bot-new-section
       Object.assign(storeState, {
         degraded: { reason: 'corrupt' as const, message: 'Corrupt DB' },
         bots: [],
         groups: [],
+        expandedParentIds: {},
       })
       const degradedHtml = renderToStaticMarkup(createElement(BotListView))
       expect(degradedHtml).toContain('data-testid="bots-degraded-banner"')

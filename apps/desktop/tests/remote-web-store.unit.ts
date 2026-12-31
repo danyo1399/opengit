@@ -276,4 +276,84 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     expect(historyState.pathname).toBe('/')
     expect(useRemoteBots.getState().toasts.some((t) => t.detail?.includes('team leader were deleted'))).toBe(true)
   })
+
+  it('manages session-local expandedParentIds, auto-expands on sub-bot open/deep-link, respects manual collapse across SSE updates & reconnect, and tracks subBotEntryOrigin (#227)', async () => {
+    const parentA = makeWebBot({ id: 'parent-a', name: 'Parent A' })
+    const parentB = makeWebBot({ id: 'parent-b', name: 'Parent B' })
+    const subA = makeWebBot({ id: 'sub-a', name: 'Sub A', parentBotId: parentA.id })
+    const subB = makeWebBot({ id: 'sub-b', name: 'Sub B', parentBotId: parentB.id })
+
+    useRemoteBots.setState({
+      expandedParentIds: {},
+      subBotEntryOrigin: 'members',
+    })
+
+    remoteApiMock.getSession.mockResolvedValue({ authenticated: true, apiKeyConfigured: true, theme: 'dark' })
+    remoteApiMock.listBots.mockResolvedValue({
+      bots: [parentA, parentB, subA, subB],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      mcpServers: [],
+      degraded: null,
+    })
+    remoteApiMock.openBot.mockImplementation(async (botId) => {
+      const bot = [parentA, parentB, subA, subB].find((b) => b.id === botId)!
+      return {
+        bot,
+        transcript: EMPTY_TRANSCRIPT,
+        model: MODEL,
+        reasoningEffort: 'medium',
+        models: [MODEL],
+      }
+    })
+
+    // Deep-link `/b/sub-a` auto-expands parent-a and defaults origin to 'members'
+    historyState.pathname = '/b/sub-a'
+    await useRemoteBots.getState().bootstrap()
+    expect(useRemoteBots.getState().activeBotId).toBe('sub-a')
+    expect(useRemoteBots.getState().subBotEntryOrigin).toBe('members')
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+
+    // Open sub-b from main list -> origin='list', parent-b auto-expanded while parent-a preserved
+    await useRemoteBots.getState().openBot('sub-b', { origin: 'list' })
+    expect(useRemoteBots.getState().subBotEntryOrigin).toBe('list')
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true, 'parent-b': true })
+
+    // Manually collapse parent-b while sub-b stays active; SSE bots:list and SSE reconnect must NOT re-expand or reset origin
+    useRemoteBots.getState().toggleParentExpanded('parent-b')
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+
+    capturedStreamHandlers!.onEvent('bots:list', {
+      bots: [parentA, parentB, subA, { ...subB, busy: true }],
+    })
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+    expect(useRemoteBots.getState().subBotEntryOrigin).toBe('list')
+
+    capturedStreamHandlers!.onOpen(true)
+    await vi.waitFor(() => {
+      expect(remoteApiMock.openBot).toHaveBeenLastCalledWith('sub-b')
+    })
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+    expect(useRemoteBots.getState().subBotEntryOrigin).toBe('list')
+
+    // showList() keeps expandedParentIds intact for narrow/mobile back-to-list navigation
+    useRemoteBots.getState().showList()
+    expect(useRemoteBots.getState().activeBotId).toBeNull()
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+
+    // SSE bots:list prunes deleted parent-a without affecting other state
+    capturedStreamHandlers!.onEvent('bots:list', {
+      bots: [parentB, subB],
+    })
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({})
+
+    // Unauthorized reset clears expansion state
+    useRemoteBots.getState().toggleParentExpanded('parent-b')
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({ 'parent-b': true })
+    useRemoteBots.getState().handleUnauthorized('Expired')
+    expect(useRemoteBots.getState().expandedParentIds).toEqual({})
+  })
 })

@@ -198,13 +198,16 @@ describe('Sub-bot detail, direct user chat, management parity, and guards (#185)
       mcpServers: ['docs'],
     })
 
-    // Sub-bots stay hidden from top-level Bots list view model while present in bots.list()
+    // Sub-bots attach under their top-level parent's children while section rows & topLevelCount remain top-level only
     const listInfo = await botsMgr.api.list()
     expect(listInfo.bots.some((b) => b.id === sub.id)).toBe(true)
     const viewModel = buildBotListViewModel(listInfo.bots, listInfo.groups, defaultBotBuiltinGroupCollapseState())
-    const renderedIds = viewModel.sections.flatMap((s) => s.rows.map((r) => r.bot.id))
-    expect(renderedIds).toEqual([owner.id])
-    expect(renderedIds).not.toContain(sub.id)
+    const renderedTopLevelIds = viewModel.sections.flatMap((s) => s.rows.map((r) => r.bot.id))
+    expect(renderedTopLevelIds).toEqual([owner.id])
+    expect(renderedTopLevelIds).not.toContain(sub.id)
+    const platformSection = viewModel.sections.find((s) => s.id === group.id)!
+    expect(platformSection.topLevelCount).toBe(1)
+    expect(platformSection.rows[0].children.map((c) => c.bot.id)).toEqual([sub.id])
 
     // Top-level-only mutations remain strictly rejected for sub-bots
     await expect(botsMgr.api.setPinned(sub.id, true)).rejects.toThrow(/sub-bots cannot be pinned/i)

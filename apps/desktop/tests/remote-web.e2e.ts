@@ -3977,10 +3977,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         const listAfterReorder = await botsMgr.api.list()
         expect(listAfterReorder.groups.map((g) => g.name)).toEqual(['Ops', 'Work'])
 
-        // 5. Move Alpha Bot to Work via bot overflow menu -> Move to section sheet on mobile; sub-bot stays hidden from Bots list & counts
+        // 5. Move Alpha Bot to Work via bot overflow menu -> Move to section sheet on mobile; sub-bot is collapsed under Alpha and aggregates into section unread
         const ungroupedBeforeMove = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
-        // Aggregated unread on Ungrouped header excludes hidden sub-bots: Alpha (2) only
-        expect(await ungroupedBeforeMove.getByTestId('bot-group-unread').textContent()).toBe('2')
+        // Aggregated unread on Ungrouped header includes sub-bot: Alpha (2) + Child (1) = 3, while count stays top-level (2)
+        expect(await ungroupedBeforeMove.getByTestId('bot-group-count').textContent()).toBe('2')
+        expect(await ungroupedBeforeMove.getByTestId('bot-group-unread').textContent()).toBe('3')
 
         const alphaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
         await alphaRow.locator('.rw-bot-row__btn').click()
@@ -4000,14 +4001,15 @@ describe('Remote Access: mobile web interface E2E', () => {
           )
           .toEqual(['bot-alpha'])
         expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
-        // Opening Alpha cleared Alpha's unread (2 -> 0); hidden sub-bot unread (1) does not count in section badges
-        expect(await workSection.getByTestId('bot-group-unread').count()).toBe(0)
+        // Opening Alpha cleared Alpha's unread (2 -> 0); sub-bot unread (1) still aggregates on Work section header and collapsed parent row
+        expect(await workSection.getByTestId('bot-group-count').textContent()).toBe('1')
+        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('1')
 
-        // 6. Collapse Work and Ungrouped -> rows hidden, collapse state persists across reload
+        // 6. Collapse Work and Ungrouped -> rows hidden, collapse state persists across reload while Work header retains child unread (1)
         await workSection.getByTestId('bot-group-collapse').click()
         await expect.poll(() => workSection.getAttribute('data-collapsed')).toBe('true')
         expect(await workSection.getByTestId('bot-row').count()).toBe(0)
-        expect(await workSection.getByTestId('bot-group-unread').count()).toBe(0)
+        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('1')
 
         const ungroupedSection = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
         await ungroupedSection.getByTestId('bot-group-collapse').click()
@@ -4492,17 +4494,23 @@ describe('Remote Access: mobile web interface E2E', () => {
           expect(await page.getByTestId(testId).count(), `mobile omits ${testId}`).toBe(0)
         }
 
-        // 2. Mobile row uses full width, preserves metadata/indicators/tooltips, hides sub-bots, and has no overflow
+        // 2. Mobile row uses full available width (plus leading expand toggle on parent rows), preserves metadata/indicators/tooltips, starts collapsed, and has no overflow
         const mobileMetrics = await page.evaluate((expectedLongName) => {
           const longRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-long"]') as HTMLElement
+          const longExpand = longRow.querySelector('[data-testid="bot-row-expand-toggle"]') as HTMLElement | null
           const longBtn = longRow.querySelector('.rw-bot-row__btn') as HTMLElement
           const longNameEl = longRow.querySelector('.rw-bot-row__name') as HTMLElement
+          const secondRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-second"]') as HTMLElement
+          const secondBtn = secondRow.querySelector('.rw-bot-row__btn') as HTMLElement
           const subRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-sub"]')
           return {
             docScrollWidth: document.documentElement.scrollWidth,
             docClientWidth: document.documentElement.clientWidth,
             rowWidth: longRow.getBoundingClientRect().width,
+            expandWidth: longExpand?.getBoundingClientRect().width ?? 0,
             btnWidth: longBtn.getBoundingClientRect().width,
+            secondRowWidth: secondRow.getBoundingClientRect().width,
+            secondBtnWidth: secondBtn.getBoundingClientRect().width,
             hasAvatar: Boolean(longRow.querySelector('[data-testid="bot-avatar"]')),
             titleAttr: longNameEl.getAttribute('title'),
             expectedLongName,
@@ -4514,7 +4522,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         }, longBotName)
 
         expect(mobileMetrics.docScrollWidth).toBeLessThanOrEqual(mobileMetrics.docClientWidth)
-        expect(mobileMetrics.btnWidth).toBeGreaterThanOrEqual(mobileMetrics.rowWidth - 2)
+        expect(mobileMetrics.expandWidth).toBeGreaterThanOrEqual(28)
+        expect(mobileMetrics.btnWidth + mobileMetrics.expandWidth).toBeGreaterThanOrEqual(mobileMetrics.rowWidth - 8)
+        expect(mobileMetrics.secondBtnWidth).toBeGreaterThanOrEqual(mobileMetrics.secondRowWidth - 2)
         expect(mobileMetrics.hasAvatar).toBe(true)
         expect(mobileMetrics.titleAttr).toBe(longBotName)
         expect(mobileMetrics.hasTime).toBe(true)

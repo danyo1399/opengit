@@ -1072,4 +1072,63 @@ describe('botStore', () => {
     expect(useBots.getState().tasksLoadingByBot['bot-race']).toBeUndefined()
     expect(useBots.getState().tasksErrorByBot['bot-race']).toBeUndefined()
   })
+
+  it('tracks session-local expandedParentIds, auto-expands active sub-bots without fighting manual collapse, prunes deleted parents, and tracks subBotEntryOrigin (#227)', async () => {
+    const parentA = makeBot({ id: 'parent-a', name: 'Parent A' })
+    const parentB = makeBot({ id: 'parent-b', name: 'Parent B' })
+    const subA = makeBot({ id: 'sub-a', name: 'Sub A', parentBotId: 'parent-a' })
+    const subB = makeBot({ id: 'sub-b', name: 'Sub B', parentBotId: 'parent-b' })
+
+    useBots.getState().syncBots({ bots: [parentA, parentB, subA, subB] })
+    expect(useBots.getState().expandedParentIds).toEqual({})
+    expect(useBots.getState().subBotEntryOrigin).toBe('members')
+
+    // Manual toggle expands/collapses independently and survives showList()
+    useBots.getState().toggleParentExpanded('parent-b')
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-b': true })
+
+    botsApiMock.open.mockImplementation(async (botId) => {
+      const bot = [parentA, parentB, subA, subB].find((b) => b.id === botId)!
+      return {
+        bot,
+        transcript: EMPTY_TRANSCRIPT,
+        model: MODEL,
+        reasoningEffort: 'medium',
+        models: [MODEL],
+      }
+    })
+
+    // Opening subA from main list sets origin='list' and auto-expands parent-a while preserving parent-b
+    await useBots.getState().openBot('sub-a', { origin: 'list' })
+    expect(useBots.getState().subBotEntryOrigin).toBe('list')
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-a': true, 'parent-b': true })
+
+    // Manually collapsing parent-a while sub-a stays open is NOT overridden by subsequent syncBots live updates
+    useBots.getState().toggleParentExpanded('parent-a')
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-b': true })
+    useBots.getState().syncBots({
+      bots: [parentA, parentB, { ...subA, busy: true }, subB],
+    })
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-b': true })
+
+    // Switching away to parent-b and back to sub-a via Members re-triggers auto-expand and sets origin='members'
+    await useBots.getState().openBot('parent-b')
+    await useBots.getState().openBot('sub-a', { origin: 'members' })
+    expect(useBots.getState().subBotEntryOrigin).toBe('members')
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-a': true, 'parent-b': true })
+
+    // showList() preserves session-local expandedParentIds
+    useBots.getState().showList()
+    expect(useBots.getState().activeBotId).toBeNull()
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-a': true, 'parent-b': true })
+
+    // Deleting parent-b prunes its ID without resetting parent-a
+    useBots.getState().syncBots({ bots: [parentA, subA] })
+    expect(useBots.getState().expandedParentIds).toEqual({ 'parent-a': true })
+
+    // reset() clears session-local expansion state back to collapsed default
+    useBots.getState().reset()
+    expect(useBots.getState().expandedParentIds).toEqual({})
+    expect(useBots.getState().subBotEntryOrigin).toBe('members')
+  })
 })

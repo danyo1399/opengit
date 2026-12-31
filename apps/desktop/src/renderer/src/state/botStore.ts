@@ -22,6 +22,7 @@ import {
   isBuiltinBotGroupId,
   mergeOlderTranscriptPageState,
   prependOlderTranscriptItems,
+  resolveBotRootParentId,
   sortBotGroups,
   sortBotSummariesForList,
   transcriptHasMessageId,
@@ -65,6 +66,7 @@ import {
   type SharedSkillSourceKind,
   type SkillLibraryChangedEvent,
   type SkillLibraryListResult,
+  type SubBotEntryOrigin,
   type UpdateBotInput,
 } from '@shared/bots'
 import type {
@@ -156,6 +158,10 @@ export interface BotStoreState {
   conversationClearedAtByBot: Record<string, number>
   /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team/Members buttons or CLI terminal). */
   pendingSubView: BotSubView | null
+  /** Session-local expanded top-level parent bot IDs for sub-bot groups in the main Bots list (never persisted). */
+  expandedParentIds: Record<string, true>
+  /** Session-local navigation origin when opening a sub-bot ('list' vs 'members', defaulting to 'members'). */
+  subBotEntryOrigin: SubBotEntryOrigin
   /** Profile-level Skill Library view state & cached payload. */
   skillLibraryOpen: boolean
   skillLibrarySelectedRef: { source: SharedSkillSourceKind; id: string } | null
@@ -173,8 +179,10 @@ export interface BotStoreState {
   hydrate: () => Promise<void>
   openBot: (
     botId: string,
-    options?: { subView?: BotSubView },
+    options?: { subView?: BotSubView; origin?: SubBotEntryOrigin },
   ) => Promise<BotDetail | null>
+  toggleParentExpanded: (parentId: string) => void
+  ensureParentExpandedForBot: (botId: string) => void
   consumePendingSubView: () => BotSubView | null
   loadTeam: (
     teamId: string,
@@ -346,6 +354,8 @@ const INITIAL_STATE = {
   teamLastViewedSeqById: {} as Record<string, number>,
   conversationClearedAtByBot: {} as Record<string, number>,
   pendingSubView: null as BotSubView | null,
+  expandedParentIds: {} as Record<string, true>,
+  subBotEntryOrigin: 'members' as SubBotEntryOrigin,
   skillLibraryOpen: false,
   skillLibrarySelectedRef: null as { source: SharedSkillSourceKind; id: string } | null,
   skillLibrary: null as SkillLibraryListResult | null,
@@ -404,6 +414,39 @@ function mergeReferencedPins(
 
 export const useBots = create<BotStoreState>()((set, get) => {
   const paginationGeneration = new Map<string, number>()
+  let lastAutoExpandedActiveBotId: string | null = null
+  const computeNextExpandedForActive = (
+    current: Record<string, true>,
+    activeBotId: string | null,
+    botsList: readonly Pick<BotSummary, 'id' | 'parentBotId'>[],
+    pruneMissing: boolean,
+  ): Record<string, true> => {
+    let next = current
+    if (pruneMissing) {
+      const liveIds = new Set(botsList.map((b) => b.id))
+      for (const parentId of Object.keys(current)) {
+        if (!liveIds.has(parentId)) {
+          if (next === current) next = { ...current }
+          delete next[parentId]
+        }
+      }
+    }
+    if (!activeBotId) {
+      lastAutoExpandedActiveBotId = null
+      return next
+    }
+    if (lastAutoExpandedActiveBotId !== activeBotId) {
+      const byId = new Map(botsList.map((b) => [b.id, b]))
+      if (byId.has(activeBotId)) {
+        lastAutoExpandedActiveBotId = activeBotId
+        const rootParentId = resolveBotRootParentId(activeBotId, byId)
+        if (rootParentId && !next[rootParentId]) {
+          next = next === current ? { ...current, [rootParentId]: true } : { ...next, [rootParentId]: true }
+        }
+      }
+    }
+    return next
+  }
   const inflightAttachments = new Map<string, Promise<BotAttachmentRecord[]>>()
   const inflightKnowledge = new Map<string, Promise<BotKnowledgeItem[]>>()
   const inflightSkillInclusions = new Map<string, Promise<BotSkillInclusionItem[]>>()
@@ -590,9 +633,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
           : detail.pins !== undefined
             ? (detail.pins[0] ?? null)
             : state.latestPinByBot[botId]
+      const nextExpandedParentIds =
+        state.activeBotId === botId
+          ? computeNextExpandedForActive(state.expandedParentIds, state.activeBotId, bots, false)
+          : state.expandedParentIds
 
       return {
         bots,
+        ...(nextExpandedParentIds !== state.expandedParentIds
+          ? { expandedParentIds: nextExpandedParentIds }
+          : {}),
         models: detail.models,
         transcripts: { ...state.transcripts, [botId]: detail.transcript },
         transcriptPagination: {
@@ -674,6 +724,13 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const degraded = list.degraded ?? null
         set((state) => {
           const activeExists = !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
+          const nextActiveBotId = activeExists ? state.activeBotId : null
+          const nextExpandedParentIds = computeNextExpandedForActive(
+            state.expandedParentIds,
+            nextActiveBotId,
+            list.bots,
+            true,
+          )
           return {
             bots: list.bots,
             groups: sortBotGroups(list.groups ?? []),
@@ -686,7 +743,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
             loaded: true,
             loading: false,
             error: null,
-            activeBotId: activeExists ? state.activeBotId : null,
+            activeBotId: nextActiveBotId,
+            ...(nextExpandedParentIds !== state.expandedParentIds
+              ? { expandedParentIds: nextExpandedParentIds }
+              : {}),
           }
         })
       } catch (cause) {
@@ -698,13 +758,34 @@ export const useBots = create<BotStoreState>()((set, get) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
       const knownTarget = get().bots.find((bot) => bot.id === botId) ?? null
-      set({
-        activeBotId: botId,
-        skillLibraryOpen: false,
-        skillLibrarySelectedRef: null,
-        loadingBotId: botId,
-        error: null,
-        pendingSubView: openOptions?.subView ?? null,
+      const nextOrigin: SubBotEntryOrigin =
+        openOptions?.origin !== undefined
+          ? openOptions.origin
+          : prevActive === botId
+            ? get().subBotEntryOrigin
+            : 'members'
+      if (prevActive !== botId) {
+        lastAutoExpandedActiveBotId = null
+      }
+      set((state) => {
+        const nextExpandedParentIds = computeNextExpandedForActive(
+          state.expandedParentIds,
+          botId,
+          state.bots,
+          false,
+        )
+        return {
+          activeBotId: botId,
+          skillLibraryOpen: false,
+          skillLibrarySelectedRef: null,
+          loadingBotId: botId,
+          error: null,
+          pendingSubView: openOptions?.subView ?? null,
+          subBotEntryOrigin: nextOrigin,
+          ...(nextExpandedParentIds !== state.expandedParentIds
+            ? { expandedParentIds: nextExpandedParentIds }
+            : {}),
+        }
       })
       try {
         const detail = await api.bots.open(botId)
@@ -734,6 +815,27 @@ export const useBots = create<BotStoreState>()((set, get) => {
         toast('error', 'Could not open bot', message)
         return null
       }
+    },
+
+    toggleParentExpanded: (parentId) => {
+      set((state) => {
+        const next = { ...state.expandedParentIds }
+        if (next[parentId]) {
+          delete next[parentId]
+        } else {
+          next[parentId] = true
+        }
+        return { expandedParentIds: next }
+      })
+    },
+
+    ensureParentExpandedForBot: (botId) => {
+      set((state) => {
+        const byId = new Map(state.bots.map((b) => [b.id, b]))
+        const rootParentId = resolveBotRootParentId(botId, byId)
+        if (!rootParentId || state.expandedParentIds[rootParentId]) return state
+        return { expandedParentIds: { ...state.expandedParentIds, [rootParentId]: true } }
+      })
     },
 
     consumePendingSubView: () => {
@@ -1113,6 +1215,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     showList: () => {
       const prevActive = get().activeBotId
       if (prevActive) eventBatcher.flush(prevActive)
+      lastAutoExpandedActiveBotId = null
       set({ activeBotId: null, skillLibraryOpen: false, skillLibrarySelectedRef: null, error: null })
     },
 
@@ -1275,6 +1378,12 @@ export const useBots = create<BotStoreState>()((set, get) => {
             }
           }
         }
+        const nextExpandedParentIds = computeNextExpandedForActive(
+          state.expandedParentIds,
+          nextActiveBotId,
+          bots,
+          true,
+        )
         return {
           bots,
           ...(groups !== undefined ? { groups: sortBotGroups(groups) } : {}),
@@ -1287,6 +1396,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
           loaded: true,
           ...(botModelsCloned ? { botModels } : {}),
           ...(botEffortsCloned ? { botReasoningEfforts } : {}),
+          ...(nextExpandedParentIds !== state.expandedParentIds
+            ? { expandedParentIds: nextExpandedParentIds }
+            : {}),
           ...(prunedRemoved
             ? {
                 transcripts,
@@ -1402,18 +1514,32 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     createBot: async (input) => {
       const created = await api.bots.create(input)
-      set((state) => ({
-        bots: sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)]),
-        transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
-        transcriptPagination: {
-          ...state.transcriptPagination,
-          [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
-        },
-        botModels: { ...state.botModels, [created.id]: created.resolvedModel },
-        activeBotId: created.id,
-        error: null,
-      }))
-      void get().openBot(created.id)
+      lastAutoExpandedActiveBotId = null
+      set((state) => {
+        const nextBots = sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)])
+        const nextExpandedParentIds = computeNextExpandedForActive(
+          state.expandedParentIds,
+          created.id,
+          nextBots,
+          false,
+        )
+        return {
+          bots: nextBots,
+          transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
+          },
+          botModels: { ...state.botModels, [created.id]: created.resolvedModel },
+          activeBotId: created.id,
+          subBotEntryOrigin: 'members' as const,
+          ...(nextExpandedParentIds !== state.expandedParentIds
+            ? { expandedParentIds: nextExpandedParentIds }
+            : {}),
+          error: null,
+        }
+      })
+      void get().openBot(created.id, { origin: 'members' })
       return created
     },
 
@@ -1647,6 +1773,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const teamQueryById = { ...state.teamQueryById }
         const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
+        let expandedParentIds = state.expandedParentIds
+        let expandedCloned = false
+        for (const id of deletedIds) {
+          if (id in expandedParentIds) {
+            if (!expandedCloned) {
+              expandedParentIds = { ...state.expandedParentIds }
+              expandedCloned = true
+            }
+            delete expandedParentIds[id]
+          }
+        }
         for (const id of deletedIds) {
           delete teamsById[id]
           delete teamLoadingById[id]
@@ -1736,6 +1873,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           teamQueryById,
           teamLastViewedSeqById,
           conversationClearedAtByBot,
+          ...(expandedCloned ? { expandedParentIds } : {}),
           activeBotId:
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId
@@ -2780,6 +2918,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     reset: () => {
+      lastAutoExpandedActiveBotId = null
       paginationGeneration.clear()
       inflightAttachments.clear()
       inflightKnowledge.clear()

@@ -2094,6 +2094,20 @@ export function isEffectivelyPinnedBot(bot: Pick<BotSummary, 'pinned' | 'parentB
   return bot.pinned === true && bot.parentBotId === null
 }
 
+/** Where a sub-bot conversation was opened from (used for origin-aware narrow/mobile Back navigation). */
+export type SubBotEntryOrigin = 'list' | 'members'
+
+/** Recency-only comparator (`COALESCE(lastMessageAt, createdAt) DESC, updatedAt DESC, createdAt DESC`), ignoring `pinned`. */
+export function compareBotsByRecency<
+  T extends Pick<BotSummary, 'lastMessageAt' | 'createdAt' | 'updatedAt'>,
+>(a: T, b: T): number {
+  const aRecency = a.lastMessageAt ?? a.createdAt
+  const bRecency = b.lastMessageAt ?? b.createdAt
+  if (aRecency !== bRecency) return bRecency - aRecency
+  if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
+  return b.createdAt - a.createdAt
+}
+
 /**
  * Sort bot summaries for the Bots sidebar list: pinned top-level bots first,
  * then all other bots, preserving existing recency ordering
@@ -2107,11 +2121,7 @@ export function sortBotSummariesForList<
     const aPinned = isEffectivelyPinnedBot(a) ? 1 : 0
     const bPinned = isEffectivelyPinnedBot(b) ? 1 : 0
     if (aPinned !== bPinned) return bPinned - aPinned
-    const aRecency = a.lastMessageAt ?? a.createdAt
-    const bRecency = b.lastMessageAt ?? b.createdAt
-    if (aRecency !== bRecency) return bRecency - aRecency
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
-    return b.createdAt - a.createdAt
+    return compareBotsByRecency(a, b)
   })
 }
 
@@ -2138,7 +2148,34 @@ type GroupableBotSummary = Pick<
   | 'busy'
   | 'compacting'
   | 'waitingApproval'
->
+> & {
+  activeTasks?: BotActiveTasksSummary | null
+}
+
+/**
+ * Resolve the root top-level ancestor bot ID (`parentBotId === null`) for a sub-bot.
+ * Returns `null` for top-level bots, missing bots, orphaned sub-bots whose ancestor is missing,
+ * or malformed cycles that never reach a top-level root.
+ */
+export function resolveBotRootParentId<T extends Pick<BotSummary, 'id' | 'parentBotId'>>(
+  botId: string,
+  botsById: ReadonlyMap<string, T>,
+): string | null {
+  const bot = botsById.get(botId)
+  if (!bot || bot.parentBotId === null) return null
+  const visited = new Set<string>([bot.id])
+  let cursor: T = bot
+  while (cursor.parentBotId !== null && !visited.has(cursor.parentBotId)) {
+    const parent = botsById.get(cursor.parentBotId)
+    if (!parent) return null
+    visited.add(parent.id)
+    cursor = parent
+  }
+  if (cursor.id !== bot.id && cursor.parentBotId === null) {
+    return cursor.id
+  }
+  return null
+}
 
 /**
  * Derive the rendered section destination (`Pinned`, custom section, or `Ungrouped`)
@@ -2182,12 +2219,33 @@ export function resolveBotRenderDestination<
   return { kind: 'ungrouped', id: BUILTIN_BOT_GROUP_UNGROUPED, ownerBotId }
 }
 
+/** Precomputed aggregate activity across a top-level bot's live sub-bots. */
+export interface BotChildActivitySummary {
+  count: number
+  unreadCount: number
+  hasBusy: boolean
+  hasWaitingApproval: boolean
+  activeTaskCount: number
+}
+
+export const EMPTY_BOT_CHILD_ACTIVITY: BotChildActivitySummary = {
+  count: 0,
+  unreadCount: 0,
+  hasBusy: false,
+  hasWaitingApproval: false,
+  activeTaskCount: 0,
+}
+
 export interface BotRenderRow<T extends GroupableBotSummary> {
   bot: T
   /** 0 for top-level bots; 1+ for parent-owned sub-bots rendered directly beneath their parent. */
   depth: number
   /** Parent bot display name for sub-bots (for preserving the parent attribution badge). */
   parentName: string | null
+  /** Ordered live sub-bot rows attached under this top-level bot (empty for sub-bots and solo top-level bots). */
+  children: BotRenderRow<T>[]
+  /** Precomputed aggregate activity across `children` (all zeroes when `children` is empty). */
+  childActivity: BotChildActivitySummary
 }
 
 export interface BotRenderSection<T extends GroupableBotSummary> {
@@ -2197,6 +2255,7 @@ export interface BotRenderSection<T extends GroupableBotSummary> {
   name: string
   collapsed: boolean
   group: BotGroup | null
+  /** Top-level bot rows in this section (each carrying its own `children` and `childActivity`). */
   rows: BotRenderRow<T>[]
   /** Number of top-level bots currently displayed inside this section. */
   topLevelCount: number
@@ -2215,8 +2274,10 @@ export interface BotRenderSection<T extends GroupableBotSummary> {
 export interface BotListViewModel<T extends GroupableBotSummary> {
   /** True when no custom sections exist and no top-level bot is pinned (preserve today's flat headerless list). */
   isFlat: boolean
-  /** Flat sorted list used when `isFlat === true`. */
+  /** Flat sorted top-level bots used when `isFlat === true` (retained for compatibility). */
   flatBots: T[]
+  /** Flat sorted top-level render rows (with `children` and `childActivity`) used when `isFlat === true`. */
+  flatRows: BotRenderRow<T>[]
   /** Ordered sections (`Pinned` -> custom sections -> `Ungrouped`) used when `isFlat === false`. */
   sections: BotRenderSection<T>[]
 }
@@ -2224,9 +2285,12 @@ export interface BotListViewModel<T extends GroupableBotSummary> {
 /**
  * Shared single-source view-model derivation for both desktop and remote-web Bots lists.
  *
- * Only top-level bots (`parentBotId === null`) are displayed in the main Bots list;
- * sub-bots live inside their team leader's flat Bot Team and are excluded from list rows,
- * section counts/order, and pinning.
+ * Each top-level bot (`parentBotId === null`) carries its ordered live sub-bots in
+ * `row.children` (sorted by recency, ignoring `pinned`) and precomputed `row.childActivity`.
+ * Section rows stay top-level only (`section.topLevelCount`) while `section.unreadCount`,
+ * `section.hasBusy`, and `section.hasWaitingApproval` aggregate both top-level bots and
+ * their sub-bots. Legacy nested sub-bots attach flat under their resolved root ancestor;
+ * orphaned sub-bots whose parent is missing are safely omitted.
  */
 export function buildBotListViewModel<T extends GroupableBotSummary>(
   bots: readonly T[],
@@ -2239,19 +2303,80 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
   const hasPinnedTopLevel = sortedBots.some(isEffectivelyPinnedBot)
   const hasCustomGroups = sortedGroups.length > 0
 
+  const allBotsById = new Map<string, T>()
+  for (const bot of bots) {
+    allBotsById.set(bot.id, bot)
+  }
+  const topLevelById = new Map<string, T>()
+  for (const bot of sortedBots) {
+    topLevelById.set(bot.id, bot)
+  }
+  const customGroupIds = new Set(sortedGroups.map((group) => group.id))
+
+  const childrenByRootId = new Map<string, T[]>()
+  for (const bot of bots) {
+    if (bot.parentBotId === null) continue
+    const dest = resolveBotRenderDestination(bot, allBotsById, customGroupIds)
+    if (!dest.ownerBotId || !topLevelById.has(dest.ownerBotId)) continue
+    const existing = childrenByRootId.get(dest.ownerBotId)
+    if (existing) existing.push(bot)
+    else childrenByRootId.set(dest.ownerBotId, [bot])
+  }
+
+  const topLevelRows: BotRenderRow<T>[] = sortedBots.map((root) => {
+    const rawChildren = childrenByRootId.get(root.id)
+    if (!rawChildren || rawChildren.length === 0) {
+      return {
+        bot: root,
+        depth: 0,
+        parentName: null,
+        children: [],
+        childActivity: EMPTY_BOT_CHILD_ACTIVITY,
+      }
+    }
+    const sortedChildren = [...rawChildren].sort(compareBotsByRecency)
+    let unreadCount = 0
+    let hasBusy = false
+    let hasWaitingApproval = false
+    let activeTaskCount = 0
+    const childRows: BotRenderRow<T>[] = sortedChildren.map((child) => {
+      unreadCount += Math.max(0, child.unread || 0)
+      if (child.busy || child.compacting) hasBusy = true
+      if (child.waitingApproval) hasWaitingApproval = true
+      activeTaskCount += Math.max(0, child.activeTasks?.activeCount ?? 0)
+      const directParentName =
+        (child.parentBotId ? allBotsById.get(child.parentBotId)?.name : null) ?? root.name
+      return {
+        bot: child,
+        depth: 1,
+        parentName: directParentName,
+        children: [],
+        childActivity: EMPTY_BOT_CHILD_ACTIVITY,
+      }
+    })
+    return {
+      bot: root,
+      depth: 0,
+      parentName: null,
+      children: childRows,
+      childActivity: {
+        count: childRows.length,
+        unreadCount,
+        hasBusy,
+        hasWaitingApproval,
+        activeTaskCount,
+      },
+    }
+  })
+
   if (!hasCustomGroups && !hasPinnedTopLevel) {
     return {
       isFlat: true,
       flatBots: sortedBots,
+      flatRows: topLevelRows,
       sections: [],
     }
   }
-
-  const botsById = new Map<string, T>()
-  for (const bot of sortedBots) {
-    botsById.set(bot.id, bot)
-  }
-  const customGroupIds = new Set(sortedGroups.map((group) => group.id))
 
   const pinnedRows: BotRenderRow<T>[] = []
   const customRowsById = new Map<string, BotRenderRow<T>[]>()
@@ -2268,9 +2393,8 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
     }
   }
 
-  for (const root of sortedBots) {
-    const dest = resolveBotRenderDestination(root, botsById, customGroupIds)
-    const row: BotRenderRow<T> = { bot: root, depth: 0, parentName: null }
+  for (const row of topLevelRows) {
+    const dest = resolveBotRenderDestination(row.bot, allBotsById, customGroupIds)
     if (dest.kind === 'pinned') {
       pinnedRows.push(row)
     } else if (dest.kind === 'custom') {
@@ -2296,16 +2420,18 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
     let hasBusy = false
     let hasWaitingApproval = false
     let topLevelCount = 0
+    let totalBotCount = 0
     for (const row of params.rows) {
       if (row.depth === 0) topLevelCount++
-      unreadCount += Math.max(0, row.bot.unread || 0)
-      if (row.bot.busy || row.bot.compacting) hasBusy = true
-      if (row.bot.waitingApproval) hasWaitingApproval = true
+      totalBotCount += 1 + row.children.length
+      unreadCount += Math.max(0, row.bot.unread || 0) + row.childActivity.unreadCount
+      if (row.bot.busy || row.bot.compacting || row.childActivity.hasBusy) hasBusy = true
+      if (row.bot.waitingApproval || row.childActivity.hasWaitingApproval) hasWaitingApproval = true
     }
     return {
       ...params,
       topLevelCount,
-      totalBotCount: params.rows.length,
+      totalBotCount,
       unreadCount,
       hasBusy,
       hasWaitingApproval,
@@ -2358,6 +2484,7 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
   return {
     isFlat: false,
     flatBots: sortedBots,
+    flatRows: topLevelRows,
     sections,
   }
 }

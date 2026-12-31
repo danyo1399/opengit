@@ -168,10 +168,19 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     const workGroupId = await workSection.getAttribute('data-group-id')
     expect(workGroupId).toBeTruthy()
     const workSel = `[data-testid="bot-group"][data-group-id="${workGroupId}"]`
-    // Sub-bot is hidden from main Bots list and section counts; only top-level Alpha appears in Work.
+    // Sub-bot is collapsed under Alpha by default; Work header shows top-level count=1 and aggregates Alpha (2) + Child (1) = 3 unread.
     await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha'])
     expect(await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
-    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
+    expect(await botsPage.locator(workSel).getAttribute('data-bot-count')).toBe('1')
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-count').textContent()).toBe('1')
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('3')
+    // Expanding Alpha inside Work reveals bot-child flush inside Work while keeping section top-level count=1
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getByTestId('bot-row-expand-toggle').click()
+    await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha', 'bot-child'])
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-count').textContent()).toBe('1')
+    // Collapse Alpha back before continuing drag/pin assertions
+    await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getByTestId('bot-row-expand-toggle').click()
+    await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha'])
 
     // Moving Alpha to Work still updates both Alpha's and its hidden sub-bot's AGENTS.md on disk; ungrouped Beta omits section
     for (const botId of ['bot-alpha', 'bot-child']) {
@@ -232,11 +241,11 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     }
     expect(parseBotAgentsMd(await readAgentsMd('bot-beta')).section).toBeUndefined()
 
-    // 7. Collapse Work and Ungrouped -> hides rows while preserving Work's unread badge (2)
+    // 7. Collapse Work and Ungrouped -> hides rows while preserving Work's aggregated unread badge (Alpha 2 + Child 1 = 3)
     await botsPage.locator(workSel).getByTestId('bot-group-collapse').click()
     await expect.poll(() => botsPage.locator(workSel).getAttribute('data-collapsed')).toBe('true')
     expect(await botsPage.locator(workSel).getByTestId('bot-row').count()).toBe(0)
-    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('2')
+    expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('3')
 
     await ungroupedSection.getByTestId('bot-group-collapse').click()
     await expect.poll(() => ungroupedSection.getAttribute('data-collapsed')).toBe('true')

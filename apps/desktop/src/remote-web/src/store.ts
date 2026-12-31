@@ -22,6 +22,7 @@ import {
   isBuiltinBotGroupId,
   mergeOlderTranscriptPageState,
   prependOlderTranscriptItems,
+  resolveBotRootParentId,
   sortBotGroups,
   sortBotSummariesForList,
   transcriptHasMessageId,
@@ -56,6 +57,7 @@ import {
   type SetSkillIncludeAllResult,
   type SharedSkillSourceKind,
   type SkillLibraryChangedEvent,
+  type SubBotEntryOrigin,
   type UpdateBotInput,
 } from '@shared/bots'
 import type {
@@ -223,6 +225,8 @@ export interface RemoteBotsStore {
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
   pendingSubView: RemoteBotSubView | null
+  expandedParentIds: Record<string, true>
+  subBotEntryOrigin: SubBotEntryOrigin
   tasksByBot: Record<string, BotTaskSummary[]>
   tasksLoadedByBot: Record<string, boolean>
   tasksLoadingByBot: Record<string, boolean>
@@ -254,8 +258,11 @@ export interface RemoteBotsStore {
     options?: {
       pushHistory?: boolean
       subView?: RemoteBotSubView
+      origin?: SubBotEntryOrigin
     },
   ) => Promise<RemoteWebBotDetailResponse | null>
+  toggleParentExpanded: (parentId: string) => void
+  ensureParentExpandedForBot: (botId: string) => void
   consumePendingSubView: () => RemoteBotSubView | null
   loadTeam: (
     teamId: string,
@@ -459,6 +466,8 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
   pendingSubView: null as RemoteBotSubView | null,
+  expandedParentIds: {} as Record<string, true>,
+  subBotEntryOrigin: 'members' as SubBotEntryOrigin,
   tasksByBot: {} as Record<string, BotTaskSummary[]>,
   tasksLoadedByBot: {} as Record<string, boolean>,
   tasksLoadingByBot: {} as Record<string, boolean>,
@@ -519,6 +528,39 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   let closeSse: (() => void) | null = null
   let verifyingSessionOnSseError = false
   let inflightBootstrap: Promise<void> | null = null
+  let lastAutoExpandedActiveBotId: string | null = null
+  const computeNextExpandedForActive = (
+    current: Record<string, true>,
+    activeBotId: string | null,
+    botsList: readonly Pick<RemoteWebBotSummary, 'id' | 'parentBotId'>[],
+    pruneMissing: boolean,
+  ): Record<string, true> => {
+    let next = current
+    if (pruneMissing) {
+      const liveIds = new Set(botsList.map((b) => b.id))
+      for (const parentId of Object.keys(current)) {
+        if (!liveIds.has(parentId)) {
+          if (next === current) next = { ...current }
+          delete next[parentId]
+        }
+      }
+    }
+    if (!activeBotId) {
+      lastAutoExpandedActiveBotId = null
+      return next
+    }
+    if (lastAutoExpandedActiveBotId !== activeBotId) {
+      const byId = new Map(botsList.map((b) => [b.id, b]))
+      if (byId.has(activeBotId)) {
+        lastAutoExpandedActiveBotId = activeBotId
+        const rootParentId = resolveBotRootParentId(activeBotId, byId)
+        if (rootParentId && !next[rootParentId]) {
+          next = next === current ? { ...current, [rootParentId]: true } : { ...next, [rootParentId]: true }
+        }
+      }
+    }
+    return next
+  }
   const paginationGeneration = new Map<string, number>()
   const inflightAttachments = new Map<string, Promise<RemoteWebAttachmentRecord[]>>()
   const inflightKnowledge = new Map<string, Promise<BotKnowledgeItem[]>>()
@@ -716,9 +758,16 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           : detail.pins !== undefined
             ? (detail.pins[0] ?? null)
             : state.latestPinByBot[botId]
+      const nextExpandedParentIds =
+        state.activeBotId === botId
+          ? computeNextExpandedForActive(state.expandedParentIds, state.activeBotId, bots, false)
+          : state.expandedParentIds
 
       return {
         bots,
+        ...(nextExpandedParentIds !== state.expandedParentIds
+          ? { expandedParentIds: nextExpandedParentIds }
+          : {}),
         models: detail.models,
         transcripts: { ...state.transcripts, [botId]: detail.transcript },
         transcriptPagination: {
@@ -1073,6 +1122,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                 }
               }
             }
+            const nextExpandedParentIds = computeNextExpandedForActive(
+              state.expandedParentIds,
+              removal!.nextActiveBotId,
+              data.bots,
+              true,
+            )
             return {
               bots: data.bots,
               ...(data.groups !== undefined ? { groups: sortBotGroups(data.groups) } : {}),
@@ -1089,6 +1144,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               loaded: true,
               ...(botModelsCloned ? { botModels } : {}),
               ...(botEffortsCloned ? { botReasoningEfforts } : {}),
+              ...(nextExpandedParentIds !== state.expandedParentIds
+                ? { expandedParentIds: nextExpandedParentIds }
+                : {}),
               ...(prunedRemovedInclusions
                 ? {
                     skillInclusionsByBot,
@@ -1530,6 +1588,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         // Always clear local state even if server already expired the session.
       }
       await bestEffortUnsubscribeBrowserPush()
+      lastAutoExpandedActiveBotId = null
       set({
         authStatus: 'unauthenticated',
         sessionNotice: null,
@@ -1541,6 +1600,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     },
 
     handleUnauthorized: (notice) => {
+      lastAutoExpandedActiveBotId = null
       disconnectSse()
       void bestEffortUnsubscribeBrowserPush()
       paginationGeneration.clear()
@@ -1622,6 +1682,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             degraded,
             state.pendingSubView,
           )
+          const nextExpandedParentIds = computeNextExpandedForActive(
+            state.expandedParentIds,
+            removal.nextActiveBotId,
+            list.bots,
+            true,
+          )
           return {
             bots: list.bots,
             groups: sortBotGroups(list.groups ?? []),
@@ -1637,6 +1703,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             error: null,
             activeBotId: removal.nextActiveBotId,
             pendingSubView: removal.nextPendingSubView,
+            ...(nextExpandedParentIds !== state.expandedParentIds
+              ? { expandedParentIds: nextExpandedParentIds }
+              : {}),
           }
         })
         if (removal) {
@@ -1651,13 +1720,34 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
       const knownTarget = get().bots.find((bot) => bot.id === botId) ?? null
-      set({
-        activeBotId: botId,
-        skillLibraryOpen: false,
-        skillLibrarySelectedRef: null,
-        loadingBotId: botId,
-        error: null,
-        pendingSubView: opts?.subView ?? null,
+      const nextOrigin: SubBotEntryOrigin =
+        opts?.origin !== undefined
+          ? opts.origin
+          : prevActive === botId
+            ? get().subBotEntryOrigin
+            : 'members'
+      if (prevActive !== botId) {
+        lastAutoExpandedActiveBotId = null
+      }
+      set((state) => {
+        const nextExpandedParentIds = computeNextExpandedForActive(
+          state.expandedParentIds,
+          botId,
+          state.bots,
+          false,
+        )
+        return {
+          activeBotId: botId,
+          skillLibraryOpen: false,
+          skillLibrarySelectedRef: null,
+          loadingBotId: botId,
+          error: null,
+          pendingSubView: opts?.subView ?? null,
+          subBotEntryOrigin: nextOrigin,
+          ...(nextExpandedParentIds !== state.expandedParentIds
+            ? { expandedParentIds: nextExpandedParentIds }
+            : {}),
+        }
       })
       const targetUrl = botUrlPath(botId)
       if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
@@ -1702,6 +1792,27 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         get().pushToast('error', 'Could not open bot', message)
         return null
       }
+    },
+
+    toggleParentExpanded: (parentId) => {
+      set((state) => {
+        const next = { ...state.expandedParentIds }
+        if (next[parentId]) {
+          delete next[parentId]
+        } else {
+          next[parentId] = true
+        }
+        return { expandedParentIds: next }
+      })
+    },
+
+    ensureParentExpandedForBot: (botId) => {
+      set((state) => {
+        const byId = new Map(state.bots.map((b) => [b.id, b]))
+        const rootParentId = resolveBotRootParentId(botId, byId)
+        if (!rootParentId || state.expandedParentIds[rootParentId]) return state
+        return { expandedParentIds: { ...state.expandedParentIds, [rootParentId]: true } }
+      })
     },
 
     consumePendingSubView: () => {
@@ -2027,6 +2138,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     showList: (opts) => {
       const prevActive = get().activeBotId
       if (prevActive) eventBatcher.flush(prevActive)
+      lastAutoExpandedActiveBotId = null
       set({ activeBotId: null, error: null })
       if (opts?.pushHistory !== false && window.location.pathname !== '/') {
         window.history.pushState({ botId: null }, '', '/')
@@ -2039,6 +2151,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       if (!botId) {
         const prevActive = get().activeBotId
         if (prevActive) eventBatcher.flush(prevActive)
+        lastAutoExpandedActiveBotId = null
         set({ activeBotId: null })
         return
       }
@@ -2049,18 +2162,32 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
 
     createBot: async (input) => {
       const created = await remoteApi.createBot(input)
-      set((state) => ({
-        bots: sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)]),
-        transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
-        transcriptPagination: {
-          ...state.transcriptPagination,
-          [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
-        },
-        botModels: { ...state.botModels, [created.id]: created.resolvedModel },
-        activeBotId: created.id,
-        error: null,
-      }))
-      void get().openBot(created.id)
+      lastAutoExpandedActiveBotId = null
+      set((state) => {
+        const nextBots = sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)])
+        const nextExpandedParentIds = computeNextExpandedForActive(
+          state.expandedParentIds,
+          created.id,
+          nextBots,
+          false,
+        )
+        return {
+          bots: nextBots,
+          transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
+          },
+          botModels: { ...state.botModels, [created.id]: created.resolvedModel },
+          activeBotId: created.id,
+          subBotEntryOrigin: 'members' as const,
+          ...(nextExpandedParentIds !== state.expandedParentIds
+            ? { expandedParentIds: nextExpandedParentIds }
+            : {}),
+          error: null,
+        }
+      })
+      void get().openBot(created.id, { origin: 'members' })
       return created
     },
 
@@ -2307,6 +2434,17 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const teamErrorById = { ...state.teamErrorById }
         const teamQueryById = { ...state.teamQueryById }
         const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
+        let expandedParentIds = state.expandedParentIds
+        let expandedCloned = false
+        for (const id of deletedIds) {
+          if (id in expandedParentIds) {
+            if (!expandedCloned) {
+              expandedParentIds = { ...state.expandedParentIds }
+              expandedCloned = true
+            }
+            delete expandedParentIds[id]
+          }
+        }
         for (const id of deletedIds) {
           delete transcripts[id]
           delete transcriptPagination[id]
@@ -2404,6 +2542,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           teamErrorById,
           teamQueryById,
           teamLastViewedSeqById,
+          ...(expandedCloned ? { expandedParentIds } : {}),
           activeBotId:
             state.activeBotId && deletedSet.has(state.activeBotId)
               ? returnParentId

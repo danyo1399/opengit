@@ -1088,4 +1088,225 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
     },
     90_000,
   )
+
+  test(
+    'expandable sub-bot groups (#227) pass width (220/320/560) x zoom (80/100/150) matrix in both collapsed and expanded states with zero indentation, zero overlaps, zero overflow, and zero CSP violations',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-227-matrix-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const now = Date.now()
+      const makeBot = (overrides: Partial<BotSummary>): BotSummary => ({
+        id: 'bot-default',
+        name: 'Default Bot',
+        parentBotId: null,
+        groupId: null,
+        createdAt: now - 3600_000,
+        updatedAt: now - 60_000,
+        about: 'Test bot',
+        model: null,
+        resolvedModel: null,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: [],
+        homeDir: dataDir,
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Latest assistant message preview that truncates cleanly with ellipsis',
+        lastMessageAt: now - 120_000,
+        unread: 0,
+        pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+        queuedCount: 0,
+        ...overrides,
+      })
+
+      const harness = createFakeBotsHarness({
+        groups: [{ id: 'grp-eng', name: 'Engineering', position: 0, collapsed: false, createdAt: now, updatedAt: now }],
+        bots: [
+          makeBot({
+            id: 'bot-lead',
+            name: 'Production Incident Commander & Lead',
+            pinned: true,
+            groupId: 'grp-eng',
+            unread: 2,
+            queuedCount: 1,
+            activeTasks: { activeCount: 1, waitingCount: 1, runningCount: 0, topTasks: [] },
+            team: {
+              teamId: 'bot-lead',
+              memberCount: 2,
+              activeMemberCount: 1,
+              latestSeq: 5,
+              latestEventAt: now - 60_000,
+              latestEventType: null,
+              latestEventPreview: null,
+            },
+          }),
+          makeBot({
+            id: 'bot-sub-busy',
+            name: 'Release Verification Sub-Bot Worker',
+            parentBotId: 'bot-lead',
+            busy: true,
+            unread: 3,
+            queuedCount: 1,
+            backend: 'cli-agent',
+            cliHarnessId: 'antigravity',
+            cliModel: 'gemini-2.5-pro',
+            cliHarnessAvailable: true,
+            lastMessageAt: now - 30_000,
+          }),
+          makeBot({
+            id: 'bot-sub-wait',
+            name: 'Security Approval Helper Bot',
+            parentBotId: 'bot-lead',
+            waitingApproval: true,
+            unread: 1,
+            lastMessageAt: now - 90_000,
+          }),
+        ],
+      })
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: harness.api,
+        getBotHomeDir: () => dataDir,
+        eventBus: harness.eventBus,
+        getProfileName: () => 'Matrix Profile',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        harness.eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+      const page = await context.newPage()
+      const csp = await attachCspMonitor(page)
+
+      try {
+        await page.goto(baseUrl)
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await page.getByTestId('bots-list').waitFor()
+
+        const widths = [220, 320, 560] as const
+        const zooms = [80, 100, 150] as const
+
+        for (const zoom of zooms) {
+          await page.evaluate((z) => {
+            window.localStorage.setItem('opengit.remote-web.zoom', String(z))
+          }, zoom)
+          await page.reload()
+          await page.getByTestId('bots-list').waitFor()
+          await expect.poll(() => page.evaluate(() => document.documentElement.dataset.zoom)).toBe(String(zoom))
+
+          for (const expanded of [false, true]) {
+            const toggle = page.locator('[data-testid="bot-row"][data-bot-id="bot-lead"]').getByTestId('bot-row-expand-toggle')
+            const curExpanded = (await toggle.getAttribute('aria-expanded')) === 'true'
+            if (curExpanded !== expanded) {
+              await toggle.click()
+              await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe(String(expanded))
+            }
+
+            for (const width of widths) {
+              await page.evaluate((w) => {
+                const root = document.querySelector('.rw-root') as HTMLElement | null
+                root?.style.setProperty('--rw-sidebar-width', `${w}px`)
+              }, width)
+              await page.waitForTimeout(25)
+
+              const tag = `w=${width}@${zoom}% expanded=${expanded}`
+              const layout = await page.evaluate(() => {
+                const rectOf = (el: Element | null): Box | null => {
+                  if (!el) return null
+                  const r = el.getBoundingClientRect()
+                  return { x: r.x, y: r.y, width: r.width, height: r.height }
+                }
+                const sidebar = document.querySelector('.rw-sidebar') as HTMLElement
+                const rows = Array.from(document.querySelectorAll('[data-testid="bot-row"]')).map((rowEl) => {
+                  const row = rowEl as HTMLElement
+                  const expandEl = row.querySelector('[data-testid="bot-row-expand-toggle"]') as HTMLElement | null
+                  const nameEl = row.querySelector('.rw-bot-row__name') as HTMLElement
+                  const cliEl = row.querySelector('[data-testid="bot-cli-badge"]') as HTMLElement | null
+                  const timeEl = row.querySelector('.rw-bot-row__time') as HTMLElement
+                  const previewEl = row.querySelector('.rw-bot-row__preview') as HTMLElement
+                  const badgesEl = row.querySelector('.rw-bot-row__badges') as HTMLElement | null
+                  const rowMenuEl = row.querySelector('[data-testid="bot-row-menu-btn"]') as HTMLElement | null
+                  return {
+                    id: row.getAttribute('data-bot-id'),
+                    isSub: row.getAttribute('data-sub-bot') === 'true',
+                    paddingLeft: parseFloat(getComputedStyle(row).paddingLeft),
+                    rowX: row.getBoundingClientRect().x,
+                    scrollWidth: row.scrollWidth,
+                    clientWidth: row.clientWidth,
+                    nameWidth: nameEl.getBoundingClientRect().width,
+                    previewWidth: previewEl.getBoundingClientRect().width,
+                    boxes: {
+                      expand: rectOf(expandEl),
+                      name: rectOf(nameEl),
+                      cli: rectOf(cliEl),
+                      time: rectOf(timeEl),
+                      preview: rectOf(previewEl),
+                      badges: rectOf(badgesEl),
+                      menu: rectOf(rowMenuEl),
+                    },
+                  }
+                })
+                return {
+                  sidebarScrollW: sidebar.scrollWidth,
+                  sidebarClientW: sidebar.clientWidth,
+                  rows,
+                }
+              })
+
+              expect(layout.sidebarScrollW, `${tag}: sidebar overflow`).toBeLessThanOrEqual(layout.sidebarClientW + 1)
+              const leadRow = layout.rows.find((r) => r.id === 'bot-lead')!
+              for (const row of layout.rows) {
+                expect(row.scrollWidth, `${tag} ${row.id}: row overflow`).toBeLessThanOrEqual(row.clientWidth + 1)
+                expect(row.nameWidth, `${tag} ${row.id}: name readable`).toBeGreaterThan(20)
+                expect(row.previewWidth, `${tag} ${row.id}: preview readable`).toBeGreaterThan(12)
+                if (row.isSub) {
+                  expect(row.paddingLeft, `${tag} ${row.id}: zero left padding`).toBe(0)
+                  expect(Math.abs(row.rowX - leadRow.rowX), `${tag} ${row.id}: flush X with parent`).toBeLessThanOrEqual(1)
+                }
+                const pairs: Array<[string, Box | null, string, Box | null]> = [
+                  ['expand', row.boxes.expand, 'name', row.boxes.name],
+                  ['expand', row.boxes.expand, 'preview', row.boxes.preview],
+                  ['name', row.boxes.name, 'cli', row.boxes.cli],
+                  ['name', row.boxes.name, 'time', row.boxes.time],
+                  ['name', row.boxes.name, 'menu', row.boxes.menu],
+                  ['preview', row.boxes.preview, 'badges', row.boxes.badges],
+                  ['badges', row.boxes.badges, 'menu', row.boxes.menu],
+                ]
+                for (const [k1, b1, k2, b2] of pairs) {
+                  if (b1 && b2) {
+                    expect(boxesOverlap(b1, b2), `${tag} ${row.id}: ${k1} overlaps ${k2}`).toBe(false)
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        await csp.assertZeroViolations()
+      } finally {
+        await context.close()
+      }
+    },
+    90_000,
+  )
 })

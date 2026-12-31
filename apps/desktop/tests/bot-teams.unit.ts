@@ -780,7 +780,7 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
     expect(db.listTeamCursors(owner.id)).toEqual([])
   })
 
-  it('filters sub-bots out of buildBotListViewModel (flat list, sections, counts, order, and pinning)', () => {
+  it('attaches sub-bots under their root parent in buildBotListViewModel while keeping section rows top-level and aggregating child activity', () => {
     const makeSummary = (overrides: Partial<BotSummary> & { id: string; name: string }): BotSummary => ({
       parentBotId: null,
       groupId: null,
@@ -814,17 +814,35 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
     const sub1 = makeSummary({ id: 's1', name: 'Sub 1', parentBotId: 'r1', lastMessageAt: 9000, unread: 5, busy: true })
     const sub2 = makeSummary({ id: 's2', name: 'Sub 2', parentBotId: 'r2', lastMessageAt: 9500, unread: 7, pinned: true })
 
-    // Even when a sub-bot has pinned: true or newer lastMessageAt, it is excluded from flat list and all sections.
+    // Flat mode: even when a sub-bot has pinned: true, it never forces sectioned mode or top-level promotion.
+    // Orphan sub1 (r1 missing) is safely omitted; sub2 attaches under r2.
     const flat = buildBotListViewModel([root2, sub1, sub2], [], defaultBotBuiltinGroupCollapseState())
     expect(flat.isFlat).toBe(true)
     expect(flat.flatBots.map((b) => b.id)).toEqual(['r2'])
+    expect(flat.flatRows.map((r) => r.bot.id)).toEqual(['r2'])
+    expect(flat.flatRows[0].children.map((c) => c.bot.id)).toEqual(['s2'])
+    expect(flat.flatRows[0].childActivity).toEqual({
+      count: 1,
+      unreadCount: 7,
+      hasBusy: false,
+      hasWaitingApproval: false,
+      activeTaskCount: 0,
+    })
 
+    // Sectioned mode: section.rows stay top-level only (topLevelCount=1), while children attach to their
+    // root parent row and section unread/busy/totalBotCount aggregate children.
     const grouped = buildBotListViewModel([root1, root2, sub1, sub2], [], defaultBotBuiltinGroupCollapseState())
     expect(grouped.isFlat).toBe(false)
     expect(grouped.sections.flatMap((s) => s.rows.map((r) => r.bot.id))).toEqual(['r1', 'r2'])
-    expect(grouped.sections[0].totalBotCount).toBe(1)
-    expect(grouped.sections[0].unreadCount).toBe(1)
-    expect(grouped.sections[0].hasBusy).toBe(false)
+    expect(grouped.sections[0].topLevelCount).toBe(1)
+    expect(grouped.sections[0].totalBotCount).toBe(2)
+    expect(grouped.sections[0].unreadCount).toBe(6)
+    expect(grouped.sections[0].hasBusy).toBe(true)
+    expect(grouped.sections[0].rows[0].children.map((c) => c.bot.id)).toEqual(['s1'])
+    expect(grouped.sections[1].topLevelCount).toBe(1)
+    expect(grouped.sections[1].totalBotCount).toBe(2)
+    expect(grouped.sections[1].unreadCount).toBe(9)
+    expect(grouped.sections[1].rows[0].children.map((c) => c.bot.id)).toEqual(['s2'])
   })
 
   it('exempts read_team from communicationLimits (depth >= maxDepth and budgetRemaining === 0) while still blocking message_bot', () => {

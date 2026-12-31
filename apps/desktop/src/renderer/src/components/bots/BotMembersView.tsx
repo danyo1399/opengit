@@ -989,7 +989,7 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                           label={`Open ${p.name}`}
                           tip={`Open ${p.name} (chat, knowledge, routines, workflows, settings)`}
                           size="sm"
-                          onClick={() => void openBot(p.botId)}
+                          onClick={() => void openBot(p.botId, { origin: 'members' })}
                           data-testid="team-member-open"
                         />
                         <IconButton
@@ -1049,7 +1049,9 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
             participant={drawerParticipant}
             homeDir={botsById.get(drawerParticipant.botId)?.homeDir ?? bot.homeDir}
             onOpenMember={
-              drawerParticipant.role === 'member' ? () => void openBot(drawerParticipant.botId) : undefined
+              drawerParticipant.role === 'member'
+                ? () => void openBot(drawerParticipant.botId, { origin: 'members' })
+                : undefined
             }
             onClose={() => setDrawerBotId(null)}
           />

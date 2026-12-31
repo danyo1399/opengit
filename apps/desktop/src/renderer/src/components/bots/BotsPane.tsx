@@ -97,9 +97,11 @@ import {
   reorderBotGroupIds,
   resolveQuoteAuthorLabel,
   transcriptHasMessageId,
+  type BotChildActivitySummary,
   type BotGroup,
   type BotMessagePin,
   type BotMessageSearchHit,
+  type BotRenderRow,
   type BotRenderSection,
   type BotSummary,
 } from '@shared/bots'
@@ -206,6 +208,15 @@ export function highlightSearchExcerpt(
 }
 
 const EMPTY_TRANSCRIPT_ITEMS: readonly AgentTranscriptItem[] = []
+const EMPTY_EXPANDED_PARENTS: Record<string, true> = {}
+
+function formatCollapsedSubBotActivityLabel(activity: BotChildActivitySummary): string {
+  const parts: string[] = []
+  if (activity.hasBusy) parts.push('working')
+  else if (activity.hasWaitingApproval) parts.push('waiting for approval')
+  if (activity.unreadCount > 0) parts.push(`${activity.unreadCount} unread`)
+  return parts.length > 0 ? `Team members: ${parts.join(', ')}` : 'Team members'
+}
 
 const BOT_DRAG_MIME = 'application/x-opengit-bot-id'
 const GROUP_DRAG_MIME = 'application/x-opengit-bot-group-id'
@@ -225,11 +236,13 @@ export function BotListView({
   const groups = useBots((state) => state.groups)
   const builtinGroupCollapsed = useBots((state) => state.builtinGroupCollapsed)
   const teamLastViewedSeqById = useBots((state) => state.teamLastViewedSeqById)
+  const expandedParentIds = useBots((state) => state.expandedParentIds) ?? EMPTY_EXPANDED_PARENTS
   const loaded = useBots((state) => state.loaded)
   const error = useBots((state) => state.error)
   const degraded = useBots((state) => state.degraded)
   const {
     openBot,
+    toggleParentExpanded,
     setBotPinned,
     createGroup,
     renameGroup,
@@ -352,7 +365,7 @@ export function BotListView({
         icon: <Trash2 />,
         danger: true,
         disabled: Boolean(degraded),
-        onSelect: () => void confirmDeleteBotGroup(group, Math.max(section.assignedCount, section.totalBotCount)),
+        onSelect: () => void confirmDeleteBotGroup(group, Math.max(section.assignedCount, section.topLevelCount)),
       },
     ]
   }
@@ -511,9 +524,10 @@ export function BotListView({
           ]
         : []
 
+    const isSubBot = bot.parentBotId !== null
     const items: MenuItem[] = [
-      { label: 'Open chat', onSelect: () => void openBot(bot.id) },
-      ...(bot.parentBotId === null
+      { label: 'Open chat', onSelect: () => void openBot(bot.id, { origin: 'list' }) },
+      ...(!isSubBot
         ? [
             {
               label: 'Open team',
@@ -545,7 +559,7 @@ export function BotListView({
               label: 'Open terminal',
               icon: <Terminal />,
               disabled: Boolean(degraded) || bot.cliHarnessAvailable === false,
-              onSelect: () => void openBot(bot.id, { subView: 'terminal' }),
+              onSelect: () => void openBot(bot.id, { subView: 'terminal', origin: 'list' }),
             },
             {
               label: 'Compact conversation',
@@ -580,11 +594,16 @@ export function BotListView({
           Boolean(bot.cliManualControl),
         onSelect: () => void confirmNewConversation(bot),
       },
-      { label: 'Edit bot…', icon: <Pencil />, disabled: Boolean(degraded), onSelect: () => void openEditBotDialog(bot) },
+      {
+        label: isSubBot ? 'Edit team member…' : 'Edit bot…',
+        icon: <Pencil />,
+        disabled: Boolean(degraded),
+        onSelect: () => void openEditBotDialog(bot),
+      },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
       {
-        label: 'Delete bot…',
+        label: isSubBot ? 'Delete team member…' : 'Delete bot…',
         icon: <Trash2 />,
         danger: true,
         disabled: Boolean(degraded),
@@ -594,8 +613,8 @@ export function BotListView({
     openContextMenu(event, items)
   }
 
-  const renderBotRow = (bot: BotSummary, options: { depth?: number; parentName?: string | null } = {}) => {
-    const depth = options.depth ?? 0
+  const renderBotRow = (row: BotRenderRow<BotSummary>) => {
+    const { bot, depth, children, childActivity } = row
     const preview = bot.compacting
       ? 'Compacting…'
       : bot.cliManualControl
@@ -607,12 +626,22 @@ export function BotListView({
             : bot.lastMessage || 'No messages yet'
     const timestamp = bot.lastMessageAt ?? bot.createdAt
     const parentName =
-      options.parentName !== undefined
-        ? options.parentName
+      row.parentName !== null
+        ? row.parentName
         : bot.parentBotId
           ? (botNameById.get(bot.parentBotId) ?? bot.parentBotId)
           : null
     const isSubBot = bot.parentBotId !== null
+    const hasChildren = !isSubBot && children.length > 0
+    const isExpanded = hasChildren && Boolean(expandedParentIds[bot.id])
+    const subListDomId = hasChildren ? `og-bot-sublist-${bot.id}` : undefined
+    const hasCollapsedChildActivity =
+      hasChildren &&
+      !isExpanded &&
+      (childActivity.hasBusy || childActivity.hasWaitingApproval || childActivity.unreadCount > 0)
+    const collapsedChildActivityLabel = hasCollapsedChildActivity
+      ? formatCollapsedSubBotActivityLabel(childActivity)
+      : ''
     const queuedCount = bot.queuedCount ?? 0
     const memberCount = bot.team?.memberCount ?? 0
     const activeMemberCount = bot.team?.activeMemberCount ?? 0
@@ -622,35 +651,60 @@ export function BotListView({
     const hasTeamActivity = !isSubBot && (activeMemberCount > 0 || hasTeamUnseen)
     const showTeamPill = !isSubBot && (memberCount > 0 || hasTeamActivity)
     const isActiveRow = !skillLibraryOpen && activeBotId === bot.id
-    return (
-      <li
-        key={bot.id}
-        className={cx(
-          'og-bots__list-item',
-          bot.pinned && 'og-bots__list-item--pinned',
-          isActiveRow && 'og-bots__list-item--active',
-          depth > 0 && 'og-bots__list-item--sub-bot',
-          depth > 1 && 'og-bots__list-item--sub-bot-deep',
+    const rowClassName = cx(
+      'og-bots__list-item',
+      bot.pinned && 'og-bots__list-item--pinned',
+      isActiveRow && 'og-bots__list-item--active',
+      hasChildren && 'og-bots__list-item--parent',
+      isExpanded && 'og-bots__list-item--parent-expanded',
+      depth > 0 && 'og-bots__list-item--sub-bot',
+      depth > 1 && 'og-bots__list-item--sub-bot-deep',
+    )
+    const rowProps = {
+      className: rowClassName,
+      'data-testid': 'bot-row',
+      'data-bot-id': bot.id,
+      'data-active': isActiveRow ? 'true' : 'false',
+      'data-bot-backend': bot.backend ?? 'pi',
+      'data-cli-harness': bot.cliHarnessId ?? '',
+      'data-parent-bot-id': bot.parentBotId ?? '',
+      'data-group-id': bot.groupId ?? '',
+      'data-sub-bot': isSubBot ? 'true' : 'false',
+      'data-member-count': String(memberCount),
+      'data-team-activity': hasTeamActivity ? 'true' : 'false',
+      'data-pinned': bot.pinned ? 'true' : 'false',
+      'data-busy': bot.busy ? 'true' : 'false',
+      'data-unread': String(bot.unread),
+      'data-queued-count': String(queuedCount),
+      draggable: !degraded && !isSubBot,
+      onDragStart: !isSubBot ? (event: ReactDragEvent) => handleBotDragStart(event, bot) : undefined,
+      onDragEnd: !isSubBot ? clearDragState : undefined,
+      onContextMenu: (event: ReactMouseEvent) => openBotContextMenu(event, bot),
+    }
+
+    const rowInner = (
+      <>
+        {hasChildren && (
+          <button
+            type="button"
+            className="og-bots__expand-btn"
+            data-testid="bot-row-expand-toggle"
+            aria-expanded={isExpanded}
+            aria-controls={subListDomId}
+            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${children.length} ${children.length === 1 ? 'team member' : 'team members'} of ${bot.name}`}
+            title={`${isExpanded ? 'Collapse' : 'Expand'} ${children.length} ${children.length === 1 ? 'team member' : 'team members'}`}
+            onClick={(event) => {
+              event.stopPropagation()
+              toggleParentExpanded(bot.id)
+            }}
+          >
+            {isExpanded ? (
+              <ChevronDown className="og-bots__expand-chevron" aria-hidden />
+            ) : (
+              <ChevronRight className="og-bots__expand-chevron" aria-hidden />
+            )}
+          </button>
         )}
-        data-testid="bot-row"
-        data-bot-id={bot.id}
-        data-active={isActiveRow ? 'true' : 'false'}
-        data-bot-backend={bot.backend ?? 'pi'}
-        data-cli-harness={bot.cliHarnessId ?? ''}
-        data-parent-bot-id={bot.parentBotId ?? ''}
-        data-group-id={bot.groupId ?? ''}
-        data-sub-bot={isSubBot ? 'true' : 'false'}
-        data-member-count={String(memberCount)}
-        data-team-activity={hasTeamActivity ? 'true' : 'false'}
-        data-pinned={bot.pinned ? 'true' : 'false'}
-        data-busy={bot.busy ? 'true' : 'false'}
-        data-unread={String(bot.unread)}
-        data-queued-count={String(queuedCount)}
-        draggable={!degraded && !isSubBot}
-        onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
-        onDragEnd={!isSubBot ? clearDragState : undefined}
-        onContextMenu={(event) => openBotContextMenu(event, bot)}
-      >
         <button
           type="button"
           className={cx(
@@ -659,7 +713,7 @@ export function BotListView({
             isActiveRow && 'og-bots__row-btn--active',
           )}
           aria-current={isActiveRow ? 'true' : undefined}
-          onClick={() => void openBot(bot.id)}
+          onClick={() => void openBot(bot.id, { origin: 'list' })}
         >
           <BotAvatar bot={bot} size="md" />
           <span className="og-bots__row-content">
@@ -698,7 +752,7 @@ export function BotListView({
               <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
                 {preview}
               </span>
-              {(showTeamPill || queuedCount > 0 || (bot.activeTasks?.activeCount ?? 0) > 0 || bot.unread > 0) && (
+              {(showTeamPill || hasCollapsedChildActivity || queuedCount > 0 || (bot.activeTasks?.activeCount ?? 0) > 0 || bot.unread > 0) && (
                 <span className="og-bots__row-badges">
                   {(bot.activeTasks?.activeCount ?? 0) > 0 && (
                     <span
@@ -735,6 +789,44 @@ export function BotListView({
                       <Users className="og-bots__team-pill-icon" aria-hidden />
                       <span>{memberCount > 0 ? `Team (${memberCount})` : 'Team'}</span>
                       {hasTeamActivity && <span className="og-bots__team-activity-dot" aria-hidden />}
+                    </span>
+                  )}
+                  {hasCollapsedChildActivity && (
+                    <span
+                      className={cx(
+                        'og-bots__subbot-activity',
+                        childActivity.hasBusy && 'og-bots__subbot-activity--busy',
+                        !childActivity.hasBusy && childActivity.hasWaitingApproval && 'og-bots__subbot-activity--waiting',
+                      )}
+                      data-testid="bot-row-subbot-activity"
+                      data-child-unread={String(childActivity.unreadCount)}
+                      data-child-busy={childActivity.hasBusy ? 'true' : 'false'}
+                      data-child-waiting={childActivity.hasWaitingApproval ? 'true' : 'false'}
+                      title={collapsedChildActivityLabel}
+                      aria-label={collapsedChildActivityLabel}
+                    >
+                      {childActivity.hasBusy && (
+                        <LoaderCircle
+                          className="og-bots__subbot-activity-icon og-chat__spin"
+                          data-testid="bot-row-subbot-busy"
+                          aria-hidden
+                        />
+                      )}
+                      {!childActivity.hasBusy && childActivity.hasWaitingApproval && (
+                        <span
+                          className="og-bots__subbot-activity-dot"
+                          data-testid="bot-row-subbot-waiting"
+                          aria-hidden
+                        />
+                      )}
+                      {childActivity.unreadCount > 0 && (
+                        <span
+                          className="og-bots__subbot-activity-unread"
+                          data-testid="bot-row-subbot-unread"
+                        >
+                          {childActivity.unreadCount > 99 ? '99+' : childActivity.unreadCount}
+                        </span>
+                      )}
                     </span>
                   )}
                   {queuedCount > 0 && (
@@ -814,8 +906,8 @@ export function BotListView({
           )}
           <IconButton
             icon={Pencil}
-            label={`Edit ${bot.name}`}
-            tip="Edit bot"
+            label={isSubBot ? `Edit team member ${bot.name}` : `Edit ${bot.name}`}
+            tip={isSubBot ? 'Edit team member' : 'Edit bot'}
             size="sm"
             disabled={Boolean(degraded)}
             onClick={(event) => {
@@ -825,8 +917,8 @@ export function BotListView({
           />
           <IconButton
             icon={Trash2}
-            label={`Delete ${bot.name}`}
-            tip="Delete bot"
+            label={isSubBot ? `Delete team member ${bot.name}` : `Delete ${bot.name}`}
+            tip={isSubBot ? 'Delete team member' : 'Delete bot'}
             size="sm"
             disabled={Boolean(degraded)}
             onClick={(event) => {
@@ -835,6 +927,41 @@ export function BotListView({
             }}
           />
         </div>
+      </>
+    )
+
+    if (hasChildren) {
+      return (
+        <li
+          key={bot.id}
+          className={cx(
+            'og-bots__parent-group',
+            isExpanded && 'og-bots__parent-group--expanded',
+          )}
+          data-testid="bot-parent-group"
+          data-parent-bot-id={bot.id}
+          data-expanded={isExpanded ? 'true' : 'false'}
+          data-child-count={String(children.length)}
+        >
+          <div {...rowProps}>{rowInner}</div>
+          {isExpanded && (
+            <ul
+              id={subListDomId}
+              className="og-bots__sublist"
+              data-testid="bot-sublist"
+              data-parent-bot-id={bot.id}
+              aria-label={`Team members of ${bot.name}`}
+            >
+              {children.map((childRow) => renderBotRow(childRow))}
+            </ul>
+          )}
+        </li>
+      )
+    }
+
+    return (
+      <li key={bot.id} {...rowProps}>
+        {rowInner}
       </li>
     )
   }
@@ -931,7 +1058,7 @@ export function BotListView({
           </EmptyState>
         ) : viewModel.isFlat ? (
           <ul className="og-bots__list" data-testid="bots-list">
-            {viewModel.flatBots.map((bot) => renderBotRow(bot))}
+            {viewModel.flatRows.map((row) => renderBotRow(row))}
           </ul>
         ) : (
           <div className="og-bots__sections" data-testid="bots-list">
@@ -957,7 +1084,7 @@ export function BotListView({
                   data-group-id={section.id}
                   {...(section.builtin ? { 'data-builtin-group': section.builtin } : {})}
                   data-collapsed={section.collapsed ? 'true' : 'false'}
-                  data-bot-count={String(section.totalBotCount)}
+                  data-bot-count={String(section.topLevelCount)}
                   data-drop-target={isDropTarget ? 'true' : 'false'}
                   aria-label={section.name}
                   onDragOver={(event) => handleSectionDragOver(event, section)}
@@ -1052,7 +1179,7 @@ export function BotListView({
                           {section.name}
                         </span>
                         <span className="og-bots__group-count" data-testid="bot-group-count">
-                          {section.totalBotCount}
+                          {section.topLevelCount}
                         </span>
                         {section.hasBusy && (
                           <span
@@ -1139,9 +1266,7 @@ export function BotListView({
                         </div>
                       ) : (
                         <ul className="og-bots__list og-bots__group-list">
-                          {section.rows.map((row) =>
-                            renderBotRow(row.bot, { depth: row.depth, parentName: row.parentName }),
-                          )}
+                          {section.rows.map((row) => renderBotRow(row))}
                         </ul>
                       )}
                     </div>
@@ -2022,18 +2147,27 @@ function BotChatView({
 
   const isRootBot = bot.parentBotId === null
   const isSubBot = !isRootBot
+  const subBotEntryOrigin = useBots((state) => state.subBotEntryOrigin)
   const parentBot = isSubBot ? (allBots.find((b) => b.id === bot.parentBotId) ?? null) : null
   const inheritedSectionName = useMemo(() => {
     if (!isSubBot || !parentBot?.groupId) return null
     return groups.find((g) => g.id === parentBot.groupId)?.name ?? null
   }, [isSubBot, parentBot?.groupId, groups])
+  const backToMembers = isSubBot && parentBot !== null && subBotEntryOrigin === 'members'
   const handleBackNavigation = useCallback(() => {
-    if (isSubBot && parentBot) {
+    if (backToMembers && parentBot) {
       void openBot(parentBot.id, { subView: 'members' })
       return
     }
     showList()
-  }, [isSubBot, parentBot, openBot, showList])
+  }, [backToMembers, parentBot, openBot, showList])
+  const handleOpenParentMembers = useCallback(() => {
+    if (parentBot) {
+      void openBot(parentBot.id, { subView: 'members' })
+      return
+    }
+    showList()
+  }, [parentBot, openBot, showList])
   const teamMemberCount = bot.team?.memberCount ?? 0
   const teamActiveMemberCount = bot.team?.activeMemberCount ?? 0
   const teamLatestSeq = bot.team?.latestSeq ?? 0
@@ -2228,11 +2362,11 @@ function BotChatView({
       onKeyDown={handlePaneKeyDown}
     >
       <header className="og-bots__header">
-        {(isSubBot || !isWide) && (
+        {(backToMembers || !isWide) && (
           <IconButton
             icon={ArrowLeft}
-            label={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
-            tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots list'}
+            label={backToMembers && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
+            tip={backToMembers && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots list'}
             size="sm"
             onClick={handleBackNavigation}
             data-testid="bot-back"
@@ -2424,7 +2558,7 @@ function BotChatView({
             className="og-bots__subbot-parent-btn"
             data-testid="bot-subbot-parent-badge"
             title={parentBot ? `Back to ${parentBot.name}’s members` : 'Members'}
-            onClick={handleBackNavigation}
+            onClick={handleOpenParentMembers}
           >
             <Users className="og-bots__subbot-bar-icon" aria-hidden />
             <span>

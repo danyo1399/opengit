@@ -89,10 +89,12 @@ import {
   reorderBotGroupIds,
   resolveQuoteAuthorLabel,
   transcriptHasMessageId,
+  type BotChildActivitySummary,
   type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotMessageSearchHit,
+  type BotRenderRow,
   type BotRenderSection,
 } from '@shared/bots'
 import type {
@@ -714,6 +716,7 @@ function BotListPanel({
   const bots = useRemoteBots((state) => state.bots)
   const groups = useRemoteBots((state) => state.groups)
   const builtinGroupCollapsed = useRemoteBots((state) => state.builtinGroupCollapsed)
+  const expandedParentIds = useRemoteBots((state) => state.expandedParentIds)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const skillLibraryOpen = useRemoteBots((state) => state.skillLibraryOpen)
   const loaded = useRemoteBots((state) => state.loaded)
@@ -725,6 +728,7 @@ function BotListPanel({
   const serverTheme = useRemoteBots((state) => state.serverTheme)
   const zoomPercent = useRemoteBots((state) => state.zoomPercent)
   const openBot = useRemoteBots((state) => state.openBot)
+  const toggleParentExpanded = useRemoteBots((state) => state.toggleParentExpanded)
   const setBotPinned = useRemoteBots((state) => state.setBotPinned)
   const createGroup = useRemoteBots((state) => state.createGroup)
   const renameGroup = useRemoteBots((state) => state.renameGroup)
@@ -1012,11 +1016,19 @@ function BotListPanel({
     setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
   }
 
+  const formatCollapsedChildActivityLabel = (activity: BotChildActivitySummary): string => {
+    const parts: string[] = []
+    if (activity.hasBusy) parts.push('working')
+    else if (activity.hasWaitingApproval) parts.push('waiting for approval')
+    if (activity.unreadCount > 0) parts.push(`${activity.unreadCount} unread`)
+    return parts.length > 0 ? `Team members: ${parts.join(', ')}` : 'Team members'
+  }
+
   const renderBotRow = (
-    bot: RemoteWebBotSummary,
-    options: { depth?: number; parentName?: string | null; inPinnedSection?: boolean } = {},
+    row: BotRenderRow<RemoteWebBotSummary>,
+    options: { inPinnedSection?: boolean } = {},
   ) => {
-    const depth = options.depth ?? 0
+    const { bot, depth, children, childActivity } = row
     const inPinnedSection = options.inPinnedSection ?? false
     const preview = bot.compacting
       ? 'Compacting…'
@@ -1034,12 +1046,22 @@ function BotListPanel({
     const compactTime = formatCompactRelativeTime(timestamp)
     const fullTime = formatBotRowFullTimestamp(timestamp)
     const parentName =
-      options.parentName !== undefined
-        ? options.parentName
+      row.parentName !== null
+        ? row.parentName
         : bot.parentBotId
           ? (botNameById.get(bot.parentBotId) ?? bot.parentBotId)
           : null
     const isSubBot = bot.parentBotId !== null
+    const hasChildren = !isSubBot && children.length > 0
+    const isExpanded = hasChildren && Boolean(expandedParentIds[bot.id])
+    const subListDomId = hasChildren ? `rw-bot-sublist-${bot.id}` : undefined
+    const hasCollapsedChildActivity =
+      hasChildren &&
+      !isExpanded &&
+      (childActivity.hasBusy || childActivity.hasWaitingApproval || childActivity.unreadCount > 0)
+    const collapsedChildActivityLabel = hasCollapsedChildActivity
+      ? formatCollapsedChildActivityLabel(childActivity)
+      : ''
     const isSelected = activeBotId === bot.id
     const isMenuOpen = botMenuTargetId === bot.id
     const queuedCount = bot.queuedCount ?? 0
@@ -1047,48 +1069,77 @@ function BotListPanel({
     const teamMemberCount = !isSubBot ? (bot.team?.memberCount ?? 0) : 0
     const teamActiveMemberCount = !isSubBot ? (bot.team?.activeMemberCount ?? 0) : 0
     const hasBadges =
-      activeTasksCount > 0 || teamMemberCount > 0 || queuedCount > 0 || bot.unread > 0
+      activeTasksCount > 0 ||
+      teamMemberCount > 0 ||
+      hasCollapsedChildActivity ||
+      queuedCount > 0 ||
+      bot.unread > 0
     const cliTooltip =
       bot.cliHarnessAvailable === false
         ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
         : `${cliBotHarnessDisplayName(bot.cliHarnessId)}${bot.cliModel ? ` · ${bot.cliModel}` : ''}`
 
-    return (
-      <li
-        key={bot.id}
-        className={cx(
-          'rw-bot-row',
-          bot.pinned && 'rw-bot-row--pinned',
-          isSelected && 'rw-bot-row--selected',
-          isMenuOpen && 'rw-bot-row--menu-open',
-          depth > 0 && 'rw-bot-row--sub-bot',
-          depth > 1 && 'rw-bot-row--sub-bot-deep',
+    const rowClassName = cx(
+      'rw-bot-row',
+      bot.pinned && 'rw-bot-row--pinned',
+      isSelected && 'rw-bot-row--selected',
+      isMenuOpen && 'rw-bot-row--menu-open',
+      hasChildren && 'rw-bot-row--parent',
+      isExpanded && 'rw-bot-row--parent-expanded',
+      depth > 0 && 'rw-bot-row--sub-bot',
+      depth > 1 && 'rw-bot-row--sub-bot-deep',
+    )
+    const rowProps = {
+      className: rowClassName,
+      'data-testid': 'bot-row',
+      'data-bot-id': bot.id,
+      'data-bot-backend': bot.backend ?? 'pi',
+      'data-cli-harness': bot.cliHarnessId ?? '',
+      'data-parent-bot-id': bot.parentBotId ?? '',
+      'data-group-id': bot.groupId ?? '',
+      'data-sub-bot': isSubBot ? 'true' : 'false',
+      'data-pinned': bot.pinned ? 'true' : 'false',
+      'data-busy': bot.busy ? 'true' : 'false',
+      'data-unread': String(bot.unread),
+      'data-queued-count': String(queuedCount),
+      draggable: !degraded && !isSubBot,
+      onDragStart: !isSubBot ? (event: DragEvent) => handleBotDragStart(event, bot) : undefined,
+      onDragEnd: !isSubBot ? clearDragState : undefined,
+      onContextMenu: (event: ReactMouseEvent) => {
+        event.preventDefault()
+        botMenuTriggerRef.current = event.currentTarget.querySelector<HTMLElement>('.rw-bot-row__btn')
+        setBotMenuTargetId(bot.id)
+      },
+    }
+
+    const rowInner = (
+      <>
+        {hasChildren && (
+          <button
+            type="button"
+            className="rw-bot-row__expand-btn"
+            data-testid="bot-row-expand-toggle"
+            aria-expanded={isExpanded}
+            aria-controls={subListDomId}
+            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${children.length} ${children.length === 1 ? 'team member' : 'team members'} of ${bot.name}`}
+            title={`${isExpanded ? 'Collapse' : 'Expand'} ${children.length} ${children.length === 1 ? 'team member' : 'team members'}`}
+            onClick={(event) => {
+              event.stopPropagation()
+              toggleParentExpanded(bot.id)
+            }}
+          >
+            {isExpanded ? (
+              <ChevronDown className="rw-icon-xs" aria-hidden />
+            ) : (
+              <ChevronRight className="rw-icon-xs" aria-hidden />
+            )}
+          </button>
         )}
-        data-testid="bot-row"
-        data-bot-id={bot.id}
-        data-bot-backend={bot.backend ?? 'pi'}
-        data-cli-harness={bot.cliHarnessId ?? ''}
-        data-parent-bot-id={bot.parentBotId ?? ''}
-        data-group-id={bot.groupId ?? ''}
-        data-sub-bot={isSubBot ? 'true' : 'false'}
-        data-pinned={bot.pinned ? 'true' : 'false'}
-        data-busy={bot.busy ? 'true' : 'false'}
-        data-unread={String(bot.unread)}
-        data-queued-count={String(queuedCount)}
-        draggable={!degraded && !isSubBot}
-        onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
-        onDragEnd={!isSubBot ? clearDragState : undefined}
-        onContextMenu={(event) => {
-          event.preventDefault()
-          botMenuTriggerRef.current = event.currentTarget.querySelector<HTMLElement>('.rw-bot-row__btn')
-          setBotMenuTargetId(bot.id)
-        }}
-      >
         <button
           type="button"
           className={cx('rw-bot-row__btn', bot.unread > 0 && 'rw-bot-row__btn--unread')}
           aria-current={isSelected ? 'page' : undefined}
-          onClick={() => void openBot(bot.id)}
+          onClick={() => void openBot(bot.id, { origin: 'list' })}
         >
           <BotAvatar bot={bot} size="md" />
           <span className="rw-bot-row__content">
@@ -1167,6 +1218,44 @@ function BotListPanel({
                       <span>{teamMemberCount}</span>
                     </span>
                   )}
+                  {hasCollapsedChildActivity && (
+                    <span
+                      className={cx(
+                        'rw-bot-row__subbot-activity',
+                        childActivity.hasBusy && 'rw-bot-row__subbot-activity--busy',
+                        !childActivity.hasBusy && childActivity.hasWaitingApproval && 'rw-bot-row__subbot-activity--waiting',
+                      )}
+                      data-testid="bot-row-subbot-activity"
+                      data-child-unread={String(childActivity.unreadCount)}
+                      data-child-busy={childActivity.hasBusy ? 'true' : 'false'}
+                      data-child-waiting={childActivity.hasWaitingApproval ? 'true' : 'false'}
+                      title={collapsedChildActivityLabel}
+                      aria-label={collapsedChildActivityLabel}
+                    >
+                      {childActivity.hasBusy && (
+                        <LoaderCircle
+                          className="rw-icon-2xs rw-spin"
+                          data-testid="bot-row-subbot-busy"
+                          aria-hidden
+                        />
+                      )}
+                      {!childActivity.hasBusy && childActivity.hasWaitingApproval && (
+                        <span
+                          className="rw-bot-row__subbot-activity-dot"
+                          data-testid="bot-row-subbot-waiting"
+                          aria-hidden
+                        />
+                      )}
+                      {childActivity.unreadCount > 0 && (
+                        <span
+                          className="rw-bot-row__subbot-activity-unread"
+                          data-testid="bot-row-subbot-unread"
+                        >
+                          {childActivity.unreadCount > 99 ? '99+' : childActivity.unreadCount}
+                        </span>
+                      )}
+                    </span>
+                  )}
                   {queuedCount > 0 && (
                     <span
                       className={cx(
@@ -1214,6 +1303,41 @@ function BotListPanel({
             <Ellipsis className="rw-icon" aria-hidden />
           </button>
         )}
+      </>
+    )
+
+    if (hasChildren) {
+      return (
+        <li
+          key={bot.id}
+          className={cx(
+            'rw-bot-parent-group',
+            isExpanded && 'rw-bot-parent-group--expanded',
+          )}
+          data-testid="bot-parent-group"
+          data-parent-bot-id={bot.id}
+          data-expanded={isExpanded ? 'true' : 'false'}
+          data-child-count={String(children.length)}
+        >
+          <div {...rowProps}>{rowInner}</div>
+          {isExpanded && (
+            <ul
+              id={subListDomId}
+              className="rw-bot-sublist"
+              data-testid="bot-sublist"
+              data-parent-bot-id={bot.id}
+              aria-label={`Team members of ${bot.name}`}
+            >
+              {children.map((childRow) => renderBotRow(childRow, { inPinnedSection }))}
+            </ul>
+          )}
+        </li>
+      )
+    }
+
+    return (
+      <li key={bot.id} {...rowProps}>
+        {rowInner}
       </li>
     )
   }
@@ -1312,7 +1436,7 @@ function BotListPanel({
           </div>
         ) : viewModel.isFlat ? (
           <ul className="rw-bot-list" data-testid="bots-list">
-            {viewModel.flatBots.map((bot) => renderBotRow(bot))}
+            {viewModel.flatRows.map((row) => renderBotRow(row))}
           </ul>
         ) : (
           <div className="rw-bot-sections" data-testid="bots-list">
@@ -1340,7 +1464,7 @@ function BotListPanel({
                   data-group-id={section.id}
                   {...(section.builtin ? { 'data-builtin-group': section.builtin } : {})}
                   data-collapsed={section.collapsed ? 'true' : 'false'}
-                  data-bot-count={String(section.totalBotCount)}
+                  data-bot-count={String(section.topLevelCount)}
                   data-drop-target={isDropTarget ? 'true' : 'false'}
                   aria-label={section.name}
                   onDragOver={(event) => handleSectionDragOver(event, section)}
@@ -1399,7 +1523,7 @@ function BotListPanel({
                           <Pin className="rw-icon-2xs rw-pin-icon" aria-hidden />
                         )}
                         <span className="rw-bot-group__count" data-testid="bot-group-count">
-                          {section.totalBotCount}
+                          {section.topLevelCount}
                         </span>
                         {section.hasBusy && (
                           <span
@@ -1490,9 +1614,7 @@ function BotListPanel({
                       ) : (
                         <ul className="rw-bot-list rw-bot-group__list">
                           {section.rows.map((row) =>
-                            renderBotRow(row.bot, {
-                              depth: row.depth,
-                              parentName: row.parentName,
+                            renderBotRow(row, {
                               inPinnedSection: section.kind === 'pinned',
                             }),
                           )}
@@ -1529,7 +1651,7 @@ function BotListPanel({
         <BotRowActionMenu
           bot={botMenuTarget}
           degraded={Boolean(degraded)}
-          onOpenChat={(targetId) => void openBot(targetId)}
+          onOpenChat={(targetId) => void openBot(targetId, { origin: 'list' })}
           onOpenTeam={(targetId) => void openBot(targetId, { subView: 'team' })}
           onOpenMembers={(targetId) => void openBot(targetId, { subView: 'members' })}
           onMarkRead={(targetId) => void markRead(targetId)}
@@ -1615,7 +1737,7 @@ function BotListPanel({
                 data-testid="bot-group-action-delete"
                 onClick={() => {
                   const targetGroup = groupMenuSection.group!
-                  const count = Math.max(groupMenuSection.assignedCount, groupMenuSection.totalBotCount)
+                  const count = Math.max(groupMenuSection.assignedCount, groupMenuSection.topLevelCount)
                   closeGroupMenu({ restoreFocus: false })
                   onRequestDeleteGroup(targetGroup, count)
                 }}
@@ -1729,18 +1851,27 @@ function BotChatPanel({
 
   const isSubBot = bot.parentBotId !== null
   const isRootBot = !isSubBot
+  const subBotEntryOrigin = useRemoteBots((state) => state.subBotEntryOrigin)
   const parentBot = isSubBot ? (allBots.find((candidate) => candidate.id === bot.parentBotId) ?? null) : null
   const inheritedSectionName = useMemo(() => {
     if (!isSubBot || !parentBot?.groupId) return null
     return groups.find((group) => group.id === parentBot.groupId)?.name ?? null
   }, [isSubBot, parentBot?.groupId, groups])
+  const backToMembers = isSubBot && parentBot !== null && subBotEntryOrigin === 'members'
   const handleBackNavigation = useCallback(() => {
-    if (isSubBot && parentBot) {
+    if (backToMembers && parentBot) {
       void openBot(parentBot.id, { subView: 'members' })
       return
     }
     showList()
-  }, [isSubBot, parentBot, openBot, showList])
+  }, [backToMembers, parentBot, openBot, showList])
+  const handleOpenParentMembers = useCallback(() => {
+    if (parentBot) {
+      void openBot(parentBot.id, { subView: 'members' })
+      return
+    }
+    showList()
+  }, [parentBot, openBot, showList])
 
   const [activeSubView, setActiveSubView] = useState<RemoteBotSubView>('chat')
   const [menuOpen, setMenuOpen] = useState(false)
@@ -2581,9 +2712,9 @@ function BotChatPanel({
       <header className="rw-topbar rw-topbar--chat">
         <button
           type="button"
-          className={cx('rw-icon-btn', !isSubBot && 'rw-mobile-only')}
-          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
-          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
+          className={cx('rw-icon-btn', !backToMembers && 'rw-mobile-only')}
+          aria-label={backToMembers && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
+          title={backToMembers && parentBot ? `Back to ${parentBot.name}’s members` : 'Back to bots'}
           data-testid="bot-back"
           onClick={handleBackNavigation}
         >
@@ -2759,7 +2890,7 @@ function BotChatPanel({
             type="button"
             className="rw-subbot-bar__parent-btn"
             data-testid="bot-subbot-parent-badge"
-            onClick={handleBackNavigation}
+            onClick={handleOpenParentMembers}
           >
             <Users className="rw-icon-xs" aria-hidden />
             <span>
