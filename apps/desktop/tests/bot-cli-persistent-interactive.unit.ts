@@ -24,6 +24,7 @@ import {
   createAntigravityCliBotAdapter,
   createCliBotBackendRegistry,
   createCliBotSessionHandle,
+  DEFAULT_MCP_READINESS_TIMEOUT_MS,
   DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS,
   DEFAULT_READINESS_TIMEOUT_MS,
   detectAntigravityPtySignals,
@@ -1289,6 +1290,7 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     await vi.waitFor(
       async () => {
         const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
         expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Active turn 1 finished'))).toBe(
           true,
         )
@@ -1517,6 +1519,7 @@ async function createControlledSessionFixture(opts?: {
     onTerminalData: (chunk) => terminalChunks.push(chunk),
     timings: {
       readinessTimeoutMs: 2_000,
+      mcpReadinessTimeoutMs: 0,
       readyAfterOutputMs: 120,
       promptAcceptanceTimeoutMs: 220,
       cancelGraceMs: 200,
@@ -1621,7 +1624,7 @@ async function createControlledSessionFixture(opts?: {
       events.push(ev as AgentChatEvent)
     }
   })
-  return { homeDir, handle, diagnostics, events, terminalChunks, spawned }
+  return { homeDir, mcpBridge, handle, diagnostics, events, terminalChunks, spawned }
 }
 
 describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue #212)', () => {
@@ -2228,7 +2231,13 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       initialModel: null,
       initialReasoningEffort: null,
       initialConversationId: null,
-      timings: { readinessTimeoutMs: 2_000, promptAcceptanceTimeoutMs: 120, activeSyncPollMs: 25, submitDelayMs: 5 },
+      timings: {
+        readinessTimeoutMs: 2_000,
+        mcpReadinessTimeoutMs: 0,
+        promptAcceptanceTimeoutMs: 120,
+        activeSyncPollMs: 25,
+        submitDelayMs: 5,
+      },
       beforeSettle: ({ outcome }) => {
         beforeSettleOutcome = outcome
         return { continueMessage: 'Should never be sent on timeout error!' }
@@ -2752,7 +2761,7 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
           initialModel: null,
           initialReasoningEffort: null,
           initialConversationId: 'conv-prespawn-1',
-          timings: { readinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+          timings: { readinessTimeoutMs: 10_000, mcpReadinessTimeoutMs: 0, promptAcceptanceTimeoutMs: 10_000 },
           createPty: () => {
             createPtyCalls++
             throw new Error('createPty must not be called after abort/dispose')
@@ -3236,7 +3245,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     {
       const f = await createControlledSessionFixture({
         initialConversationId: 'conv-expected-resumed',
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Resumed turn with mismatched stale hook')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3271,7 +3285,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     //     and staleConversationIds from resetConversation() are ignored!
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
 
       // Launch #1 becomes ready with conv-old-1, then resetConversation() stops PTY #1 and records conv-old-1 stale.
@@ -3337,7 +3356,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
         initialReasoningEffort: null,
         initialConversationId: null,
         onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
         createPty: () => {
           const idx = spawnIdx++
           let live = true
@@ -3609,7 +3633,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // (a) Un-echoed 'Apple' does not strip 'A' from genuine 'Auto mode' or 'Antigravity CLI ready'
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed Apple')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3635,7 +3664,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // (b) Un-echoed single-char 'A' does not strip 'A' from genuine 'Antigravity CLI ready'
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed A')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3658,7 +3692,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // (c) Un-echoed 'hello > test' does not swallow a subsequent genuine '> ' prompt
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed hello > test')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3681,7 +3720,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // (d) Un-echoed '>' cleared by full-screen clear (`\x1b[2J`), so genuine '> ' resolves immediately
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed > then clear screen')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3704,7 +3748,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     // (e) Un-echoed '>' cleared by genuine non-echo visible output, so later genuine '> ' resolves immediately
     {
       const f = await createControlledSessionFixture({
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed > then non-echo output')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -3730,7 +3779,12 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       let clockMs = 1_000_000
       const f = await createControlledSessionFixture({
         now: () => clockMs,
-        timings: { readinessTimeoutMs: 1_500, readyAfterOutputMs: 600, promptAcceptanceTimeoutMs: 600 },
+        timings: {
+          readinessTimeoutMs: 1_500,
+          mcpReadinessTimeoutMs: 0,
+          readyAfterOutputMs: 600,
+          promptAcceptanceTimeoutMs: 600,
+        },
       })
       const p = f.handle.prompt('Prompt after un-echoed > TTL expiry')
       await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
@@ -4140,5 +4194,598 @@ describe('Antigravity CLI approval guard, auto-update suppression, and version d
     expect(captured.result?.text).toMatch(/blocked|incompatible/i)
     // No broken sub-bot record was created on disk!
     expect((await svc.api.list()).bots.some((b) => b.name === 'Blocked CLI Sub-Bot')).toBe(false)
+  })
+})
+
+describe('Local MCP bridge readiness gating on cold and restarted launches (Issue #239)', () => {
+  async function readBotMcpConfig(homeDir: string): Promise<{ url: string; token: string; sessionId: string }> {
+    const cfgPath = path.join(homeDir, '.agents', 'plugins', 'opengit-bot', 'mcp_config.json')
+    const raw = JSON.parse(await fs.readFile(cfgPath, 'utf8')) as {
+      mcpServers?: { tools?: { url?: string; serverUrl?: string; headers?: { Authorization?: string } } }
+    }
+    const server = raw.mcpServers?.tools
+    const url = server?.url ?? server?.serverUrl ?? ''
+    const auth = server?.headers?.Authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const match = /\/mcp\/([^/]+)$/.exec(url)
+    return { url, token, sessionId: match?.[1] ?? '' }
+  }
+
+  async function postMcpRpc(
+    url: string,
+    token: string | null,
+    body: unknown,
+  ): Promise<{ status: number; text: string }> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (token !== null) headers.authorization = `Bearer ${token}`
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })
+    return { status: res.status, text: await res.text() }
+  }
+
+  it('1. waits for tools/list arriving after PTY ready_signal on cold start, executes Turn 1 MCP tools, and adds 0ms wait on warm Turn 2+ (FR-1, FR-3, FR-5)', async () => {
+    expect(DEFAULT_MCP_READINESS_TIMEOUT_MS).toBe(10_000)
+
+    const dir = await makeTempDir('opengit-cli-mcp-239-cold-')
+    const binDir = await makeTempDir('opengit-fake-agy-239-cold-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-239-cold',
+      mcpStartupDelayMs: 550,
+      turns: [
+        {
+          mcpCalls: [{ name: 'add_rule', args: { content: 'Always wait for MCP tools on Turn 1.' } }],
+          response: 'Turn 1 executed add_rule over MCP cleanly.',
+        },
+        {
+          response: 'Warm Turn 2 ran with zero MCP wait.',
+        },
+      ],
+    })
+
+    const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      onCliLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+      cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 5_000 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Cold MCP Bot',
+      about: 'Tests Turn 1 MCP readiness gate.',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    const t1Start = Date.now()
+    await svc.api.prompt(bot.id, 'Run Turn 1 with MCP tool')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 1 executed add_rule over MCP cleanly.')),
+        ).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+    expect(Date.now() - t1Start).toBeGreaterThanOrEqual(450)
+
+    // Verify Turn 1 prompt arrived AFTER startup MCP tools/list completed and tool actually ran!
+    const turnsAfter1 = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+    expect(turnsAfter1).toHaveLength(1)
+    expect(turnsAfter1[0].mcpToolsReadyAtPrompt).toBe(true)
+    expect(turnsAfter1[0].mcpReadyAt).toBeTypeOf('number')
+    expect(turnsAfter1[0].receivedAt!).toBeGreaterThanOrEqual(turnsAfter1[0].mcpReadyAt!)
+
+    // Verify rule was persisted by Turn 1's MCP tool call!
+    const rules = (await svc.api.listKnowledge(bot.id)).filter((k) => k.kind === 'rule')
+    expect(rules.some((r) => r.content.includes('Always wait for MCP tools on Turn 1.'))).toBe(true)
+
+    // Verify event ordering: readiness_resolved -> mcp_ready -> prompt_write!
+    const launch1Events = diagnostics.filter((e) => e.launchAttempt === 1)
+    const idxPtyReady = launch1Events.findIndex((e) => e.type === 'readiness_resolved')
+    const idxMcpReady = launch1Events.findIndex((e) => e.type === 'mcp_ready')
+    const idxPromptWrite = launch1Events.findIndex((e) => e.type === 'prompt_write')
+    expect(idxPtyReady).toBeGreaterThanOrEqual(0)
+    expect(idxMcpReady).toBeGreaterThan(idxPtyReady)
+    expect(idxPromptWrite).toBeGreaterThan(idxMcpReady)
+
+    const mcpReadyEv = launch1Events[idxMcpReady]
+    expect(mcpReadyEv).toMatchObject({
+      type: 'mcp_ready',
+      botId: bot.id,
+      harnessId: 'antigravity',
+      launchAttempt: 1,
+      resumed: false,
+      mcpInitializeObserved: true,
+      mcpToolsListObserved: true,
+    })
+    expect(mcpReadyEv.turnId).toBeTruthy()
+    expect(mcpReadyEv.requestId).toBeTruthy()
+    expect(mcpReadyEv.mcpElapsedMs).toBeGreaterThanOrEqual(450)
+
+    // Warm Turn 2 incurs 0ms MCP wait and does not emit a second mcp_ready.
+    const t2Start = Date.now()
+    await svc.api.prompt(bot.id, 'Warm Turn 2 prompt')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Warm Turn 2 ran with zero MCP wait.')),
+        ).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+    expect(Date.now() - t2Start).toBeLessThan(450)
+    expect(diagnostics.filter((e) => e.type === 'mcp_ready')).toHaveLength(1)
+
+    // Verify cli-lifecycle.jsonl persisted mcp_ready with zero tokens/secrets/prompt text.
+    const lifecyclePath = cliBotLifecycleLogFilePath(path.join(dir, 'bots', bot.id))
+    const rawLifecycle = await fs.readFile(lifecyclePath, 'utf8')
+    expect(rawLifecycle).toContain('"type":"mcp_ready"')
+    expect(rawLifecycle).not.toContain('Run Turn 1 with MCP tool')
+    expect(rawLifecycle).not.toMatch(/Bearer\s+[A-Za-z0-9_-]{12,}/)
+    expect(rawLifecycle).not.toContain('http://127.0.0.1')
+  })
+
+  it('2. resolves immediately when batched tools/list arrives before PTY ready_signal (FR-1, FR-3)', async () => {
+    const dir = await makeTempDir('opengit-cli-mcp-239-early-')
+    const binDir = await makeTempDir('opengit-fake-agy-239-early-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-239-early',
+      startupDelayMs: 420,
+      mcpStartupDelayMs: 10,
+      batchMcpStartup: true,
+      turns: [{ response: 'Dispatched immediately once PTY became ready.' }],
+    })
+
+    const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      onCliLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+      cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 5_000 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Early MCP Bot',
+      about: 'MCP ready before PTY ready.',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.prompt(bot.id, 'Early MCP test prompt')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Dispatched immediately once PTY became ready.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+
+    const idxMcpReady = diagnostics.findIndex((e) => e.type === 'mcp_ready')
+    const idxPtyReady = diagnostics.findIndex((e) => e.type === 'readiness_resolved')
+    const idxPromptWrite = diagnostics.findIndex((e) => e.type === 'prompt_write')
+    expect(idxMcpReady).toBeGreaterThanOrEqual(0)
+    expect(idxPtyReady).toBeGreaterThan(idxMcpReady)
+    expect(idxPromptWrite).toBeGreaterThan(idxPtyReady)
+    expect(diagnostics[idxMcpReady]).toMatchObject({
+      mcpInitializeObserved: true,
+      mcpToolsListObserved: true,
+    })
+    // Prompt write happened immediately after readiness_resolved (< 150ms delta).
+    expect(diagnostics[idxPromptWrite].at - diagnostics[idxPtyReady].at).toBeLessThan(150)
+  })
+
+  it('3. rotates mcpBinding on model/effort restart, crash recovery, New conversation, and idle-disposal resume, rejecting unauthenticated/revoked/prior-session spoofing (FR-2, FR-3)', async () => {
+    const f = await createControlledSessionFixture({
+      emitReadyOnSpawn: true,
+      timings: {
+        readinessTimeoutMs: 2_000,
+        mcpReadinessTimeoutMs: 5_000,
+        promptAcceptanceTimeoutMs: 2_000,
+      },
+    })
+
+    // Launch 1 (cold start)
+    const p1 = f.handle.prompt('Turn 1 cold')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    await vi.waitFor(() => expect(f.diagnostics.some((d) => d.launchAttempt === 1 && d.type === 'readiness_resolved')).toBe(true))
+    await new Promise((r) => setTimeout(r, 80))
+    expect(f.spawned[0].promptWrites).toHaveLength(0)
+
+    const cfg1 = await readBotMcpConfig(f.homeDir)
+    expect(cfg1.sessionId).toBeTruthy()
+    expect(f.mcpBridge.hasActiveSession(cfg1.sessionId)).toBe(true)
+
+    // Unauthenticated & wrong-token requests cannot satisfy readiness.
+    expect((await postMcpRpc(cfg1.url, null, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401)
+    expect((await postMcpRpc(cfg1.url, 'bad-token', { jsonrpc: '2.0', id: 2, method: 'tools/list' })).status).toBe(401)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(f.spawned[0].promptWrites).toHaveLength(0)
+
+    // Authenticated initialize + tools/list on Launch 1 unblocks Turn 1.
+    expect((await postMcpRpc(cfg1.url, cfg1.token, { jsonrpc: '2.0', id: 3, method: 'initialize', params: {} })).status).toBe(200)
+    expect((await postMcpRpc(cfg1.url, cfg1.token, { jsonrpc: '2.0', id: 4, method: 'tools/list' })).status).toBe(200)
+    await vi.waitFor(() => expect(f.spawned[0].promptWrites).toHaveLength(1), { timeout: 2_000 })
+    await f.spawned[0].appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-rotate-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn 1 done',
+    })
+    await p1
+
+    // Restart via updateCliConfig (model/effort change) -> revokes Launch 1 binding & registers Launch 2 binding!
+    f.handle.updateCliConfig({ model: 'gemini-2.5-flash', reasoningEffort: 'low' })
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(2), { timeout: 2_000 })
+    await vi.waitFor(() => expect(f.diagnostics.some((d) => d.launchAttempt === 2 && d.type === 'readiness_resolved')).toBe(true))
+    expect(f.mcpBridge.hasActiveSession(cfg1.sessionId)).toBe(false)
+
+    const cfg2 = await readBotMcpConfig(f.homeDir)
+    expect(cfg2.sessionId).not.toBe(cfg1.sessionId)
+    expect(cfg2.token).not.toBe(cfg1.token)
+    expect(f.mcpBridge.hasActiveSession(cfg2.sessionId)).toBe(true)
+
+    const p2 = f.handle.prompt('Turn 2 after model restart')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(f.spawned[1].promptWrites).toHaveLength(0)
+
+    // Prior-session (revoked) request MUST return 401 and MUST NOT satisfy Launch 2 readiness!
+    expect((await postMcpRpc(cfg1.url, cfg1.token, { jsonrpc: '2.0', id: 5, method: 'tools/list' })).status).toBe(401)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(f.spawned[1].promptWrites).toHaveLength(0)
+
+    // Launch 2 tools/list unblocks Turn 2.
+    expect((await postMcpRpc(cfg2.url, cfg2.token, { jsonrpc: '2.0', id: 6, method: 'tools/list' })).status).toBe(200)
+    await vi.waitFor(() => expect(f.spawned[1].promptWrites).toHaveLength(1), { timeout: 2_000 })
+    await f.spawned[1].appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-rotate-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn 2 done',
+    })
+    await p2
+
+    // Crash recovery -> revokes Launch 2 binding & Launch 3 waits for fresh tools/list!
+    f.spawned[1].emitExit({ exitCode: 1 })
+    await vi.waitFor(() => expect(f.mcpBridge.hasActiveSession(cfg2.sessionId)).toBe(false))
+
+    const p3 = f.handle.prompt('Turn 3 after crash')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(3), { timeout: 2_000 })
+    await vi.waitFor(() => expect(f.diagnostics.some((d) => d.launchAttempt === 3 && d.type === 'readiness_resolved')).toBe(true))
+    const cfg3 = await readBotMcpConfig(f.homeDir)
+    expect(cfg3.sessionId).not.toBe(cfg2.sessionId)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(f.spawned[2].promptWrites).toHaveLength(0)
+    expect((await postMcpRpc(cfg3.url, cfg3.token, { jsonrpc: '2.0', id: 7, method: 'tools/list' })).status).toBe(200)
+    await vi.waitFor(() => expect(f.spawned[2].promptWrites).toHaveLength(1), { timeout: 2_000 })
+    await f.spawned[2].appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-rotate-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn 3 done',
+    })
+    await p3
+
+    // New conversation (resetConversation) -> revokes Launch 3 binding & Launch 4 waits for fresh tools/list!
+    await f.handle.resetConversation()
+    expect(f.mcpBridge.hasActiveSession(cfg3.sessionId)).toBe(false)
+
+    const p4 = f.handle.prompt('Turn 4 after New conversation')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(4), { timeout: 2_000 })
+    await vi.waitFor(() => expect(f.diagnostics.some((d) => d.launchAttempt === 4 && d.type === 'readiness_resolved')).toBe(true))
+    const cfg4 = await readBotMcpConfig(f.homeDir)
+    expect(cfg4.sessionId).not.toBe(cfg3.sessionId)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(f.spawned[3].promptWrites).toHaveLength(0)
+    expect((await postMcpRpc(cfg4.url, cfg4.token, { jsonrpc: '2.0', id: 8, method: 'tools/list' })).status).toBe(200)
+    await vi.waitFor(() => expect(f.spawned[3].promptWrites).toHaveLength(1), { timeout: 2_000 })
+    await f.spawned[3].appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-rotate-2',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn 4 done',
+    })
+    await p4
+
+    // Also verify idle-disposal / restart resume via full Bots service waits for resumed Launch's tools/list!
+    const svcDir = await makeTempDir('opengit-cli-mcp-239-resume-')
+    const binDir = await makeTempDir('opengit-fake-agy-239-resume-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-239-resume',
+      mcpStartupDelayMs: 420,
+      turns: [
+        { response: 'Before idle disposal' },
+        { response: 'After idle disposal resume' },
+      ],
+    })
+    const resumeDiags: CliBotLifecycleDiagnosticEvent[] = []
+    const svc1 = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => svcDir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      onCliLifecycleDiagnostic: (ev) => resumeDiags.push(ev),
+      cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 5_000 },
+      emitEvent: () => undefined,
+    })
+    const bot = await svc1.api.create({
+      name: 'Resume MCP Bot',
+      about: 'Tests resume MCP readiness.',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+    await svc1.api.prompt(bot.id, 'First turn before idle disposal')
+    await vi.waitFor(
+      async () => {
+        const d = await svc1.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Before idle disposal'))).toBe(
+          true,
+        )
+      },
+      { timeout: 10_000 },
+    )
+    // Simulate idle disposal / app restart by shutting down svc1 and launching svc2 on same dataDir.
+    svc1.shutdown()
+
+    const svc2 = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => svcDir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      onCliLifecycleDiagnostic: (ev) => resumeDiags.push(ev),
+      cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 5_000 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc2.shutdown())
+
+    const resumeStart = Date.now()
+    await svc2.api.prompt(bot.id, 'Resumed Turn 1 after idle disposal')
+    await vi.waitFor(
+      async () => {
+        const d = await svc2.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('After idle disposal resume')),
+        ).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+    expect(Date.now() - resumeStart).toBeGreaterThanOrEqual(350)
+    const resumeTurns = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+    expect(resumeTurns).toHaveLength(2)
+    expect(resumeTurns[1].mcpToolsReadyAtPrompt).toBe(true)
+    const resumedMcpReady = resumeDiags.filter((d) => d.type === 'mcp_ready' && d.resumed === true)
+    expect(resumedMcpReady).toHaveLength(1)
+  })
+
+  it('4. keeps attachTerminal and compact gated on PTY readiness only without blocking on MCP (FR-3)', async () => {
+    const binDir = await makeTempDir('opengit-fake-agy-239-nonblock-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-239-nonblock',
+      omitMcpStartup: true,
+      defaultCompaction: { summary: 'Compacted without MCP' },
+    })
+
+    const homeDir = await makeTempDir('opengit-cli-home-239-nonblock-')
+    const mcpBridge = createBotMcpBridgeServer()
+    closeables.push(() => mcpBridge.close())
+    const adapter = createAntigravityCliBotAdapter({ antigravityBin: fakeCli.binPath })
+    const handle = await createCliBotSessionHandle({
+      botId: 'bot-239-nonblock',
+      getBotName: () => 'Nonblock Bot',
+      homeDir,
+      harnessId: 'antigravity',
+      adapter,
+      mcpBridge,
+      registry: new BotToolRegistry(),
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      initialModel: null,
+      initialReasoningEffort: null,
+      initialConversationId: null,
+      timings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 6_000 },
+    })
+    closeables.push(() => handle.dispose())
+
+    // attachTerminal must resolve immediately on PTY readiness without waiting 6s for MCP.
+    const attachStart = Date.now()
+    const snap = await handle.attachTerminal()
+    expect(snap.attached).toBe(true)
+    expect(snap.live).toBe(true)
+    expect(Date.now() - attachStart).toBeLessThan(2_000)
+    handle.detachTerminal(snap.attachmentId)
+
+    // compact must also resolve immediately on PTY readiness without waiting 6s for MCP.
+    const compactStart = Date.now()
+    const compRes = await handle.compact!()
+    expect(compRes.summary).toMatch(/compacted/i)
+    expect(Date.now() - compactStart).toBeLessThan(2_000)
+  })
+
+  it('5. degrades gracefully on MCP readiness timeout, emits non-sensitive mcp_readiness_timeout, and does not re-wait on warm Turn 2 (FR-4, FR-5)', async () => {
+    const dir = await makeTempDir('opengit-cli-mcp-239-timeout-')
+    const binDir = await makeTempDir('opengit-fake-agy-239-timeout-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const SECRET_PROMPT = 'SUPER_SECRET_TURN_1_PAYLOAD_239'
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-239-timeout',
+      omitMcpStartup: true,
+      turns: [
+        { response: 'Proceeded after MCP timeout.' },
+        { response: 'Warm Turn 2 after timeout.' },
+      ],
+    })
+
+    const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      onCliLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+      cliBotTimings: { ...FAST_TIMINGS, mcpReadinessTimeoutMs: 260 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Timeout Fallback Bot',
+      about: 'Degrades gracefully on MCP timeout.',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    const t1Start = Date.now()
+    await svc.api.prompt(bot.id, SECRET_PROMPT)
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Proceeded after MCP timeout.')),
+        ).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+    expect(Date.now() - t1Start).toBeGreaterThanOrEqual(220)
+
+    const timeoutEvents = diagnostics.filter((d) => d.type === 'mcp_readiness_timeout')
+    expect(timeoutEvents).toHaveLength(1)
+    expect(timeoutEvents[0]).toMatchObject({
+      type: 'mcp_readiness_timeout',
+      botId: bot.id,
+      harnessId: 'antigravity',
+      launchAttempt: 1,
+      mcpInitializeObserved: false,
+      mcpToolsListObserved: false,
+      timeoutMs: 260,
+    })
+    expect(timeoutEvents[0].turnId).toBeTruthy()
+    expect(timeoutEvents[0].requestId).toBeTruthy()
+    expect(timeoutEvents[0].mcpElapsedMs).toBeGreaterThanOrEqual(200)
+
+    // Warm Turn 2 proceeds immediately without waiting another 260ms or emitting a second timeout.
+    await svc.api.prompt(bot.id, 'Warm Turn 2 prompt')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Warm Turn 2 after timeout.')),
+        ).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+    expect(diagnostics.filter((d) => d.type === 'mcp_readiness_timeout')).toHaveLength(1)
+
+    // Verify cli-lifecycle.jsonl contains mcp_readiness_timeout with zero tokens or prompt text.
+    const rawLifecycle = await fs.readFile(cliBotLifecycleLogFilePath(path.join(dir, 'bots', bot.id)), 'utf8')
+    expect(rawLifecycle).toContain('"type":"mcp_readiness_timeout"')
+    expect(rawLifecycle).not.toContain(SECRET_PROMPT)
+    expect(rawLifecycle).not.toMatch(/Bearer\s+[A-Za-z0-9_-]{12,}/)
+    expect(rawLifecycle).not.toContain('http://127.0.0.1')
+  })
+
+  it('6. cancels timers/waiters cleanly with zero prompt bytes written on abort, dispose, and PTY exit during MCP readiness wait (FR-4)', async () => {
+    // 6a. abort() during MCP readiness wait settles promptly with zero prompt bytes and no Esc sent
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Abort while awaiting MCP')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+      await new Promise((r) => setTimeout(r, 30))
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+
+      await f.handle.abort()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.spawned[0].writes).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'aborted')).toBe(true)
+    }
+
+    // 6b. dispose() during MCP readiness wait settles promptly with zero prompt bytes & revokes MCP binding
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('Dispose while awaiting MCP')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+      const cfg = await readBotMcpConfig(f.homeDir)
+      expect(f.mcpBridge.hasActiveSession(cfg.sessionId)).toBe(true)
+
+      f.handle.dispose()
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.mcpBridge.hasActiveSession(cfg.sessionId)).toBe(false)
+    }
+
+    // 6c. PTY exit during MCP readiness wait settles promptly with error, zero prompt bytes, no idle notice, and healthy next launch
+    {
+      const f = await createControlledSessionFixture({
+        emitReadyOnSpawn: true,
+        timings: { readinessTimeoutMs: 2_000, mcpReadinessTimeoutMs: 10_000, promptAcceptanceTimeoutMs: 2_000 },
+      })
+      const started = Date.now()
+      const p = f.handle.prompt('PTY crashes while awaiting MCP')
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(true))
+      await new Promise((r) => setTimeout(r, 30))
+
+      f.spawned[0].emitExit({ exitCode: 137 })
+      await p
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(f.handle.isStreaming).toBe(false)
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'process_exit')).toBe(true)
+      expect(f.events.some((e) => e.type === 'message_end' && typeof e.error === 'string' && /exited/i.test(e.error))).toBe(true)
+      expect(f.events.some((e) => e.type === 'notice' && /process stopped/i.test(e.text))).toBe(false)
+
+      // Next launch recovers cleanly with a fresh MCP binding!
+      const p2 = f.handle.prompt('Recover cleanly after MCP-wait crash')
+      await vi.waitFor(() => expect(f.spawned).toHaveLength(2))
+      await vi.waitFor(() => expect(f.diagnostics.some((d) => d.launchAttempt === 2 && d.type === 'readiness_resolved')).toBe(true))
+      const cfg2 = await readBotMcpConfig(f.homeDir)
+      expect((await postMcpRpc(cfg2.url, cfg2.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(200)
+      await vi.waitFor(() => expect(f.spawned[1].promptWrites).toHaveLength(1), { timeout: 2_000 })
+      await f.spawned[1].appendHook({
+        hookEventName: 'Stop',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastAssistantMessage: 'Recovered cleanly.',
+      })
+      await p2
+    }
   })
 })

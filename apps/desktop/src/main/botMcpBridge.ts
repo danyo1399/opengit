@@ -45,6 +45,12 @@ export interface BotMcpBridgeToolCallEvent {
   blockedReason?: string
 }
 
+export interface BotMcpLifecycleRpcEvent {
+  method: 'initialize' | 'tools/list'
+  sessionId: string
+  at: number
+}
+
 export interface RegisterBotMcpSessionOptions {
   botId: string
   getBotName: () => string
@@ -56,6 +62,8 @@ export interface RegisterBotMcpSessionOptions {
   excludeTools?: ReadonlySet<string>
   recordAudit?: BotToolAuditSink
   onToolExecuted?: (event: BotMcpBridgeToolCallEvent) => void
+  /** Notified after an authenticated, non-revoked `initialize` or `tools/list` JSON-RPC call finishes flushing HTTP 200. */
+  onLifecycleRpc?: (event: BotMcpLifecycleRpcEvent) => void
   /** Optional resolver returning the currently active harness toolCallId for `toolName` (when `PreToolUse` or transcript fired first). */
   resolveActiveToolCallId?: (toolName: string, args?: unknown) => string | undefined
   /** Optional explicit abort signal getter for the currently running CLI turn. */
@@ -223,17 +231,20 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
     return { ok: true, session }
   }
 
-  async function handleRpcCall(session: ActiveMcpSession, rpc: JsonRpcRequest): Promise<unknown | null> {
+  async function handleRpcCall(
+    session: ActiveMcpSession,
+    rpc: JsonRpcRequest,
+  ): Promise<{ reply: unknown | null; lifecycleMethod?: 'initialize' | 'tools/list' }> {
     const method = typeof rpc.method === 'string' ? rpc.method : ''
     const hasId = rpc.id !== undefined && rpc.id !== null
     const id = hasId ? rpc.id : null
 
     if (!hasId || method.startsWith('notifications/')) {
-      return null
+      return { reply: null }
     }
 
     if (method === 'ping' || method === 'server/discover') {
-      return { jsonrpc: '2.0', id, result: {} }
+      return { reply: { jsonrpc: '2.0', id, result: {} } }
     }
 
     if (method === 'initialize') {
@@ -243,33 +254,39 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           ? params.protocolVersion.trim()
           : DEFAULT_PROTOCOL_VERSION
       return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: requestedVersion,
-          capabilities: {
-            tools: { listChanged: false },
-          },
-          serverInfo: {
-            name: 'opengit-bot-tools',
-            version: '1.0.0',
+        reply: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: requestedVersion,
+            capabilities: {
+              tools: { listChanged: false },
+            },
+            serverInfo: {
+              name: 'opengit-bot-tools',
+              version: '1.0.0',
+            },
           },
         },
+        lifecycleMethod: 'initialize',
       }
     }
 
     if (method === 'tools/list') {
       const eligible = listEligibleMcpTools(session)
       return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          tools: eligible.map((entry) => ({
-            name: entry.name,
-            description: entry.tool.description,
-            inputSchema: toMcpInputSchema(entry.tool.parameters),
-          })),
+        reply: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: eligible.map((entry) => ({
+              name: entry.name,
+              description: entry.tool.description,
+              inputSchema: toMcpInputSchema(entry.tool.parameters),
+            })),
+          },
         },
+        lifecycleMethod: 'tools/list',
       }
     }
 
@@ -280,9 +297,11 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
 
       if (!rawToolName) {
         return {
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32602, message: 'Missing required tool name.' },
+          reply: {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Missing required tool name.' },
+          },
         }
       }
 
@@ -295,18 +314,20 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           (isAdminToolName(toolName) || session.registry.get(toolName)?.category === 'admin') &&
           session.isAdminAccess?.() !== true
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [
-              {
-                type: 'text',
-                text: isAdminBlocked
-                  ? `Permission denied: tool "${toolName}" requires user-granted Admin access for bot "${session.botId}".`
-                  : `Tool "${rawToolName}" is not available for bot "${session.botId}".`,
-              },
-            ],
-            isError: true,
+          reply: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: isAdminBlocked
+                    ? `Permission denied: tool "${toolName}" requires user-granted Admin access for bot "${session.botId}".`
+                    : `Tool "${rawToolName}" is not available for bot "${session.botId}".`,
+                },
+              ],
+              isError: true,
+            },
           },
         }
       }
@@ -341,11 +362,13 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
               blockedReason: decision.reason,
             })
             return {
-              jsonrpc: '2.0',
-              id,
-              result: {
-                content: [{ type: 'text', text: decision.reason }],
-                isError: true,
+              reply: {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  content: [{ type: 'text', text: decision.reason }],
+                  isError: true,
+                },
               },
             }
           }
@@ -392,11 +415,13 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           }
         }
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content,
-            ...(result.isError ? { isError: true } : {}),
+          reply: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content,
+              ...(result.isError ? { isError: true } : {}),
+            },
           },
         }
       } catch (error) {
@@ -414,21 +439,50 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           output: message,
         })
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: message }],
-            isError: true,
+          reply: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: message }],
+              isError: true,
+            },
           },
         }
       }
     }
 
     return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
+      reply: {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      },
     }
+  }
+
+  function notifyLifecycleAfterFinish(
+    res: ServerResponse,
+    session: ActiveMcpSession,
+    methods: ReadonlyArray<'initialize' | 'tools/list'>,
+  ): void {
+    if (methods.length === 0 || !session.onLifecycleRpc) return
+    const listener = session.onLifecycleRpc
+    res.once('finish', () => {
+      if (res.statusCode !== 200 || !res.writableFinished || session.revoked) return
+      const at = Date.now()
+      for (const method of methods) {
+        try {
+          listener({ method, sessionId: session.sessionId, at })
+        } catch (error) {
+          log.warn('bot MCP bridge lifecycle observer threw', {
+            botId: session.botId,
+            sessionId: session.sessionId,
+            method,
+            error,
+          })
+        }
+      }
+    })
   }
 
   async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -480,10 +534,16 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
 
     if (Array.isArray(parsed)) {
       const responses: unknown[] = []
+      const lifecycleMethods: Array<'initialize' | 'tools/list'> = []
       for (const item of parsed) {
         if (item && typeof item === 'object' && !Array.isArray(item)) {
-          const reply = await handleRpcCall(session, item as JsonRpcRequest)
-          if (reply !== null) responses.push(reply)
+          const { reply, lifecycleMethod } = await handleRpcCall(session, item as JsonRpcRequest)
+          if (reply !== null) {
+            responses.push(reply)
+            if (lifecycleMethod) {
+              lifecycleMethods.push(lifecycleMethod)
+            }
+          }
         }
       }
       if (responses.length === 0) {
@@ -491,6 +551,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
         res.end()
         return
       }
+      notifyLifecycleAfterFinish(res, session, lifecycleMethods)
       sendJson(res, 200, responses, mcpHeaders)
       return
     }
@@ -504,11 +565,14 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
       return
     }
 
-    const reply = await handleRpcCall(session, parsed as JsonRpcRequest)
+    const { reply, lifecycleMethod } = await handleRpcCall(session, parsed as JsonRpcRequest)
     if (reply === null) {
       res.writeHead(202, { 'Cache-Control': 'no-store', ...mcpHeaders })
       res.end()
       return
+    }
+    if (lifecycleMethod) {
+      notifyLifecycleAfterFinish(res, session, [lifecycleMethod])
     }
     sendJson(res, 200, reply, mcpHeaders)
   }

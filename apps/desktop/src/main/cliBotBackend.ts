@@ -84,7 +84,12 @@ import type {
   AgentToolApprovalHook,
   PreparedAttachments,
 } from './aiBackend'
-import type { BotMcpBridgeServer, BotMcpBridgeToolCallEvent, BotMcpSessionBinding } from './botMcpBridge'
+import type {
+  BotMcpBridgeServer,
+  BotMcpBridgeToolCallEvent,
+  BotMcpLifecycleRpcEvent,
+  BotMcpSessionBinding,
+} from './botMcpBridge'
 import type { BotProfileIdentity, BotToolRegistry } from './botToolRegistry'
 import {
   extractTranscriptPathFromHook,
@@ -124,6 +129,7 @@ const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
 
 const EXECUTABLE_CACHE_TTL_MS = 10_000
 export const DEFAULT_READINESS_TIMEOUT_MS = 30_000
+export const DEFAULT_MCP_READINESS_TIMEOUT_MS = 10_000
 const DEFAULT_READY_AFTER_OUTPUT_MS = 450
 export const DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS = 30_000
 const DEFAULT_CANCEL_GRACE_MS = 2_500
@@ -179,6 +185,8 @@ export type CliBotLifecycleEventType =
   | 'pty_live'
   | 'readiness_resolved'
   | 'readiness_timeout'
+  | 'mcp_ready'
+  | 'mcp_readiness_timeout'
   | 'prompt_write'
   | 'prompt_accepted'
   | 'acceptance_timeout'
@@ -215,6 +223,9 @@ export interface CliBotLifecycleDiagnosticEvent {
   observedOutput?: boolean
   observedOutputBytes?: number
   observedChunkCount?: number
+  mcpInitializeObserved?: boolean
+  mcpToolsListObserved?: boolean
+  mcpElapsedMs?: number
   written?: boolean
   promptBytes?: number
   acceptanceSignal?: CliBotAcceptanceSignal
@@ -1524,6 +1535,7 @@ export function createCliBotBackendRegistry(options: CliBotAdapterResolverOption
 
 export interface CliBotTimingOptions {
   readinessTimeoutMs?: number
+  mcpReadinessTimeoutMs?: number
   readyAfterOutputMs?: number
   promptAcceptanceTimeoutMs?: number
   cancelGraceMs?: number
@@ -1629,6 +1641,8 @@ export async function createCliBotSessionHandle(
   const now = options.now ?? Date.now
   const createPty = options.createPty ?? createHiddenPtySession
   const readinessTimeoutMs = Math.max(50, options.timings?.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS)
+  const rawMcpReadinessTimeoutMs = options.timings?.mcpReadinessTimeoutMs ?? DEFAULT_MCP_READINESS_TIMEOUT_MS
+  const mcpReadinessTimeoutMs = rawMcpReadinessTimeoutMs <= 0 ? 0 : Math.max(1, rawMcpReadinessTimeoutMs)
   const readyAfterOutputMs = Math.max(20, options.timings?.readyAfterOutputMs ?? DEFAULT_READY_AFTER_OUTPUT_MS)
   const promptAcceptanceTimeoutMs = Math.max(
     20,
@@ -1684,6 +1698,9 @@ export async function createCliBotSessionHandle(
   let currentLaunchObservedChunkCount = 0
   let currentLaunchReadinessSource: CliBotReadinessSource | null = null
   let currentLaunchReadinessDetail: string | null = null
+  let currentLaunchMcpInitializeObserved = false
+  let currentLaunchMcpToolsListObserved = false
+  let currentLaunchMcpTimedOut = false
   let dispatchAttemptSeq = 0
 
   // Stale-event guards across attempts/restarts
@@ -1737,6 +1754,7 @@ export async function createCliBotSessionHandle(
   let hasCompletedUnresumableTurn = false
 
   let mcpBinding: BotMcpSessionBinding | null = null
+  let lastMcpToken: string | null = null
   let spoolPath: string | null = null
   let spoolOffset = 0
   let spoolRemainder = ''
@@ -1799,11 +1817,18 @@ export async function createCliBotSessionHandle(
   let currentTurnToolCount = 0
   let currentTurnLastEventKind: 'none' | 'text' | 'thinking' | 'tool' = 'none'
 
-  // Pending resolvers for readiness, active turn, and compaction
+  // Pending resolvers for readiness, MCP readiness, active turn, and compaction
   let readyResolve: (() => void) | null = null
   let readyReject: ((err: Error) => void) | null = null
   let readyOutputTimer: NodeJS.Timeout | null = null
   let readinessTimeoutTimer: NodeJS.Timeout | null = null
+
+  interface ActiveMcpReadinessWaiter {
+    launchAttempt: number
+    resolve: (result: { outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }) => void
+    timer: NodeJS.Timeout | null
+  }
+  let activeMcpReadinessWaiter: ActiveMcpReadinessWaiter | null = null
 
   interface ActiveTurnWaiter {
     resolve: (result: {
@@ -1962,7 +1987,7 @@ export async function createCliBotSessionHandle(
   function emitLifecycleDiagnostic(
     input: Omit<CliBotLifecycleDiagnosticEvent, 'at' | 'botId' | 'harnessId'>,
   ): void {
-    const activeToken = mcpBinding?.token ?? null
+    const activeToken = mcpBinding?.token ?? lastMcpToken
     const cleanReason = sanitizeDiagnosticReason(input.reason, activeToken)
     const event: CliBotLifecycleDiagnosticEvent = {
       ...input,
@@ -1977,6 +2002,7 @@ export async function createCliBotSessionHandle(
     if (
       event.type === 'acceptance_timeout' ||
       event.type === 'readiness_timeout' ||
+      event.type === 'mcp_readiness_timeout' ||
       (event.type === 'terminal_failure' &&
         event.failureKind !== 'aborted' &&
         event.failureKind !== 'disposed')
@@ -2090,6 +2116,144 @@ export async function createCliBotSessionHandle(
     readyReject = null
     activeReadyPromise = null
     reject?.(err)
+  }
+
+  function settleMcpReadinessWaiter(
+    outcome: 'ready' | 'timeout' | 'cancelled' | 'exited',
+    reason?: string,
+  ): void {
+    const waiter = activeMcpReadinessWaiter
+    if (!waiter) return
+    activeMcpReadinessWaiter = null
+    if (waiter.timer) {
+      clearTimeout(waiter.timer)
+      waiter.timer = null
+    }
+    waiter.resolve({ outcome, ...(reason ? { reason } : {}) })
+  }
+
+  function revokeActiveMcpBinding(): void {
+    if (!mcpBinding) return
+    const prior = mcpBinding
+    mcpBinding = null
+    prior.revoke()
+  }
+
+  function handleMcpLifecycleRpc(
+    attemptNo: number,
+    sessionId: string,
+    ev: BotMcpLifecycleRpcEvent,
+  ): void {
+    if (disposed || attemptNo !== currentLaunchAttempt) return
+    if (!mcpBinding || mcpBinding.sessionId !== sessionId) return
+    if (ev.method === 'initialize') {
+      currentLaunchMcpInitializeObserved = true
+      return
+    }
+    if (ev.method === 'tools/list') {
+      const firstToolsList = !currentLaunchMcpToolsListObserved
+      currentLaunchMcpToolsListObserved = true
+      if (firstToolsList) {
+        const mcpElapsedMs = currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : 0
+        const corr = resolveTurnCorrelation(
+          activeTurnAttempt
+            ? { turnId: activeTurnAttempt.turnId, requestId: activeTurnAttempt.requestId }
+            : undefined,
+        )
+        emitLifecycleDiagnostic({
+          type: 'mcp_ready',
+          launchAttempt: attemptNo,
+          turnId: corr.turnId,
+          requestId: corr.requestId,
+          pid: activePty?.isLive() ? activePty.pid : null,
+          resumed: currentLaunchResumed,
+          conversationId,
+          mcpInitializeObserved: currentLaunchMcpInitializeObserved,
+          mcpToolsListObserved: true,
+          mcpElapsedMs,
+        })
+      }
+      settleMcpReadinessWaiter('ready')
+    }
+  }
+
+  async function waitForMcpReadiness(
+    pty: HiddenPtySession,
+    launchAttempt: number,
+    corr: { turnId: string; requestId: string; dispatchAttempt: number },
+  ): Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }> {
+    if (mcpReadinessTimeoutMs <= 0) {
+      return { outcome: 'ready' }
+    }
+    if (disposed || abortRequested) {
+      return { outcome: 'cancelled' }
+    }
+    if (activePty !== pty || !pty.isLive() || !ptyReady || launchAttempt !== currentLaunchAttempt) {
+      return {
+        outcome: 'exited',
+        reason: `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`,
+      }
+    }
+    if (currentLaunchMcpToolsListObserved) {
+      return { outcome: 'ready' }
+    }
+    if (currentLaunchMcpTimedOut) {
+      return { outcome: 'timeout' }
+    }
+
+    const emitMcpReadinessTimeout = (elapsedMs: number): void => {
+      currentLaunchMcpTimedOut = true
+      const timeoutLabel = formatAcceptanceTimeoutLabel(mcpReadinessTimeoutMs)
+      const msg = `${cliBotHarnessDisplayName(options.harnessId)} local MCP bridge did not receive tools/list within ${timeoutLabel}; proceeding with prompt dispatch.`
+      emitLifecycleDiagnostic({
+        type: 'mcp_readiness_timeout',
+        launchAttempt,
+        turnId: corr.turnId,
+        requestId: corr.requestId,
+        dispatchAttempt: corr.dispatchAttempt,
+        pid: pty.isLive() ? pty.pid : null,
+        resumed: currentLaunchResumed,
+        conversationId,
+        mcpInitializeObserved: currentLaunchMcpInitializeObserved,
+        mcpToolsListObserved: false,
+        mcpElapsedMs: elapsedMs,
+        timeoutMs: mcpReadinessTimeoutMs,
+        reason: msg,
+      })
+    }
+
+    const elapsedSinceLaunch = currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : 0
+    const remainingMs = mcpReadinessTimeoutMs - elapsedSinceLaunch
+    if (remainingMs <= 0) {
+      emitMcpReadinessTimeout(elapsedSinceLaunch)
+      return { outcome: 'timeout' }
+    }
+
+    return await new Promise<{ outcome: 'ready' | 'timeout' | 'cancelled' | 'exited'; reason?: string }>((resolve) => {
+      const waiter: ActiveMcpReadinessWaiter = {
+        launchAttempt,
+        resolve,
+        timer: null,
+      }
+      activeMcpReadinessWaiter = waiter
+      waiter.timer = setTimeout(() => {
+        waiter.timer = null
+        if (
+          disposed ||
+          abortRequested ||
+          activeMcpReadinessWaiter !== waiter ||
+          launchAttempt !== currentLaunchAttempt ||
+          currentLaunchMcpToolsListObserved
+        ) {
+          return
+        }
+        const elapsedMs =
+          currentLaunchStartedAt > 0 ? Math.max(0, now() - currentLaunchStartedAt) : mcpReadinessTimeoutMs
+        emitMcpReadinessTimeout(elapsedMs)
+        settleMcpReadinessWaiter('timeout')
+      }, remainingMs)
+      waiter.timer.unref?.()
+    })
   }
 
   function clearManualTimers(): void {
@@ -3522,6 +3686,7 @@ export async function createCliBotSessionHandle(
     clearReadyTimers()
     clearAcceptanceTimer()
     stopActiveSyncPolling()
+    revokeActiveMcpBinding()
 
     const wasIntentional = intentionalKillInProgress || disposed
     const exitDetail =
@@ -3530,6 +3695,14 @@ export async function createCliBotSessionHandle(
         : info.signal !== undefined
           ? `signal ${info.signal}`
           : 'process exited'
+
+    const hadMcpWaiter = Boolean(activeMcpReadinessWaiter)
+    if (hadMcpWaiter) {
+      settleMcpReadinessWaiter(
+        'exited',
+        `${cliBotHarnessDisplayName(options.harnessId)} exited unexpectedly while waiting for MCP bridge readiness (${exitDetail}).`,
+      )
+    }
 
     if (readyReject) {
       const corr = resolveTurnCorrelation(
@@ -3588,7 +3761,7 @@ export async function createCliBotSessionHandle(
             ? null
             : `${cliBotHarnessDisplayName(options.harnessId)} exited unexpectedly (${exitDetail}).`,
         })
-      } else if (!wasIntentional) {
+      } else if (!wasIntentional && !hadMcpWaiter) {
         // Genuine unexpected exit while idle: surface transparently and allow clean resume on next turn.
         manualInputBuffer = ''
         manualBracketedPasteActive = false
@@ -3612,59 +3785,81 @@ export async function createCliBotSessionHandle(
 
   async function ensureMcpAndHooksWired(
     launchSpoolPath: string,
+    attemptNo: number,
   ): Promise<{ binding: BotMcpSessionBinding; spoolPath: string }> {
-    if (!mcpBinding || !options.mcpBridge.hasActiveSession(mcpBinding.sessionId)) {
-      mcpBinding = await options.mcpBridge.registerSession({
-        botId: options.botId,
-        getBotName: options.getBotName,
-        homeDir: options.homeDir,
-        registry: options.registry,
-        getProfileIdentity: options.getProfileIdentity,
-        emit: (event) => {
-          options.emitToolEvent?.(event)
-        },
-        beforeToolCall: options.beforeToolCall,
-        isAdminAccess: options.isAdminAccess,
-        onToolExecuted: options.onToolExecuted,
-        resolveActiveToolCallId: (toolName, args) => {
-          const candidates = turnTools.filter(
-            (entry) =>
-              !entry.completed &&
-              entry.isOpengitMcpTool &&
-              entry.name === toolName &&
-              !claimedMcpToolCallIds.has(entry.rowId),
-          )
-          if (candidates.length === 0) return undefined
-          if (args !== undefined) {
-            const canonicalArgs = canonicalizeToolInputForCorrelation(args)
-            const exact = candidates.find((entry) => entry.canonicalArgs === canonicalArgs)
-            if (exact) {
-              claimedMcpToolCallIds.add(exact.rowId)
-              return exact.rowId
-            }
+    // Rotate the MCP binding on every fresh process launch so restarted sessions never inherit
+    // a stale resolved readiness state and dying prior processes cannot spoof readiness.
+    revokeActiveMcpBinding()
+    let sessionIdForCallback = ''
+    const nextBinding = await options.mcpBridge.registerSession({
+      botId: options.botId,
+      getBotName: options.getBotName,
+      homeDir: options.homeDir,
+      registry: options.registry,
+      getProfileIdentity: options.getProfileIdentity,
+      emit: (event) => {
+        options.emitToolEvent?.(event)
+      },
+      beforeToolCall: options.beforeToolCall,
+      isAdminAccess: options.isAdminAccess,
+      onToolExecuted: options.onToolExecuted,
+      onLifecycleRpc: (ev) => {
+        handleMcpLifecycleRpc(attemptNo, sessionIdForCallback || ev.sessionId, ev)
+      },
+      resolveActiveToolCallId: (toolName, args) => {
+        const candidates = turnTools.filter(
+          (entry) =>
+            !entry.completed &&
+            entry.isOpengitMcpTool &&
+            entry.name === toolName &&
+            !claimedMcpToolCallIds.has(entry.rowId),
+        )
+        if (candidates.length === 0) return undefined
+        if (args !== undefined) {
+          const canonicalArgs = canonicalizeToolInputForCorrelation(args)
+          const exact = candidates.find((entry) => entry.canonicalArgs === canonicalArgs)
+          if (exact) {
+            claimedMcpToolCallIds.add(exact.rowId)
+            return exact.rowId
           }
-          const first = candidates[0]
-          claimedMcpToolCallIds.add(first.rowId)
-          return first.rowId
-        },
-        getTurnSignal: () => activeTurnAbortController?.signal,
-      })
+        }
+        const first = candidates[0]
+        claimedMcpToolCallIds.add(first.rowId)
+        return first.rowId
+      },
+      getTurnSignal: () => activeTurnAbortController?.signal,
+    })
+    sessionIdForCallback = nextBinding.sessionId
+    if (disposed || attemptNo !== currentLaunchAttempt) {
+      nextBinding.revoke()
+      throw new Error('CLI bot session has been disposed.')
     }
+    mcpBinding = nextBinding
+    lastMcpToken = nextBinding.token
     const prevSpoolPath = spoolPath
     stopSpoolWatcher()
     spoolOffset = 0
     spoolRemainder = ''
-    const prepared = await options.adapter.prepareWorkspaceMcp({
-      homeDir: options.homeDir,
-      binding: mcpBinding,
-      spoolPath: launchSpoolPath,
-    })
+    let prepared: { spoolPath: string }
+    try {
+      prepared = await options.adapter.prepareWorkspaceMcp({
+        homeDir: options.homeDir,
+        binding: nextBinding,
+        spoolPath: launchSpoolPath,
+      })
+    } catch (err) {
+      if (mcpBinding === nextBinding) {
+        mcpBinding = null
+      }
+      nextBinding.revoke()
+      throw err
+    }
     spoolPath = prepared.spoolPath
     startSpoolWatcher(spoolPath)
     if (prevSpoolPath && prevSpoolPath !== spoolPath) {
       await fs.rm(prevSpoolPath, { force: true }).catch(() => undefined)
     }
-    return { binding: mcpBinding, spoolPath }
+    return { binding: nextBinding, spoolPath }
   }
 
   async function stopLivePty(opts?: { force?: boolean; userInitiated?: boolean }): Promise<void> {
@@ -3677,6 +3872,15 @@ export async function createCliBotSessionHandle(
     ptyAnsiCarry = ''
     clearPreReadyPendingEcho()
     clearReadyTimers()
+    revokeActiveMcpBinding()
+    if (activeMcpReadinessWaiter) {
+      settleMcpReadinessWaiter(
+        'exited',
+        opts?.userInitiated
+          ? `${cliBotHarnessDisplayName(options.harnessId)} launch was cancelled.`
+          : `${cliBotHarnessDisplayName(options.harnessId)} process was stopped before MCP bridge became ready.`,
+      )
+    }
     if (readyReject) {
       failPtyReady(
         new Error(
@@ -3845,6 +4049,10 @@ export async function createCliBotSessionHandle(
       currentLaunchObservedChunkCount = 0
       currentLaunchReadinessSource = null
       currentLaunchReadinessDetail = null
+      currentLaunchMcpInitializeObserved = false
+      currentLaunchMcpToolsListObserved = false
+      currentLaunchMcpTimedOut = false
+      settleMcpReadinessWaiter('cancelled')
       ignoringStaleTurnDepth = 0
       ignoringStaleTranscriptTurn = false
       ptySignalWindow = ''
@@ -3920,7 +4128,7 @@ export async function createCliBotSessionHandle(
         OPENGIT_CLI_BOT_PLUGIN_NAME,
         `hooks.spool.${process.pid}.${attemptNo}.jsonl`,
       )
-      const wired = await ensureMcpAndHooksWired(launchSpoolPath)
+      const wired = await ensureMcpAndHooksWired(launchSpoolPath, attemptNo)
       if (disposed) throw new Error('CLI bot session has been disposed.')
       if (abortRequested && (streaming || compacting || compactLaunching) && !isTerminalAttached()) {
         throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
@@ -3982,6 +4190,7 @@ export async function createCliBotSessionHandle(
           sanitizeOutput,
         })
       } catch (err) {
+        revokeActiveMcpBinding()
         const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`
         emitLifecycleDiagnostic({
           type: 'terminal_failure',
@@ -4128,8 +4337,69 @@ export async function createCliBotSessionHandle(
     let pty: HiddenPtySession
     pendingTurnCorrelation = { turnId, requestId }
     try {
-      pty = await ensureProcessRunning()
-    } catch (err) {
+      try {
+        pty = await ensureProcessRunning()
+      } catch (err) {
+        if (disposed || abortRequested) {
+          emitLifecycleDiagnostic({
+            type: 'terminal_failure',
+            launchAttempt: currentLaunchAttempt,
+            turnId,
+            requestId,
+            dispatchAttempt,
+            conversationId,
+            failureKind: disposed ? 'disposed' : 'aborted',
+            reason: disposed ? 'Session disposed during launch.' : 'Turn aborted during launch.',
+          })
+          return {
+            aborted: true,
+            error: null,
+            receivedConversationId: conversationId,
+            emittedAnyAssistantOutput: false,
+            promptNotSent: true,
+          }
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof CliBotReadinessTimeoutError) {
+          emitLifecycleDiagnostic({
+            type: 'terminal_failure',
+            launchAttempt: currentLaunchAttempt,
+            turnId,
+            requestId,
+            dispatchAttempt,
+            resumed: currentLaunchResumed,
+            conversationId,
+            failureKind: 'readiness_timeout',
+            sessionStartObserved: err.sessionStartObserved,
+            observedOutput: err.observedOutput,
+            observedOutputBytes: err.observedOutputBytes,
+            observedChunkCount: err.observedChunkCount,
+            timeoutMs: err.timeoutMs,
+            elapsedMs: err.elapsedMs,
+            reason: msg,
+          })
+        } else if (!(err instanceof CliBotLaunchError && err.diagnosticAlreadyEmitted)) {
+          emitLifecycleDiagnostic({
+            type: 'terminal_failure',
+            launchAttempt: currentLaunchAttempt,
+            turnId,
+            requestId,
+            dispatchAttempt,
+            conversationId,
+            failureKind: err instanceof CliBotLaunchError ? err.failureKind : 'launch_failed',
+            reason: msg,
+          })
+        }
+        emitEvent({ type: 'message_end', error: msg, at: now() })
+        return {
+          aborted: false,
+          error: msg,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+          promptNotSent: true,
+        }
+      }
+
       if (disposed || abortRequested) {
         emitLifecycleDiagnostic({
           type: 'terminal_failure',
@@ -4137,9 +4407,10 @@ export async function createCliBotSessionHandle(
           turnId,
           requestId,
           dispatchAttempt,
+          pid: pty.isLive() ? pty.pid : null,
           conversationId,
           failureKind: disposed ? 'disposed' : 'aborted',
-          reason: disposed ? 'Session disposed during launch.' : 'Turn aborted during launch.',
+          reason: disposed ? 'Session disposed before prompt write.' : 'Turn aborted before prompt write.',
         })
         return {
           aborted: true,
@@ -4149,68 +4420,62 @@ export async function createCliBotSessionHandle(
           promptNotSent: true,
         }
       }
-      const msg = err instanceof Error ? err.message : String(err)
-      if (err instanceof CliBotReadinessTimeoutError) {
-        emitLifecycleDiagnostic({
-          type: 'terminal_failure',
-          launchAttempt: currentLaunchAttempt,
-          turnId,
-          requestId,
-          dispatchAttempt,
-          resumed: currentLaunchResumed,
-          conversationId,
-          failureKind: 'readiness_timeout',
-          sessionStartObserved: err.sessionStartObserved,
-          observedOutput: err.observedOutput,
-          observedOutputBytes: err.observedOutputBytes,
-          observedChunkCount: err.observedChunkCount,
-          timeoutMs: err.timeoutMs,
-          elapsedMs: err.elapsedMs,
-          reason: msg,
-        })
-      } else if (!(err instanceof CliBotLaunchError && err.diagnosticAlreadyEmitted)) {
-        emitLifecycleDiagnostic({
-          type: 'terminal_failure',
-          launchAttempt: currentLaunchAttempt,
-          turnId,
-          requestId,
-          dispatchAttempt,
-          conversationId,
-          failureKind: err instanceof CliBotLaunchError ? err.failureKind : 'launch_failed',
-          reason: msg,
-        })
-      }
-      emitEvent({ type: 'message_end', error: msg, at: now() })
-      return {
-        aborted: false,
-        error: msg,
-        receivedConversationId: conversationId,
-        emittedAnyAssistantOutput: false,
-        promptNotSent: true,
-      }
-    } finally {
-      pendingTurnCorrelation = null
-    }
 
-    if (disposed || abortRequested) {
-      emitLifecycleDiagnostic({
-        type: 'terminal_failure',
-        launchAttempt: currentLaunchAttempt,
+      // Gate automated prompt dispatch on current-launch MCP readiness (started at launch_start
+      // in parallel with PTY startup), degrading gracefully on timeout.
+      const mcpWait = await waitForMcpReadiness(pty, currentLaunchAttempt, {
         turnId,
         requestId,
         dispatchAttempt,
-        pid: pty.isLive() ? pty.pid : null,
-        conversationId,
-        failureKind: disposed ? 'disposed' : 'aborted',
-        reason: disposed ? 'Session disposed before prompt write.' : 'Turn aborted before prompt write.',
       })
-      return {
-        aborted: true,
-        error: null,
-        receivedConversationId: conversationId,
-        emittedAnyAssistantOutput: false,
-        promptNotSent: true,
+      if (mcpWait.outcome === 'cancelled' || disposed || abortRequested) {
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          pid: pty.isLive() ? pty.pid : null,
+          conversationId,
+          failureKind: disposed ? 'disposed' : 'aborted',
+          reason: disposed
+            ? 'Session disposed while waiting for MCP bridge readiness.'
+            : 'Turn aborted while waiting for MCP bridge readiness.',
+        })
+        return {
+          aborted: true,
+          error: null,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+          promptNotSent: true,
+        }
       }
+      if (mcpWait.outcome === 'exited') {
+        const msg =
+          mcpWait.reason ||
+          `${cliBotHarnessDisplayName(options.harnessId)} exited while waiting for MCP bridge readiness.`
+        emitLifecycleDiagnostic({
+          type: 'terminal_failure',
+          launchAttempt: currentLaunchAttempt,
+          turnId,
+          requestId,
+          dispatchAttempt,
+          pid: pty.isLive() ? pty.pid : null,
+          conversationId,
+          failureKind: 'process_exit',
+          reason: msg,
+        })
+        emitEvent({ type: 'message_end', error: msg, at: now() })
+        return {
+          aborted: false,
+          error: msg,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+          promptNotSent: true,
+        }
+      }
+    } finally {
+      pendingTurnCorrelation = null
     }
 
     // Flush any pre-existing spool/transcript entries before creating this turn attempt so
@@ -4902,6 +5167,19 @@ export async function createCliBotSessionHandle(
         return
       }
 
+      if (activeMcpReadinessWaiter) {
+        settleMcpReadinessWaiter('cancelled')
+        if (
+          !activeTurnWaiter &&
+          !activeCompactionWaiter &&
+          !manualTurnActive &&
+          !manualCompactionActive &&
+          !compacting
+        ) {
+          return
+        }
+      }
+
       const pty = activePty
       if (!pty || !pty.isLive()) {
         if (activeCompactionWaiter || manualCompactionActive) {
@@ -5197,6 +5475,7 @@ export async function createCliBotSessionHandle(
       priorAttemptToolCallIds.clear()
       options.onConversationId?.(null)
       await clearPersistedSyncState()
+      revokeActiveMcpBinding()
       if (activePty?.isLive()) {
         await stopLivePty({ force: false, userInitiated: false })
       }
@@ -5217,6 +5496,7 @@ export async function createCliBotSessionHandle(
       activeTurnAbortController?.abort()
       clearActiveTurnAttempt()
       clearReadyTimers()
+      settleMcpReadinessWaiter('cancelled', 'CLI bot session has been disposed.')
       failPtyReady(new Error('CLI bot session has been disposed.'))
       clearManualTimers()
       stopActiveSyncPolling()
@@ -5240,10 +5520,7 @@ export async function createCliBotSessionHandle(
       pendingQueuedManualInputs = 0
       suppressNextUserInputCount = 0
       void stopLivePty({ force: false, userInitiated: false })
-      if (mcpBinding) {
-        mcpBinding.revoke()
-        mcpBinding = null
-      }
+      revokeActiveMcpBinding()
       if (options.harnessId === 'antigravity') {
         cleanupAntigravityBotMcpPluginSync(options.homeDir)
       } else {

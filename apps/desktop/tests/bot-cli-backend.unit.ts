@@ -850,6 +850,160 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       })
       expect(afterRevoke.status).toBe(401)
     })
+
+    it('notifies onLifecycleRpc for authenticated single and batched initialize/tools/list after HTTP 200 finishes and ignores unauthorized/revoked/notification requests (Issue #239)', async () => {
+      const registry = new BotToolRegistry()
+      const bridge = createBotMcpBridgeServer()
+      closeables.push(() => bridge.close())
+
+      const eventsA: Array<{ method: 'initialize' | 'tools/list'; sessionId: string; at: number }> = []
+      const eventsB: Array<{ method: 'initialize' | 'tools/list'; sessionId: string; at: number }> = []
+
+      const bindingA = await bridge.registerSession({
+        botId: 'bot-life-a',
+        homeDir: await makeTempDir('opengit-mcp-life-a-'),
+        getBotName: () => 'Life Bot A',
+        registry,
+        getProfileIdentity: () => ({
+          profileId: 'p1',
+          profileName: 'Default',
+          authorName: 'Test User',
+          email: 'test@example.com',
+        }),
+        emit: () => undefined,
+        onLifecycleRpc: (ev) => {
+          eventsA.push(ev)
+        },
+      })
+      const bindingB = await bridge.registerSession({
+        botId: 'bot-life-b',
+        homeDir: await makeTempDir('opengit-mcp-life-b-'),
+        getBotName: () => 'Life Bot B',
+        registry,
+        getProfileIdentity: () => ({
+          profileId: 'p1',
+          profileName: 'Default',
+          authorName: 'Test User',
+          email: 'test@example.com',
+        }),
+        emit: () => undefined,
+        onLifecycleRpc: (ev) => {
+          eventsB.push(ev)
+        },
+      })
+
+      // 1. Missing token, wrong token, and cross-bot token -> 401 and zero callbacks.
+      expect(
+        (
+          await fetch(bindingA.endpointUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+          })
+        ).status,
+      ).toBe(401)
+      expect(
+        (
+          await fetch(bindingA.endpointUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer wrong-token' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
+          })
+        ).status,
+      ).toBe(401)
+      expect(
+        (
+          await fetch(bindingA.endpointUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingB.token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+          })
+        ).status,
+      ).toBe(401)
+      expect(eventsA).toHaveLength(0)
+      expect(eventsB).toHaveLength(0)
+
+      // 2. Notification without JSON-RPC id -> 202 and zero callbacks.
+      const notifRes = await fetch(bindingA.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingA.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list' }),
+      })
+      expect(notifRes.status).toBe(202)
+      expect(eventsA).toHaveLength(0)
+
+      // 3. Authenticated single initialize and tools/list -> HTTP 200 and callbacks fired after flush.
+      const initRes = await fetch(bindingA.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingA.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }),
+      })
+      expect(initRes.status).toBe(200)
+      await initRes.json()
+      await vi.waitFor(() => expect(eventsA).toHaveLength(1))
+      expect(eventsA[0]).toMatchObject({ method: 'initialize', sessionId: bindingA.sessionId })
+
+      const listRes = await fetch(bindingA.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingA.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
+      })
+      expect(listRes.status).toBe(200)
+      await listRes.json()
+      await vi.waitFor(() => expect(eventsA).toHaveLength(2))
+      expect(eventsA[1]).toMatchObject({ method: 'tools/list', sessionId: bindingA.sessionId })
+
+      // 4. Batched POST containing both initialize and tools/list -> HTTP 200 and both callbacks fire in order.
+      const batchRes = await fetch(bindingB.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingB.token}` },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 20, method: 'initialize', params: {} },
+          { jsonrpc: '2.0', id: 21, method: 'tools/list' },
+        ]),
+      })
+      expect(batchRes.status).toBe(200)
+      const batchJson = (await batchRes.json()) as unknown[]
+      expect(batchJson).toHaveLength(2)
+      await vi.waitFor(() => expect(eventsB).toHaveLength(2))
+      expect(eventsB.map((e) => e.method)).toEqual(['initialize', 'tools/list'])
+      expect(eventsB.every((e) => e.sessionId === bindingB.sessionId)).toBe(true)
+
+      // 5. Revoked session rejects with 401 and emits no further lifecycle callbacks.
+      bindingA.revoke()
+      const revokedRes = await fetch(bindingA.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingA.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/list' }),
+      })
+      expect(revokedRes.status).toBe(401)
+      expect(eventsA).toHaveLength(2)
+
+      // 6. Observer errors are isolated and do not break the HTTP 200 response.
+      const bindingC = await bridge.registerSession({
+        botId: 'bot-life-c',
+        homeDir: await makeTempDir('opengit-mcp-life-c-'),
+        getBotName: () => 'Life Bot C',
+        registry,
+        getProfileIdentity: () => ({
+          profileId: 'p1',
+          profileName: 'Default',
+          authorName: 'Test User',
+          email: 'test@example.com',
+        }),
+        emit: () => undefined,
+        onLifecycleRpc: () => {
+          throw new Error('observer boom')
+        },
+      })
+      const cRes = await fetch(bindingC.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bindingC.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 30, method: 'tools/list' }),
+      })
+      expect(cRes.status).toBe(200)
+      expect((await cRes.json()) as Record<string, unknown>).toHaveProperty('result')
+    })
   })
 
   describe('End-to-end Bots service integration with fake Antigravity CLI & MCP bridge', () => {

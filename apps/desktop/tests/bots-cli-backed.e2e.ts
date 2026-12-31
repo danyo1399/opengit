@@ -201,6 +201,7 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     const fakeCli = await createFakeAntigravityBin(binDir)
     await fakeCli.setScript({
       conversationId: 'agy-desktop-conv-1',
+      mcpStartupDelayMs: 500,
       turns: [
         {
           mcpCalls: [{ name: 'notify_user', args: { title: 'Clip inspected', body: 'Found banner flicker at 0:03.' } }],
@@ -293,6 +294,11 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(invs1[0].effortArg).toBe('high')
     expect(invs1[0].prompt).toContain('clip.mp4')
     expect(invs1[0].envHookPresent).toBe(false)
+    // Issue #239: Turn 1 waited for startup MCP tools/list before prompt dispatch!
+    const turns1 = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+    expect(turns1[0].mcpToolsReadyAtPrompt).toBe(true)
+    expect(turns1[0].mcpReadyAt).toBeTypeOf('number')
+    expect(turns1[0].receivedAt!).toBeGreaterThanOrEqual(turns1[0].mcpReadyAt!)
 
     // 4. Open Edit Bot dialog: backend is fixed, edit CLI model & effort, save.
     await botsPage.getByTestId('bot-cli-configure').click()
@@ -327,6 +333,14 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     // Verify turns 2 & 3 ran in ONE persistent process (only 2 total processes: initial + 1 clean restart after model edit!).
     const procsBeforeTerminal = await fakeCli.readProcesses()
     expect(procsBeforeTerminal).toHaveLength(2)
+    // Issue #239: Model-edit restart rotated the MCP session URL and Turn 2 waited for the new process's tools/list!
+    expect(procsBeforeTerminal[0].mcpUrl).toBeTruthy()
+    expect(procsBeforeTerminal[1].mcpUrl).toBeTruthy()
+    expect(procsBeforeTerminal[1].mcpUrl).not.toBe(procsBeforeTerminal[0].mcpUrl)
+    const promptTurnsAll = (await fakeCli.readTurns()).filter((t) => t.kind === 'prompt')
+    expect(promptTurnsAll).toHaveLength(3)
+    expect(promptTurnsAll[1].mcpToolsReadyAtPrompt).toBe(true)
+    expect(promptTurnsAll[2].mcpToolsReadyAtPrompt).toBe(true)
 
     // 6. Issue #176: Open persistent CLI terminal view -> attaches to EXISTING PTY (no 3rd process!),
     // shows scrollback + per-bot --log-file diagnostics, starts read-only, toggles to interactive, runs /compact,

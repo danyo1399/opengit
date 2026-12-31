@@ -37,6 +37,9 @@ export interface FakeAgyTurnRecord {
   modelArg: string | null
   effortArg: string | null
   cwd: string
+  receivedAt?: number
+  mcpToolsReadyAtPrompt?: boolean
+  mcpReadyAt?: number | null
 }
 
 export interface FakeInteractiveAgyStartupChunk {
@@ -51,6 +54,12 @@ export interface FakeInteractiveAgyLaunchScript {
   silentStartup?: boolean
   /** Delay (ms) before emitting startup banner / hooks. */
   startupDelayMs?: number
+  /** Delay (ms) from process start before sending startup MCP `initialize` + `tools/list`. */
+  mcpStartupDelayMs?: number
+  /** Skip startup MCP `initialize` + `tools/list` handshake (simulates deferred/broken MCP init). */
+  omitMcpStartup?: boolean
+  /** Send startup `initialize` + `tools/list` as a single batched JSON-RPC POST. */
+  batchMcpStartup?: boolean
   /** Scripted startup stdout chunks emitted sequentially with optional per-chunk delays. */
   startupChunks?: FakeInteractiveAgyStartupChunk[]
   /** Continuously emit a startup chunk on an interval (simulates ongoing spinner/init output). */
@@ -438,6 +447,65 @@ async function emitStartupReadiness() {
 }
 void emitStartupReadiness()
 
+let mcpStartupReady = false
+let mcpStartupReadyAt = null
+
+async function emitStartupMcp() {
+  if (launchCfg.silentStartup || launchCfg.omitMcpStartup) {
+    return
+  }
+  if (!mcpUrl || !mcpToken) {
+    return
+  }
+  if (typeof launchCfg.mcpStartupDelayMs === 'number' && launchCfg.mcpStartupDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, launchCfg.mcpStartupDelayMs))
+  }
+  try {
+    if (launchCfg.batchMcpStartup) {
+      const batchRes = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcpToken },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 'startup-init', method: 'initialize', params: {} },
+          { jsonrpc: '2.0', id: 'startup-list', method: 'tools/list', params: {} },
+        ]),
+      })
+      if (!batchRes.ok) {
+        writeLogFile('[fake-agy] startup MCP batch failed: HTTP ' + batchRes.status)
+        return
+      }
+      await batchRes.text()
+    } else {
+      const initRes = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcpToken },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 'startup-init', method: 'initialize', params: {} }),
+      })
+      if (!initRes.ok) {
+        writeLogFile('[fake-agy] startup MCP initialize failed: HTTP ' + initRes.status)
+        return
+      }
+      await initRes.text()
+      const listRes = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcpToken },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 'startup-list', method: 'tools/list', params: {} }),
+      })
+      if (!listRes.ok) {
+        writeLogFile('[fake-agy] startup MCP tools/list failed: HTTP ' + listRes.status)
+        return
+      }
+      await listRes.text()
+    }
+    mcpStartupReady = true
+    mcpStartupReadyAt = Date.now()
+    writeLogFile('[fake-agy] startup MCP tools/list ready')
+  } catch (err) {
+    writeLogFile('[fake-agy] startup MCP error: ' + String(err))
+  }
+}
+void emitStartupMcp()
+
 async function callMcp(toolName, args) {
   if (!mcpUrl || !mcpToken) throw new Error('Missing MCP config in bot home')
   await fetch(mcpUrl, {
@@ -584,6 +652,9 @@ async function handlePromptTurn(promptText) {
       modelArg,
       effortArg,
       cwd,
+      receivedAt: Date.now(),
+      mcpToolsReadyAtPrompt: mcpStartupReady,
+      mcpReadyAt: mcpStartupReadyAt,
     }) + '\\n',
   )
   writeLogFile('[fake-agy] turn #' + idx + ' prompt=' + promptText.slice(0, 80))

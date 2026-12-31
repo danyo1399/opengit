@@ -1305,6 +1305,7 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       },
       timings: {
         readyAfterOutputMs: 25,
+        mcpReadinessTimeoutMs: 0,
         activeSyncPollMs: 25,
         submitDelayMs: 10,
       },
