@@ -7108,3 +7108,13 @@
   line-height: 1.5;
   color: var(--text-muted);
 }
+
+.og-cards-edit-notice {
+  padding: 8px 10px;
+  border: 1px solid var(--warn, #b45309);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warn, #b45309) 12%, transparent);
+  color: var(--text-strong);
+  font-size: 12px;
+  line-height: 1.4;
+}

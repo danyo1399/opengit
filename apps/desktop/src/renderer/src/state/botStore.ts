@@ -1313,6 +1313,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         let tasksLoadedByBot = state.tasksLoadedByBot
         let tasksLoadingByBot = state.tasksLoadingByBot
         let tasksErrorByBot = state.tasksErrorByBot
+        let teamCardsRevisionByTeam = state.teamCardsRevisionByTeam
+        let teamCardsLastEventByTeam = state.teamCardsLastEventByTeam
         let prunedRemoved = false
         if (removedIds.length > 0) {
           for (const removedId of removedIds) {
@@ -1330,7 +1332,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
               removedId in tasksByBot ||
               removedId in tasksLoadedByBot ||
               removedId in tasksLoadingByBot ||
-              removedId in tasksErrorByBot
+              removedId in tasksErrorByBot ||
+              removedId in teamCardsRevisionByTeam ||
+              removedId in teamCardsLastEventByTeam
             ) {
               if (!prunedRemoved) {
                 transcripts = { ...state.transcripts }
@@ -1347,6 +1351,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 tasksLoadedByBot = { ...state.tasksLoadedByBot }
                 tasksLoadingByBot = { ...state.tasksLoadingByBot }
                 tasksErrorByBot = { ...state.tasksErrorByBot }
+                teamCardsRevisionByTeam = { ...state.teamCardsRevisionByTeam }
+                teamCardsLastEventByTeam = { ...state.teamCardsLastEventByTeam }
                 prunedRemoved = true
               }
               delete transcripts[removedId]
@@ -1364,6 +1370,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
               delete tasksLoadedByBot[removedId]
               delete tasksLoadingByBot[removedId]
               delete tasksErrorByBot[removedId]
+              delete teamCardsRevisionByTeam[removedId]
+              delete teamCardsLastEventByTeam[removedId]
               inflightSkillInclusions.delete(removedId)
             }
           }
@@ -1442,6 +1450,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 tasksLoadedByBot,
                 tasksLoadingByBot,
                 tasksErrorByBot,
+                teamCardsRevisionByTeam,
+                teamCardsLastEventByTeam,
               }
             : {}),
           activeBotId: nextActiveBotId,

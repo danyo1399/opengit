@@ -251,7 +251,7 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
         .poll(async () => await dialog.getByTestId('card-history-item').count())
         .toBeGreaterThanOrEqual(4)
 
-      // 5. Archive card -> toggle Show archived -> restore card
+      // 5. Archive card -> toggle Show archived -> move column preserves archived section -> restore card
       await dialog.getByTestId('card-detail-archive-btn').click()
       await dialog.getByTestId('card-detail-restore-btn').waitFor()
       await dialog.getByTestId('card-detail-close-btn').click()
@@ -259,8 +259,46 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       await expect.poll(async () => await doingCol.getByTestId('boards-card').count()).toBe(0)
       await botsPage.getByTestId('boards-show-archived-toggle').check()
       await botsPage.getByTestId('boards-archived-section').waitFor()
+
+      // Finding #4 regression: moving a column while Show archived is active keeps archived section visible
+      await columns.nth(0).getByTestId('column-move-right-btn').click()
+      await expect
+        .poll(async () => await columns.nth(0).textContent())
+        .toContain('Doing')
+      await botsPage.getByTestId('boards-archived-section').waitFor()
+      expect(await botsPage.getByTestId('archived-card-restore-btn').count()).toBe(1)
+      // Restore column order back
+      await columns.filter({ hasText: 'To do' }).getByTestId('column-move-left-btn').click()
+      await expect
+        .poll(async () => await columns.nth(0).textContent())
+        .toContain('To do')
+
       await botsPage.getByTestId('archived-card-restore-btn').first().click()
       await doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' }).waitFor()
+
+      // Finding #5 regression: vertical Move Down under active filter targets next visible card across hidden sibling
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').fill('Match First')
+      await todoCol.getByTestId('column-new-card-submit').click()
+      await todoCol.getByTestId('boards-card').filter({ hasText: 'Match First' }).waitFor()
+
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').fill('Unrelated Middle')
+      await todoCol.getByTestId('column-new-card-submit').click()
+      await todoCol.getByTestId('boards-card').filter({ hasText: 'Unrelated Middle' }).waitFor()
+
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').fill('Match Second')
+      await todoCol.getByTestId('column-new-card-submit').click()
+      await todoCol.getByTestId('boards-card').filter({ hasText: 'Match Second' }).waitFor()
+
+      await botsPage.getByTestId('boards-search-input').fill('Match')
+      await expect.poll(async () => await todoCol.getByTestId('boards-card').count()).toBe(2)
+      await todoCol.getByTestId('boards-card').nth(0).getByTestId('card-move-down-btn').click()
+      await expect
+        .poll(async () => await todoCol.getByTestId('boards-card').nth(0).textContent())
+        .toContain('Match Second')
+      await botsPage.getByTestId('boards-search-input').fill('')
     },
   )
 })

@@ -165,7 +165,34 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
 
       await dialog.getByTestId('card-tab-history').click()
       await expect.poll(async () => await dialog.getByTestId('card-history-item').count()).toBeGreaterThanOrEqual(2)
+
+      // 5b. Finding #2 regression: live SSE refresh while editing must preserve unsaved draft and trigger version conflict on save
+      const latestCards = await botsMgr.api.listTeamCards(leader.id, { boardId: boardDetail.board.id })
+      const sseCardRecord = latestCards.cards.find((c) => c.title === 'Live SSE Bot Card')!
+      await dialog.getByTestId('card-detail-edit-btn').click()
+      await dialog.getByTestId('card-edit-title-input').fill('Unsaved Local Edit Draft')
+
+      // Concurrent backend mutation triggers live SSE `bots:team-cards`
+      await botsMgr.api.updateTeamCard(leader.id, sseCardRecord.id, {
+        title: 'Concurrent Remote Bot Edit',
+        expectedVersion: sseCardRecord.version,
+      })
+
+      await dialog.getByTestId('card-edit-remote-changed-banner').waitFor({ timeout: 10_000 })
+      expect(await dialog.getByTestId('card-edit-title-input').inputValue()).toBe('Unsaved Local Edit Draft')
+
+      // Saving must fail with version conflict instead of silently overwriting
+      await dialog.getByTestId('card-edit-save-btn').click()
+      await page.getByTestId('boards-error-banner').filter({ hasText: /version conflict/i }).waitFor()
       await dialog.getByTestId('card-detail-close-btn').click()
+
+      // 5c. Finding #4 regression: moving a column while Show archived is active preserves archived cards
+      await botsMgr.api.setTeamCardArchived(leader.id, sseCardRecord.id, { archived: true })
+      await page.getByTestId('boards-show-archived-toggle').check()
+      await page.getByTestId('boards-archived-section').waitFor()
+      await columns.nth(0).getByTestId('column-move-right-btn').click()
+      await page.getByTestId('boards-archived-section').waitFor()
+      expect(await page.getByTestId('archived-card-restore-btn').count()).toBe(1)
 
       // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)
       await page.goto(`${status.url!}/b/sub-worker-rw`, { waitUntil: 'domcontentloaded' })

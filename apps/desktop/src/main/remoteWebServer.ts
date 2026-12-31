@@ -2443,6 +2443,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
             ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
             ...(body?.expectedColumnVersion !== undefined ? { expectedColumnVersion: body.expectedColumnVersion as number } : {}),
+            ...(body?.includeArchived !== undefined ? { includeArchived: body.includeArchived as boolean } : {}),
           })
           sendJson(res, 200, updated, responseHeaders)
           return

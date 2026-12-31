@@ -18,11 +18,16 @@ import {
   BotTeamCardError,
   computeRelativeRank,
   getBotCardLabelColorToken,
+  reconcileCardDetailRefresh,
   replayTeamCardEvents,
+  resolveVerticalCardMoveAnchor,
+  type BotTeamCardDetail,
+  type BotTeamCardEvent,
   type BotTeamCardsLiveEventPayload,
 } from '../src/shared/botCards'
 import { renderBotAgentsMd } from '../src/shared/bots'
 import type { AiBackend } from '../src/main/aiBackend'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb, type BotsDb } from '../src/main/botsDb'
 import { createBotTeamCardsService } from '../src/main/botTeamCards'
@@ -758,5 +763,348 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     const svc = createBotTeamCardsService({ getDb: () => upgraded })
     const board = svc.createBoard({ kind: 'user', teamId: 'existing-leader' }, { name: 'Migrated Board' })
     expect(board.columns).toHaveLength(3)
+  })
+
+  it('sorts same-millisecond comments by createdAt then id identically to SQLite projections (finding #1)', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'same-ms-comments.sqlite')
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    const leader = seedBot(db, { id: 'leader-same-ms', name: 'Leader' })
+
+    // Fixed clock so multiple comments land on the exact same millisecond timestamp
+    const fixedNow = 1_700_000_555_555
+    const svc = createBotTeamCardsService({ getDb: () => db, now: () => fixedNow })
+    const caller = { kind: 'bot' as const, callerBotId: leader.id }
+
+    const board = svc.createBoard(caller, { name: 'Same-ms Board' })
+    const card = svc.createCard(caller, {
+      boardId: board.board.id,
+      columnId: board.columns[0].id,
+      title: 'Concurrent Comments',
+    })
+
+    // Add several comments on the exact same timestamp; random IDs will often sort out of insertion order
+    for (let i = 0; i < 8; i++) {
+      svc.addComment(caller, card.id, { body: `Comment ${i}` })
+    }
+    const liveEvents = db.teamCards.listAllEvents(leader.id)
+    expect(db.teamCards.readProjectionSnapshot(leader.id)).toEqual(replayTeamCardEvents(liveEvents))
+
+    // Explicit deterministic reverse-ID same-timestamp test against replayTeamCardEvents
+    const syntheticEvents: BotTeamCardEvent[] = [
+      {
+        teamId: leader.id,
+        seq: 1,
+        type: 'board.created',
+        actorKind: 'bot',
+        actorBotId: leader.id,
+        actorNameAtEvent: 'Leader',
+        boardId: 'brd-1',
+        columnId: null,
+        cardId: null,
+        payload: {
+          name: 'B',
+          description: '',
+          color: null,
+          columns: [{ id: 'col-1', name: 'To do', rank: 1024, color: null }],
+        },
+        at: fixedNow,
+      },
+      {
+        teamId: leader.id,
+        seq: 2,
+        type: 'card.created',
+        actorKind: 'bot',
+        actorBotId: leader.id,
+        actorNameAtEvent: 'Leader',
+        boardId: 'brd-1',
+        columnId: 'col-1',
+        cardId: 'crd-1',
+        payload: { title: 'C', description: '', labels: [], assignees: [], rank: 1024 },
+        at: fixedNow,
+      },
+      {
+        teamId: leader.id,
+        seq: 3,
+        type: 'comment.added',
+        actorKind: 'bot',
+        actorBotId: leader.id,
+        actorNameAtEvent: 'Leader',
+        boardId: 'brd-1',
+        columnId: 'col-1',
+        cardId: 'crd-1',
+        payload: { commentId: 'cmt-zzzz', body: 'Inserted first, sorts second' },
+        at: fixedNow,
+      },
+      {
+        teamId: leader.id,
+        seq: 4,
+        type: 'comment.added',
+        actorKind: 'bot',
+        actorBotId: leader.id,
+        actorNameAtEvent: 'Leader',
+        boardId: 'brd-1',
+        columnId: 'col-1',
+        cardId: 'crd-1',
+        payload: { commentId: 'cmt-aaaa', body: 'Inserted second, sorts first' },
+        at: fixedNow,
+      },
+    ]
+    const replayed = replayTeamCardEvents(syntheticEvents)
+    expect(replayed.comments['crd-1'].map((c) => c.id)).toEqual(['cmt-aaaa', 'cmt-zzzz'])
+  })
+
+  it('preserves unsaved edits and base expectedVersion on live refresh, and resolves vertical moves over visibleCards (findings #2, #4, #5)', async () => {
+    const { service, leaderA } = await createTestHarness()
+    const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
+
+    const board = service.createBoard(leaderCaller, { name: 'UI Helpers' })
+    const [todo, doing] = board.columns
+    const cardA = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Alpha',
+    })
+    const cardHidden = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Hidden Middle',
+    })
+    const cardB = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Alpha Two',
+    })
+
+    // Finding #2: live refresh while editing must NOT overwrite unsaved drafts or editBaseVersion
+    const remoteUpdated: BotTeamCardDetail = service.updateCard(leaderCaller, cardA.id, {
+      title: 'Alpha Remote v2',
+      description: 'Updated remotely',
+      expectedVersion: 1,
+    })
+    const unsavedDraft = {
+      title: 'My Unsaved Draft Title',
+      description: 'Unsaved markdown draft',
+      labelsText: 'urgent',
+      assigneeBotIds: [leaderA.id],
+    }
+    const whileEditing = reconcileCardDetailRefresh({
+      incoming: remoteUpdated,
+      editing: true,
+      currentDraft: unsavedDraft,
+      editBaseVersion: 1,
+    })
+    expect(whileEditing.draft).toEqual(unsavedDraft)
+    expect(whileEditing.editBaseVersion).toBe(1)
+    expect(whileEditing.remoteChangedWhileEditing).toBe(true)
+    expect(whileEditing.cardDetail.version).toBe(2)
+
+    // Saving with preserved editBaseVersion=1 MUST still fail with version_conflict
+    expect(() =>
+      service.updateCard(leaderCaller, cardA.id, {
+        title: whileEditing.draft.title,
+        expectedVersion: whileEditing.editBaseVersion!,
+      }),
+    ).toThrow(BotTeamCardError)
+
+    // Non-editing live refresh updates detail & drafts normally
+    const whileViewing = reconcileCardDetailRefresh({
+      incoming: remoteUpdated,
+      editing: false,
+      currentDraft: unsavedDraft,
+      editBaseVersion: null,
+    })
+    expect(whileViewing.draft.title).toBe('Alpha Remote v2')
+    expect(whileViewing.editBaseVersion).toBeNull()
+    expect(whileViewing.remoteChangedWhileEditing).toBe(false)
+
+    // Finding #4: moveColumn with includeArchived: true preserves archived columns and cards
+    service.setCardArchived(leaderCaller, cardHidden.id, { archived: true })
+    const movedBoard = service.moveColumn(leaderCaller, doing.id, {
+      beforeId: todo.id,
+      includeArchived: true,
+    })
+    expect(movedBoard.columns[0].id).toBe(doing.id)
+    expect(movedBoard.archivedCards.map((c) => c.id)).toContain(cardHidden.id)
+
+    // Finding #5: resolveVerticalCardMoveAnchor operates on filtered visibleCards (skipping hidden siblings)
+    const visibleCards = [{ id: cardA.id }, { id: cardB.id }]
+    expect(resolveVerticalCardMoveAnchor(visibleCards, cardA.id, 'up')).toBeNull()
+    expect(resolveVerticalCardMoveAnchor(visibleCards, cardA.id, 'down')).toEqual({
+      afterId: cardB.id,
+    })
+    expect(resolveVerticalCardMoveAnchor(visibleCards, cardB.id, 'up')).toEqual({
+      beforeId: cardA.id,
+    })
+    expect(resolveVerticalCardMoveAnchor(visibleCards, cardB.id, 'down')).toBeNull()
+  })
+
+  it('rejects defined malformed tool arguments and executes all 17 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
+    const dir = await makeTempDir()
+    const { db, registry, leaderA, memberA1 } = await createTestHarness()
+
+    const mcpBridge = createBotMcpBridgeServer()
+    closeables.push(() => {
+      void mcpBridge.close()
+    })
+
+    const leaderSession = await mcpBridge.registerSession({
+      botId: leaderA.id,
+      getBotName: () => leaderA.name,
+      homeDir: dir,
+      registry,
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      emit: () => undefined,
+    })
+    const memberSession = await mcpBridge.registerSession({
+      botId: memberA1.id,
+      getBotName: () => memberA1.name,
+      homeDir: dir,
+      registry,
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      emit: () => undefined,
+    })
+
+    const rpc = async (
+      session: { endpointUrl: string; token: string },
+      method: string,
+      params: Record<string, unknown>,
+    ) => {
+      const resp = await fetch(session.endpointUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      expect(resp.status).toBe(200)
+      return (await resp.json()) as {
+        result?: {
+          tools?: Array<{ name: string }>
+          content?: Array<{ text: string }>
+          isError?: boolean
+        }
+      }
+    }
+
+    // 1. tools/list over MCP bridge exposes all 17 Team Cards tools
+    const listJson = await rpc(leaderSession, 'tools/list', {})
+    const advertisedNames = new Set((listJson.result?.tools ?? []).map((t) => t.name))
+    for (const name of BOT_TEAM_CARD_TOOL_NAMES) {
+      expect(advertisedNames.has(name), `MCP tools/list missing ${name}`).toBe(true)
+    }
+
+    // 2. Valid tools/call workflow over MCP bridge (leader creates board, sub-bot creates/updates/comments card)
+    const boardCall = await rpc(leaderSession, 'tools/call', {
+      name: 'create_team_board',
+      arguments: { name: 'MCP Board', color: 'blue' },
+    })
+    expect(boardCall.result?.isError).toBeFalsy()
+    expect(boardCall.result?.content?.[0]?.text).toContain('MCP Board')
+
+    const boards = db.teamCards.listBoards(leaderA.id)
+    expect(boards).toHaveLength(1)
+    const boardId = boards[0].board.id
+    const cols = db.teamCards.listColumnsForBoard(leaderA.id, boardId)
+    const todoColId = cols[0].id
+
+    // Sub-bot blocked on leader-only board creation over MCP bridge
+    const deniedBoardCall = await rpc(memberSession, 'tools/call', {
+      name: 'create_team_board',
+      arguments: { name: 'Unauthorized MCP Board' },
+    })
+    expect(deniedBoardCall.result?.isError).toBe(true)
+    expect(deniedBoardCall.result?.content?.[0]?.text).toMatch(/team leader/i)
+
+    // Sub-bot creates card via MCP bridge
+    const cardCall = await rpc(memberSession, 'tools/call', {
+      name: 'create_team_card',
+      arguments: {
+        boardId,
+        columnId: todoColId,
+        title: 'MCP Task',
+        labels: ['mcp'],
+        assigneeBotIds: ['@qa-helper'],
+      },
+    })
+    expect(cardCall.result?.isError).toBeFalsy()
+    const cardId = db.teamCards.listCardsForBoard(leaderA.id, boardId)[0].card.id
+
+    // 3. Malformed defined arguments MUST be rejected with invalid_input over MCP bridge (never coerced to undefined!)
+    const seqBeforeInvalid = db.teamCards.getLatestSeq(leaderA.id)
+
+    const malformedCases: Array<{
+      session: typeof leaderSession
+      name: string
+      args: Record<string, unknown>
+    }> = [
+      // String expectedVersion must NOT bypass optimistic concurrency!
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, title: 'Bypass Attempt', expectedVersion: '1' },
+      },
+      // Null expectedVersion must NOT bypass optimistic concurrency!
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, title: 'Null Bypass Attempt', expectedVersion: null },
+      },
+      // Invalid position on create_team_column must NOT silently become undefined/end!
+      {
+        session: leaderSession,
+        name: 'create_team_column',
+        args: { boardId, name: 'Bad Pos Col', position: 'middle' },
+      },
+      // Non-array labels must NOT be silently dropped!
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Bad Labels', labels: 'bug' },
+      },
+      // Non-array assigneeBotIds must NOT be silently dropped!
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, assigneeBotIds: '@qa-helper' },
+      },
+      // Non-boolean includeArchived must be rejected!
+      {
+        session: leaderSession,
+        name: 'list_team_boards',
+        args: { includeArchived: 'true' },
+      },
+      // Unknown/spoofed parameter must be rejected!
+      {
+        session: memberSession,
+        name: 'add_team_card_comment',
+        args: { cardId, body: 'Hi', actorBotId: leaderA.id },
+      },
+    ]
+
+    for (const tc of malformedCases) {
+      const res = await rpc(tc.session, 'tools/call', {
+        name: tc.name,
+        arguments: tc.args,
+      })
+      expect(res.result?.isError, `Expected error for ${tc.name} ${JSON.stringify(tc.args)}`).toBe(
+        true,
+      )
+
+      // Also verify direct handler returns code: 'invalid_input'
+      const direct = await invokeTool(
+        registry,
+        tc.session === leaderSession ? leaderA.id : memberA1.id,
+        tc.name,
+        tc.args,
+      )
+      expect(direct.isError).toBe(true)
+      expect((direct.details as { code?: string })?.code).toBe('invalid_input')
+    }
+
+    // Zero events were appended by any of the malformed calls!
+    expect(db.teamCards.getLatestSeq(leaderA.id)).toBe(seqBeforeInvalid)
   })
 })

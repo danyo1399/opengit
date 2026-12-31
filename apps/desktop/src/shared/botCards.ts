@@ -598,6 +598,10 @@ export interface ReplayedTeamCardsState {
   comments: Record<string, BotTeamCardCommentRecord[]>
 }
 
+function compareBinaryString(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 /**
  * Pure deterministic event reducer: replays an ordered stream of
  * `bot_team_card_events` for a team and reproduces the exact projection tables
@@ -815,7 +819,7 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
             nameAtAssign: a.nameAtAssign,
             assignedAt: ev.at,
           }))
-          .sort((a, b) => a.assignedAt - b.assignedAt || a.botId.localeCompare(b.botId))
+          .sort((a, b) => a.assignedAt - b.assignedAt || compareBinaryString(a.botId, b.botId))
         state.comments[cardId] = []
         const col = state.columns[columnId]
         if (col) {
@@ -850,7 +854,7 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
               keptIds.add(added.botId)
             }
           }
-          kept.sort((a, b) => a.assignedAt - b.assignedAt || a.botId.localeCompare(b.botId))
+          kept.sort((a, b) => a.assignedAt - b.assignedAt || compareBinaryString(a.botId, b.botId))
           state.assignees[card.id] = kept
         }
         card.version += 1
@@ -944,6 +948,7 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
           body: ev.payload.body,
           createdAt: ev.at,
         })
+        list.sort((a, b) => a.createdAt - b.createdAt || compareBinaryString(a.id, b.id))
         const card = state.cards[cardId]
         if (card) {
           card.updatedAt = ev.at
@@ -991,8 +996,26 @@ export function computeRelativeRank(input: {
   defaultToEnd?: boolean
 }): RankPlacementResult {
   const anchor = input.anchor ?? {}
-  const beforeId = typeof anchor.beforeId === 'string' && anchor.beforeId.trim() ? anchor.beforeId.trim() : null
-  const afterId = typeof anchor.afterId === 'string' && anchor.afterId.trim() ? anchor.afterId.trim() : null
+  if (anchor.beforeId !== undefined && anchor.beforeId !== null) {
+    if (typeof anchor.beforeId !== 'string' || !anchor.beforeId.trim()) {
+      return {
+        ok: false,
+        code: 'invalid_input',
+        error: 'Invalid beforeId: expected a non-empty string.',
+      }
+    }
+  }
+  if (anchor.afterId !== undefined && anchor.afterId !== null) {
+    if (typeof anchor.afterId !== 'string' || !anchor.afterId.trim()) {
+      return {
+        ok: false,
+        code: 'invalid_input',
+        error: 'Invalid afterId: expected a non-empty string.',
+      }
+    }
+  }
+  const beforeId = typeof anchor.beforeId === 'string' ? anchor.beforeId.trim() : null
+  const afterId = typeof anchor.afterId === 'string' ? anchor.afterId.trim() : null
   const position =
     anchor.position === 'start' || anchor.position === 'end' ? anchor.position : null
 
@@ -1036,7 +1059,7 @@ export function computeRelativeRank(input: {
 
   const sortedOthers = input.siblings
     .filter((item) => item.id !== input.movingId)
-    .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
+    .sort((a, b) => a.rank - b.rank || compareBinaryString(a.id, b.id))
 
   const effectivePosition: 'start' | 'end' | null =
     specifiedCount === 0 ? 'end' : position
@@ -1333,6 +1356,7 @@ export interface MoveTeamColumnInput {
   position?: 'start' | 'end' | null
   expectedVersion?: number
   expectedColumnVersion?: number
+  includeArchived?: boolean
 }
 
 export interface SetTeamColumnArchivedInput {
@@ -1517,4 +1541,80 @@ export function formatTeamCardEventSummary(
       return `Commented: "${preview}"`
     }
   }
+}
+
+/* ========================================================================== *
+ * Pure UI state helpers shared between Desktop and Remote Web Boards views   *
+ * ========================================================================== */
+
+export interface CardDetailEditDraft {
+  title: string
+  description: string
+  labelsText: string
+  assigneeBotIds: string[]
+}
+
+export function cardDetailToEditDraft(detail: BotTeamCardDetail): CardDetailEditDraft {
+  return {
+    title: detail.title,
+    description: detail.description,
+    labelsText: detail.labels.join(', '),
+    assigneeBotIds: detail.assignees.map((a) => a.botId),
+  }
+}
+
+export interface ReconcileCardDetailRefreshResult {
+  cardDetail: BotTeamCardDetail
+  draft: CardDetailEditDraft
+  editBaseVersion: number | null
+  remoteChangedWhileEditing: boolean
+}
+
+/**
+ * Reconcile an incoming live refresh of an open Card Detail modal with any
+ * active edit session:
+ * - When `editing` is false, updates both `cardDetail` and form drafts from `incoming`.
+ * - When `editing` is true, updates `cardDetail` (for comments/activity metadata) while
+ *   strictly preserving unsaved `currentDraft` fields AND the edit session's original
+ *   `editBaseVersion` so saving still detects concurrent version conflicts!
+ */
+export function reconcileCardDetailRefresh(input: {
+  incoming: BotTeamCardDetail
+  editing: boolean
+  currentDraft: CardDetailEditDraft
+  editBaseVersion: number | null
+}): ReconcileCardDetailRefreshResult {
+  if (!input.editing) {
+    return {
+      cardDetail: input.incoming,
+      draft: cardDetailToEditDraft(input.incoming),
+      editBaseVersion: null,
+      remoteChangedWhileEditing: false,
+    }
+  }
+  const baseVersion = input.editBaseVersion ?? input.incoming.version
+  return {
+    cardDetail: input.incoming,
+    draft: input.currentDraft,
+    editBaseVersion: baseVersion,
+    remoteChangedWhileEditing: input.incoming.version !== baseVersion,
+  }
+}
+
+/**
+ * Resolve the relative move anchor (`beforeId` / `afterId`) for moving a card
+ * up or down strictly within the currently visible filtered card list so button
+ * behavior always matches disabled state and never targets hidden siblings.
+ */
+export function resolveVerticalCardMoveAnchor(
+  visibleCards: ReadonlyArray<Pick<BotTeamCardSummary, 'id'>>,
+  cardId: string,
+  direction: 'up' | 'down',
+): { beforeId: string } | { afterId: string } | null {
+  const idx = visibleCards.findIndex((c) => c.id === cardId)
+  if (idx < 0) return null
+  const targetIdx = direction === 'up' ? idx - 1 : idx + 1
+  if (targetIdx < 0 || targetIdx >= visibleCards.length) return null
+  const sibling = visibleCards[targetIdx]
+  return direction === 'up' ? { beforeId: sibling.id } : { afterId: sibling.id }
 }

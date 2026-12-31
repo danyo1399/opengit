@@ -488,15 +488,48 @@ export function createBotTeamCardsService(
   }
 
   function validateExpectedVersionParam(value: unknown, fieldName = 'expectedVersion'): number | undefined {
-    if (value === undefined || value === null) return undefined
+    if (value === undefined) return undefined
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
       throw new BotTeamCardError('invalid_input', `${fieldName} must be a positive integer.`)
     }
     return value
   }
 
+  function validateOptionalPositiveIntParam(value: unknown, fieldName: string): number | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new BotTeamCardError('invalid_input', `${fieldName} must be a positive integer.`)
+    }
+    return value
+  }
+
+  function validateOptionalNonNegativeIntParam(value: unknown, fieldName: string): number | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw new BotTeamCardError('invalid_input', `${fieldName} must be a non-negative integer.`)
+    }
+    return value
+  }
+
+  function validateOptionalBooleanParam(value: unknown, fieldName: string): boolean | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'boolean') {
+      throw new BotTeamCardError('invalid_input', `${fieldName} must be a boolean.`)
+    }
+    return value
+  }
+
+  function validateOptionalStringParam(value: unknown, fieldName: string): string | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'string') {
+      throw new BotTeamCardError('invalid_input', `${fieldName} must be a string.`)
+    }
+    return value
+  }
+
   return {
     listBoards(caller, opts) {
+      const includeArchived = validateOptionalBooleanParam(opts?.includeArchived, 'includeArchived') ?? false
       const db = options.getDb()
       if (!db) {
         const teamId = caller.kind === 'user' ? caller.teamId : ''
@@ -504,7 +537,7 @@ export function createBotTeamCardsService(
       }
       const ctx = resolveContext(caller, 'read')
       const rows = ctx.db.teamCards.listBoards(ctx.teamId, {
-        includeArchived: Boolean(opts?.includeArchived),
+        includeArchived,
       })
       return {
         teamId: ctx.teamId,
@@ -515,40 +548,57 @@ export function createBotTeamCardsService(
 
     getBoard(caller, boardId, opts) {
       const ctx = resolveContext(caller, 'read')
+      const includeArchived = validateOptionalBooleanParam(opts?.includeArchived, 'includeArchived') ?? false
       const trimmed = typeof boardId === 'string' ? boardId.trim() : ''
       if (!trimmed) {
         throw new BotTeamCardError('invalid_input', 'boardId is required.')
       }
-      return buildBoardDetail(ctx, trimmed, Boolean(opts?.includeArchived))
+      return buildBoardDetail(ctx, trimmed, includeArchived)
     },
 
     listCards(caller, opts) {
       const ctx = resolveContext(caller, 'read')
-      if (opts?.boardId) {
-        const board = ctx.db.teamCards.getBoard(ctx.teamId, opts.boardId.trim())
+      const boardIdOpt = validateOptionalStringParam(opts?.boardId, 'boardId')?.trim() || undefined
+      const columnIdOpt = validateOptionalStringParam(opts?.columnId, 'columnId')?.trim() || undefined
+      const assigneeOpt = validateOptionalStringParam(opts?.assigneeBotId, 'assigneeBotId')
+      const labelOpt = validateOptionalStringParam(opts?.label, 'label')?.trim() || undefined
+      const queryOpt = validateOptionalStringParam(opts?.query, 'query')?.trim() || undefined
+      const limitOpt = validateOptionalPositiveIntParam(opts?.limit, 'limit')
+      const offsetOpt = validateOptionalNonNegativeIntParam(opts?.offset, 'offset')
+      let archived: 'active' | 'archived' | 'all' = 'active'
+      if (opts?.archived !== undefined) {
+        if (opts.archived !== 'active' && opts.archived !== 'archived' && opts.archived !== 'all') {
+          throw new BotTeamCardError(
+            'invalid_input',
+            'archived filter must be "active", "archived", or "all".',
+          )
+        }
+        archived = opts.archived
+      }
+
+      if (boardIdOpt) {
+        const board = ctx.db.teamCards.getBoard(ctx.teamId, boardIdOpt)
         if (!board) {
-          throw new BotTeamCardError('not_found', `Board "${opts.boardId}" was not found.`)
+          throw new BotTeamCardError('not_found', `Board "${boardIdOpt}" was not found.`)
         }
       }
-      if (opts?.columnId) {
-        const col = ctx.db.teamCards.getColumn(ctx.teamId, opts.columnId.trim())
+      if (columnIdOpt) {
+        const col = ctx.db.teamCards.getColumn(ctx.teamId, columnIdOpt)
         if (!col) {
-          throw new BotTeamCardError('not_found', `Column "${opts.columnId}" was not found.`)
+          throw new BotTeamCardError('not_found', `Column "${columnIdOpt}" was not found.`)
         }
       }
-      const assigneeBotId = resolveAssigneeFilterBotId(opts?.assigneeBotId, ctx.teamMembers)
-      const archived =
-        opts?.archived === 'archived' || opts?.archived === 'all' ? opts.archived : 'active'
+      const assigneeBotId = resolveAssigneeFilterBotId(assigneeOpt, ctx.teamMembers)
 
       const page = ctx.db.teamCards.listCards(ctx.teamId, {
-        boardId: opts?.boardId?.trim() || undefined,
-        columnId: opts?.columnId?.trim() || undefined,
+        boardId: boardIdOpt,
+        columnId: columnIdOpt,
         assigneeBotId,
-        label: opts?.label?.trim() || undefined,
+        label: labelOpt,
         archived,
-        query: opts?.query?.trim() || undefined,
-        limit: opts?.limit,
-        offset: opts?.offset,
+        query: queryOpt,
+        limit: limitOpt,
+        offset: offsetOpt,
       })
 
       return {
@@ -578,6 +628,8 @@ export function createBotTeamCardsService(
       if (!trimmed) {
         throw new BotTeamCardError('invalid_input', 'cardId is required.')
       }
+      const beforeSeq = validateOptionalPositiveIntParam(opts?.beforeSeq, 'beforeSeq')
+      const limit = validateOptionalPositiveIntParam(opts?.limit, 'limit')
       const card = ctx.db.teamCards.getCard(ctx.teamId, trimmed)
       if (!card) {
         throw new BotTeamCardError('not_found', `Card "${trimmed}" was not found.`)
@@ -586,7 +638,7 @@ export function createBotTeamCardsService(
         includeArchived: true,
       })
       const columnNameById = new Map<string, string>(cols.map((c) => [c.id, c.name]))
-      const page = ctx.db.teamCards.listCardHistory(ctx.teamId, card.id, opts)
+      const page = ctx.db.teamCards.listCardHistory(ctx.teamId, card.id, { beforeSeq, limit })
 
       const events: BotTeamCardHistoryItem[] = page.events.map((ev) => ({
         teamId: ev.teamId,
@@ -827,6 +879,7 @@ export function createBotTeamCardsService(
         'expectedColumnVersion',
       )
 
+      const includeArchived = validateOptionalBooleanParam(input?.includeArchived, 'includeArchived') ?? false
       const result = ctx.db.teamCards.moveColumn({
         teamId: ctx.teamId,
         columnId: trimmedColId,
@@ -841,7 +894,7 @@ export function createBotTeamCardsService(
         at: now(),
       })
       emitLiveEvent(result.event)
-      return buildBoardDetail(ctx, result.data.board.id, false)
+      return buildBoardDetail(ctx, result.data.board.id, includeArchived)
     },
 
     setColumnArchived(caller, columnId, input) {
@@ -1137,10 +1190,13 @@ export function createBotTeamCardsService(
         throw new BotTeamCardError('invalid_input', 'archived must be a boolean.')
       }
       const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
-      const targetColumnId =
-        typeof input?.columnId === 'string' && input.columnId.trim()
-          ? input.columnId.trim()
-          : undefined
+      let targetColumnId: string | undefined
+      if (input?.columnId !== undefined) {
+        if (typeof input.columnId !== 'string' || !input.columnId.trim()) {
+          throw new BotTeamCardError('invalid_input', 'columnId must be a non-empty string.')
+        }
+        targetColumnId = input.columnId.trim()
+      }
 
       const result = ctx.db.teamCards.setCardArchived({
         teamId: ctx.teamId,

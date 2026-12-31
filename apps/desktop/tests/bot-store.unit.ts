@@ -1167,4 +1167,36 @@ describe('botStore', () => {
     useBots.getState().syncBots({ bots: [parent, { ...sub, busy: true }] })
     expect(useBots.getState().expandedParentIds).toEqual({})
   })
+
+  it('prunes teamCardsRevisionByTeam and teamCardsLastEventByTeam in syncBots when a team leader is deleted externally (#240)', () => {
+    const leaderA = makeBot({ id: 'leader-a', name: 'Leader A' })
+    const leaderB = makeBot({ id: 'leader-b', name: 'Leader B' })
+    useBots.getState().syncBots({ bots: [leaderA, leaderB] })
+
+    useBots.getState().observeTeamCardsEvent({
+      teamId: leaderA.id,
+      seq: 1,
+      type: 'board.created',
+      boardId: 'brd-a',
+      cardId: null,
+      at: 1000,
+    })
+    useBots.getState().observeTeamCardsEvent({
+      teamId: leaderB.id,
+      seq: 2,
+      type: 'board.created',
+      boardId: 'brd-b',
+      cardId: null,
+      at: 1001,
+    })
+    expect(useBots.getState().teamCardsRevisionByTeam[leaderA.id]).toBe(1)
+    expect(useBots.getState().teamCardsRevisionByTeam[leaderB.id]).toBe(1)
+
+    // External deletion removes leaderA from bots:list
+    useBots.getState().syncBots({ bots: [leaderB] })
+    expect(useBots.getState().teamCardsRevisionByTeam[leaderA.id]).toBeUndefined()
+    expect(useBots.getState().teamCardsLastEventByTeam[leaderA.id]).toBeUndefined()
+    expect(useBots.getState().teamCardsRevisionByTeam[leaderB.id]).toBe(1)
+    expect(useBots.getState().teamCardsLastEventByTeam[leaderB.id]?.seq).toBe(2)
+  })
 })

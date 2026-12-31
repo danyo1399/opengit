@@ -37,8 +37,11 @@ import {
 } from 'lucide-react'
 import {
   BOT_CARD_COLORS,
+  cardDetailToEditDraft,
   formatBotMessageTime,
   getBotCardLabelColorToken,
+  reconcileCardDetailRefresh,
+  resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
   type BotSummary,
   type BotTeamBoardColumnView,
@@ -179,6 +182,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const [cardDescDraft, setCardDescDraft] = useState('')
   const [cardLabelsDraft, setCardLabelsDraft] = useState('')
   const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
+  const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null)
+  const [remoteChangedWhileEditing, setRemoteChangedWhileEditing] = useState(false)
   const [cardSaving, setCardSaving] = useState(false)
   const [restoreTargetColId, setRestoreTargetColId] = useState<string>('')
 
@@ -191,6 +196,25 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
 
   const selectedBoardIdRef = useRef(selectedBoardId)
   selectedBoardIdRef.current = selectedBoardId
+  const openCardIdRef = useRef(openCardId)
+  openCardIdRef.current = openCardId
+  const cardEditingRef = useRef(cardEditing)
+  cardEditingRef.current = cardEditing
+  const editBaseVersionRef = useRef(editBaseVersion)
+  editBaseVersionRef.current = editBaseVersion
+  const cardDraftRef = useRef({
+    title: cardTitleDraft,
+    description: cardDescDraft,
+    labelsText: cardLabelsDraft,
+    assigneeBotIds: cardAssigneesDraft,
+  })
+  cardDraftRef.current = {
+    title: cardTitleDraft,
+    description: cardDescDraft,
+    labelsText: cardLabelsDraft,
+    assigneeBotIds: cardAssigneesDraft,
+  }
+  const lastHandledCardsRevisionRef = useRef(cardsRevision)
 
   const loadBoardsAndSelected = useCallback(
     async (opts?: { preferredBoardId?: string | null; silent?: boolean }) => {
@@ -229,21 +253,34 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   )
 
   const loadCardDetailAndHistory = useCallback(
-    async (cardId: string) => {
-      setCardLoading(true)
+    async (cardId: string, opts?: { isLiveRefresh?: boolean }) => {
+      if (!opts?.isLiveRefresh) setCardLoading(true)
       try {
         const detail = await api.bots.getTeamCard(bot.id, cardId)
-        setCardDetail(detail)
-        setCardTitleDraft(detail.title)
-        setCardDescDraft(detail.description)
-        setCardLabelsDraft(detail.labels.join(', '))
-        setCardAssigneesDraft(detail.assignees.map((a) => a.botId))
+        const reconciled = reconcileCardDetailRefresh({
+          incoming: detail,
+          editing: Boolean(opts?.isLiveRefresh && cardEditingRef.current),
+          currentDraft: cardDraftRef.current,
+          editBaseVersion: editBaseVersionRef.current,
+        })
+        setCardDetail(reconciled.cardDetail)
+        if (!opts?.isLiveRefresh || !cardEditingRef.current) {
+          setCardTitleDraft(reconciled.draft.title)
+          setCardDescDraft(reconciled.draft.description)
+          setCardLabelsDraft(reconciled.draft.labelsText)
+          setCardAssigneesDraft(reconciled.draft.assigneeBotIds)
+        }
+        setEditBaseVersion(reconciled.editBaseVersion)
+        setRemoteChangedWhileEditing(reconciled.remoteChangedWhileEditing)
         const hist = await api.bots.getTeamCardHistory(bot.id, cardId, { limit: 50 })
         setCardHistory(hist)
       } catch (err) {
         toast('error', errorMessage(err))
         setOpenCardId(null)
         setCardDetail(null)
+        setCardEditing(false)
+        setEditBaseVersion(null)
+        setRemoteChangedWhileEditing(false)
       } finally {
         setCardLoading(false)
       }
@@ -251,12 +288,21 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     [bot.id],
   )
 
+  const loadBoardsAndSelectedRef = useRef(loadBoardsAndSelected)
+  loadBoardsAndSelectedRef.current = loadBoardsAndSelected
+  const loadCardDetailAndHistoryRef = useRef(loadCardDetailAndHistory)
+  loadCardDetailAndHistoryRef.current = loadCardDetailAndHistory
+
   // Reset local selection when switching team leader bot
   useEffect(() => {
+    lastHandledCardsRevisionRef.current = useBots.getState().teamCardsRevisionByTeam[bot.id] ?? 0
     setSelectedBoardId(null)
     setBoardDetail(null)
     setOpenCardId(null)
     setCardDetail(null)
+    setCardEditing(false)
+    setEditBaseVersion(null)
+    setRemoteChangedWhileEditing(false)
     setCardHistory(null)
     setSearchQuery('')
     setAssigneeFilter('')
@@ -267,14 +313,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     void loadBoardsAndSelected()
   }, [loadBoardsAndSelected])
 
-  // Live refresh on `bots:team-cards` events
+  // Live refresh ONLY when `cardsRevision` actually advances (never on openCardId/toggle changes)
   useEffect(() => {
-    if (cardsRevision === 0) return
-    void loadBoardsAndSelected({ silent: true })
-    if (openCardId) {
-      void loadCardDetailAndHistory(openCardId)
+    if (cardsRevision === 0 || cardsRevision === lastHandledCardsRevisionRef.current) return
+    lastHandledCardsRevisionRef.current = cardsRevision
+    void loadBoardsAndSelectedRef.current({ silent: true })
+    const currentOpenCardId = openCardIdRef.current
+    if (currentOpenCardId) {
+      void loadCardDetailAndHistoryRef.current(currentOpenCardId, { isLiveRefresh: true })
     }
-  }, [cardsRevision, loadBoardsAndSelected, openCardId, loadCardDetailAndHistory])
+  }, [cardsRevision])
 
   // Escape closes dialogs
   useEffect(() => {
@@ -285,6 +333,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         setOpenCardId(null)
         setCardDetail(null)
         setCardEditing(false)
+        setEditBaseVersion(null)
+        setRemoteChangedWhileEditing(false)
       } else if (colDialog) {
         e.stopPropagation()
         setColDialog(null)
@@ -477,6 +527,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         ...(direction === 'left' ? { beforeId: sibling.id } : { afterId: sibling.id }),
         expectedVersion: boardDetail.board.version,
         expectedColumnVersion: column.version,
+        includeArchived: showArchived,
       })
       setBoardDetail(updated)
     } catch (err) {
@@ -548,19 +599,13 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
 
   const handleMoveCardVertical = async (
     column: BotTeamBoardColumnView,
+    visibleCards: readonly BotTeamCardSummary[],
     card: BotTeamCardSummary,
     direction: 'up' | 'down',
   ) => {
-    const idx = column.cards.findIndex((c) => c.id === card.id)
-    if (idx < 0) return
-    const targetIdx = direction === 'up' ? idx - 1 : idx + 1
-    if (targetIdx < 0 || targetIdx >= column.cards.length) return
-    const sibling = column.cards[targetIdx]
-    await handleMoveCard(
-      card,
-      column.id,
-      direction === 'up' ? { beforeId: sibling.id } : { afterId: sibling.id },
-    )
+    const anchor = resolveVerticalCardMoveAnchor(visibleCards, card.id, direction)
+    if (!anchor) return
+    await handleMoveCard(card, column.id, anchor)
   }
 
   const handleCardDragStart = (e: DragEvent, cardId: string) => {
@@ -601,6 +646,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const openCardModal = (cardId: string) => {
     setOpenCardId(cardId)
     setCardEditing(false)
+    setEditBaseVersion(null)
+    setRemoteChangedWhileEditing(false)
     setCardTab('comments')
     setCommentDraft('')
     setRestoreTargetColId(boardDetail?.columns[0]?.id ?? '')
@@ -626,10 +673,17 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         description: cardDescDraft,
         labels,
         assigneeBotIds: cardAssigneesDraft,
-        expectedVersion: cardDetail.version,
+        expectedVersion: editBaseVersion ?? cardDetail.version,
       })
       setCardDetail(updated)
+      const syncedDraft = cardDetailToEditDraft(updated)
+      setCardTitleDraft(syncedDraft.title)
+      setCardDescDraft(syncedDraft.description)
+      setCardLabelsDraft(syncedDraft.labelsText)
+      setCardAssigneesDraft(syncedDraft.assigneeBotIds)
       setCardEditing(false)
+      setEditBaseVersion(null)
+      setRemoteChangedWhileEditing(false)
       const hist = await api.bots.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
       setCardHistory(hist)
       await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
@@ -1071,7 +1125,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                                 aria-label={`Move ${card.title} up`}
                                 title="Move up"
                                 disabled={degraded || cardIdx === 0}
-                                onClick={() => void handleMoveCardVertical(col, card, 'up')}
+                                onClick={() => void handleMoveCardVertical(col, visibleCards, card, 'up')}
                                 data-testid="card-move-up-btn"
                               >
                                 <ArrowUp className="og-cards-icon-xs" aria-hidden />
@@ -1082,7 +1136,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                                 aria-label={`Move ${card.title} down`}
                                 title="Move down"
                                 disabled={degraded || cardIdx === visibleCards.length - 1}
-                                onClick={() => void handleMoveCardVertical(col, card, 'down')}
+                                onClick={() => void handleMoveCardVertical(col, visibleCards, card, 'down')}
                                 data-testid="card-move-down-btn"
                               >
                                 <ArrowDown className="og-cards-icon-xs" aria-hidden />
@@ -1417,6 +1471,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
             setOpenCardId(null)
             setCardDetail(null)
             setCardEditing(false)
+            setEditBaseVersion(null)
+            setRemoteChangedWhileEditing(false)
           }}
         >
           <div
@@ -1441,7 +1497,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                     size="sm"
                     variant="default"
                     disabled={degraded}
-                    onClick={() => setCardEditing(true)}
+                    onClick={() => {
+                      const draft = cardDetailToEditDraft(cardDetail)
+                      setCardTitleDraft(draft.title)
+                      setCardDescDraft(draft.description)
+                      setCardLabelsDraft(draft.labelsText)
+                      setCardAssigneesDraft(draft.assigneeBotIds)
+                      setEditBaseVersion(cardDetail.version)
+                      setRemoteChangedWhileEditing(false)
+                      setCardEditing(true)
+                    }}
                     data-testid="card-detail-edit-btn"
                   >
                     <Pencil className="og-cards-icon-xs" aria-hidden />
@@ -1456,6 +1521,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                     setOpenCardId(null)
                     setCardDetail(null)
                     setCardEditing(false)
+                    setEditBaseVersion(null)
+                    setRemoteChangedWhileEditing(false)
                   }}
                   data-testid="card-detail-close-btn"
                 />
@@ -1474,6 +1541,17 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                     className="og-cards-edit-form"
                     onSubmit={(e) => void handleSaveCardEdits(e)}
                   >
+                    {remoteChangedWhileEditing && (
+                      <div
+                        className="og-cards-edit-notice"
+                        role="status"
+                        data-testid="card-edit-remote-changed-banner"
+                      >
+                        This card was updated elsewhere (now v{cardDetail.version}). Your unsaved
+                        draft is preserved; saving will check for version conflicts against v
+                        {editBaseVersion ?? cardDetail.version}.
+                      </div>
+                    )}
                     <label className="og-cards-field">
                       <span>Title</span>
                       <input
@@ -1553,6 +1631,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                         variant="ghost"
                         onClick={() => {
                           setCardEditing(false)
+                          setEditBaseVersion(null)
+                          setRemoteChangedWhileEditing(false)
                           setCardTitleDraft(cardDetail.title)
                           setCardDescDraft(cardDetail.description)
                           setCardLabelsDraft(cardDetail.labels.join(', '))

@@ -1074,25 +1074,33 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             let skillInclusionsLoadedByBot = state.skillInclusionsLoadedByBot
             let skillInclusionsLoadingByBot = state.skillInclusionsLoadingByBot
             let skillInclusionsErrorByBot = state.skillInclusionsErrorByBot
+            let teamCardsRevisionByTeam = state.teamCardsRevisionByTeam
+            let teamCardsLastEventByTeam = state.teamCardsLastEventByTeam
             let prunedRemovedInclusions = false
             for (const removedId of removedBotIds) {
               if (
                 removedId in skillInclusionsByBot ||
                 removedId in skillInclusionsLoadedByBot ||
                 removedId in skillInclusionsLoadingByBot ||
-                removedId in skillInclusionsErrorByBot
+                removedId in skillInclusionsErrorByBot ||
+                removedId in teamCardsRevisionByTeam ||
+                removedId in teamCardsLastEventByTeam
               ) {
                 if (!prunedRemovedInclusions) {
                   skillInclusionsByBot = { ...state.skillInclusionsByBot }
                   skillInclusionsLoadedByBot = { ...state.skillInclusionsLoadedByBot }
                   skillInclusionsLoadingByBot = { ...state.skillInclusionsLoadingByBot }
                   skillInclusionsErrorByBot = { ...state.skillInclusionsErrorByBot }
+                  teamCardsRevisionByTeam = { ...state.teamCardsRevisionByTeam }
+                  teamCardsLastEventByTeam = { ...state.teamCardsLastEventByTeam }
                   prunedRemovedInclusions = true
                 }
                 delete skillInclusionsByBot[removedId]
                 delete skillInclusionsLoadedByBot[removedId]
                 delete skillInclusionsLoadingByBot[removedId]
                 delete skillInclusionsErrorByBot[removedId]
+                delete teamCardsRevisionByTeam[removedId]
+                delete teamCardsLastEventByTeam[removedId]
                 inflightSkillInclusions.delete(removedId)
               }
             }
@@ -1164,6 +1172,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                     skillInclusionsLoadedByBot,
                     skillInclusionsLoadingByBot,
                     skillInclusionsErrorByBot,
+                    teamCardsRevisionByTeam,
+                    teamCardsLastEventByTeam,
                   }
                 : {}),
               activeBotId: removal!.nextActiveBotId,

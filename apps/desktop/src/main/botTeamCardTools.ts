@@ -37,6 +37,24 @@ export interface RegisterTeamCardBotToolsOptions {
   teamCards: BotTeamCardsService
 }
 
+function parseArgsObject(
+  args: unknown,
+  allowedKeys: readonly string[],
+): Record<string, unknown> {
+  if (args === undefined || args === null) return {}
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    throw new BotTeamCardError('invalid_input', 'Tool arguments must be a JSON object.')
+  }
+  const record = args as Record<string, unknown>
+  const allowed = new Set(allowedKeys)
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new BotTeamCardError('invalid_input', `Unknown parameter "${key}".`)
+    }
+  }
+  return record
+}
+
 function asRecord(args: unknown): Record<string, unknown> {
   return args && typeof args === 'object' && !Array.isArray(args)
     ? (args as Record<string, unknown>)
@@ -177,22 +195,71 @@ function colorSchemaProperty(description: string) {
   }
 }
 
-function asOptionalString(v: unknown): string | undefined {
-  return typeof v === 'string' ? v : undefined
+/**
+ * Strict pass-through helpers for bot tool parameters:
+ * - Only `undefined` (absent key) is omitted.
+ * - Any defined malformed value (e.g. `expectedVersion: "1"`, `expectedVersion: null`,
+ *   `position: "middle"`, `labels: "bug"`, `assigneeBotIds: "bot-1"`, `includeArchived: "yes"`)
+ *   is either rejected directly here or forwarded verbatim to `botTeamCards.ts` /
+ *   `computeRelativeRank` so it ALWAYS fails with `code: 'invalid_input'`.
+ */
+function requireStringArg(p: Record<string, unknown>, field: string): string {
+  const v = p[field]
+  if (typeof v !== 'string') {
+    throw new BotTeamCardError('invalid_input', `${field} must be a non-empty string.`)
+  }
+  return v
 }
 
-function asOptionalStringArray(v: unknown): string[] | undefined {
-  return Array.isArray(v) ? (v as string[]) : undefined
-}
-
-function asOptionalNumber(v: unknown): number | undefined {
-  return typeof v === 'number' ? v : undefined
-}
-
-function asOptionalColor(v: unknown): BotCardColorToken | null | undefined {
+function passOptionalString(p: Record<string, unknown>, field: string): string | undefined {
+  const v = p[field]
   if (v === undefined) return undefined
-  if (v === null) return null
-  return v as BotCardColorToken
+  if (typeof v !== 'string') {
+    throw new BotTeamCardError('invalid_input', `${field} must be a string.`)
+  }
+  return v
+}
+
+function passOptionalStringArray(p: Record<string, unknown>, field: string): string[] | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  return v as string[]
+}
+
+function passOptionalNumber(p: Record<string, unknown>, field: string): number | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  return v as number
+}
+
+function passOptionalBoolean(p: Record<string, unknown>, field: string): boolean | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  if (typeof v !== 'boolean') {
+    throw new BotTeamCardError('invalid_input', `${field} must be a boolean.`)
+  }
+  return v
+}
+
+function passOptionalColor(
+  p: Record<string, unknown>,
+  field: string,
+): BotCardColorToken | null | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  return v as BotCardColorToken | null
+}
+
+function passOptionalPosition(
+  p: Record<string, unknown>,
+  field: string,
+): 'start' | 'end' | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  if (v === null) {
+    throw new BotTeamCardError('invalid_input', `${field} must be "start" or "end".`)
+  }
+  return v as 'start' | 'end'
 }
 
 export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions): BotTool[] {
@@ -228,9 +295,9 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
+        const p = parseArgsObject(args, ['includeArchived'])
         const result = teamCards.listBoards(botCaller(ctx), {
-          includeArchived: p.includeArchived === true,
+          includeArchived: passOptionalBoolean(p, 'includeArchived'),
         })
         if (result.degraded) {
           return {
@@ -279,9 +346,9 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const detail = teamCards.getBoard(botCaller(ctx), String(p.boardId ?? ''), {
-          includeArchived: p.includeArchived === true,
+        const p = parseArgsObject(args, ['boardId', 'includeArchived'])
+        const detail = teamCards.getBoard(botCaller(ctx), requireStringArg(p, 'boardId'), {
+          includeArchived: passOptionalBoolean(p, 'includeArchived'),
         })
         return {
           text: formatBoardDetailText(detail),
@@ -348,18 +415,25 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const archived =
-          p.archived === 'archived' || p.archived === 'all' ? p.archived : 'active'
+        const p = parseArgsObject(args, [
+          'boardId',
+          'columnId',
+          'assigneeBotId',
+          'label',
+          'archived',
+          'query',
+          'limit',
+          'offset',
+        ])
         const page = teamCards.listCards(botCaller(ctx), {
-          boardId: asOptionalString(p.boardId),
-          columnId: asOptionalString(p.columnId),
-          assigneeBotId: asOptionalString(p.assigneeBotId),
-          label: asOptionalString(p.label),
-          archived,
-          query: asOptionalString(p.query),
-          limit: asOptionalNumber(p.limit),
-          offset: asOptionalNumber(p.offset),
+          boardId: passOptionalString(p, 'boardId'),
+          columnId: passOptionalString(p, 'columnId'),
+          assigneeBotId: passOptionalString(p, 'assigneeBotId'),
+          label: passOptionalString(p, 'label'),
+          archived: p.archived as 'active' | 'archived' | 'all' | undefined,
+          query: passOptionalString(p, 'query'),
+          limit: passOptionalNumber(p, 'limit'),
+          offset: passOptionalNumber(p, 'offset'),
         })
         const text =
           page.cards.length === 0
@@ -397,8 +471,8 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const card = teamCards.getCard(botCaller(ctx), String(p.cardId ?? ''))
+        const p = parseArgsObject(args, ['cardId'])
+        const card = teamCards.getCard(botCaller(ctx), requireStringArg(p, 'cardId'))
         return {
           text: formatCardDetailText(card),
           details: card as unknown as Record<string, unknown>,
@@ -445,10 +519,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const page = teamCards.getCardHistory(botCaller(ctx), String(p.cardId ?? ''), {
-          beforeSeq: asOptionalNumber(p.beforeSeq),
-          limit: asOptionalNumber(p.limit),
+        const p = parseArgsObject(args, ['cardId', 'beforeSeq', 'limit'])
+        const page = teamCards.getCardHistory(botCaller(ctx), requireStringArg(p, 'cardId'), {
+          beforeSeq: passOptionalNumber(p, 'beforeSeq'),
+          limit: passOptionalNumber(p, 'limit'),
         })
         const lines = page.events.map((ev) => {
           const actorLabel =
@@ -504,11 +578,11 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
+        const p = parseArgsObject(args, ['name', 'description', 'color'])
         const detail = teamCards.createBoard(botCaller(ctx), {
-          name: String(p.name ?? ''),
-          description: asOptionalString(p.description),
-          color: asOptionalColor(p.color),
+          name: requireStringArg(p, 'name'),
+          description: passOptionalString(p, 'description'),
+          color: passOptionalColor(p, 'color'),
         })
         return {
           text: `Created ${formatBoardDetailText(detail)}`,
@@ -558,12 +632,12 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const board = teamCards.updateBoard(botCaller(ctx), String(p.boardId ?? ''), {
-          name: asOptionalString(p.name),
-          description: asOptionalString(p.description),
-          color: asOptionalColor(p.color),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+        const p = parseArgsObject(args, ['boardId', 'name', 'description', 'color', 'expectedVersion'])
+        const board = teamCards.updateBoard(botCaller(ctx), requireStringArg(p, 'boardId'), {
+          name: passOptionalString(p, 'name'),
+          description: passOptionalString(p, 'description'),
+          color: passOptionalColor(p, 'color'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Updated board: ${formatBoardSummaryLine(board)}`,
@@ -606,10 +680,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const board = teamCards.setBoardArchived(botCaller(ctx), String(p.boardId ?? ''), {
+        const p = parseArgsObject(args, ['boardId', 'archived', 'expectedVersion'])
+        const board = teamCards.setBoardArchived(botCaller(ctx), requireStringArg(p, 'boardId'), {
           archived: p.archived as boolean,
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `${board.archived ? 'Archived' : 'Restored'} board: ${formatBoardSummaryLine(board)}`,
@@ -662,14 +736,22 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const col = teamCards.createColumn(botCaller(ctx), String(p.boardId ?? ''), {
-          name: String(p.name ?? ''),
-          color: asOptionalColor(p.color),
-          beforeId: asOptionalString(p.beforeId),
-          afterId: asOptionalString(p.afterId),
-          position: (p.position === 'start' || p.position === 'end' ? p.position : undefined),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+        const p = parseArgsObject(args, [
+          'boardId',
+          'name',
+          'color',
+          'beforeId',
+          'afterId',
+          'position',
+          'expectedVersion',
+        ])
+        const col = teamCards.createColumn(botCaller(ctx), requireStringArg(p, 'boardId'), {
+          name: requireStringArg(p, 'name'),
+          color: passOptionalColor(p, 'color'),
+          beforeId: passOptionalString(p, 'beforeId'),
+          afterId: passOptionalString(p, 'afterId'),
+          position: passOptionalPosition(p, 'position'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Created column "${col.name}" [${col.id}] (v${col.version}) on board ${col.boardId}.`,
@@ -715,11 +797,11 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const col = teamCards.updateColumn(botCaller(ctx), String(p.columnId ?? ''), {
-          name: asOptionalString(p.name),
-          color: asOptionalColor(p.color),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+        const p = parseArgsObject(args, ['columnId', 'name', 'color', 'expectedVersion'])
+        const col = teamCards.updateColumn(botCaller(ctx), requireStringArg(p, 'columnId'), {
+          name: passOptionalString(p, 'name'),
+          color: passOptionalColor(p, 'color'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Updated column "${col.name}" [${col.id}] (v${col.version}).`,
@@ -773,13 +855,20 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const board = teamCards.moveColumn(botCaller(ctx), String(p.columnId ?? ''), {
-          beforeId: asOptionalString(p.beforeId),
-          afterId: asOptionalString(p.afterId),
-          position: p.position as 'start' | 'end' | undefined,
-          expectedVersion: asOptionalNumber(p.expectedVersion),
-          expectedColumnVersion: asOptionalNumber(p.expectedColumnVersion),
+        const p = parseArgsObject(args, [
+          'columnId',
+          'beforeId',
+          'afterId',
+          'position',
+          'expectedVersion',
+          'expectedColumnVersion',
+        ])
+        const board = teamCards.moveColumn(botCaller(ctx), requireStringArg(p, 'columnId'), {
+          beforeId: passOptionalString(p, 'beforeId'),
+          afterId: passOptionalString(p, 'afterId'),
+          position: passOptionalPosition(p, 'position'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
+          expectedColumnVersion: passOptionalNumber(p, 'expectedColumnVersion'),
         })
         const order = board.columns.map((c) => `${c.name} [${c.id}]`).join(' → ')
         return {
@@ -823,10 +912,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const col = teamCards.setColumnArchived(botCaller(ctx), String(p.columnId ?? ''), {
+        const p = parseArgsObject(args, ['columnId', 'archived', 'expectedVersion'])
+        const col = teamCards.setColumnArchived(botCaller(ctx), requireStringArg(p, 'columnId'), {
           archived: p.archived as boolean,
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `${col.archived ? 'Archived' : 'Restored'} column "${col.name}" [${col.id}] (v${col.version}).`,
@@ -893,18 +982,29 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
+        const p = parseArgsObject(args, [
+          'boardId',
+          'columnId',
+          'title',
+          'description',
+          'labels',
+          'assigneeBotIds',
+          'beforeId',
+          'afterId',
+          'position',
+          'expectedVersion',
+        ])
         const card = teamCards.createCard(botCaller(ctx), {
-          boardId: String(p.boardId ?? ''),
-          columnId: String(p.columnId ?? ''),
-          title: String(p.title ?? ''),
-          description: asOptionalString(p.description),
-          labels: asOptionalStringArray(p.labels),
-          assigneeBotIds: asOptionalStringArray(p.assigneeBotIds),
-          beforeId: asOptionalString(p.beforeId),
-          afterId: asOptionalString(p.afterId),
-          position: p.position as 'start' | 'end' | undefined,
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+          boardId: requireStringArg(p, 'boardId'),
+          columnId: requireStringArg(p, 'columnId'),
+          title: requireStringArg(p, 'title'),
+          description: passOptionalString(p, 'description'),
+          labels: passOptionalStringArray(p, 'labels'),
+          assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
+          beforeId: passOptionalString(p, 'beforeId'),
+          afterId: passOptionalString(p, 'afterId'),
+          position: passOptionalPosition(p, 'position'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Created ${formatCardDetailText(card)}`,
@@ -971,15 +1071,24 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const card = teamCards.updateCard(botCaller(ctx), String(p.cardId ?? ''), {
-          title: asOptionalString(p.title),
-          description: asOptionalString(p.description),
-          labels: asOptionalStringArray(p.labels),
-          assigneeBotIds: asOptionalStringArray(p.assigneeBotIds),
-          addAssigneeBotIds: asOptionalStringArray(p.addAssigneeBotIds),
-          removeAssigneeBotIds: asOptionalStringArray(p.removeAssigneeBotIds),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+        const p = parseArgsObject(args, [
+          'cardId',
+          'title',
+          'description',
+          'labels',
+          'assigneeBotIds',
+          'addAssigneeBotIds',
+          'removeAssigneeBotIds',
+          'expectedVersion',
+        ])
+        const card = teamCards.updateCard(botCaller(ctx), requireStringArg(p, 'cardId'), {
+          title: passOptionalString(p, 'title'),
+          description: passOptionalString(p, 'description'),
+          labels: passOptionalStringArray(p, 'labels'),
+          assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
+          addAssigneeBotIds: passOptionalStringArray(p, 'addAssigneeBotIds'),
+          removeAssigneeBotIds: passOptionalStringArray(p, 'removeAssigneeBotIds'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Updated ${formatCardDetailText(card)}`,
@@ -1034,14 +1143,22 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const card = teamCards.moveCard(botCaller(ctx), String(p.cardId ?? ''), {
-          columnId: String(p.columnId ?? ''),
-          beforeId: asOptionalString(p.beforeId),
-          afterId: asOptionalString(p.afterId),
-          position: p.position as 'start' | 'end' | undefined,
-          expectedVersion: asOptionalNumber(p.expectedVersion),
-          expectedColumnVersion: asOptionalNumber(p.expectedColumnVersion),
+        const p = parseArgsObject(args, [
+          'cardId',
+          'columnId',
+          'beforeId',
+          'afterId',
+          'position',
+          'expectedVersion',
+          'expectedColumnVersion',
+        ])
+        const card = teamCards.moveCard(botCaller(ctx), requireStringArg(p, 'cardId'), {
+          columnId: requireStringArg(p, 'columnId'),
+          beforeId: passOptionalString(p, 'beforeId'),
+          afterId: passOptionalString(p, 'afterId'),
+          position: passOptionalPosition(p, 'position'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
+          expectedColumnVersion: passOptionalNumber(p, 'expectedColumnVersion'),
         })
         return {
           text: `Moved card "${card.title}" [${card.id}] to column "${card.columnName}" [${card.columnId}] (v${card.version}).`,
@@ -1088,11 +1205,11 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const card = teamCards.setCardArchived(botCaller(ctx), String(p.cardId ?? ''), {
+        const p = parseArgsObject(args, ['cardId', 'archived', 'columnId', 'expectedVersion'])
+        const card = teamCards.setCardArchived(botCaller(ctx), requireStringArg(p, 'cardId'), {
           archived: p.archived as boolean,
-          columnId: asOptionalString(p.columnId),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+          columnId: passOptionalString(p, 'columnId'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `${card.archived ? 'Archived' : 'Restored'} card "${card.title}" [${card.id}] (column "${card.columnName}", v${card.version}).`,
@@ -1138,10 +1255,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
     handler(ctx, args) {
       return runBotTool(ctx, () => {
-        const p = asRecord(args)
-        const result = teamCards.addComment(botCaller(ctx), String(p.cardId ?? ''), {
-          body: String(p.body ?? ''),
-          expectedVersion: asOptionalNumber(p.expectedVersion),
+        const p = parseArgsObject(args, ['cardId', 'body', 'expectedVersion'])
+        const result = teamCards.addComment(botCaller(ctx), requireStringArg(p, 'cardId'), {
+          body: requireStringArg(p, 'body'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {
           text: `Added comment [${result.comment.id}] to card "${result.card.title}" [${result.card.id}].`,

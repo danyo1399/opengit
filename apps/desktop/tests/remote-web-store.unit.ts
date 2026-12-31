@@ -410,4 +410,55 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     await useRemoteBots.getState().hydrate()
     expect(useRemoteBots.getState().expandedParentIds).toEqual({})
   })
+
+  it('prunes teamCardsRevisionByTeam and teamCardsLastEventByTeam on SSE bots:list when a team leader is deleted externally (#240)', async () => {
+    const leaderA = makeWebBot({ id: 'rw-leader-a', name: 'RW Leader A' })
+    const leaderB = makeWebBot({ id: 'rw-leader-b', name: 'RW Leader B' })
+
+    remoteApiMock.getSession.mockResolvedValueOnce({
+      authenticated: true,
+      profileName: 'Test',
+      theme: 'dark',
+    })
+    remoteApiMock.listBots.mockResolvedValueOnce({
+      bots: [leaderA, leaderB],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      mcpServers: [],
+      degraded: null,
+    })
+    await useRemoteBots.getState().bootstrap()
+    expect(capturedStreamHandlers).not.toBeNull()
+
+    capturedStreamHandlers!.onEvent('bots:team-cards', {
+      teamId: leaderA.id,
+      seq: 1,
+      type: 'board.created',
+      boardId: 'brd-a',
+      cardId: null,
+      at: 1000,
+    })
+    capturedStreamHandlers!.onEvent('bots:team-cards', {
+      teamId: leaderB.id,
+      seq: 2,
+      type: 'board.created',
+      boardId: 'brd-b',
+      cardId: null,
+      at: 1001,
+    })
+    expect(useRemoteBots.getState().teamCardsRevisionByTeam[leaderA.id]).toBe(1)
+    expect(useRemoteBots.getState().teamCardsRevisionByTeam[leaderB.id]).toBe(1)
+
+    // SSE bots:list drops leaderA -> prune leaderA Team Cards cache, preserve leaderB
+    capturedStreamHandlers!.onEvent('bots:list', {
+      bots: [leaderB],
+    })
+    expect(useRemoteBots.getState().teamCardsRevisionByTeam[leaderA.id]).toBeUndefined()
+    expect(useRemoteBots.getState().teamCardsLastEventByTeam[leaderA.id]).toBeUndefined()
+    expect(useRemoteBots.getState().teamCardsRevisionByTeam[leaderB.id]).toBe(1)
+    expect(useRemoteBots.getState().teamCardsLastEventByTeam[leaderB.id]?.seq).toBe(2)
+  })
 })
