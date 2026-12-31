@@ -896,15 +896,19 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const realFixtureDir = await fs.realpath(fixture.dir)
     const readmePath = path.join(realFixtureDir, 'README.md')
 
+    const stripUserWrapper = (text: string) =>
+      text.replace(/^\[Message from (?:the user|user "[^"\]]+"):\]\n\n/, '')
+
     let callSeq = 0
     const endpoint = await startMultiTurnAi((req) => {
+      const userText = stripUserWrapper(req.lastUser)
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
-        if (last.text.includes('did not allow')) return `DENIED:${req.lastUser}`
-        if (req.lastUser.startsWith('OPEN:')) return `OPENED:${req.lastUser}`
-        return `WROTE:${req.lastUser}`
+        if (last.text.includes('did not allow')) return `DENIED:${userText}`
+        if (userText.startsWith('OPEN:')) return `OPENED:${userText}`
+        return `WROTE:${userText}`
       }
-      const writeMatch = /WRITE:([A-Za-z0-9._-]+):(.+)/.exec(req.lastUser)
+      const writeMatch = /WRITE:([A-Za-z0-9._-]+):(.+)/.exec(userText)
       if (writeMatch) {
         return {
           type: 'tool_call',
@@ -913,7 +917,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
           args: { path: writeMatch[1], content: writeMatch[2] },
         }
       }
-      if (req.lastUser.startsWith('OPEN:')) {
+      if (userText.startsWith('OPEN:')) {
         return {
           type: 'tool_call',
           id: `call-open-${++callSeq}`,
@@ -1587,22 +1591,26 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
     const openedPathsFile = path.join(userDataDir, 'opened-paths.txt')
 
+    const stripUserWrapper = (text: string) =>
+      text.replace(/^\[Message from (?:the user|user "[^"\]]+"):\]\n\n/, '')
+
     let callSeq = 0
     const endpoint = await startMultiTurnAi((req) => {
+      const userText = stripUserWrapper(req.lastUser)
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
         if (last.text.includes('did not allow')) {
-          return { type: 'text', text: `DENIED:${req.lastUser}`, thinking: 'Handling denied approval.' }
+          return { type: 'text', text: `DENIED:${userText}`, thinking: 'Handling denied approval.' }
         }
-        return { type: 'text', text: `DONE:${req.lastUser}`, thinking: 'Finished tool execution.' }
+        return { type: 'text', text: `DONE:${userText}`, thinking: 'Finished tool execution.' }
       }
-      if (req.lastUser === 'LIST_HOME') {
+      if (userText === 'LIST_HOME') {
         return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'ls', args: { path: '.' }, thinking: 'Checking home folder first.' }
       }
-      if (req.lastUser === 'OPEN_DENY') {
+      if (userText === 'OPEN_DENY') {
         return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'open_file_in_editor', args: { repoPath: fixture.dir, filePath: 'README.md' } }
       }
-      if (req.lastUser === 'OPEN_ALLOW') {
+      if (userText === 'OPEN_ALLOW') {
         return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'open_file_in_editor', args: { repoPath: fixture.dir, filePath: 'README.md' } }
       }
       return { type: 'text', text: 'Clean reply.', thinking: 'Quiet reasoning.' }

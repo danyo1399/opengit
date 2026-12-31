@@ -713,46 +713,50 @@ describe('Bots OpenGit read and action tools E2E', () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-actions-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
+    const stripUserWrapper = (text: string) =>
+      text.replace(/^\[Message from (?:the user|user "[^"\]]+"):\]\n\n/, '')
+
     let callSeq = 0
     const endpoint = await startMultiTurnAi((req) => {
+      const userText = stripUserWrapper(req.lastUser)
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
-        if (last.text.includes('did not allow')) return `DENIED:${req.lastUser}`
-        return `OK:${req.lastUser}:${last.text.replace(/\s+/g, ' ').slice(0, 80)}`
+        if (last.text.includes('did not allow')) return `DENIED:${userText}`
+        return `OK:${userText}:${last.text.replace(/\s+/g, ' ').slice(0, 80)}`
       }
-      if (req.lastUser.startsWith('COMMENT:')) {
+      if (userText.startsWith('COMMENT:')) {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
           name: 'comment_on_issue',
-          args: { repoPath: fixture.dir, issue: 7, body: req.lastUser.slice('COMMENT:'.length) },
+          args: { repoPath: fixture.dir, issue: 7, body: userText.slice('COMMENT:'.length) },
         }
       }
-      if (req.lastUser.startsWith('LABEL:')) {
+      if (userText.startsWith('LABEL:')) {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
           name: 'label_issue',
-          args: { repoPath: fixture.dir, issue: 7, add: [req.lastUser.slice('LABEL:'.length)] },
+          args: { repoPath: fixture.dir, issue: 7, add: [userText.slice('LABEL:'.length)] },
         }
       }
-      if (req.lastUser.startsWith('CREATE:')) {
+      if (userText.startsWith('CREATE:')) {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
           name: 'create_issue',
-          args: { repoPath: fixture.dir, title: req.lastUser.slice('CREATE:'.length), body: 'Opened by bot.' },
+          args: { repoPath: fixture.dir, title: userText.slice('CREATE:'.length), body: 'Opened by bot.' },
         }
       }
-      if (req.lastUser.startsWith('DELETE:')) {
+      if (userText.startsWith('DELETE:')) {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
           name: 'delete_issue',
-          args: { repoPath: fixture.dir, issue: Number(req.lastUser.slice('DELETE:'.length)) },
+          args: { repoPath: fixture.dir, issue: Number(userText.slice('DELETE:'.length)) },
         }
       }
-      if (req.lastUser === 'CREATE_PR') {
+      if (userText === 'CREATE_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -769,7 +773,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           },
         }
       }
-      if (req.lastUser === 'READY_PR') {
+      if (userText === 'READY_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -777,7 +781,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, number: 13 },
         }
       }
-      if (req.lastUser === 'COMMENT_PR') {
+      if (userText === 'COMMENT_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -785,7 +789,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, number: 13, body: 'Ready for CI check.' },
         }
       }
-      if (req.lastUser === 'REVIEW_PR') {
+      if (userText === 'REVIEW_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -793,7 +797,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, number: 13, event: 'APPROVE', body: 'LGTM.' },
         }
       }
-      if (req.lastUser === 'CLOSE_PR') {
+      if (userText === 'CLOSE_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -801,7 +805,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, number: 13, state: 'closed' },
         }
       }
-      if (req.lastUser === 'MERGE_PR') {
+      if (userText === 'MERGE_PR') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,
@@ -809,7 +813,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, number: 12, method: 'squash' },
         }
       }
-      if (req.lastUser === 'OPEN_README') {
+      if (userText === 'OPEN_README') {
         return {
           type: 'tool_call',
           id: `act-${++callSeq}`,

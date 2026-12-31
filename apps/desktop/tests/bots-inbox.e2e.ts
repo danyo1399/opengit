@@ -210,7 +210,8 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
 
     // Launch 2: restart against the SAME userDataDir -> AutoDrain Bot drains its 2 survived items in FIFO order!
     const ai2 = await startControllableAiServer({
-      onRequest: (lastUser) => `Launch2 reply: ${lastUser}`,
+      onRequest: (lastUser) =>
+        `Launch2 reply: ${lastUser.replace(/^\[Message from (?:the user|user "[^"\]]+"):\]\n\n/, '')}`,
     })
     cleanups.push(() => ai2.close())
 
@@ -230,7 +231,10 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
       'two durable inbox items to auto-drain on Launch 2',
       15_000,
     )
-    expect(ai2.seenPrompts).toEqual(['Survive restart first', 'Survive restart second'])
+    expect(ai2.seenPrompts).toEqual([
+      '[Message from the user:]\n\nSurvive restart first',
+      '[Message from the user:]\n\nSurvive restart second',
+    ])
 
     const botsPage2 = await openBotsWindow(app)
     const autoRow2 = botsPage2.locator('[data-testid="bot-row"]', { hasText: 'AutoDrain Bot' })
@@ -243,6 +247,8 @@ describe('durable per-bot inbox queue Electron E2E (issue #143)', () => {
       (txt) => Boolean(txt?.includes('Launch2 reply: Survive restart second')),
       'auto-drained replies to appear in transcript',
     )
+    const transcript2Text = (await botsPage2.getByTestId('bot-transcript').textContent()) ?? ''
+    expect(transcript2Text).not.toContain('[Message from ')
 
     // Close Launch 2, remove all AI providers so NO model is configured, and seed 2 durable inbox items
     // (one user, one routine) into opengit.sqlite for Launch 3 to verify non-live blocked-state visibility!
