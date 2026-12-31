@@ -26,6 +26,8 @@ import {
   botNameError,
   extractTeamMentionTokens,
   findTeamNameCollisions,
+  formatBotHandleDisplay,
+  formatBotNameHandle,
   formatTeamEventForReadTool,
   formatTeamEventSummary,
   formatTeamResponseObligationReminder,
@@ -40,11 +42,17 @@ import {
   validateTeamMemberNameUniqueness,
   type BotTeamEvent,
 } from '../src/shared/bots'
-import { sanitizeBotTeamDetailForWeb } from '../src/shared/remoteWeb'
+import {
+  REMOTE_WEB_COOKIE_NAME,
+  REMOTE_WEB_CSRF_HEADER,
+  sanitizeBotTeamDetailForWeb,
+} from '../src/shared/remoteWeb'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { queryBotForGet, queryBotsForList } from '../src/main/botSubBots'
+import { createEventBus } from '../src/main/events'
+import { createRemoteWebServer } from '../src/main/remoteWebServer'
 
 const tempDirs: string[] = []
 const closeables: Array<() => void | Promise<void>> = []
@@ -783,5 +791,446 @@ describe('Service enforcement: concurrency, mintBotId slug-avoidance, delete reu
       expect(gotClean.bot.slug).toBe('clean-worker')
       expect(gotClean.bot.mention).toBe('@clean-worker')
     }
+  })
+
+  it('never advertises @all in formatBotNameHandle or renderBotAgentsMd for legacy All/emoji bots or leaders', () => {
+    expect(formatBotNameHandle('All')).toBeNull()
+    expect(formatBotNameHandle('  ALL!  ')).toBeNull()
+    expect(formatBotNameHandle('🤖✨')).toBeNull()
+    expect(formatBotNameHandle('QA Bot')).toBe('@qa-bot')
+    expect(formatBotHandleDisplay({ id: 'legacy-all', name: 'All' })).toBe('@legacy-all')
+
+    // Legacy leader named "All" — preserved untouched, never advertised as `@all`
+    const legacyLeaderMd = renderBotAgentsMd({
+      id: 'legacy-all-lead',
+      name: 'All',
+      about: 'Legacy leader.',
+      createdAt: 1_700_000_000_000,
+      homeDir: '/tmp/bots/legacy-all-lead',
+      model: null,
+      parentBotId: null,
+      parentBotName: null,
+      section: null,
+    })
+    expect(legacyLeaderMd).toContain('name: All')
+    expect(legacyLeaderMd).toContain('Your handle is `@legacy-all-lead` (stable ID).')
+    expect(legacyLeaderMd).not.toContain('`@all`')
+
+    // Sub-bot under a legacy leader named "All" — leader handle falls back to stable ID only
+    const subUnderAllLeaderMd = renderBotAgentsMd({
+      id: 'calm-heron',
+      name: 'QA Bot',
+      about: 'Checks releases.',
+      createdAt: 1_700_000_000_000,
+      homeDir: '/tmp/bots/calm-heron',
+      model: null,
+      parentBotId: 'legacy-all-lead',
+      parentBotName: 'All',
+      section: null,
+    })
+    expect(subUnderAllLeaderMd).toContain('Leader handle: `@legacy-all-lead`.')
+    expect(subUnderAllLeaderMd).not.toContain('`@all`')
+
+    // Legacy emoji-only sub-bot under legacy emoji-only leader
+    const emojiSubMd = renderBotAgentsMd({
+      id: 'emoji-sub',
+      name: '🤖✨',
+      about: 'Legacy emoji sub-bot.',
+      createdAt: 1_700_000_000_000,
+      homeDir: '/tmp/bots/emoji-sub',
+      model: null,
+      parentBotId: 'emoji-lead',
+      parentBotName: '🔥',
+      section: null,
+    })
+    expect(emojiSubMd).toContain('Your handle is `@emoji-sub` (stable ID).')
+    expect(emojiSubMd).toContain('Leader handle: `@emoji-lead`.')
+  })
+
+  it('expands @all in post_team_message and respond_to_team_message to canonical botIds and enforces fan-out guard', async () => {
+    const dir = await makeTempDir('opengit-team-all-broadcast-')
+    const wokenLog: Array<{ botId: string; message: string }> = []
+    const toolResults: Record<string, FakeToolResult> = {}
+    let leaderId = ''
+    let worker1Id = ''
+    let worker2Id = ''
+    let worker1Replied = false
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        wokenLog.push({ botId: sessionId, message })
+        if (sessionId === leaderId && message.includes('BROADCAST_POST_ALL')) {
+          toolResults.postAll = await callTool('post_team_message', {
+            text: '@all Sync release notes now.',
+          })
+        } else if (sessionId === leaderId && message.includes('BROADCAST_EXCEED_FANOUT')) {
+          toolResults.postAllFanoutBlocked = await callTool('post_team_message', {
+            text: '@all Too many recipients for fanout cap.',
+          })
+        } else if (sessionId === worker1Id && message.includes('Sync release notes now.') && !worker1Replied) {
+          worker1Replied = true
+          toolResults.respondAll = await callTool('respond_to_team_message', {
+            text: '@ALL QA notes ready.',
+          })
+        } else if (
+          sessionId === worker2Id &&
+          (message.includes('Sync release notes now.') || message.includes('QA notes ready.'))
+        ) {
+          await callTool('respond_to_team_message', { noResponse: true })
+        } else if (sessionId === leaderId && message.includes('QA notes ready.')) {
+          await callTool('respond_to_team_message', { noResponse: true })
+        }
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      communicationGuard: { maxTeamFanout: 2 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const leader = await mgr.api.create({ name: 'Release Lead', about: 'Leader.' })
+    const worker1 = await mgr.api.create({ name: 'QA Worker', about: 'QA.', parentBotId: leader.id })
+    const worker2 = await mgr.api.create({ name: 'Docs Worker', about: 'Docs.', parentBotId: leader.id })
+    leaderId = leader.id
+    worker1Id = worker1.id
+    worker2Id = worker2.id
+
+    // 1. Leader posts `@all` -> expands to canonical [worker1.id, worker2.id], wakes both;
+    //    worker1 responds via `respond_to_team_message` with `@ALL` -> deduplicates leader + wakes worker2!
+    await mgr.api.prompt(leader.id, 'BROADCAST_POST_ALL')
+    await waitFor(
+      () =>
+        Boolean(toolResults.postAll) &&
+        Boolean(toolResults.respondAll) &&
+        wokenLog.some((w) => w.botId === worker2.id && w.message.includes('QA notes ready.')),
+      Boolean,
+    )
+
+    expect(toolResults.postAll.isError).toBe(false)
+    expect(toolResults.respondAll.isError).toBe(false)
+
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    const eventsAfterOk = db.listTeamEventsPage(leader.id, { filter: 'messages', limit: 20 }).events
+    const postEv = eventsAfterOk.find(
+      (e) => e.type === 'message.posted' && e.payload.text.includes('Sync release notes now.'),
+    )
+    expect(postEv?.type).toBe('message.posted')
+    if (postEv?.type === 'message.posted') {
+      expect(postEv.payload.mentions.map((m) => m.botId).sort()).toEqual([worker1.id, worker2.id].sort())
+    }
+    const replyEv = eventsAfterOk.find(
+      (e) => e.type === 'message.posted' && e.payload.text.includes('QA notes ready.'),
+    )
+    expect(replyEv?.type).toBe('message.posted')
+    if (replyEv?.type === 'message.posted') {
+      // Triggering leader + worker2 expanded & deduplicated (canonical IDs only, excluding sender worker1)
+      expect(replyEv.payload.mentions.map((m) => m.botId).sort()).toEqual([leader.id, worker2.id].sort())
+    }
+
+    // 2. Adding a 3rd worker causes `@all` (3 woken recipients) to exceed `maxTeamFanout: 2` atomically
+    await mgr.api.create({ name: 'Ops Worker', about: 'Ops.', parentBotId: leader.id })
+    const eventCountBeforeBlocked = db.listTeamEventsPage(leader.id, { filter: 'messages', limit: 50 }).events.length
+    const wakesBeforeBlocked = wokenLog.length
+
+    await mgr.api.prompt(leader.id, 'BROADCAST_EXCEED_FANOUT')
+    await waitFor(() => Boolean(toolResults.postAllFanoutBlocked), Boolean)
+
+    expect(toolResults.postAllFanoutBlocked.isError).toBe(true)
+    expect(toolResults.postAllFanoutBlocked.blocked).toBe(true)
+    expect(toolResults.postAllFanoutBlocked.text).toMatch(/fan-out limit exceeded/i)
+    // Atomic refusal: no message event persisted and no worker woken for the refused post
+    const eventCountAfterBlocked = db.listTeamEventsPage(leader.id, { filter: 'messages', limit: 50 }).events.length
+    expect(eventCountAfterBlocked).toBe(eventCountBeforeBlocked)
+    expect(wokenLog.slice(wakesBeforeBlocked).every((w) => w.botId === leader.id)).toBe(true)
+  })
+
+  it('returns uniform structured conflicts from create_bot/update_bot and allows unchanged-name echoes on legacy bots', async () => {
+    const dir = await makeTempDir('opengit-tool-conflicts-legacy-')
+    const toolResults: Record<string, FakeToolResult> = {}
+    let leaderId = ''
+    let cleanId = ''
+    let legacyEmojiId = ''
+    let legacyAllId = ''
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === leaderId && message.includes('TEST_TOOL_CONFLICTS')) {
+          // Basic empty/overlong name validation stays in tool argument layer
+          toolResults.createEmpty = await callTool('create_bot', {
+            template: 'worker-tpl',
+            name: '   ',
+            about: 'Empty name.',
+          })
+          // Slug/reserved/duplicate errors go through createSubBotFromTool with uniform details.conflict
+          toolResults.createEmoji = await callTool('create_bot', {
+            template: 'worker-tpl',
+            name: '🤖✨',
+            about: 'Emoji only.',
+          })
+          toolResults.createReserved = await callTool('create_bot', {
+            template: 'worker-tpl',
+            name: 'All',
+            about: 'Reserved.',
+          })
+          toolResults.createDup = await callTool('create_bot', {
+            template: 'worker-tpl',
+            name: 'Clean-Worker',
+            about: 'Duplicate slug.',
+          })
+          // update_bot changing a bot's name to emoji/reserved returns structured conflict details
+          toolResults.updateEmoji = await callTool('update_bot', {
+            botId: `@${cleanId}`,
+            name: '🤖✨',
+          })
+          toolResults.updateReserved = await callTool('update_bot', {
+            botId: `@${cleanId}`,
+            name: 'All',
+          })
+          // update_bot echoing unchanged legacy emoji / All name alongside non-name edit SUCCEEDS!
+          toolResults.updateLegacyEmojiEcho = await callTool('update_bot', {
+            botId: `@${legacyEmojiId}`,
+            name: '🤖✨',
+            about: 'Updated emoji bot bio.',
+          })
+          toolResults.updateLegacyAllEcho = await callTool('update_bot', {
+            botId: `@${legacyAllId}`,
+            name: 'All',
+            about: 'Updated legacy All bot bio.',
+          })
+        }
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const leader = await mgr.api.create({ name: 'Team Lead', about: 'Leader.' })
+    const clean = await mgr.api.create({ name: 'Clean Worker', about: 'Clean.', parentBotId: leader.id })
+    const legacyEmoji = await mgr.api.create({ name: 'Temp Emoji', about: 'Old bio.', parentBotId: leader.id })
+    const legacyAll = await mgr.api.create({ name: 'Temp All', about: 'Old bio.', parentBotId: leader.id })
+    leaderId = leader.id
+    cleanId = clean.id
+    legacyEmojiId = legacyEmoji.id
+    legacyAllId = legacyAll.id
+
+    // Seed an assigned template for leader so create_bot can exercise lower-level validation
+    const tpl = await mgr.botTemplates.api.create({
+      name: 'worker-tpl',
+      about: 'Worker template.',
+      backend: 'pi',
+      model: { provider: TEST_MODEL.provider, id: TEST_MODEL.id },
+    })
+    await mgr.botTemplates.api.setBotOverrides(leader.id, [{ templateId: tpl.id, mode: 'include' }])
+
+    // Directly mutate DB rows to simulate pre-existing legacy emoji-only and "All" sub-bots
+    const rawDb = new DatabaseSync(path.join(dir, 'bots.sqlite'))
+    try {
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('🤖✨', legacyEmoji.id)
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('All', legacyAll.id)
+    } finally {
+      rawDb.close()
+    }
+
+    await mgr.api.prompt(leader.id, 'TEST_TOOL_CONFLICTS')
+    await waitFor(() => Boolean(toolResults.updateLegacyAllEcho), Boolean)
+
+    // Basic empty name still fails cleanly in tool layer
+    expect(toolResults.createEmpty.isError).toBe(true)
+    expect(toolResults.createEmpty.details).toMatchObject({ created: false, code: 'invalid_input', field: 'name' })
+
+    // create_bot slug/reserved/duplicate all return uniform structured details.conflict
+    expect(toolResults.createEmoji.isError).toBe(true)
+    expect(toolResults.createEmoji.details).toMatchObject({
+      created: false,
+      code: 'invalid_input',
+      conflict: { code: 'empty_slug', slug: null },
+    })
+    expect(toolResults.createReserved.isError).toBe(true)
+    expect(toolResults.createReserved.details).toMatchObject({
+      created: false,
+      code: 'invalid_input',
+      conflict: { code: 'reserved_slug', slug: 'all' },
+    })
+    expect(toolResults.createDup.isError).toBe(true)
+    expect(toolResults.createDup.details).toMatchObject({
+      created: false,
+      code: 'invalid_input',
+      conflict: { code: 'duplicate_slug', slug: 'clean-worker', conflictingBotId: clean.id },
+    })
+
+    // update_bot name changes to emoji/reserved return uniform structured details.conflict
+    expect(toolResults.updateEmoji.isError).toBe(true)
+    expect(toolResults.updateEmoji.details).toMatchObject({
+      updated: false,
+      code: 'invalid_args',
+      conflict: { code: 'empty_slug', slug: null },
+    })
+    expect(toolResults.updateReserved.isError).toBe(true)
+    expect(toolResults.updateReserved.details).toMatchObject({
+      updated: false,
+      code: 'invalid_args',
+      conflict: { code: 'reserved_slug', slug: 'all' },
+    })
+
+    // Unchanged-name echoes alongside non-name edits succeed on legacy emoji & All bots without auto-renaming
+    expect(toolResults.updateLegacyEmojiEcho.isError).toBe(false)
+    expect(toolResults.updateLegacyAllEcho.isError).toBe(false)
+
+    const verifyDb = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => verifyDb.close())
+    expect(verifyDb.getBot(legacyEmoji.id)?.name).toBe('🤖✨')
+    expect(verifyDb.getBot(legacyEmoji.id)?.about).toBe('Updated emoji bot bio.')
+    expect(verifyDb.getBot(legacyAll.id)?.name).toBe('All')
+    expect(verifyDb.getBot(legacyAll.id)?.about).toBe('Updated legacy All bot bio.')
+  })
+
+  it('maps team-name validation (400) and uniqueness conflicts (409) over Remote Web HTTP API, never 500', async () => {
+    const dir = await makeTempDir('opengit-rw-team-name-http-')
+    const fake = createFakeBotBackend({})
+    const eventBus = createEventBus()
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      eventBus,
+    })
+    const server = createRemoteWebServer({
+      bots: mgr.api,
+      getBotHomeDir: (id) => mgr.getBotContext(id)?.homeDir ?? null,
+      eventBus,
+      dataDir: () => dir,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    closeables.push(async () => {
+      await server.close()
+      await mgr.shutdown()
+      eventBus.dispose()
+    })
+
+    const status = await server.start()
+    const baseUrl = status.url!
+    const { apiKey } = await server.api.generateApiKey()
+
+    // Login to get session cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ apiKey }),
+    })
+    expect(loginRes.status).toBe(200)
+    const setCookies =
+      typeof (loginRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (loginRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [loginRes.headers.get('set-cookie') ?? '']
+    const cookieToken = setCookies
+      .map((line) => line.split(';')[0])
+      .find((pair) => pair.startsWith(`${REMOTE_WEB_COOKIE_NAME}=`))
+    expect(cookieToken).toBeTruthy()
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Cookie: cookieToken!,
+      Origin: baseUrl,
+      [REMOTE_WEB_CSRF_HEADER]: '1',
+    }
+
+    const postJson = async (endpoint: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(body),
+      })
+      return { status: res.status, json: (await res.json()) as { error?: string; id?: string; name?: string } }
+    }
+    const patchJson = async (endpoint: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}${endpoint}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify(body),
+      })
+      return { status: res.status, json: (await res.json()) as { error?: string; id?: string; name?: string } }
+    }
+
+    // Create path: empty_slug (emoji/CJK) & reserved_slug (All) -> 400 (never 500)
+    const createEmoji = await postJson('/api/bots', { name: '🤖✨', about: 'Emoji.' })
+    expect(createEmoji.status).toBe(400)
+    expect(createEmoji.json.error).toMatch(/ASCII/i)
+    expect(createEmoji.json.error).not.toContain(dir)
+
+    const createCjk = await postJson('/api/bots', { name: 'アシスタント', about: 'CJK.' })
+    expect(createCjk.status).toBe(400)
+    expect(createCjk.json.error).toMatch(/ASCII/i)
+
+    const createAll = await postJson('/api/bots', { name: 'All', about: 'Reserved.' })
+    expect(createAll.status).toBe(400)
+    expect(createAll.json.error).toMatch(/reserved/i)
+
+    // Seed a team (leader + 2 sub-bots) for rename validation & conflict tests
+    const leader = await mgr.api.create({ name: 'Release Lead', about: 'Lead.' })
+    const qa = await mgr.api.create({ name: 'QA Bot', about: 'QA.', parentBotId: leader.id })
+    const docs = await mgr.api.create({ name: 'Docs Bot', about: 'Docs.', parentBotId: leader.id })
+
+    // Rename path: empty_slug & reserved_slug -> 400 (never 500)
+    const renameEmoji = await patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: '🔥🚀' })
+    expect(renameEmoji.status).toBe(400)
+    expect(renameEmoji.json.error).toMatch(/ASCII/i)
+
+    const renameAll = await patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: 'all' })
+    expect(renameAll.status).toBe(400)
+    expect(renameAll.json.error).toMatch(/reserved/i)
+
+    // Rename path: duplicate normalized display name -> 409 (Conflict)
+    const renameDupName = await patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: '  docs   bot ' })
+    expect(renameDupName.status).toBe(409)
+    expect(renameDupName.json.error).toMatch(/docs-bot|Docs Bot/i)
+    expect(renameDupName.json.error).not.toContain(dir)
+
+    // Rename path: duplicate derived slug -> 409 (Conflict)
+    const renameDupSlug = await patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: 'Docs-Bot' })
+    expect(renameDupSlug.status).toBe(409)
+    expect(renameDupSlug.json.error).toMatch(/@docs-bot/i)
+
+    // Rename path: collides with another member's canonical botId -> 409 (Conflict)
+    const renameCollideId = await patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: docs.id })
+    expect(renameCollideId.status).toBe(409)
+    expect(renameCollideId.json.error).toMatch(/canonical ID/i)
+
+    // Concurrent rename race to the same target name -> exactly one 200 and one 409 (never 500)
+    const [r1, r2] = await Promise.all([
+      patchJson(`/api/bots/${encodeURIComponent(qa.id)}`, { name: 'Race Target' }),
+      patchJson(`/api/bots/${encodeURIComponent(docs.id)}`, { name: 'Race-Target' }),
+    ])
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b)
+    expect(statuses).toEqual([200, 409])
+
+    // Unchanged-name echo on a legacy emoji bot over PATCH -> 200 (updates about without failing validation)
+    const legacySub = await mgr.api.create({ name: 'Temp Legacy', about: 'Old.', parentBotId: leader.id })
+    const rawDb = new DatabaseSync(path.join(dir, 'bots.sqlite'))
+    try {
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('🤖✨', legacySub.id)
+    } finally {
+      rawDb.close()
+    }
+    const legacyPatch = await patchJson(`/api/bots/${encodeURIComponent(legacySub.id)}`, {
+      name: '🤖✨',
+      about: 'Updated via Remote Web.',
+    })
+    expect(legacyPatch.status).toBe(200)
+    expect(legacyPatch.json.name).toBe('🤖✨')
   })
 })

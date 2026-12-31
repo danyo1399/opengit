@@ -41,6 +41,7 @@ import {
   sanitizeAttachmentFilename,
   skillContentError,
   skillNameError,
+  TeamNameConflictError,
   validateBotAvatarEmoji,
   validateMemoryTag,
   validateSkillDescription,
@@ -500,11 +501,17 @@ function formatBindError(port: number, error: unknown): string {
 }
 
 function statusCodeForBotError(error: unknown): number {
+  if (error instanceof TeamNameConflictError) {
+    return error.code === 'empty_slug' || error.code === 'reserved_slug' ? 400 : 409
+  }
   const msg = error instanceof Error ? error.message : String(error)
   if (/no longer exists|not found/i.test(msg)) return 404
   if (/exceeds the 5 MB|size limit/i.test(msg)) return 413
+  if (/already has a member named|conflicts with team member|collides with another team member/i.test(msg)) {
+    return 409
+  }
   if (
-    /required|must be|invalid|sub-bots cannot|only top-level|at most|maximum of|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
+    /required|must be|must include|reserved for team broadcasts|invalid|sub-bots cannot|only top-level|at most|maximum of|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
       msg,
     )
   ) {

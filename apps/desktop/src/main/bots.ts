@@ -86,7 +86,7 @@ import {
   botAttachmentMediaUrl,
   botInboxPartitionKey,
   botMessagePreview,
-  botNameError,
+  botNameLengthError,
   canonicalizeBotToolName,
   clampTeamEventMaxChars,
   clampTranscriptPageLimit,
@@ -8175,8 +8175,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
     }
 
-    const nameError = botNameError(input.name)
-    if (nameError) throw new Error(nameError)
+    const lengthError = botNameLengthError(input.name)
+    if (lengthError) throw new Error(lengthError)
+    const basicSlugCheck = validateTeamMemberNameUniqueness({
+      name: input.name,
+      teamMembers: [],
+    })
+    if (!basicSlugCheck.ok) {
+      throw new TeamNameConflictError(basicSlugCheck)
+    }
 
     const instrCheck = validateBotInstructions(input.instructions)
     if (!instrCheck.ok) throw new Error(instrCheck.error)
@@ -9140,7 +9147,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const patch = input.patch
-    if (patch.name !== undefined && patch.name.trim() !== target.name) {
+    if (patch.name !== undefined && patch.name.trim() !== target.name.trim()) {
       const targetTeamId = target.parentBotId ?? target.id
       const uniqueness = validateTeamMemberNameUniqueness({
         name: patch.name,
@@ -12133,9 +12140,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const initial = store.getBot(botId)
     if (!initial) throw new Error('That bot no longer exists.')
 
-    if (patch.name !== undefined && patch.name.trim() !== initial.name) {
-      const nameError = botNameError(patch.name.trim())
-      if (nameError) throw new Error(nameError)
+    if (patch.name !== undefined && patch.name.trim() !== initial.name.trim()) {
+      const lengthError = botNameLengthError(patch.name.trim())
+      if (lengthError) throw new Error(lengthError)
+      const basicSlugCheck = validateTeamMemberNameUniqueness({
+        name: patch.name.trim(),
+        teamMembers: [],
+      })
+      if (!basicSlugCheck.ok) {
+        throw new TeamNameConflictError(basicSlugCheck)
+      }
     }
 
     if (patch.backend !== undefined && patch.backend !== initial.backend) {
@@ -12267,9 +12281,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (!fresh) throw new Error('That bot no longer exists.')
 
         const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
-        if (patch.name !== undefined && nextName !== fresh.name) {
-          const nameError = botNameError(nextName)
-          if (nameError) throw new Error(nameError)
+        if (patch.name !== undefined && nextName !== fresh.name.trim()) {
+          const lengthError = botNameLengthError(nextName)
+          if (lengthError) throw new Error(lengthError)
           const teamId = fresh.parentBotId ?? fresh.id
           const uniqueness = validateTeamMemberNameUniqueness({
             name: nextName,

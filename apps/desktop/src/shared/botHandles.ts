@@ -122,10 +122,14 @@ export function formatBotHandle(botId: string): string {
   return trimmed.startsWith('@') ? trimmed : `@${trimmed}`
 }
 
-/** Format a bot's current display name as `@<name-slug>`, or `null` when its slug is empty. */
+/**
+ * Format a bot's current display name as `@<name-slug>`, or `null` when its derived slug
+ * is empty or reserved (e.g. `@all`).
+ */
 export function formatBotNameHandle(name: string | null | undefined): string | null {
   const nameSlug = deriveBotNameSlug(name)
-  return nameSlug ? `@${nameSlug}` : null
+  if (!nameSlug || isReservedTeamMemberSlug(nameSlug)) return null
+  return `@${nameSlug}`
 }
 
 /**

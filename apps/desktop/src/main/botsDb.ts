@@ -5744,7 +5744,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         if (!existing) return null
         const current = rowToBotRecord(existing)
         const nextName = patch.name !== undefined ? patch.name.trim() : current.name
-        if (patch.name !== undefined && nextName !== current.name) {
+        if (patch.name !== undefined && nextName !== current.name.trim()) {
           const teamId = current.parentBotId ?? current.id
           const teamMembers = listTeamMembers(teamId, stmtListBots.all().map(rowToBotRecord))
           const uniqueness = validateTeamMemberNameUniqueness({

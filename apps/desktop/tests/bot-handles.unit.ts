@@ -297,6 +297,23 @@ describe('Shared handle primitives & metadata (FR-75)', () => {
       nameHandleAmbiguous: false,
     })
     expect(formatBotHandleDisplay(bots[6], ownIdMeta)).toBe('@swift-lynx')
+
+    // Legacy bot named 'All' (reserved @all broadcast token): formatBotNameHandle & formatBotHandleDisplay suppress @all
+    expect(formatBotNameHandle('All')).toBeNull()
+    expect(formatBotNameHandle('  ALL!  ')).toBeNull()
+    expect(formatBotNameHandle('🤖✨')).toBeNull()
+    expect(formatBotNameHandle('QA Bot')).toBe('@qa-bot')
+    expect(formatBotHandleDisplay({ id: 'swift-lynx', name: 'All' })).toBe('@swift-lynx')
+    expect(formatBotHandleDisplay({ id: 'swift-lynx', name: '🤖✨' })).toBe('@swift-lynx')
+    const legacyAllNode = { id: 'legacy-all', name: 'All', parentBotId: null }
+    const legacyAllMeta = computeBotHandleMetadata(legacyAllNode, [legacyAllNode])
+    expect(legacyAllMeta).toEqual({
+      handle: '@legacy-all',
+      nameHandle: null,
+      handles: ['@legacy-all'],
+      nameHandleShadowed: false,
+      nameHandleAmbiguous: false,
+    })
   })
 })
 

@@ -3222,11 +3222,19 @@ export function isValidBotId(id: string): boolean {
   return id.length > 0 && id.length <= 64 && BOT_ID_PATTERN.test(id)
 }
 
-/** Validate a bot's name before creation or update; returns an error message or undefined. */
-export function botNameError(name: string): string | undefined {
+/** Validate basic non-empty and max-length constraints for a bot display name. */
+export function botNameLengthError(name: string): string | undefined {
   const trimmed = name.trim()
   if (!trimmed) return 'Enter a name for the bot.'
   if (trimmed.length > 80) return 'Bot name must be 80 characters or fewer.'
+  return undefined
+}
+
+/** Validate a bot's name before creation or update; returns an error message or undefined. */
+export function botNameError(name: string): string | undefined {
+  const lengthErr = botNameLengthError(name)
+  if (lengthErr) return lengthErr
+  const trimmed = name.trim()
   const derivedSlug = deriveBotNameSlug(trimmed)
   if (!derivedSlug) {
     return 'Bot name must include at least one ASCII letter or digit (a-z, 0-9) for team @<slug> mentions.'

@@ -644,6 +644,13 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
   return segments
 }
 
+/**
+ * Special unquoted team-chat broadcast mention token (`@all`, case-insensitive).
+ * Kept distinct from `isReservedTeamMemberSlug` so adding any future reserved slug
+ * never accidentally triggers team broadcast expansion.
+ */
+const TEAM_BROADCAST_ALL_TOKEN = 'all'
+
 const TEAM_SLUG_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 /**
@@ -799,12 +806,16 @@ export function resolveExplicitTeamMention(input: {
     }
   }
 
-  // 2. Reserved team broadcast token (`@all`) cannot be resolved as a single member mention.
+  // 2. Reserved team slugs (such as `@all`) cannot be resolved as a single member mention.
   if (isReservedTeamMemberSlug(unquoted)) {
+    const lowerReserved = unquoted.toLowerCase()
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: `"@${unquoted.toLowerCase()}" is reserved for team broadcasts and cannot be resolved as a single team member.`,
+      reason:
+        lowerReserved === TEAM_BROADCAST_ALL_TOKEN
+          ? '"@all" is reserved for team broadcasts and cannot be resolved as a single team member.'
+          : `"@${lowerReserved}" is reserved and cannot be resolved as a single team member.`,
     }
   }
 
@@ -984,7 +995,7 @@ export function extractTeamMentionTokens(
       const firstTokenLower = tokenMatch ? tokenMatch[1].toLowerCase() : ''
       const firstTokenIsValidSlugOrAll =
         Boolean(firstTokenLower) &&
-        (isReservedTeamMemberSlug(firstTokenLower) ||
+        (firstTokenLower === TEAM_BROADCAST_ALL_TOKEN ||
           (TEAM_SLUG_TOKEN_PATTERN.test(firstTokenLower) && knownMemberSlugs.has(firstTokenLower)))
 
       if (!firstTokenIsValidSlugOrAll && multiWordDisplayNames.length > 0) {
@@ -1087,9 +1098,9 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
   const seenCandidateIds = new Set<string>()
 
   for (const label of foundLabels) {
-    // Reserved `@all` broadcast token (unquoted, case-insensitive) expands to all other
-    // current team members using canonical bot IDs (coordination with #241).
-    if (!label.startsWith('"') && isReservedTeamMemberSlug(label)) {
+    // Reserved `@all` broadcast token (unquoted, case-insensitive) expands specifically for
+    // `'all'` to all other current team members using canonical bot IDs (coordination with #241).
+    if (!label.startsWith('"') && label.toLowerCase() === TEAM_BROADCAST_ALL_TOKEN) {
       for (const member of teamMembers) {
         if (member.id === input.senderBotId) continue
         if (!seenBotIds.has(member.id)) {

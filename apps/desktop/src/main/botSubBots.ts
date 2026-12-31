@@ -16,7 +16,7 @@ import {
   BOT_AVATAR_COLOR_IDS,
   BOT_AVATAR_KINDS,
   BOT_UNGROUPED_SECTION_NAME,
-  botNameError,
+  botNameLengthError,
   computeBotHandleMetadata,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   deriveBotNameSlug,
@@ -1669,7 +1669,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         }
       }
       const name = typeof params.name === 'string' ? params.name.trim() : ''
-      const nameErr = botNameError(name)
+      const nameErr = botNameLengthError(name)
       if (nameErr) {
         return { text: nameErr, details: { created: false, code: 'invalid_input', field: 'name' }, isError: true }
       }
@@ -2391,7 +2391,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           return { text: 'Invalid "name": expected a string.', details: { updated: false, code: 'invalid_args' }, isError: true }
         }
         const trimmedName = params.name.trim()
-        const nameErr = botNameError(trimmedName)
+        const nameErr = botNameLengthError(trimmedName)
         if (nameErr) {
           return { text: nameErr, details: { updated: false, code: 'invalid_args' }, isError: true }
         }
