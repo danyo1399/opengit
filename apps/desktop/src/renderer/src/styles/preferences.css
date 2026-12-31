@@ -707,7 +707,7 @@
 
 .og-ai-prompt-block__textarea {
   width: 100%;
-  min-height: 92px;
+  min-height: var(--og-textarea-min-height, 120px);
   resize: vertical;
 }
 

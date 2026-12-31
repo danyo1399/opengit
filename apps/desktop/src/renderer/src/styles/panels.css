@@ -1238,6 +1238,10 @@ body.og-resizing-row * {
   padding: 10px;
 }
 
+.og-wip__form > * {
+  flex-shrink: 0;
+}
+
 .og-wip__amend-hint {
   display: flex;
   flex: none;
@@ -1267,9 +1271,9 @@ body.og-resizing-row * {
 
 .og-wip__message {
   display: flex;
-  flex: 1;
+  flex: 1 0 auto;
   flex-direction: column;
-  min-height: 80px;
+  min-height: var(--og-textarea-min-height, 120px);
   border: 1px solid var(--border-soft);
   border-radius: var(--radius);
   background: var(--bg-input);
@@ -1462,7 +1466,7 @@ body.og-resizing-row * {
 
 .og-wip__description {
   flex: 1;
-  min-height: 48px;
+  min-height: var(--og-textarea-min-height, 120px);
   padding: 4px 10px 8px;
   border: 0;
   background: transparent;

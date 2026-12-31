@@ -41,10 +41,10 @@ function leftOpen(css: string): string | undefined {
 }
 
 describe('the stylesheets', () => {
-  const folder = join(import.meta.dirname, '..', 'src', 'renderer', 'src')
+  const desktopSrc = join(import.meta.dirname, '..', 'src')
 
   it('close every brace, comment and string they open', () => {
-    const files = stylesheets(folder)
+    const files = stylesheets(desktopSrc)
     expect(files.length).toBeGreaterThan(10)
     for (const file of files) expect(leftOpen(readFileSync(file, 'utf8')), file).toBeUndefined()
   })
@@ -165,5 +165,155 @@ describe('menu styles', () => {
     const svgBlock = svgMatch![0]
     expect(svgBlock).toContain('width: 12px;')
     expect(svgBlock).toContain('height: 12px;')
+  })
+})
+
+/** Extract all declaration blocks matching an exact selector line in a CSS file. */
+function ruleBlocks(css: string, selector: string): string[] {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'gm')
+  return Array.from(css.matchAll(re), (match) => match[1])
+}
+
+/** Parse a px minimum height from either a literal `<n>px` or `var(--..., <n>px)` declaration. */
+function parseDeclaredMinHeight(block: string): number | null {
+  const match = block.match(/min-height\s*:\s*([^;]+);/)
+  if (!match) return null
+  const value = match[1].trim()
+  const direct = value.match(/^(\d+(?:\.\d+)?)px$/)
+  if (direct) return Number(direct[1])
+  const fallback = value.match(/var\(--[\w-]+,\s*(\d+(?:\.\d+)?)px\)/)
+  if (fallback) return Number(fallback[1])
+  return null
+}
+
+/** Recursively collect `.tsx` files under `folder`. */
+function tsxFiles(folder: string): string[] {
+  return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+    const file = join(folder, entry.name)
+    if (entry.isDirectory()) return tsxFiles(file)
+    return entry.name.endsWith('.tsx') ? [file] : []
+  })
+}
+
+describe('multiline textarea minimum heights', () => {
+  const stylesDir = join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles')
+  const baseCss = readFileSync(join(stylesDir, 'base.css'), 'utf8')
+  const uiCss = readFileSync(join(stylesDir, 'ui.css'), 'utf8')
+  const preferencesCss = readFileSync(join(stylesDir, 'preferences.css'), 'utf8')
+  const panelsCss = readFileSync(join(stylesDir, 'panels.css'), 'utf8')
+  const viewsCss = readFileSync(join(stylesDir, 'views.css'), 'utf8')
+  const issuesCss = readFileSync(join(stylesDir, 'issues.css'), 'utf8')
+  const workflowsCss = readFileSync(join(stylesDir, 'workflows.css'), 'utf8')
+  const botsCss = readFileSync(join(stylesDir, 'bots.css'), 'utf8')
+  const agentChatCss = readFileSync(join(stylesDir, 'agentChat.css'), 'utf8')
+  const remoteWebCss = readFileSync(join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'styles.css'), 'utf8')
+
+  it('defines shared 120px minimum-height CSS tokens for Desktop and Remote Web', () => {
+    expect(baseCss).toMatch(/--og-textarea-min-height\s*:\s*120px\s*;/)
+    expect(remoteWebCss).toMatch(/--rw-textarea-min-height\s*:\s*120px\s*;/)
+  })
+
+  it('enforces >=120px via shared tokens on Desktop TextArea, dialog textareas, and dialog error text', () => {
+    const textareaBlocks = ruleBlocks(uiCss, '.og-textarea')
+    expect(textareaBlocks.length).toBeGreaterThan(0)
+    expect(textareaBlocks.some((b) => b.includes('var(--og-textarea-min-height, 120px)'))).toBe(true)
+
+    const dialogTextareaBlocks = ruleBlocks(uiCss, '.og-dialog__body > .og-field--textarea > .og-textarea')
+    expect(dialogTextareaBlocks).toHaveLength(1)
+    expect(dialogTextareaBlocks[0]).toContain('min-height: var(--og-textarea-min-height, 120px);')
+    expect(dialogTextareaBlocks[0]).not.toContain('56px')
+
+    const dialogFieldBlocks = ruleBlocks(uiCss, '.og-dialog__body > .og-field--textarea')
+    expect(dialogFieldBlocks).toHaveLength(1)
+    expect(dialogFieldBlocks[0]).toContain('var(--og-textarea-min-height, 120px)')
+    expect(dialogFieldBlocks[0]).not.toContain('84px')
+
+    expect(uiCss).toMatch(
+      /\.og-dialog__body > \.og-field--textarea > \.og-error-text\s*\{\s*flex:\s*none;\s*\}/,
+    )
+  })
+
+  it('enforces >=120px on every audited non-exempt specialized Desktop textarea selector', () => {
+    const specialized: Array<{ css: string; selector: string; file: string }> = [
+      { css: preferencesCss, selector: '.og-ai-prompt-block__textarea', file: 'preferences.css' },
+      { css: panelsCss, selector: '.og-wip__description', file: 'panels.css' },
+      { css: viewsCss, selector: '.og-rebase__message', file: 'views.css' },
+      { css: issuesCss, selector: '.og-issue__comment-box', file: 'issues.css' },
+      { css: workflowsCss, selector: '.og-workflows__textarea', file: 'workflows.css' },
+      { css: workflowsCss, selector: '.og-workflows__json', file: 'workflows.css' },
+    ]
+    for (const { css, selector, file } of specialized) {
+      const blocks = ruleBlocks(css, selector)
+      expect(blocks.length, `${file} ${selector}`).toBeGreaterThan(0)
+      const minHeights = blocks.map(parseDeclaredMinHeight).filter((v): v is number => v !== null)
+      expect(minHeights.length, `${file} ${selector} min-height`).toBeGreaterThan(0)
+      expect(Math.min(...minHeights), `${file} ${selector} min-height >= 120`).toBeGreaterThanOrEqual(120)
+      expect(blocks.some((b) => b.includes('var(--og-textarea-min-height, 120px)')), `${file} ${selector} token`).toBe(
+        true,
+      )
+    }
+  })
+
+  it('enforces >=120px on Remote Web .rw-textarea and prevents sheet body flex-shrink collapse', () => {
+    const rwBlocks = ruleBlocks(remoteWebCss, '.rw-textarea')
+    expect(rwBlocks.length).toBeGreaterThan(0)
+    expect(rwBlocks.some((b) => b.includes('var(--rw-textarea-min-height, 120px)'))).toBe(true)
+    expect(rwBlocks.some((b) => b.includes('flex-shrink: 0;'))).toBe(true)
+
+    const sheetChildBlocks = ruleBlocks(remoteWebCss, '.rw-sheet__body > *')
+    expect(sheetChildBlocks).toHaveLength(1)
+    expect(sheetChildBlocks[0]).toContain('flex-shrink: 0;')
+  })
+
+  it('preserves existing larger Desktop editor floors and documented compact composer exemptions', () => {
+    const largerFloors: Array<{ css: string; selector: string; min: number }> = [
+      { css: preferencesCss, selector: '.og-pref__bots-about-textarea', min: 120 },
+      { css: botsCss, selector: '.og-bots__skill-textarea', min: 140 },
+      { css: issuesCss, selector: '.og-issue__body-textarea', min: 150 },
+      { css: preferencesCss, selector: '.og-conflict-pref__field .og-textarea', min: 150 },
+      { css: issuesCss, selector: '.og-create-issue__textarea', min: 160 },
+      { css: workflowsCss, selector: '.og-workflows__code', min: 240 },
+    ]
+    for (const { css, selector, min } of largerFloors) {
+      const blocks = ruleBlocks(css, selector)
+      const declared = blocks.map(parseDeclaredMinHeight).filter((v): v is number => v !== null)
+      expect(Math.max(...declared), selector).toBeGreaterThanOrEqual(min)
+    }
+
+    // Documented compact composer exemptions retain their existing floors.
+    expect(parseDeclaredMinHeight(ruleBlocks(agentChatCss, '.og-chat__input')[0])).toBe(56)
+    expect(parseDeclaredMinHeight(ruleBlocks(remoteWebCss, '.rw-composer__textarea')[0])).toBe(44)
+    expect(parseDeclaredMinHeight(ruleBlocks(panelsCss, '.og-session-composer__input')[0])).toBe(80)
+  })
+
+  it('covers every raw <textarea> in Desktop and Remote Web with either a >=120px class or a documented exemption', () => {
+    const auditedClasses = [
+      // >=120px form/editor classes
+      'og-textarea',
+      'og-wip__description',
+      'og-workflows__textarea',
+      'og-bots__skill-textarea',
+      'rw-textarea',
+      // Documented exemptions (5 surfaces)
+      'og-chat__input',
+      'rw-composer__textarea',
+      'og-session-composer__input',
+      'og-editor__input',
+      'og-merge-editor__input',
+    ]
+    const srcRoot = join(import.meta.dirname, '..', 'src')
+    const files = tsxFiles(srcRoot)
+    let textareaCount = 0
+    for (const file of files) {
+      const content = readFileSync(file, 'utf8')
+      for (const match of content.matchAll(/<textarea\b[^>]*>/g)) {
+        textareaCount++
+        const tag = match[0]
+        const hasAuditedClass = auditedClasses.some((cls) => tag.includes(cls))
+        expect(hasAuditedClass, `Unaudited <textarea> in ${file}: ${tag}`).toBe(true)
+      }
+    }
+    expect(textareaCount).toBeGreaterThanOrEqual(20)
   })
 })

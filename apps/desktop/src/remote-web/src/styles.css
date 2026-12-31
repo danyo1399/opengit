@@ -3,6 +3,10 @@
  * Zero inline styles required (strict CSP style-src 'self' compatible). */
 @import '@renderer/styles/base.css';
 
+:root {
+  --rw-textarea-min-height: 120px;
+}
+
 html,
 body,
 #root {
@@ -614,8 +618,9 @@ body,
 }
 
 .rw-textarea {
+  flex-shrink: 0;
   resize: vertical;
-  min-height: 80px;
+  min-height: var(--rw-textarea-min-height, 120px);
 }
 
 .rw-select--compact {
@@ -3787,6 +3792,7 @@ body,
 }
 
 .rw-sheet__head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3817,6 +3823,10 @@ body,
   gap: 12px;
 }
 
+.rw-sheet__body > * {
+  flex-shrink: 0;
+}
+
 .rw-sheet__desc {
   margin: 0;
   color: var(--text);
@@ -3825,6 +3835,7 @@ body,
 
 .rw-sheet__foot,
 .rw-dialog__actions {
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   gap: 8px;

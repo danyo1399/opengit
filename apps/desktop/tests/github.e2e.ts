@@ -500,14 +500,19 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
       const checkbox = dialogBody.querySelector('input[type="checkbox"]') as HTMLInputElement
       const minFieldHeight = parseFloat(getComputedStyle(textareaField).getPropertyValue('--og-textarea-field-min-height'))
       const nextField = textareaField.nextElementSibling as HTMLElement | null
+      const textareaRect = textarea.getBoundingClientRect()
+      const textareaMinHeight = parseFloat(getComputedStyle(textarea).minHeight)
       return {
         bodyScrollHeight: dialogBody.scrollHeight,
         bodyClientHeight: dialogBody.clientHeight,
         textareaScrollHeight: textarea.scrollHeight,
         textareaClientHeight: textarea.clientHeight,
+        textareaHeight: Math.round(textareaRect.height * 100) / 100,
+        textareaOffsetHeight: textarea.offsetHeight,
+        textareaMinHeight,
         bodyBottom: dialogBody.getBoundingClientRect().bottom,
         draftBottom: checkbox.getBoundingClientRect().bottom,
-        labelHeight: textareaLabel.getBoundingClientRect().height,
+        labelHeight: textareaLabel.offsetHeight,
         minFieldHeight,
         fieldBottom: textareaField.getBoundingClientRect().bottom,
         nextFieldTop: nextField ? nextField.getBoundingClientRect().top : Number.POSITIVE_INFINITY,
@@ -515,8 +520,10 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     })
     expect(longMetrics.bodyScrollHeight).toBeLessThanOrEqual(longMetrics.bodyClientHeight)
     expect(longMetrics.textareaScrollHeight).toBeGreaterThan(longMetrics.textareaClientHeight)
-    expect(longMetrics.textareaClientHeight).toBeGreaterThanOrEqual(56)
-    expect(longMetrics.minFieldHeight).toBeGreaterThanOrEqual(longMetrics.labelHeight + 56)
+    expect(longMetrics.textareaMinHeight).toBeGreaterThanOrEqual(120)
+    expect(longMetrics.textareaHeight).toBeGreaterThanOrEqual(120)
+    expect(longMetrics.textareaOffsetHeight).toBeGreaterThanOrEqual(120)
+    expect(longMetrics.minFieldHeight).toBeGreaterThanOrEqual(longMetrics.labelHeight + 120)
     expect(longMetrics.fieldBottom).toBeLessThanOrEqual(longMetrics.nextFieldTop)
     expect(longMetrics.draftBottom).toBeLessThanOrEqual(longMetrics.bodyBottom)
     expect(await draftCheckbox.isVisible()).toBe(true)
@@ -531,10 +538,14 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
         bodyClientHeight: dialogBody.clientHeight,
         textareaScrollHeight: textarea.scrollHeight,
         textareaClientHeight: textarea.clientHeight,
+        textareaHeight: Math.round(textarea.getBoundingClientRect().height * 100) / 100,
+        textareaOffsetHeight: textarea.offsetHeight,
       }
     })
     expect(shortMetrics.bodyScrollHeight).toBeLessThanOrEqual(shortMetrics.bodyClientHeight)
     expect(shortMetrics.textareaScrollHeight).toBeLessThanOrEqual(shortMetrics.textareaClientHeight)
+    expect(shortMetrics.textareaHeight).toBeGreaterThanOrEqual(120)
+    expect(shortMetrics.textareaOffsetHeight).toBeGreaterThanOrEqual(120)
   })
 
   test('pushes a branch from its label in the graph and starts a pull request of it', async () => {

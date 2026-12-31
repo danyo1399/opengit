@@ -78,73 +78,102 @@ interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   mono?: boolean
 }
 
+/** Update the parent `.og-field--textarea` minimum height so dialog flex layouts cannot shrink below `floorHeight` plus field chrome. */
+function updateTextAreaFieldMinHeight(element: HTMLTextAreaElement, floorHeight: number) {
+  const field = element.parentElement
+  if (!field?.classList.contains('og-field--textarea')) return
+  const fieldStyle = getComputedStyle(field)
+  const gap = parseFloat(fieldStyle.rowGap) || 0
+  const fieldBox =
+    (parseFloat(fieldStyle.paddingTop) || 0) +
+    (parseFloat(fieldStyle.paddingBottom) || 0) +
+    (parseFloat(fieldStyle.borderTopWidth) || 0) +
+    (parseFloat(fieldStyle.borderBottomWidth) || 0)
+  let chromeHeight = 0
+  let chromeCount = 0
+  for (const child of field.children) {
+    if (child === element) continue
+    chromeHeight += child instanceof HTMLElement ? child.offsetHeight : child.getBoundingClientRect().height
+    chromeCount++
+  }
+  const minFieldHeight = Math.ceil(floorHeight + chromeHeight + gap * chromeCount + fieldBox)
+  if (minFieldHeight > 0) {
+    field.style.setProperty('--og-textarea-field-min-height', `${minFieldHeight}px`)
+  }
+}
+
 /** Resize a textarea to fit its content while keeping border-box height and scroll position. */
-function fitTextAreaHeight(element: HTMLTextAreaElement) {
+function fitTextAreaHeight(element: HTMLTextAreaElement): string {
   if (element.offsetWidth === 0) {
     element.style.removeProperty('height')
-    return
+    return ''
   }
 
   const scrollTop = element.scrollTop
   const style = getComputedStyle(element)
+  const minTextareaHeight = parseFloat(style.minHeight) || 0
   const border = Math.ceil((parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0))
   element.style.height = 'auto'
   const scrollHeight = element.scrollHeight
-  if (scrollHeight > 0) {
-    element.style.height = `${scrollHeight + border}px`
+  const targetHeight = Math.ceil(Math.max(scrollHeight > 0 ? scrollHeight + border : 0, minTextareaHeight))
+  if (targetHeight > 0) {
+    element.style.height = `${targetHeight}px`
   } else {
     element.style.removeProperty('height')
   }
   element.scrollTop = scrollTop
-
-  const field = element.parentElement
-  if (field?.classList.contains('og-field--textarea')) {
-    const fieldStyle = getComputedStyle(field)
-    const gap = parseFloat(fieldStyle.rowGap) || 0
-    const fieldBox =
-      (parseFloat(fieldStyle.paddingTop) || 0) +
-      (parseFloat(fieldStyle.paddingBottom) || 0) +
-      (parseFloat(fieldStyle.borderTopWidth) || 0) +
-      (parseFloat(fieldStyle.borderBottomWidth) || 0)
-    const minTextareaHeight = parseFloat(style.minHeight) || 0
-    let chromeHeight = 0
-    let chromeCount = 0
-    for (const child of field.children) {
-      if (child === element) continue
-      chromeHeight += child.getBoundingClientRect().height
-      chromeCount++
-    }
-    const minFieldHeight = Math.ceil(minTextareaHeight + chromeHeight + gap * chromeCount + fieldBox)
-    if (minFieldHeight > 0) {
-      field.style.setProperty('--og-textarea-field-min-height', `${minFieldHeight}px`)
-    }
-  }
+  updateTextAreaFieldMinHeight(element, minTextareaHeight)
+  return element.style.height
 }
 
 /** A labelled multi-line input that grows with its content. */
 export function TextArea({ label, hint, error, mono, className, id, rows, onInput, ...rest }: TextAreaProps) {
   const autoId = useId()
   const ref = useRef<HTMLTextAreaElement | null>(null)
+  const lastAutoHeightRef = useRef('')
 
   // Fit the content on mount and whenever value, rows, label, error, or hint changes.
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
-    fitTextAreaHeight(element)
-  }, [rest.value, rows, label, hint, error])
+    lastAutoHeightRef.current = fitTextAreaHeight(element)
+  }, [rest.value, rows, label, hint, error, className])
 
   useEffect(() => {
     const element = ref.current
-    if (!element || typeof ResizeObserver === 'undefined') return
-    let lastWidth = element.offsetWidth
-    const observer = new ResizeObserver(() => {
-      const width = element.offsetWidth
-      if (width === lastWidth) return
-      lastWidth = width
-      if (width > 0) fitTextAreaHeight(element)
-    })
-    observer.observe(element)
-    return () => observer.disconnect()
+    if (!element) return
+    const cleanups: Array<() => void> = []
+
+    if (typeof ResizeObserver !== 'undefined') {
+      let lastWidth = element.offsetWidth
+      const resizeObserver = new ResizeObserver(() => {
+        const width = element.offsetWidth
+        if (width === lastWidth) return
+        lastWidth = width
+        if (width > 0) lastAutoHeightRef.current = fitTextAreaHeight(element)
+      })
+      resizeObserver.observe(element)
+      cleanups.push(() => resizeObserver.disconnect())
+    }
+
+    if (typeof MutationObserver !== 'undefined') {
+      // Preserve manual vertical resize heights inside flex-shrinking dialog bodies
+      // while still enforcing the computed CSS min-height floor.
+      const styleObserver = new MutationObserver(() => {
+        const inlineHeight = element.style.height
+        if (inlineHeight === lastAutoHeightRef.current) return
+        const minTextareaHeight = parseFloat(getComputedStyle(element).minHeight) || 0
+        const parsedManual = parseFloat(inlineHeight)
+        const floorHeight = Number.isFinite(parsedManual) ? Math.max(minTextareaHeight, parsedManual) : minTextareaHeight
+        updateTextAreaFieldMinHeight(element, floorHeight)
+      })
+      styleObserver.observe(element, { attributes: true, attributeFilter: ['style'] })
+      cleanups.push(() => styleObserver.disconnect())
+    }
+
+    return () => {
+      for (const cleanup of cleanups) cleanup()
+    }
   }, [])
 
   return (
@@ -161,7 +190,7 @@ export function TextArea({ label, hint, error, mono, className, id, rows, onInpu
         aria-invalid={error ? true : undefined}
         rows={rows}
         onInput={(event) => {
-          if (rest.value === undefined) fitTextAreaHeight(event.currentTarget)
+          if (rest.value === undefined) lastAutoHeightRef.current = fitTextAreaHeight(event.currentTarget)
           onInput?.(event)
         }}
         {...rest}

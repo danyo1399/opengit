@@ -14,6 +14,7 @@
   --space-3: 12px;
   --space-4: 16px;
   --ease: cubic-bezier(0.2, 0, 0, 1);
+  --og-textarea-min-height: 120px;
 }
 
 /* Branch colours used by the commit graph and by ref chips. */

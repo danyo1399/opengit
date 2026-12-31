@@ -452,7 +452,7 @@
 
 .og-textarea {
   height: auto;
-  min-height: 56px;
+  min-height: var(--og-textarea-min-height, 120px);
   padding: 6px 8px;
   line-height: 1.5;
   resize: vertical;
@@ -764,17 +764,18 @@
 
 .og-dialog__body > .og-field--textarea {
   flex: 0 1 auto;
-  min-height: var(--og-textarea-field-min-height, 84px);
+  min-height: var(--og-textarea-field-min-height, calc(var(--og-textarea-min-height, 120px) + 28px));
 }
 
 .og-dialog__body > .og-field--textarea > .og-field__label,
-.og-dialog__body > .og-field--textarea > .og-hint {
+.og-dialog__body > .og-field--textarea > .og-hint,
+.og-dialog__body > .og-field--textarea > .og-error-text {
   flex: none;
 }
 
 .og-dialog__body > .og-field--textarea > .og-textarea {
   flex: 0 1 auto;
-  min-height: 56px;
+  min-height: var(--og-textarea-min-height, 120px);
 }
 
 .og-dialog__footer {

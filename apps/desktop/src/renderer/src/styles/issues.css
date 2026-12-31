@@ -78,7 +78,7 @@
 
 .og-issue__comment-box {
   height: auto;
-  min-height: 72px;
+  min-height: var(--og-textarea-min-height, 120px);
   padding: 8px 10px;
   resize: vertical;
   font: inherit;
