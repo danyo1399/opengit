@@ -3971,4 +3971,174 @@ describe('Antigravity CLI approval guard, auto-update suppression, and version d
     })
     expect(blockedErrors.some((msg) => msg.includes('1.6.9'))).toBe(true)
   })
+
+  it('suppresses both ready_signal and output_settle when an approval prompt appears during startup before ptyReady (Review finding #1)', async () => {
+    const f = await createControlledSessionFixture({
+      timings: {
+        readinessTimeoutMs: 2_500,
+        readyAfterOutputMs: 60,
+        promptAcceptanceTimeoutMs: 1_500,
+        submitDelayMs: 5,
+      },
+    })
+
+    const promptPromise = f.handle.prompt('Do not dispatch during startup approval dialog')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    const ptyCtrl = f.spawned[0]
+
+    // Emit a blocking approval prompt during startup (with menu cursor and ready-like footer cues).
+    ptyCtrl.emitData(
+      [
+        '╭──────────────────────────────────────────╮',
+        '│ ⚠️ Grant requested permission?           │',
+        '│ tool:update_steps                        │',
+        '│ ❯ Allow once                             │',
+        '│   Deny                                   │',
+        '╰──────────────────────────────────────────╯',
+        '  Auto mode · gemini-2.5-pro',
+        '  ? for shortcuts',
+      ].join('\r\n'),
+    )
+
+    // Wait well past readyAfterOutputMs (60ms) -> neither ready_signal nor output_settle may fire!
+    await new Promise((r) => setTimeout(r, 180))
+    expect(ptyCtrl.promptWrites).toHaveLength(0)
+    expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
+
+    // Once the approval dialog clears and the genuine interactive prompt renders, readiness resolves cleanly.
+    ptyCtrl.emitData(
+      '\x1b[2J\x1b[1;1H│ > Ask anything... │\x1b[2;1HAuto mode · gemini-2.5-pro\x1b[3;1H? for shortcuts',
+    )
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1), { timeout: 1_000 })
+    expect(f.diagnostics.find((d) => d.type === 'readiness_resolved')).toMatchObject({
+      readinessSource: 'pty_output',
+      readinessDetail: 'ready_signal',
+    })
+
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Dispatched only after approval dialog cleared.',
+    })
+    await promptPromise
+  })
+
+  it('rejects CLI Bot Template instantiation (create_bot preflight) when Antigravity CLI version is blocked while keeping available: true (Review finding #3)', async () => {
+    const dir = await makeTempDir('opengit-cli-tpl-blocked-237-')
+    const binDir = await makeTempDir('opengit-fake-agy-tpl-blocked-237-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const blockedRegistry = createCliBotBackendRegistry({
+      antigravityBin: fakeCli.binPath,
+      probeVersion: async () => '1.6.9',
+      versionPolicy: { testedMin: '1.6.5', testedMax: '1.6.7', knownBroken: ['1.6.9'] },
+    })
+
+    const captured: { result: { ok?: boolean; code?: string; reason?: string; isError?: boolean; text?: string } | null } = {
+      result: null,
+    }
+    let cliTemplateId = ''
+    const piBackend: AiBackend = {
+      ...createMinimalPiBackend(),
+      async createChatSession(sessionOpts) {
+        const listeners = new Set<(ev: import('../src/main/aiBackend').AgentChatSessionEvent) => void>()
+        let busy = false
+        return {
+          get model() {
+            return TEST_PI_MODEL
+          },
+          get isStreaming() {
+            return busy
+          },
+          get isCompacting() {
+            return false
+          },
+          get sessionFile() {
+            return sessionOpts.sessionFile
+          },
+          subscribe(listener) {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          async prompt() {
+            busy = true
+            try {
+              const tools = sessionOpts.toolSet?.customTools ?? sessionOpts.customTools ?? []
+              const createTool = tools.find((t) => t.name === 'create_bot')
+              const res = (await createTool?.execute({
+                template: cliTemplateId,
+                name: 'Blocked CLI Sub-Bot',
+                about: 'Should fail preflight',
+              })) as {
+                isError?: boolean
+                text?: string
+                content?: Array<{ text?: string }>
+                details?: Record<string, unknown>
+              }
+              captured.result = {
+                isError: Boolean(res?.isError),
+                text: res?.text ?? res?.content?.[0]?.text ?? '',
+                ...(res?.details ?? {}),
+              }
+              for (const l of listeners) {
+                l({ type: 'text', delta: 'Attempted sub-bot creation.' })
+                l({ type: 'message_end' })
+                l({ type: 'settled', aborted: false })
+              }
+            } finally {
+              busy = false
+            }
+          },
+          async prepareAttachments() {
+            return { text: '', images: [], shown: [] }
+          },
+          async syncModel() {},
+          async steer() {},
+          async setModel() {
+            return TEST_PI_MODEL
+          },
+          setReasoningEffort(effort) {
+            return effort
+          },
+          async abort() {},
+          async dispose() {
+            listeners.clear()
+          },
+        }
+      },
+    }
+
+    const svc = createBotsApi({
+      backend: piBackend,
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      cliBotBackendRegistry: blockedRegistry,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const harnesses = await blockedRegistry.listHarnesses()
+    expect(harnesses[0]).toMatchObject({ id: 'antigravity', available: true, versionStatus: 'blocked', version: '1.6.9' })
+
+    const tpl = await svc.botTemplates.api.create({
+      name: 'Antigravity Blocked Template',
+      about: 'CLI template for blocked-version preflight test',
+      backend: 'cli-agent',
+      cliHarnessId: 'antigravity',
+      cliModel: 'gemini-2.5-pro',
+      assignToAllBots: true,
+    })
+    cliTemplateId = tpl.id
+
+    const parent = await svc.api.create({ name: 'Parent Pi Bot', about: '' })
+    await svc.api.prompt(parent.id, 'Create CLI sub-bot')
+    await vi.waitFor(() => expect(captured.result).not.toBeNull(), { timeout: 5_000 })
+
+    expect(captured.result?.isError).toBe(true)
+    expect(captured.result?.code).toBe('preflight_failed')
+    expect(captured.result?.text).toContain('1.6.9')
+    expect(captured.result?.text).toMatch(/blocked|incompatible/i)
+    // No broken sub-bot record was created on disk!
+    expect((await svc.api.list()).bots.some((b) => b.name === 'Blocked CLI Sub-Bot')).toBe(false)
+  })
 })

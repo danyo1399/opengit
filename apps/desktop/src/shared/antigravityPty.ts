@@ -25,11 +25,13 @@ const CSI_CLEAR_SCREEN_RE = /\x1b\[(?:2|3)J|\x1b\[(?:1;1|;)?H\x1b\[0?J/g
 const NON_PRINTABLE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
 
 const APPROVAL_PROMPT_LINE_RE =
-  /^[ \t│┃|╭╮╰╯┌┐└┘├┤─═?*•⚠!❯>›[\]()\-]*Grant\s+requested\s+permission\?(?:\s|$|[│┃|/:()\-])/i
+  /^[ \t│┃|╭╮╰╯┌┐└┘├┤─═?*•⚠\uFE0F!❯>›[\]()\-]*Grant\s+requested\s+permission\?(?:\s|$|[│┃|/:()\-])/i
 const APPROVAL_TOOL_INLINE_RE = /\b(tool:[A-Za-z0-9_.:/@-]{1,80})/i
 const APPROVAL_TOOL_LABELED_RE = /^[ \t│┃|•\-]*tool\s*:\s*([A-Za-z0-9_.:/@-]{1,80})/i
 const APPROVAL_EXIT_LINE_RE =
   /^[ \t│┃|✓✔✗✘•●]*(?:permission\s+(?:granted|approved|allowed|denied|rejected|cancell?ed)|approved\s+permission|denied\s+permission|request\s+(?:approved|denied|cancell?ed)|cancell?ed\s+by\s+user|working\s+on:|running\s+tool|executing\s+tool)\b/i
+const APPROVAL_MENU_REDRAW_LINE_RE =
+  /^[ \t│┃|╭╮╰╯┌┐└┘├┤─═]*$|^[ \t│┃|]*(?:[❯>›•*][ \t]+)?(?:(?:\d+[.)][ \t]+)?(?:allow\b|always\s+allow\b|approve\b|proceed\b|deny\b|decline\b|don't\s+allow\b|reject\b|cancel\b|skip\b|yes\b|no\b|once\b)|tool\s*:\s*[A-Za-z0-9_.:/@-]+|↑\/↓|use\s+arrow\s+keys|enter\s+to\s+(?:select|confirm)|esc\s+to\s+(?:cancel|deny|reject)|\?\s+for\s+shortcuts|auto\s+mode\b)/i
 const BARE_IDLE_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›]\s*[│┃|]?\s*$/
 const ANTIGRAVITY_READY_BANNER_RE = /\bAntigravity\b[^\n]*\bready\b/i
 
@@ -199,6 +201,28 @@ function extractToolLabel(lines: readonly string[]): string | null {
   return null
 }
 
+function isApprovalExitLine(line: string): boolean {
+  return (
+    BARE_IDLE_PROMPT_LINE_RE.test(line) ||
+    ANTIGRAVITY_READY_BANNER_RE.test(line) ||
+    APPROVAL_EXIT_LINE_RE.test(line)
+  )
+}
+
+function isApprovalMenuRedrawChunk(normalized: string): boolean {
+  const lines = normalized
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+  if (lines.length === 0) return false
+  for (const line of lines) {
+    if (isApprovalExitLine(line)) return false
+    if (!APPROVAL_MENU_REDRAW_LINE_RE.test(line)) return false
+  }
+  return true
+}
+
 /**
  * Inspect a normalized (ANSI-stripped) PTY tail window for an active Antigravity CLI
  * `Grant requested permission?` dialog. Returns `null` for normal prompts, loading/auth
@@ -225,15 +249,14 @@ export function detectAntigravityApprovalPrompt(normalizedWindow: string): Antig
   if (promptIdx < 0) return null
 
   const afterLines = recentLines.slice(promptIdx + 1)
-  if (afterLines.length > MAX_LINES_AFTER_APPROVAL_PROMPT) return null
-
+  let nonMenuAfterLines = 0
   for (const line of afterLines) {
-    if (
-      BARE_IDLE_PROMPT_LINE_RE.test(line) ||
-      ANTIGRAVITY_READY_BANNER_RE.test(line) ||
-      APPROVAL_EXIT_LINE_RE.test(line)
-    ) {
+    if (isApprovalExitLine(line)) {
       return null
+    }
+    if (!APPROVAL_MENU_REDRAW_LINE_RE.test(line)) {
+      nonMenuAfterLines += 1
+      if (nonMenuAfterLines > MAX_LINES_AFTER_APPROVAL_PROMPT) return null
     }
   }
 
@@ -263,13 +286,36 @@ export function createAntigravityApprovalPromptDetector(options?: {
       if (!chunk) return null
       const { normalized, carry, clearedScreen } = normalizePtyChunkForSignals(chunk, ansiCarry)
       ansiCarry = carry
+      if (!clearedScreen && !normalized) {
+        return null
+      }
+
+      // While an approval dialog is already active and the screen was not cleared,
+      // repeated menu-only cursor redraws (e.g. arrowing across Allow/Deny choices)
+      // must keep the approval prompt active without pushing the header out of the
+      // bounded line window.
+      if (activeMatch && !clearedScreen && normalized && isApprovalMenuRedrawChunk(normalized)) {
+        if (!activeMatch.tool) {
+          const chunkLines = normalized
+            .replace(/\r\n?/g, '\n')
+            .split('\n')
+            .map((line) => line.trimEnd())
+            .filter((line) => line.trim().length > 0)
+          const refinedTool = extractToolLabel(chunkLines)
+          if (refinedTool) {
+            const detail = formatAntigravityApprovalDetail(refinedTool)
+            activeMatch = { tool: refinedTool, detail }
+            return { type: 'update', tool: refinedTool, detail }
+          }
+        }
+        return null
+      }
+
       if (clearedScreen) {
         tail = normalized.slice(-maxWindowChars)
       } else if (normalized) {
         const next = tail ? `${tail}${normalized}` : normalized
         tail = next.length > maxWindowChars ? next.slice(next.length - maxWindowChars) : next
-      } else {
-        return null
       }
 
       const match = detectAntigravityApprovalPrompt(tail)

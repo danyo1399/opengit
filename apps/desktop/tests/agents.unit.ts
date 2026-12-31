@@ -1182,6 +1182,65 @@ describe('antigravityPty approval prompt detector (issue #237)', () => {
     ].join('\n')
     expect(detectAntigravityApprovalPrompt(historical)).toBeNull()
   })
+
+  it('matches emoji variation selector-16 (⚠️) and preserves active waiting across repeated menu-only cursor redraws', () => {
+    // Emoji warning sign with variation selector-16 (\u26A0\uFE0F) must match cleanly.
+    const emojiPrompt = '⚠️ Grant requested permission?\n  tool:update_steps\n❯ Allow once\n  Deny\n'
+    expect(detectAntigravityApprovalPrompt(emojiPrompt)).toEqual({
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+
+    // Repeated menu-only cursor redraws (without clearing screen or reprinting header) must stay active.
+    const detector = createAntigravityApprovalPromptDetector()
+    expect(
+      detector.feed('⚠️ Grant requested permission?\r\n  tool:update_steps\r\n❯ Allow once\r\n  Allow for this session\r\n  Deny\r\n'),
+    ).toEqual({
+      type: 'enter',
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+
+    // Simulate 6 arrow-key redraws (18 option lines appended without \x1b[2J and without header reprint).
+    const menuRedraws = [
+      '\x1b[5;1H│   Allow once\x1b[6;1H│ ❯ Allow for this session\x1b[7;1H│   Deny',
+      '\x1b[5;1H│   Allow once\x1b[6;1H│   Allow for this session\x1b[7;1H│ ❯ Deny',
+      '\x1b[5;1H│ ❯ Allow once\x1b[6;1H│   Allow for this session\x1b[7;1H│   Deny',
+      '\x1b[5;1H│   Allow once\x1b[6;1H│ ❯ Allow for this session\x1b[7;1H│   Deny',
+      '\x1b[5;1H│   Allow once\x1b[6;1H│   Allow for this session\x1b[7;1H│ ❯ Deny',
+      '\x1b[5;1H│ ❯ Allow once\x1b[6;1H│   Allow for this session\x1b[7;1H│   Deny',
+    ]
+    for (const redraw of menuRedraws) {
+      expect(detector.feed(redraw)).toBeNull()
+      expect(detector.current()).toEqual({
+        tool: 'tool:update_steps',
+        detail: 'Needs your permission: tool:update_steps',
+      })
+    }
+
+    // Genuine exit still clears deterministically after repeated menu redraws.
+    expect(detector.feed('\r\nPermission denied\r\n')).toEqual({ type: 'exit' })
+    expect(detector.current()).toBeNull()
+    expect(detector.feed('Resuming without tool execution.\r\n')).toBeNull()
+
+    // Non-menu bulleted agent output (e.g. `• Step N` or `❯ user prompt`) is NOT mistaken for menu
+    // redraws, so scrolling past >12 normal lines still clears waiting cleanly with zero scrollback leak.
+    const bulletDetector = createAntigravityApprovalPromptDetector()
+    expect(
+      bulletDetector.feed('⚠️ Grant requested permission?\r\ntool:update_steps\r\n❯ Allow once\r\n  Deny\r\n'),
+    ).toEqual({
+      type: 'enter',
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+    let exitedOnNormalOutput = false
+    for (let i = 1; i <= 14; i += 1) {
+      const ev = bulletDetector.feed(`• Step ${i}: analyzing repository files\r\n`)
+      if (ev?.type === 'exit') exitedOnNormalOutput = true
+    }
+    expect(exitedOnNormalOutput).toBe(true)
+    expect(bulletDetector.current()).toBeNull()
+  })
 })
 
 describe('antigravityVersion semver parser and compatibility policy (issue #237)', () => {

@@ -8678,6 +8678,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           reason: `Bot template "${tpl.name}" cannot be instantiated because ${cliBotHarnessDisplayName(tpl.cliHarnessId)} is not installed or unavailable${harnessInfo?.reason ? `: ${harnessInfo.reason}` : '.'}`,
         }
       }
+      if (harnessInfo.versionStatus === 'blocked') {
+        const blockedDetail =
+          harnessInfo.versionWarning ??
+          harnessInfo.reason ??
+          `${cliBotHarnessDisplayName(tpl.cliHarnessId)}${harnessInfo.version ? ` v${harnessInfo.version}` : ''} is blocked due to a known incompatibility.`
+        return {
+          ok: false,
+          code: 'preflight_failed',
+          reason: `Bot template "${tpl.name}" cannot be instantiated: ${blockedDetail}`,
+        }
+      }
     }
 
     if (tpl.localSkills.length > 0 || tpl.librarySkillIds.length > 0) {

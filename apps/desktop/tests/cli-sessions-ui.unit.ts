@@ -42,6 +42,8 @@ const {
   CliSessionTranscriptTurn,
 } = await import('@renderer/views/CliSessionsView')
 const { BotBackendSection } = await import('@renderer/components/bots/BotBackendSection')
+const { useApp } = await import('@renderer/state/appStore')
+const { defaultAgent } = await import('@renderer/state/actions/agents')
 
 const REACT_MEMO_SYMBOL = Symbol.for('react.memo')
 
@@ -394,5 +396,34 @@ describe('CliSessionsView renderer components', () => {
     expect(blockedHtml).toContain('data-version-status="blocked"')
     expect(blockedHtml).not.toContain('data-testid="bot-cli-unavailable-warning"')
     expect(blockedHtml).not.toContain('not installed')
+  })
+
+  it('skips blocked agent versions in defaultAgent selection while allowing untested versions (Review finding #3)', () => {
+    const prevDefault = useApp.getState().settings.agents.defaultAgent
+    try {
+      useApp.setState((s) => ({
+        settings: { ...s.settings, agents: { ...s.settings.agents, defaultAgent: 'antigravity' } },
+      }))
+      const withBlockedChosen = defaultAgent([
+        { id: 'antigravity', name: 'Antigravity CLI', available: true, version: '1.6.9', versionStatus: 'blocked' },
+        { id: 'claude', name: 'Claude Code', available: true },
+      ])
+      expect(withBlockedChosen?.id).toBe('claude')
+
+      const onlyBlocked = defaultAgent([
+        { id: 'antigravity', name: 'Antigravity CLI', available: true, version: '1.6.9', versionStatus: 'blocked' },
+      ])
+      expect(onlyBlocked).toBeUndefined()
+
+      const withUntestedChosen = defaultAgent([
+        { id: 'antigravity', name: 'Antigravity CLI', available: true, version: '1.6.8', versionStatus: 'untested' },
+        { id: 'claude', name: 'Claude Code', available: true },
+      ])
+      expect(withUntestedChosen?.id).toBe('antigravity')
+    } finally {
+      useApp.setState((s) => ({
+        settings: { ...s.settings, agents: { ...s.settings.agents, defaultAgent: prevDefault } },
+      }))
+    }
   })
 })

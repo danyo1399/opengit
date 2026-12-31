@@ -139,10 +139,11 @@ export const allowAllToolsFor = (agentId: string): boolean => Boolean(useApp.get
 export const defaultModelFor = (agentId: string): string | undefined =>
   useApp.getState().settings.agents.configs[agentId]?.defaultModel?.trim() || undefined
 
-/** The agent the Start button starts: the one chosen last, if it is still installed; else the first installed. */
+/** The agent the Start button starts: the one chosen last, if it is still installed and not blocked; else the first launchable. */
 export function defaultAgent(agents: readonly AgentInfo[]): AgentInfo | undefined {
+  const isLaunchable = (agent: AgentInfo): boolean => agent.available && agent.versionStatus !== 'blocked'
   const chosen = useApp.getState().settings.agents.defaultAgent
-  return agents.find((agent) => agent.id === chosen && agent.available) ?? agents.find((agent) => agent.available)
+  return agents.find((agent) => agent.id === chosen && isLaunchable(agent)) ?? agents.find(isLaunchable)
 }
 
 /** Saved sessions currently being resumed, so rapid clicks cannot open two shells for one session. */
@@ -434,8 +435,12 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         options: [
           ...agents.map((agent) => ({
             value: agent.id,
-            label: agent.available ? agent.name : `${agent.name} (not installed)`,
-            disabled: !agent.available,
+            label: !agent.available
+              ? `${agent.name} (not installed)`
+              : agent.versionStatus === 'blocked'
+                ? `${agent.name} (blocked${agent.version ? ` v${agent.version}` : ''})`
+                : agent.name,
+            disabled: !agent.available || agent.versionStatus === 'blocked',
           })),
           { value: CUSTOM_AGENT, label: 'Another command…' },
         ],

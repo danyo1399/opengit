@@ -229,41 +229,48 @@ describe('terminal spawn environment', () => {
   })
 
   it('injects AGY_CLI_DISABLE_AUTO_UPDATE=1 for Antigravity terminal launches and forwards PTY output to cliAgents.handleTerminalData', async () => {
-    const receivedChunks: Array<{ id: string; chunk: string }> = []
-    const dataCallbacks: Array<(data: string) => void> = []
-    spawnPtyMock.mockImplementationOnce(() => ({
-      pid: 4242,
-      onData: vi.fn((cb: (data: string) => void) => {
-        dataCallbacks.push(cb)
-      }),
-      onExit: vi.fn(),
-      write: vi.fn(),
-      resize: vi.fn(),
-      kill: vi.fn(),
-    }))
-    const { api } = createTerminalApi({
-      cliAgents: {
-        registerTerminalContext: () => undefined,
-        createFromTerminal: () => null,
-        resumeFromTerminal: () => null,
-        handleTerminalData: (id, chunk) => {
-          receivedChunks.push({ id, chunk })
+    const prevDisableAutoUpdate = process.env.AGY_CLI_DISABLE_AUTO_UPDATE
+    delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE
+    try {
+      const receivedChunks: Array<{ id: string; chunk: string }> = []
+      const dataCallbacks: Array<(data: string) => void> = []
+      spawnPtyMock.mockImplementationOnce(() => ({
+        pid: 4242,
+        onData: vi.fn((cb: (data: string) => void) => {
+          dataCallbacks.push(cb)
+        }),
+        onExit: vi.fn(),
+        write: vi.fn(),
+        resize: vi.fn(),
+        kill: vi.fn(),
+      }))
+      const { api } = createTerminalApi({
+        cliAgents: {
+          registerTerminalContext: () => undefined,
+          createFromTerminal: () => null,
+          resumeFromTerminal: () => null,
+          handleTerminalData: (id, chunk) => {
+            receivedChunks.push({ id, chunk })
+          },
+          handleTerminalClosed: () => undefined,
         },
-        handleTerminalClosed: () => undefined,
-      },
-    })
+      })
 
-    const handle = await api.open(cwd, undefined, { harnessId: 'antigravity' })
-    const agySpawnEnv = (spawnPtyMock.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }])[2].env
-    expect(agySpawnEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+      const handle = await api.open(cwd, undefined, { harnessId: 'antigravity' })
+      const agySpawnEnv = (spawnPtyMock.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }])[2].env
+      expect(agySpawnEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
 
-    dataCallbacks[0]?.('Grant requested permission?\r\ntool:update_steps\r\n')
-    expect(receivedChunks).toEqual([{ id: handle.id, chunk: 'Grant requested permission?\r\ntool:update_steps\r\n' }])
+      dataCallbacks[0]?.('Grant requested permission?\r\ntool:update_steps\r\n')
+      expect(receivedChunks).toEqual([{ id: handle.id, chunk: 'Grant requested permission?\r\ntool:update_steps\r\n' }])
 
-    // Non-antigravity agent launch must not inject AGY_CLI_DISABLE_AUTO_UPDATE.
-    await api.open(cwd, undefined, { harnessId: 'claude' })
-    const claudeSpawnEnv = (spawnPtyMock.mock.calls[1] as unknown as [string, string[], { env: Record<string, string> }])[2].env
-    expect('AGY_CLI_DISABLE_AUTO_UPDATE' in claudeSpawnEnv).toBe(false)
+      // Non-antigravity agent launch must not inject AGY_CLI_DISABLE_AUTO_UPDATE.
+      await api.open(cwd, undefined, { harnessId: 'claude' })
+      const claudeSpawnEnv = (spawnPtyMock.mock.calls[1] as unknown as [string, string[], { env: Record<string, string> }])[2].env
+      expect('AGY_CLI_DISABLE_AUTO_UPDATE' in claudeSpawnEnv).toBe(false)
+    } finally {
+      if (prevDisableAutoUpdate === undefined) delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE
+      else process.env.AGY_CLI_DISABLE_AUTO_UPDATE = prevDisableAutoUpdate
+    }
   })
 
   it('passes active credentials to newly opened terminals and removes them for terminals opened after sign-out', async () => {

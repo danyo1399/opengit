@@ -646,6 +646,10 @@ process.exit(0)
     })
     expect(agyArgs).toContain('--dangerously-skip-permissions')
 
+    // Wait for launch() -> adoptLaunchedResult() to finish opening the launched checkout tab
+    // before opening CLI Sessions, so openRepo(worktreePath) cannot race and close CLI Sessions.
+    await page.getByTestId('terminal-tab').first().waitFor({ timeout: 20_000 })
+
     // Open CLI Sessions view and verify frozen launch command reflects the actual launch.
     await openCliSessionsFromMenu(app)
     await page.getByTestId('cli-session-row').first().waitFor()

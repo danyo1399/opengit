@@ -3444,9 +3444,13 @@ export async function createCliBotSessionHandle(
       }
       if (signals.some((s) => s.type === 'ready')) {
         markPtyReady('pty_output', 'ready_signal', attemptNo)
-      } else if (isAntigravityStartupLoadingScreen(ptySignalWindow) || manualControlActive) {
+      } else if (
+        isAntigravityStartupLoadingScreen(ptySignalWindow) ||
+        detectAntigravityApprovalPrompt(ptySignalWindow) !== null ||
+        manualControlActive
+      ) {
         // Suppress short output_settle while trailing lines indicate an intermediate loading/auth
-        // screen or while manual input echo could occur during startup.
+        // screen, an active approval prompt dialog, or manual input echo during startup.
         if (readyOutputTimer) {
           clearTimeout(readyOutputTimer)
           readyOutputTimer = null
