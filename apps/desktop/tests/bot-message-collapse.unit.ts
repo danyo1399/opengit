@@ -437,4 +437,43 @@ describe('Desktop BotTranscriptItem and Remote Web TranscriptBubble coverage (Is
     expect(componentSource).not.toContain('style=')
     expect(componentSource).not.toContain('.style.')
   })
+
+  it('signals user-initiated toggles with preserveScroll and wires preserveScrollAfterLayout across all three Bot transcript consumers (Issue #229)', () => {
+    const componentSource = readFileSync(
+      join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'chat', 'CollapsibleMessageBody.tsx'),
+      'utf8',
+    )
+    const virtualizerSource = readFileSync(
+      join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'chat', 'useTranscriptVirtualizer.ts'),
+      'utf8',
+    )
+    const botsPaneSource = readFileSync(
+      join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'bots', 'BotsPane.tsx'),
+      'utf8',
+    )
+    const membersViewSource = readFileSync(
+      join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'bots', 'BotMembersView.tsx'),
+      'utf8',
+    )
+    const remoteAppSource = readFileSync(
+      join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'App.tsx'),
+      'utf8',
+    )
+
+    // CollapsibleMessageBody records user-initiated toggles in onClick and passes { preserveScroll: true }
+    expect(componentSource).toContain('pendingUserToggleRef')
+    expect(componentSource).toContain('{ preserveScroll: true }')
+    // Virtualizer keeps preserveScrollAfterLayout optional (AgentChatView compatibility) and suppresses bottom-follow on preserveScroll
+    expect(virtualizerSource).toContain('preserveScrollAfterLayout?: () => void')
+    expect(virtualizerSource).toContain('preserveScrollAfterLayoutRef.current?.()')
+    // All three Bot transcript consumers wire preserveScrollAfterLayout from useTranscriptAutoScroll into useTranscriptVirtualizer
+    for (const [label, src] of [
+      ['BotsPane.tsx', botsPaneSource],
+      ['BotMembersView.tsx', membersViewSource],
+      ['Remote Web App.tsx', remoteAppSource],
+    ] as const) {
+      const matches = src.match(/\bpreserveScrollAfterLayout\b/g) ?? []
+      expect(matches.length, `${label} should destructure and pass preserveScrollAfterLayout`).toBeGreaterThanOrEqual(2)
+    }
+  })
 })

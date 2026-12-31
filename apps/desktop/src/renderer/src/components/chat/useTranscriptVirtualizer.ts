@@ -47,6 +47,11 @@ export interface UseTranscriptVirtualizerOptions {
   scheduleScroll?: (options?: { checkIfUnpinned?: boolean }) => void
   /** Notifies the auto-scroll controller of spacer/layout/viewport changes while pinned. */
   notifyLayoutChange?: (options?: { mayHaveClamped?: boolean }) => void
+  /**
+   * Synchronously reconciles auto-scroll pinned state and cancels pending
+   * bottom-follow work after a user-initiated row height toggle (e.g. Show more / Show less).
+   */
+  preserveScrollAfterLayout?: () => void
   /** Adjusts scrollTop by a pixel delta while updating auto-scroll tracking. */
   adjustScrollByDelta: (delta: number) => void
   /** Flex gap between items in pixels (default 10). */
@@ -76,17 +81,31 @@ export interface UseTranscriptVirtualizerResult {
   getPrependedHeight: () => number
 }
 
+export interface VirtualRowHeightNotifyOptions {
+  /**
+   * When true (e.g. user-initiated Show more / Show less toggle), re-measure
+   * and refresh virtualizer spacers while preserving the current viewport
+   * scroll position and suppressing bottom-follow auto-scroll.
+   */
+  preserveScroll?: boolean
+}
+
+export type VirtualRowHeightNotifier = (options?: VirtualRowHeightNotifyOptions) => void
+
 type ObserveItemFn = (key: string, el: HTMLDivElement | null) => void
 
-const observeFnToRemeasure = new WeakMap<ObserveItemFn, (key: string) => void>()
-const VirtualRowHeightNotifyContext = createContext<(() => void) | null>(null)
+const observeFnToRemeasure = new WeakMap<
+  ObserveItemFn,
+  (key: string, options?: VirtualRowHeightNotifyOptions) => void
+>()
+const VirtualRowHeightNotifyContext = createContext<VirtualRowHeightNotifier | null>(null)
 
 /**
  * Allows nested dynamic-height components (such as `CollapsibleMessageBody`) to
  * synchronously notify their enclosing `VirtualTranscriptRow` when a post-mount
  * commit changes the row's height, keeping visible scroll anchors stable.
  */
-export function useVirtualRowHeightNotifier(): (() => void) | null {
+export function useVirtualRowHeightNotifier(): VirtualRowHeightNotifier | null {
   return useContext(VirtualRowHeightNotifyContext)
 }
 
@@ -109,9 +128,12 @@ export const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
     },
     [itemKey, observe],
   )
-  const notifyHeightChange = useCallback(() => {
-    observeFnToRemeasure.get(observe)?.(itemKey)
-  }, [observe, itemKey])
+  const notifyHeightChange = useCallback(
+    (notifyOptions?: VirtualRowHeightNotifyOptions) => {
+      observeFnToRemeasure.get(observe)?.(itemKey, notifyOptions)
+    },
+    [observe, itemKey],
+  )
   return createElement(
     VirtualRowHeightNotifyContext.Provider,
     { value: notifyHeightChange },
@@ -156,6 +178,7 @@ export function useTranscriptVirtualizer(
     isPinned,
     scheduleScroll,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     adjustScrollByDelta,
     gap = 10,
     estimatedItemHeight = DEFAULT_VIRTUAL_ITEM_HEIGHT,
@@ -183,6 +206,8 @@ export function useTranscriptVirtualizer(
   scheduleScrollRef.current = scheduleScroll
   const notifyLayoutChangeRef = useRef(notifyLayoutChange)
   notifyLayoutChangeRef.current = notifyLayoutChange
+  const preserveScrollAfterLayoutRef = useRef(preserveScrollAfterLayout)
+  preserveScrollAfterLayoutRef.current = preserveScrollAfterLayout
   const adjustScrollByDeltaRef = useRef(adjustScrollByDelta)
   adjustScrollByDeltaRef.current = adjustScrollByDelta
   const detachedWindowRef = useRef(detachedWindow)
@@ -537,14 +562,27 @@ export function useTranscriptVirtualizer(
   }, [mountKey, scopeKey, recomputeFromDom, scrollerRef])
 
   const handleMeasuredChanges = useCallback(
-    (entries: Array<{ key: string; height: number }>) => {
+    (
+      entries: Array<{ key: string; height: number }>,
+      notifyOptions?: VirtualRowHeightNotifyOptions,
+    ) => {
+      const preserveScroll = Boolean(notifyOptions?.preserveScroll)
       const scroller = scrollerRef.current
       const pinned = isPinnedRef.current()
       const relScrollTop = scroller ? getRelativeScrollTop(scroller) : stateRef.current.scrollTop
-      const threshold = !pinned && scroller && scroller.scrollTop > 1 ? relScrollTop + 2 : undefined
+      const threshold =
+        !pinned && !preserveScroll && scroller && scroller.scrollTop > 1
+          ? relScrollTop + 2
+          : undefined
       const batch = engine.measureItemsBatch(entries, threshold)
 
-      if (!batch.anyChanged) return
+      if (!batch.anyChanged) {
+        if (preserveScroll) {
+          pendingScrollToBottomRef.current = false
+          preserveScrollAfterLayoutRef.current?.()
+        }
+        return
+      }
 
       if (Math.abs(batch.aboveViewportDelta) > FALLBACK_DELTA_EPSILON && scroller) {
         adjustScrollByDeltaRef.current(batch.aboveViewportDelta)
@@ -567,9 +605,16 @@ export function useTranscriptVirtualizer(
         applySpacers(updatedRange.topSpacerHeight, updatedRange.bottomSpacerHeight)
       }
 
-      // When pinned to bottom and mounted bottom items measure taller/shorter than estimated,
-      // re-scroll to the true bottom so the viewport never strands above newly grown items.
-      if (pinned && !detachedWindowRef.current) {
+      if (preserveScroll) {
+        // User-initiated row toggle (e.g. Show more / Show less): preserve the current
+        // viewport scroll position, cancel pending bottom-follow/settle frames, clear
+        // layout-sync grace windows, and reconcile `pinned` strictly from bottom proximity
+        // before the next-frame `recomputeFromDom` or `ResizeObserver` fires.
+        pendingScrollToBottomRef.current = false
+        preserveScrollAfterLayoutRef.current?.()
+      } else if (pinned && !detachedWindowRef.current) {
+        // When pinned to bottom and mounted bottom items measure taller/shorter than estimated,
+        // re-scroll to the true bottom so the viewport never strands above newly grown items.
         notifyLayoutChangeRef.current?.()
         scheduleScrollRef.current?.()
       }
@@ -650,15 +695,30 @@ export function useTranscriptVirtualizer(
   }, [])
 
   const remeasureItemSync = useCallback(
-    (key: string) => {
+    (key: string, notifyOptions?: VirtualRowHeightNotifyOptions) => {
       const el = mountedElementsRef.current.get(key)
-      if (!el || !el.isConnected) return
-      if (newlyMountedKeysRef.current.has(key)) return
+      if (!el || !el.isConnected) {
+        if (notifyOptions?.preserveScroll) {
+          pendingScrollToBottomRef.current = false
+          preserveScrollAfterLayoutRef.current?.()
+        }
+        return
+      }
+      if (newlyMountedKeysRef.current.has(key)) {
+        if (notifyOptions?.preserveScroll) {
+          pendingScrollToBottomRef.current = false
+          preserveScrollAfterLayoutRef.current?.()
+        }
+        return
+      }
       const scroller = scrollerRef.current
       const scale = scroller ? getScrollerZoomScale(scroller) : 1
       const height = measureRowHeight(el, scale)
       if (height > 0) {
-        handleMeasuredChangesRef.current([{ key, height }])
+        handleMeasuredChangesRef.current([{ key, height }], notifyOptions)
+      } else if (notifyOptions?.preserveScroll) {
+        pendingScrollToBottomRef.current = false
+        preserveScrollAfterLayoutRef.current?.()
       }
     },
     [scrollerRef],

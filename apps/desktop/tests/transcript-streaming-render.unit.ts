@@ -1063,6 +1063,124 @@ describe('createAutoScrollController', () => {
     expect(elTarget.listenerCount()).toBe(0)
     expect(winTarget.listenerCount()).toBe(0)
   })
+
+  it('preserves scroll position, cancels pending frames/grace suppression, and reconciles pinned state strictly from geometry on user Show more / Show less toggles (issue #229)', () => {
+    let clock = 6000
+    const baseScheduler = createManualFrameScheduler()
+    const scheduler = { ...baseScheduler, now: () => clock }
+    const scroller = makeMockScroller({ scrollTop: 1400, scrollHeight: 2000, clientHeight: 600 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+      followUpSettleFrames: 1,
+    })
+
+    // 1. Pinned at bottom right after streaming finishes (within 220ms LAYOUT_SYNC_GRACE_MS,
+    //    with active layoutSyncActive, recentPinnedCeilings, and a pending settle/scroll rAF).
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+    clock += 16
+    scroller.setDimensions({ scrollHeight: 1600, scrollTop: 1000 })
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    // Run the primary frame so a follow-up settle frame is now queued in-flight.
+    baseScheduler.runNextFrame()
+    expect(baseScheduler.pendingCount()).toBe(1)
+    expect(scroller.rawScrollTop).toBe(1000)
+
+    // 30ms later (well inside 220ms grace window), user clicks "Show more":
+    // message expands from 1600 -> 2800 while scrollTop stays at 1000.
+    clock += 30
+    scroller.setDimensions({ scrollHeight: 2800, scrollTop: 1000 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+
+    // Must cancel pending settle/scroll frames, never write scrollTop, and synchronously unpin.
+    expect(baseScheduler.pendingCount()).toBe(0)
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(1000)
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedEvents).toEqual([false])
+
+    // Any delayed WebKit scroll event (at current scrollTop or an older lower ceiling) must NOT
+    // re-pin or trigger a bottom scroll.
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    expect(baseScheduler.pendingCount()).toBe(0)
+    expect(scroller.rawScrollTop).toBe(1000)
+
+    // 2. Round-trip "Show less": message collapses back to 1600 while scrollTop stays at 1000
+    //    (distance = 0 <= AT_BOTTOM_EPSILON) -> re-pins without writing scrollTop.
+    clock += 40
+    scroller.setDimensions({ scrollHeight: 1600, scrollTop: 1000 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(1000)
+    expect(controller.isPinned()).toBe(true)
+    expect(pinnedEvents).toEqual([false, true])
+
+    // Round-trip "Show more" again (even with a newly queued primary scroll frame in flight):
+    // cancels pending frame and unpins immediately.
+    clock += 16
+    controller.notifyLayoutChange({ mayHaveClamped: true })
+    controller.scheduleScroll()
+    expect(baseScheduler.pendingCount()).toBe(1)
+    scroller.setDimensions({ scrollHeight: 2800, scrollTop: 1000 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(baseScheduler.pendingCount()).toBe(0)
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(1000)
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedEvents).toEqual([false, true, false])
+
+    // 3. Unpinned toggles: scrolled up at scrollTop = 500 -> expand and collapse preserve position,
+    //    staying unpinned when still > 4px above bottom and re-pinning only when landing within 4px.
+    scroller.setDimensions({ scrollHeight: 3000, scrollTop: 500 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+
+    // Show more while scrolled up
+    scroller.setDimensions({ scrollHeight: 4200, scrollTop: 500 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(500)
+    expect(controller.isPinned()).toBe(false)
+
+    // Show less while scrolled up: still 6px above bottom -> remains unpinned
+    scroller.setDimensions({ scrollHeight: 1106, scrollTop: 500 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(500)
+    expect(controller.isPinned()).toBe(false)
+
+    // Show less when maxScroll shrinks below scrollTop and browser naturally clamps scrollTop to 420
+    scroller.setDimensions({ scrollHeight: 1020, scrollTop: 420 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(420)
+    expect(controller.isPinned()).toBe(true)
+
+    // 4. Short transcript (maxScroll = 0) expanding into scrollable overflow unpins cleanly at scrollTop = 0.
+    scroller.setDimensions({ scrollHeight: 400, clientHeight: 600, scrollTop: 0 })
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+    scroller.setDimensions({ scrollHeight: 1200, clientHeight: 600, scrollTop: 0 })
+    scroller.ops.length = 0
+    controller.preserveScrollAfterLayout()
+    expect(scroller.ops).not.toContain('write:scrollTop')
+    expect(scroller.rawScrollTop).toBe(0)
+    expect(controller.isPinned()).toBe(false)
+    scroller.setDimensions({ scrollHeight: 400, clientHeight: 600, scrollTop: 0 })
+    controller.preserveScrollAfterLayout()
+    expect(controller.isPinned()).toBe(true)
+  })
 })
 
 describe('memoized transcript components and MarkdownView hoisting', () => {

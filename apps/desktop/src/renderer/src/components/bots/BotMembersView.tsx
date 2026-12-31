@@ -156,6 +156,7 @@ export function ParticipantTranscriptDrawer({
     adjustForPrepend,
     adjustScrollByDelta,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -260,6 +261,7 @@ export function ParticipantTranscriptDrawer({
     isPinned,
     scheduleScroll,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),

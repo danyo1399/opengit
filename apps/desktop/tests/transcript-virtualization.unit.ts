@@ -458,6 +458,62 @@ describe('TranscriptVirtualizerEngine', () => {
     expect(engine.getIndexForKey('k:100')).toBe(100)
   })
 
+  it('maintains exact spacer and totalHeight invariants across repeated Show more -> Show less -> Show more row toggles without aboveViewportDelta drift (issue #229)', () => {
+    const engine = new TranscriptVirtualizerEngine({ gap: 10, estimatedItemHeight: 84 })
+    const keys = Array.from({ length: 60 }, (_, i) => `bot:msg:${i + 1}`)
+    engine.syncKeys(keys)
+
+    // Measure several rows around the toggled message (index 45 = non-final, index 59 = final).
+    engine.measureItemsBatch([
+      { key: keys[44], height: 96 },
+      { key: keys[45], height: 312 }, // collapsed long message
+      { key: keys[46], height: 72 },
+      { key: keys[59], height: 312 }, // collapsed final message
+    ])
+    const baseTotal = engine.totalHeight
+
+    const assertSliceInvariant = (range: ReturnType<typeof engine.buildRange>) => {
+      let sliceHeight = 0
+      for (let i = range.startIndex; i <= range.endIndex; i++) {
+        sliceHeight += engine.getHeightForKey(keys[i])
+        if (i < range.endIndex) sliceHeight += 10
+      }
+      expect(range.topSpacerHeight + sliceHeight + range.bottomSpacerHeight).toBe(range.totalHeight)
+      expect(range.totalHeight).toBe(engine.totalHeight)
+    }
+
+    // Expand non-final row 45 from 312 -> 1480 with aboveViewportThreshold = undefined (preserveScroll mode)
+    const expandNonFinal = engine.measureItemsBatch([{ key: keys[45], height: 1480 }], undefined)
+    expect(expandNonFinal.anyChanged).toBe(true)
+    expect(expandNonFinal.aboveViewportDelta).toBe(0)
+    expect(engine.totalHeight).toBe(baseTotal + (1480 - 312))
+    assertSliceInvariant(engine.buildRange(38, 52))
+
+    // Collapse non-final row 45 back to 312
+    const collapseNonFinal = engine.measureItemsBatch([{ key: keys[45], height: 312 }], undefined)
+    expect(collapseNonFinal.anyChanged).toBe(true)
+    expect(collapseNonFinal.aboveViewportDelta).toBe(0)
+    expect(engine.totalHeight).toBe(baseTotal)
+    assertSliceInvariant(engine.buildRange(38, 52))
+
+    // Expand final row 59 from 312 -> 1620, then collapse, then expand again
+    const expandFinal1 = engine.measureItemsBatch([{ key: keys[59], height: 1620 }], undefined)
+    expect(expandFinal1.anyChanged).toBe(true)
+    expect(expandFinal1.aboveViewportDelta).toBe(0)
+    expect(engine.totalHeight).toBe(baseTotal + (1620 - 312))
+    assertSliceInvariant(engine.buildRange(45, 59))
+
+    const collapseFinal = engine.measureItemsBatch([{ key: keys[59], height: 312 }], undefined)
+    expect(collapseFinal.anyChanged).toBe(true)
+    expect(engine.totalHeight).toBe(baseTotal)
+    assertSliceInvariant(engine.buildRange(45, 59))
+
+    const expandFinal2 = engine.measureItemsBatch([{ key: keys[59], height: 1620 }], undefined)
+    expect(expandFinal2.anyChanged).toBe(true)
+    expect(engine.totalHeight).toBe(baseTotal + (1620 - 312))
+    assertSliceInvariant(engine.buildRange(45, 59))
+  })
+
   it('centers jumped targets via forceIncludeIndex and applies CSP-safe CSSOM spacer properties', () => {
     const engine = new TranscriptVirtualizerEngine({ gap: 10, estimatedItemHeight: 80 })
     const keys = Array.from({ length: 1000 }, (_, i) => `m:${i}`)

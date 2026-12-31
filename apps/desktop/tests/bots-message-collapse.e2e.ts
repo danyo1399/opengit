@@ -21,10 +21,11 @@
  *     Quote/Search jump auto-expand, streaming -> settled collapse, bot switch reset
  *   - Zero horizontal overflow, zero non-vlist inline styles, zero CSP violations
  */
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs, readdirSync } from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { chromium, type Browser } from 'playwright-core'
+import { chromium, webkit, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import type {
   AgentChatSessionEvent,
@@ -41,7 +42,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { defaultBotSettings } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
-import { buildDir, launchApp, openBotsWindow, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, launchApp, openBotsWindow, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -95,6 +96,124 @@ function makeWrappedSingleParagraph(prefix: string, repeats: number): string {
     { length: repeats },
     (_, i) => `segment-${i + 1} wrapping continuously across narrow and zoomed viewports without literal newlines`,
   ).join(' ')
+}
+
+function makeVeryTallMarkdown(prefix: string, lineCount = 48): string {
+  return [
+    `${prefix}_TOP_ANCHOR`,
+    '',
+    ...Array.from(
+      { length: lineCount },
+      (_, idx) => `- ${prefix} detail line ${idx + 1}: verifying scroll preservation on Show more and Show less`,
+    ),
+    '',
+    `${prefix}_BOTTOM_TAIL`,
+  ].join('\n')
+}
+
+function resolveOptionalWebKitExecutable(): string | null {
+  const envPath = process.env.REMOTE_WEB_E2E_WEBKIT_EXECUTABLE?.trim()
+  if (envPath && existsSync(envPath)) return envPath
+  const defaultPath = webkit.executablePath()
+  if (defaultPath && existsSync(defaultPath)) return defaultPath
+  const cacheDirs = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  ].filter((dir): dir is string => Boolean(dir))
+  for (const cacheDir of cacheDirs) {
+    if (!existsSync(cacheDir)) continue
+    const webkitDirs = readdirSync(cacheDir)
+      .filter((entry) => /^webkit-\d+$/.test(entry))
+      .sort((a, b) => Number.parseInt(b.slice('webkit-'.length), 10) - Number.parseInt(a.slice('webkit-'.length), 10))
+    for (const dir of webkitDirs) {
+      const candidate = path.join(cacheDir, dir, 'pw_run.sh')
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return null
+}
+
+async function startControlledDesktopStreamServer(): Promise<{
+  url: string
+  waitForStreamStarted: () => Promise<void>
+  releaseStreamFinish: () => void
+  close: () => Promise<void>
+}> {
+  let startedResolve!: () => void
+  const streamStarted = new Promise<void>((resolve) => {
+    startedResolve = resolve
+  })
+  let releaseResolve!: () => void
+  const releaseFinish = new Promise<void>((resolve) => {
+    releaseResolve = resolve
+  })
+
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += String(c)
+    })
+    req.on('end', () => {
+      void (async () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'collapse-stream' }] }))
+          return
+        }
+        const parsed = JSON.parse(raw) as { stream?: boolean }
+        const firstHalf = Array.from(
+          { length: 24 },
+          (_, i) => `- Desktop streamed item ${i + 1}: live streaming output`,
+        ).join('\n')
+        const secondHalf = Array.from(
+          { length: 24 },
+          (_, i) => `- Desktop streamed item ${i + 25}: settled streaming output`,
+        ).join('\n')
+        if (parsed.stream) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          })
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: `${firstHalf}\n` }, finish_reason: null }] })}\n\n`,
+          )
+          startedResolve()
+          await releaseFinish
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `${secondHalf}\n\nDESKTOP_STREAM_FINAL_MARKER` }, finish_reason: null }] })}\n\n`,
+          )
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-collapse-stream',
+            object: 'chat.completion',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: `${firstHalf}\n${secondHalf}\n\nDESKTOP_STREAM_FINAL_MARKER` },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        )
+      })()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as { port: number }
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    waitForStreamStarted: () => streamStarted,
+    releaseStreamFinish: () => releaseResolve(),
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
 }
 
 function createControlledRemoteStreamBackend(): {
@@ -940,5 +1059,735 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       expect(cspCheck.overflowX).toBe(false)
     },
     120_000,
+  )
+
+  test(
+    'Desktop E2E (Issue #229): preserves transcript scroll position on Show more / Show less across pinned, post-streaming grace, non-final, unpinned/tall, keyboard, round-trip, and Team drawer views',
+    async () => {
+      const fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# issue 229 desktop e2e\n')
+        f.commit('Initial', '2027-01-01T00:00:00Z')
+      })
+      const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-collapse-scroll-desktop-e2e-'))
+      cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+      const ai = await startControlledDesktopStreamServer()
+      cleanups.push(() => ai.close())
+
+      await fs.writeFile(
+        path.join(userDataDir, 'settings.json'),
+        JSON.stringify({
+          ai: {
+            providers: [
+              {
+                id: 'custom-collapse-stream',
+                kind: 'custom',
+                name: 'Collapse Stand-in',
+                api: 'openai-completions',
+                baseUrl: ai.url,
+                apiKey: AI_KEY,
+                enabled: true,
+                models: [{ id: 'collapse-stream', name: 'Collapse Stream', images: false, reasoning: false }],
+              },
+            ],
+            defaultModel: { provider: 'custom-collapse-stream', id: 'collapse-stream' },
+            chatModel: { provider: 'custom-collapse-stream', id: 'collapse-stream' },
+            chatDisabledModels: [],
+          },
+        }),
+        'utf8',
+      )
+
+      app = await launchApp({ openPath: fixture.dir, userDataDir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+
+      const createdMain = (await page.evaluate(() =>
+        window.opengit.invoke('bots.create', [{ name: 'Scroll Anchor Bot', about: 'Primary bot.' }]),
+      )) as { ok: boolean; value: { id: string } }
+      expect(createdMain.ok).toBe(true)
+      const mainId = createdMain.value.id
+
+      const createdSub = (await page.evaluate(
+        (parentBotId: string) =>
+          window.opengit.invoke('bots.create', [{ name: 'Drawer Member', about: 'Sub-bot.', parentBotId }]),
+        mainId,
+      )) as { ok: boolean; value: { id: string } }
+      expect(createdSub.ok).toBe(true)
+      const subId = createdSub.value.id
+
+      const db = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
+      const baseTs = 1_700_000_000_000
+      let middleTallId: number
+      let finalLongId: number
+      let drawerFinalLongId: number
+      try {
+        // Seed >40 messages so transcript virtualization is active.
+        for (let i = 1; i <= 18; i++) {
+          db.insertMessage(
+            mainId,
+            { kind: 'user', text: `History user message #${i}`, origin: { kind: 'user' } },
+            baseTs + i * 2000,
+          )
+          db.insertMessage(
+            mainId,
+            { kind: 'assistant', text: `History assistant reply #${i} with enough body text to scroll.`, thinking: '', streaming: false },
+            baseTs + i * 2000 + 500,
+          )
+        }
+        middleTallId = db.insertMessage(
+          mainId,
+          { kind: 'assistant', text: makeVeryTallMarkdown('MIDDLE_TALL', 55), thinking: '', streaming: false },
+          baseTs + 40_000,
+        )
+        for (let i = 19; i <= 25; i++) {
+          db.insertMessage(
+            mainId,
+            { kind: 'user', text: `Post-middle user #${i}`, origin: { kind: 'user' } },
+            baseTs + 40_000 + i * 1000,
+          )
+          db.insertMessage(
+            mainId,
+            { kind: 'assistant', text: `Post-middle reply #${i}`, thinking: '', streaming: false },
+            baseTs + 40_000 + i * 1000 + 300,
+          )
+        }
+        db.insertMessage(
+          mainId,
+          { kind: 'assistant', text: makeVeryTallMarkdown('NON_FINAL_LONG', 44), thinking: '', streaming: false },
+          baseTs + 90_000,
+        )
+        db.insertMessage(
+          mainId,
+          { kind: 'user', text: 'Short follow-up below non-final collapsed message', origin: { kind: 'user' } },
+          baseTs + 91_000,
+        )
+        finalLongId = db.insertMessage(
+          mainId,
+          { kind: 'assistant', text: makeVeryTallMarkdown('FINAL_LONG', 52), thinking: '', streaming: false },
+          baseTs + 92_000,
+        )
+
+        // Seed sub-bot transcript for the read-only Team participant drawer (scrollable + collapsed final message).
+        for (let i = 1; i <= 14; i++) {
+          db.insertMessage(
+            subId,
+            { kind: 'user', text: `Drawer history user #${i}`, origin: { kind: 'user' } },
+            baseTs + i * 1000,
+          )
+          db.insertMessage(
+            subId,
+            { kind: 'assistant', text: `Drawer history reply #${i} to fill the drawer viewport.`, thinking: '', streaming: false },
+            baseTs + i * 1000 + 400,
+          )
+        }
+        drawerFinalLongId = db.insertMessage(
+          subId,
+          { kind: 'assistant', text: makeVeryTallMarkdown('DRAWER_FINAL', 48), thinking: '', streaming: false },
+          baseTs + 50_000,
+        )
+      } finally {
+        db.close()
+      }
+
+      const createdNonFinalBot = (await page.evaluate(() =>
+        window.opengit.invoke('bots.create', [{ name: 'Non-Final Anchor Bot', about: 'Tests non-final collapsed message while pinned.' }]),
+      )) as { ok: boolean; value: { id: string } }
+      expect(createdNonFinalBot.ok).toBe(true)
+      const nonFinalBotId = createdNonFinalBot.value.id
+      const db2 = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
+      let visibleNonFinalId: number
+      try {
+        for (let i = 1; i <= 18; i++) {
+          db2.insertMessage(
+            nonFinalBotId,
+            { kind: 'user', text: `NF history user #${i}`, origin: { kind: 'user' } },
+            baseTs + i * 2000,
+          )
+          db2.insertMessage(
+            nonFinalBotId,
+            { kind: 'assistant', text: `NF history reply #${i} with body text.`, thinking: '', streaming: false },
+            baseTs + i * 2000 + 500,
+          )
+        }
+        visibleNonFinalId = db2.insertMessage(
+          nonFinalBotId,
+          { kind: 'assistant', text: makeVeryTallMarkdown('VISIBLE_NON_FINAL', 44), thinking: '', streaming: false },
+          baseTs + 90_000,
+        )
+        db2.insertMessage(
+          nonFinalBotId,
+          { kind: 'user', text: 'Short final message below the collapsed message', origin: { kind: 'user' } },
+          baseTs + 91_000,
+        )
+      } finally {
+        db2.close()
+      }
+
+      const botsPage = await openBotsWindow(app)
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-transcript-list').waitFor()
+
+      const readTranscriptMetrics = () =>
+        botsPage.getByTestId('bot-transcript').evaluate((el) => ({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+        }))
+
+      // Wait until pinned at bottom with collapsed final message rendered.
+      const finalRow = botsPage.locator(`[data-message-id="${finalLongId}"]`)
+      await finalRow.waitFor()
+      await expect
+        .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+      expect(await botsPage.getByTestId('bot-scroll-bottom').count()).toBe(0)
+
+      // 1. Pinned at bottom -> click Show more on final collapsed message:
+      //    must preserve scrollTop (never jump to bottom), extend content below, and show Scroll to latest.
+      const beforeFinalExpand = await readTranscriptMetrics()
+      expect(beforeFinalExpand.scrollTop).toBeGreaterThan(200)
+      const finalToggle = finalRow.getByTestId('bot-message-collapse-toggle')
+      await finalToggle.click()
+      await expect
+        .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor()
+
+      // Wait past rAF, ResizeObserver, and 220ms LAYOUT_SYNC_GRACE_MS to guarantee no delayed yank.
+      await botsPage.waitForTimeout(320)
+      const afterFinalExpand = await readTranscriptMetrics()
+      expect(Math.abs(afterFinalExpand.scrollTop - beforeFinalExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterFinalExpand.scrollHeight).toBeGreaterThan(beforeFinalExpand.scrollHeight + 300)
+      expect(afterFinalExpand.distanceFromBottom).toBeGreaterThan(300)
+      expect(await botsPage.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+
+      // 2. Round-trip Show less -> Show more (via keyboard Enter & Space):
+      //    Show less preserves scrollTop and re-pins since viewport lands back at bottom.
+      await finalToggle.focus()
+      await botsPage.keyboard.press('Space')
+      await expect
+        .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      expect(await finalToggle.getAttribute('aria-expanded')).toBe('false')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+      await botsPage.waitForTimeout(260)
+      const afterFinalCollapse = await readTranscriptMetrics()
+      expect(Math.abs(afterFinalCollapse.scrollTop - beforeFinalExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterFinalCollapse.distanceFromBottom).toBeLessThanOrEqual(4)
+
+      // Keyboard Enter to expand again -> preserves scrollTop & shows Scroll to latest.
+      await finalToggle.focus()
+      await botsPage.keyboard.press('Enter')
+      await expect
+        .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await finalToggle.getAttribute('aria-expanded')).toBe('true')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor()
+      await botsPage.waitForTimeout(260)
+      const afterKeyboardExpand = await readTranscriptMetrics()
+      expect(Math.abs(afterKeyboardExpand.scrollTop - beforeFinalExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterKeyboardExpand.distanceFromBottom).toBeGreaterThan(300)
+
+      // Collapse back so we're pinned at bottom for the non-final message test.
+      await finalToggle.click()
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+
+      // 3. Expanding a visible non-final collapsed message while pinned at bottom preserves scrollTop & no yank.
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${nonFinalBotId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Non-Final Anchor Bot' }).waitFor()
+      const nonFinalRow = botsPage.locator(`[data-message-id="${visibleNonFinalId}"]`)
+      await nonFinalRow.waitFor()
+      await expect
+        .poll(() => nonFinalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+      expect(await botsPage.getByTestId('bot-scroll-bottom').count()).toBe(0)
+      const nonFinalToggle = nonFinalRow.getByTestId('bot-message-collapse-toggle')
+      const beforeNonFinalRect = await botsPage.evaluate((msgId) => {
+        const scroller = document.querySelector<HTMLElement>('[data-testid="bot-transcript"]')!
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${msgId}"]`)!
+        const btn = row.querySelector<HTMLElement>('[data-testid="bot-message-collapse-toggle"]')!
+        const sr = scroller.getBoundingClientRect()
+        const br = btn.getBoundingClientRect()
+        return { visibleInViewport: br.top >= sr.top && br.bottom <= sr.bottom, rowTop: row.getBoundingClientRect().top }
+      }, visibleNonFinalId)
+      expect(beforeNonFinalRect.visibleInViewport).toBe(true)
+      const beforeNonFinalExpand = await readTranscriptMetrics()
+      await nonFinalToggle.click()
+      await expect
+        .poll(() => nonFinalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor()
+      await botsPage.waitForTimeout(280)
+      const afterNonFinalExpand = await readTranscriptMetrics()
+      expect(Math.abs(afterNonFinalExpand.scrollTop - beforeNonFinalExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterNonFinalExpand.distanceFromBottom).toBeGreaterThan(250)
+      // Collapse non-final message back -> returns cleanly to pinned bottom.
+      await nonFinalToggle.click()
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+
+      // Return to Scroll Anchor Bot for unpinned/tall, post-streaming grace, and drawer checks.
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Scroll Anchor Bot' }).waitFor()
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+
+      // 4. While scrolled up (unpinned), toggling a tall (>viewport) middle message preserves reading anchor & scrollTop.
+      const middleRow = botsPage.locator(`[data-message-id="${middleTallId}"]`)
+      await botsPage.getByTestId('bot-transcript').evaluate((el) => {
+        el.scrollTop = Math.max(0, el.scrollHeight * 0.45)
+      })
+      await middleRow.scrollIntoViewIfNeeded()
+      await expect
+        .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor()
+      // Allow virtualizer overscan measurements from the jump to settle before toggling.
+      await botsPage.waitForTimeout(180)
+      const middleToggle = middleRow.getByTestId('bot-message-collapse-toggle')
+      await middleToggle.scrollIntoViewIfNeeded()
+      await botsPage.waitForTimeout(80)
+
+      const readMiddleAnchor = () =>
+        botsPage.evaluate((msgId) => {
+          const scroller = document.querySelector<HTMLElement>('[data-testid="bot-transcript"]')!
+          const row = document.querySelector<HTMLElement>(`[data-message-id="${msgId}"]`)!
+          return {
+            scrollTop: scroller.scrollTop,
+            scrollHeight: scroller.scrollHeight,
+            distanceFromBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+            rowViewportTop: row.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+          }
+        }, middleTallId)
+
+      const beforeMiddleExpand = await readMiddleAnchor()
+      expect(beforeMiddleExpand.distanceFromBottom).toBeGreaterThan(200)
+      await middleToggle.click()
+      await expect
+        .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await botsPage.waitForTimeout(260)
+      const afterMiddleExpand = await readMiddleAnchor()
+      expect(Math.abs(afterMiddleExpand.rowViewportTop - beforeMiddleExpand.rowViewportTop)).toBeLessThanOrEqual(2)
+      expect(Math.abs(afterMiddleExpand.scrollTop - beforeMiddleExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterMiddleExpand.scrollHeight).toBeGreaterThan(beforeMiddleExpand.scrollHeight + 400)
+      expect(await botsPage.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+
+      // Scroll down to the Show less button of the now-tall (>viewport) expanded message, then collapse:
+      // scrollTop must be preserved (clamped only if maxScroll shrinks below scrollTop).
+      await middleToggle.scrollIntoViewIfNeeded()
+      await botsPage.waitForTimeout(100)
+      const beforeMiddleCollapse = await readTranscriptMetrics()
+      await middleToggle.click()
+      await expect
+        .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await botsPage.waitForTimeout(260)
+      const afterMiddleCollapse = await readTranscriptMetrics()
+      const expectedMaxScrollAfter = Math.max(0, afterMiddleCollapse.scrollHeight - afterMiddleCollapse.clientHeight)
+      const expectedScrollAfterCollapse = Math.min(beforeMiddleCollapse.scrollTop, expectedMaxScrollAfter)
+      expect(Math.abs(afterMiddleCollapse.scrollTop - expectedScrollAfterCollapse)).toBeLessThanOrEqual(2)
+
+      // 5. Post-streaming grace window (<220ms): stream a long reply, let streaming-completion
+      //    auto-collapse keep transcript pinned at bottom, then IMMEDIATELY click Show more.
+      if (await botsPage.getByTestId('bot-scroll-bottom').isVisible()) {
+        await botsPage.getByTestId('bot-scroll-bottom').click()
+        await botsPage.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+      }
+      await botsPage.getByTestId('bot-input').fill('Stream a very long response now')
+      await botsPage.getByTestId('bot-send').click()
+      await ai.waitForStreamStarted()
+
+      const streamingRow = botsPage.getByTestId('bot-message-assistant').last()
+      await expect.poll(() => streamingRow.textContent()).toContain('Desktop streamed item 24')
+      expect(await streamingRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed')).toBe(
+        'false',
+      )
+
+      // Release stream finish -> automatic collapse must keep transcript pinned at bottom.
+      ai.releaseStreamFinish()
+      const streamedToggle = streamingRow.getByTestId('bot-message-collapse-toggle')
+      await streamedToggle.waitFor()
+      await expect.poll(async () => (await readTranscriptMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+      const beforeImmediateExpand = await readTranscriptMetrics()
+
+      // Immediately activate Show more inside the 220ms LAYOUT_SYNC_GRACE_MS window!
+      await streamedToggle.click()
+      await expect
+        .poll(() => streamingRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await botsPage.getByTestId('bot-scroll-bottom').waitFor()
+      await botsPage.waitForTimeout(340)
+      const afterImmediateExpand = await readTranscriptMetrics()
+      expect(Math.abs(afterImmediateExpand.scrollTop - beforeImmediateExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterImmediateExpand.distanceFromBottom).toBeGreaterThan(300)
+      expect(await botsPage.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+
+      // 6. Desktop read-only Team participant transcript drawer parity (`BotMembersView.tsx`).
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
+      await botsPage
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
+        .getByTestId('team-member-transcript')
+        .click()
+      const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
+      await drawer.waitFor()
+      const drawerMsg = drawer.locator(`[data-message-id="${drawerFinalLongId}"]`)
+      await drawerMsg.waitFor()
+      await expect
+        .poll(() => drawerMsg.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+
+      const readDrawerMetrics = () =>
+        drawer.getByTestId('bot-team-drawer-messages').evaluate((el) => ({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+        }))
+
+      await expect.poll(async () => (await readDrawerMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+      expect(await drawer.getByTestId('bot-scroll-bottom').count()).toBe(0)
+
+      const beforeDrawerExpand = await readDrawerMetrics()
+      expect(beforeDrawerExpand.scrollTop).toBeGreaterThan(100)
+      const drawerToggle = drawerMsg.getByTestId('bot-message-collapse-toggle')
+      await drawerToggle.click()
+      await expect
+        .poll(() => drawerMsg.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await drawer.getByTestId('bot-scroll-bottom').waitFor()
+      await botsPage.waitForTimeout(300)
+
+      const afterDrawerExpand = await readDrawerMetrics()
+      expect(Math.abs(afterDrawerExpand.scrollTop - beforeDrawerExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterDrawerExpand.distanceFromBottom).toBeGreaterThan(250)
+      expect(await drawer.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+
+      // Drawer Show less round-trip preserves scrollTop and re-pins.
+      await drawerToggle.click()
+      await expect
+        .poll(() => drawerMsg.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await drawer.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+      const afterDrawerCollapse = await readDrawerMetrics()
+      expect(Math.abs(afterDrawerCollapse.scrollTop - beforeDrawerExpand.scrollTop)).toBeLessThanOrEqual(2)
+      expect(afterDrawerCollapse.distanceFromBottom).toBeLessThanOrEqual(4)
+    },
+    120_000,
+  )
+
+  test(
+    'Remote Web E2E (Issue #229): preserves transcript scroll position on Show more / Show less across desktop, mobile, and WebKit viewports including post-streaming grace window with zero CSP violations',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-collapse-scroll-rw-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const controlled = createControlledRemoteStreamBackend()
+      const dbPath = path.join(dataDir, 'bots.sqlite')
+      const seed = openBotsDb(dbPath)
+      const baseTs = 1_700_000_000_000
+      let middleLongId: number
+      let finalLongId: number
+      try {
+        seed.insertBot({
+          id: 'bot-rw-229',
+          name: 'Remote Scroll Anchor Bot',
+          parentBotId: null,
+          createdAt: baseTs,
+          updatedAt: baseTs,
+          about: 'Remote Web Issue #229 scroll preservation bot.',
+          model: { provider: REMOTE_MODEL.provider, id: REMOTE_MODEL.id },
+          reasoningEffort: null,
+          settings: defaultBotSettings(),
+          piSessionFile: null,
+          greeted: true,
+          lastMessage: 'Ready',
+          lastMessageAt: baseTs + 90_000,
+          unread: 0,
+        })
+        for (let i = 1; i <= 18; i++) {
+          seed.insertMessage(
+            'bot-rw-229',
+            { kind: 'user', text: `Remote history user #${i}`, origin: { kind: 'user' } },
+            baseTs + i * 2000,
+          )
+          seed.insertMessage(
+            'bot-rw-229',
+            { kind: 'assistant', text: `Remote history reply #${i} with body text.`, thinking: '', streaming: false },
+            baseTs + i * 2000 + 500,
+          )
+        }
+        middleLongId = seed.insertMessage(
+          'bot-rw-229',
+          { kind: 'assistant', text: makeVeryTallMarkdown('RW_MIDDLE', 44), thinking: '', streaming: false },
+          baseTs + 40_000,
+        )
+        for (let i = 19; i <= 24; i++) {
+          seed.insertMessage(
+            'bot-rw-229',
+            { kind: 'user', text: `Remote recent user #${i}`, origin: { kind: 'user' } },
+            baseTs + 40_000 + i * 1000,
+          )
+          seed.insertMessage(
+            'bot-rw-229',
+            { kind: 'assistant', text: `Remote recent reply #${i}`, thinking: '', streaming: false },
+            baseTs + 40_000 + i * 1000 + 300,
+          )
+        }
+        finalLongId = seed.insertMessage(
+          'bot-rw-229',
+          { kind: 'assistant', text: makeVeryTallMarkdown('RW_FINAL', 48), thinking: '', streaming: false },
+          baseTs + 88_000,
+        )
+      } finally {
+        seed.close()
+      }
+
+      const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+      const eventBus = createEventBus({ sharedDb })
+      const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+      const bots = createBotsApi({
+        dataDir: () => dataDir,
+        backend: controlled.backend,
+        eventBus,
+        queues,
+        emitEvent: () => undefined,
+      })
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        bots: bots.api,
+        getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+        eventBus,
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        queues.shutdown()
+        bots.shutdown()
+        eventBus.dispose()
+        sharedDb.close()
+      })
+
+      const status = await server.start()
+      const { apiKey: key } = await server.api.generateApiKey()
+      expect(status.running).toBe(true)
+      const baseUrl = `http://127.0.0.1:${status.port}`
+
+      const verifySurface = async (
+        engine: 'chromium-desktop' | 'chromium-mobile' | 'webkit-mobile',
+        runStreamingGraceCheck: boolean,
+      ) => {
+        const isWebKit = engine === 'webkit-mobile'
+        const isMobile = engine !== 'chromium-desktop'
+        const viewport = isMobile ? { width: 390, height: 844 } : { width: 1280, height: 800 }
+
+        const activeBrowser = isWebKit
+          ? await webkit.launch({ executablePath: resolveOptionalWebKitExecutable()! })
+          : await chromium.launch()
+        try {
+          const context = await activeBrowser.newContext({ viewport })
+          const page = await context.newPage()
+          const cspErrors: string[] = []
+          page.on('console', (msg) => {
+            if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+              cspErrors.push(msg.text())
+            }
+          })
+          await page.addInitScript(() => {
+            ;(window as unknown as { __cspViolations: string[] }).__cspViolations = []
+            window.addEventListener('securitypolicyviolation', (ev) => {
+              ;(window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+                `${ev.violatedDirective}:${ev.blockedURI}`,
+              )
+            })
+          })
+
+          await page.goto(baseUrl)
+          await page.getByTestId('remote-login-key').fill(key)
+          await page.getByTestId('remote-login-submit').click()
+          await page.locator('[data-testid="bot-row"][data-bot-id="bot-rw-229"]').waitFor()
+          await page.locator('[data-testid="bot-row"][data-bot-id="bot-rw-229"] button.rw-bot-row__btn').click()
+          await page.getByTestId('bot-transcript-list').waitFor()
+
+          const readMetrics = () =>
+            page.getByTestId('bot-transcript').evaluate((el) => ({
+              scrollTop: el.scrollTop,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+            }))
+
+          const finalRow = page.locator(`[data-message-id="${finalLongId}"]`)
+          await finalRow.waitFor()
+          await expect
+            .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('true')
+          await expect.poll(async () => (await readMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+          expect(await page.getByTestId('bot-scroll-bottom').count()).toBe(0)
+
+          // 1. Pinned at bottom -> Show more preserves scrollTop and surfaces Scroll to latest.
+          const beforeExpand = await readMetrics()
+          expect(beforeExpand.scrollTop).toBeGreaterThan(200)
+          const finalToggle = finalRow.getByTestId('bot-message-collapse-toggle')
+          await finalToggle.click()
+          await expect
+            .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('false')
+          await page.getByTestId('bot-scroll-bottom').waitFor()
+          await page.waitForTimeout(320)
+          const afterExpand = await readMetrics()
+          expect(Math.abs(afterExpand.scrollTop - beforeExpand.scrollTop)).toBeLessThanOrEqual(2)
+          expect(afterExpand.distanceFromBottom).toBeGreaterThan(250)
+
+          // 2. Show less round-trip -> preserves scrollTop & re-pins.
+          await finalToggle.click()
+          await expect
+            .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('true')
+          await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+          await page.waitForTimeout(260)
+          const afterCollapse = await readMetrics()
+          expect(Math.abs(afterCollapse.scrollTop - beforeExpand.scrollTop)).toBeLessThanOrEqual(2)
+          expect(afterCollapse.distanceFromBottom).toBeLessThanOrEqual(4)
+
+          // 3. Keyboard Enter -> preserves scrollTop & shows Scroll to latest; Space collapses back.
+          if (!isWebKit) {
+            await finalToggle.focus()
+            await page.keyboard.press('Enter')
+            await expect
+              .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+              .toBe('false')
+            await page.getByTestId('bot-scroll-bottom').waitFor()
+            await page.waitForTimeout(240)
+            const afterKbExpand = await readMetrics()
+            expect(Math.abs(afterKbExpand.scrollTop - beforeExpand.scrollTop)).toBeLessThanOrEqual(2)
+
+            await finalToggle.focus()
+            await page.keyboard.press('Space')
+            await expect
+              .poll(() => finalRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+              .toBe('true')
+            await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+          }
+
+          // 4. Unpinned toggle on middle tall message preserves visible reading anchor & scrollTop.
+          const middleRow = page.locator(`[data-message-id="${middleLongId}"]`)
+          await page.getByTestId('bot-transcript').evaluate((el) => {
+            el.scrollTop = Math.max(0, el.scrollHeight * 0.45)
+          })
+          await middleRow.scrollIntoViewIfNeeded()
+          await expect
+            .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('true')
+          await page.getByTestId('bot-scroll-bottom').waitFor()
+          // Allow virtualizer overscan measurements from the jump to settle before toggling.
+          await page.waitForTimeout(150)
+          const middleToggle = middleRow.getByTestId('bot-message-collapse-toggle')
+          const beforeMiddleAnchor = await page.evaluate((msgId) => {
+            const scroller = document.querySelector<HTMLElement>('[data-testid="bot-transcript"]')!
+            const row = document.querySelector<HTMLElement>(`[data-message-id="${msgId}"]`)!
+            return {
+              scrollTop: scroller.scrollTop,
+              rowViewportTop: row.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+            }
+          }, middleLongId)
+          await middleToggle.click()
+          await expect
+            .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('false')
+          await page.waitForTimeout(260)
+          const afterMiddleAnchor = await page.evaluate((msgId) => {
+            const scroller = document.querySelector<HTMLElement>('[data-testid="bot-transcript"]')!
+            const row = document.querySelector<HTMLElement>(`[data-message-id="${msgId}"]`)!
+            return {
+              scrollTop: scroller.scrollTop,
+              rowViewportTop: row.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+            }
+          }, middleLongId)
+          // Visible reading anchor (row's position inside the viewport) must remain stationary!
+          expect(
+            Math.abs(afterMiddleAnchor.rowViewportTop - beforeMiddleAnchor.rowViewportTop),
+            `middle anchor (${engine}): before=${JSON.stringify(beforeMiddleAnchor)} after=${JSON.stringify(afterMiddleAnchor)}`,
+          ).toBeLessThanOrEqual(2)
+          expect(
+            Math.abs(afterMiddleAnchor.scrollTop - beforeMiddleAnchor.scrollTop),
+            `middle scrollTop (${engine}): before=${JSON.stringify(beforeMiddleAnchor)} after=${JSON.stringify(afterMiddleAnchor)}`,
+          ).toBeLessThanOrEqual(2)
+          // Scroll down to Show less on the expanded tall message and collapse cleanly.
+          await middleToggle.scrollIntoViewIfNeeded()
+          await page.waitForTimeout(100)
+          const beforeMiddleCollapse = await readMetrics()
+          await middleToggle.click()
+          await expect
+            .poll(() => middleRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+            .toBe('true')
+          await page.waitForTimeout(220)
+          const afterMiddleCollapse = await readMetrics()
+          const expectedMaxAfter = Math.max(0, afterMiddleCollapse.scrollHeight - afterMiddleCollapse.clientHeight)
+          const expectedScrollAfter = Math.min(beforeMiddleCollapse.scrollTop, expectedMaxAfter)
+          expect(Math.abs(afterMiddleCollapse.scrollTop - expectedScrollAfter)).toBeLessThanOrEqual(2)
+
+          // 5. Post-streaming grace window (<220ms): stream a long reply, verify auto-collapse stays
+          //    pinned, then immediately click Show more and verify scrollTop stays preserved.
+          if (runStreamingGraceCheck) {
+            if (await page.getByTestId('bot-scroll-bottom').isVisible()) {
+              await page.getByTestId('bot-scroll-bottom').click()
+              await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'detached' })
+            }
+            await expect.poll(async () => (await readMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+            await page.getByTestId('bot-input').fill('Stream remote long reply for grace test')
+            await page.getByTestId('bot-send').click()
+            await controlled.waitForStreamStarted()
+            const streamingBubble = page.getByTestId('bot-message-assistant').last()
+            await expect.poll(() => streamingBubble.textContent()).toContain('Streamed item 18')
+
+            controlled.releaseStreamFinish()
+            const streamedToggle = streamingBubble.getByTestId('bot-message-collapse-toggle')
+            await streamedToggle.waitFor()
+            await expect.poll(async () => (await readMetrics()).distanceFromBottom).toBeLessThanOrEqual(4)
+            const beforeGraceExpand = await readMetrics()
+
+            await streamedToggle.click()
+            await expect
+              .poll(() => streamingBubble.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+              .toBe('false')
+            await page.getByTestId('bot-scroll-bottom').waitFor()
+            await page.waitForTimeout(340)
+            const afterGraceExpand = await readMetrics()
+            expect(Math.abs(afterGraceExpand.scrollTop - beforeGraceExpand.scrollTop)).toBeLessThanOrEqual(2)
+            expect(afterGraceExpand.distanceFromBottom).toBeGreaterThan(100)
+          }
+
+          const cspCheck = await page.evaluate(() => ({
+            nonVlistInlineStyles:
+              document.querySelector('.rw-main')?.querySelectorAll(':not(.og-vlist)[style]').length ?? 0,
+            cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+            overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          }))
+          expect(cspCheck.nonVlistInlineStyles).toBe(0)
+          expect(cspCheck.cspViolations).toEqual([])
+          expect(cspErrors).toEqual([])
+          expect(cspCheck.overflowX).toBe(false)
+        } finally {
+          await activeBrowser.close()
+        }
+      }
+
+      // Verify desktop Chromium, narrow mobile Chromium, and real WebKit mobile (when installed).
+      await verifySurface('chromium-desktop', false)
+      await verifySurface('chromium-mobile', false)
+      const webkitExe = resolveOptionalWebKitExecutable()
+      expect(webkitExe).not.toBeNull()
+      await verifySurface('webkit-mobile', true)
+    },
+    180_000,
   )
 })

@@ -58,6 +58,14 @@ export interface AutoScrollController {
   adjustScrollByDelta: (delta: number) => void
   /** Record a layout/spacer/height transition while pinned so WebKit clamp scroll events do not falsely unpin. */
   notifyLayoutChange: (options?: { mayHaveClamped?: boolean }) => void
+  /**
+   * Synchronously preserve the current scroll position after a user-initiated
+   * layout toggle (e.g. Show more / Show less): cancel pending bottom-scroll or
+   * settle frames, clear active layout-sync grace suppression, record the
+   * updated scroll geometry, and reconcile `pinned` strictly from actual bottom
+   * proximity without writing `scrollTop`.
+   */
+  preserveScrollAfterLayout: () => void
   /** Notify that the scroller viewport (`clientHeight`) resized (e.g. keyboard open/close, composer growth). */
   notifyViewportResize: () => void
   handleScroll: () => void
@@ -520,6 +528,21 @@ export function createAutoScrollController(options: {
       }
     },
 
+    preserveScrollAfterLayout() {
+      cancelPendingFrame()
+      clearLayoutSuppression()
+      bottomBounceGraceUntil = 0
+      const el = options.getElement()
+      if (!el) return
+      const scrollHeight = el.scrollHeight
+      const clientHeight = el.clientHeight
+      const maxScroll = Math.max(0, scrollHeight - clientHeight)
+      const clampedScrollTop = clampScrollTopValue(el.scrollTop, maxScroll)
+      recordGeometry(scrollHeight, clientHeight, clampedScrollTop)
+      const atBottom = maxScroll - clampedScrollTop <= AT_BOTTOM_EPSILON
+      setPinned(atBottom)
+    },
+
     notifyViewportResize() {
       if (!pinned) return
       diagnostics.viewportResizeScrollCount++
@@ -940,6 +963,10 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     },
     [controller, syncElementAttachment],
   )
+  const preserveScrollAfterLayout = useCallback(() => {
+    syncElementAttachment()
+    controller.preserveScrollAfterLayout()
+  }, [controller, syncElementAttachment])
   const notifyViewportResize = useCallback(() => {
     syncElementAttachment()
     controller.notifyViewportResize()
@@ -961,6 +988,7 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     adjustForPrepend,
     adjustScrollByDelta,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     notifyViewportResize,
     handleScroll,
     handleWheel,

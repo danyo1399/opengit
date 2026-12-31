@@ -219,6 +219,7 @@ export function CollapsibleMessageBody({
   const contentRef = useRef<HTMLDivElement>(null)
   const savedFocusMapRef = useRef<Map<HTMLElement, SavedFocusAttrs>>(new Map())
   const lastMaxHeightPxRef = useRef(0)
+  const pendingUserToggleRef = useRef(false)
   const notifyVirtualRowHeight = useVirtualRowHeightNotifier()
   const notifyVirtualRowHeightRef = useRef(notifyVirtualRowHeight)
   notifyVirtualRowHeightRef.current = notifyVirtualRowHeight
@@ -304,15 +305,25 @@ export function CollapsibleMessageBody({
 
   // Synchronously notify the enclosing virtualizer row ONLY when a post-mount
   // state commit changes toggle visibility or collapsed/expanded height (never
-  // on initial mount, so parent applySpacers always runs first).
-  const prevRowLayoutRef = useRef<{ showToggle: boolean; isCollapsed: boolean } | null>(null)
+  // on initial mount, so parent applySpacers always runs first). User-initiated
+  // Show more / Show less toggles pass `{ preserveScroll: true }` so the
+  // transcript viewport stays anchored instead of jumping to bottom.
+  const prevRowLayoutRef = useRef<{
+    resetKey: string
+    showToggle: boolean
+    isCollapsed: boolean
+  } | null>(null)
   useLayoutEffect(() => {
     const prev = prevRowLayoutRef.current
-    prevRowLayoutRef.current = { showToggle, isCollapsed }
-    if (prev && (prev.showToggle !== showToggle || prev.isCollapsed !== isCollapsed)) {
-      notifyVirtualRowHeightRef.current?.()
+    prevRowLayoutRef.current = { resetKey, showToggle, isCollapsed }
+    const isUserToggle = pendingUserToggleRef.current
+    pendingUserToggleRef.current = false
+    if (!prev) return
+    if (prev.showToggle !== showToggle || prev.isCollapsed !== isCollapsed) {
+      const preserveScroll = isUserToggle && prev.resetKey === resetKey
+      notifyVirtualRowHeightRef.current?.(preserveScroll ? { preserveScroll: true } : undefined)
     }
-  }, [showToggle, isCollapsed])
+  }, [resetKey, showToggle, isCollapsed, collapseState])
 
   // Update clipped focusable elements whenever collapse state or content changes.
   useEffect(() => {
@@ -394,7 +405,10 @@ export function CollapsibleMessageBody({
           aria-controls={bodyId}
           data-testid="bot-message-collapse-toggle"
           data-expanded={effectiveExpanded ? 'true' : 'false'}
-          onClick={() => setCollapseState(toggleMessageCollapseState)}
+          onClick={() => {
+            pendingUserToggleRef.current = true
+            setCollapseState(toggleMessageCollapseState)
+          }}
         >
           <span>{effectiveExpanded ? 'Show less' : 'Show more'}</span>
           {effectiveExpanded ? (

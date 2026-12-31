@@ -1934,6 +1934,7 @@ function BotChatPanel({
     adjustForPrepend,
     adjustScrollByDelta,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -2184,6 +2185,7 @@ function BotChatPanel({
     isPinned,
     scheduleScroll,
     notifyLayoutChange,
+    preserveScrollAfterLayout,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
