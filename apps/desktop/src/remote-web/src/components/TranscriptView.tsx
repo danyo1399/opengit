@@ -920,6 +920,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   highlighted,
   highlightSeq,
   collapseSessionEpoch,
+  messageCollapseMaxLines,
   liveAttachmentIds,
   deletedAttachmentIds,
   cachedToolOutput,
@@ -946,6 +947,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   highlighted: boolean
   highlightSeq?: number
   collapseSessionEpoch?: string | number | null
+  messageCollapseMaxLines?: number
   liveAttachmentIds?: ReadonlySet<string>
   deletedAttachmentIds?: ReadonlySet<string>
   cachedToolOutput?: BotToolOutputDetail
@@ -1115,6 +1117,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <MarkdownContent source={item.text} />
                 </CollapsibleMessageBody>
@@ -1210,6 +1213,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <MarkdownContent source={item.text} />
                 </CollapsibleMessageBody>
@@ -1220,6 +1224,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <div className="rw-bubble__text">{item.text}</div>
                 </CollapsibleMessageBody>
@@ -1329,6 +1334,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 autoExpand={highlighted}
                 autoExpandSeq={highlightSeq}
                 contentSignature={item.text}
+                maxLines={messageCollapseMaxLines}
               >
                 <MarkdownContent source={item.text} streaming={item.streaming} />
               </CollapsibleMessageBody>
@@ -1461,6 +1467,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 autoExpand={highlighted}
                 autoExpandSeq={highlightSeq}
                 contentSignature={item.message}
+                maxLines={messageCollapseMaxLines}
               >
                 <MarkdownContent source={item.message} />
               </CollapsibleMessageBody>
@@ -1548,6 +1555,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <MarkdownContent source={item.text} />
                 </CollapsibleMessageBody>

@@ -45,6 +45,7 @@ import {
 } from './userContext'
 import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
+  DEFAULT_BOT_MESSAGE_COLLAPSE_MAX_LINES,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   DEFAULT_BOT_RECORD_AI_EXCHANGES,
@@ -209,6 +210,7 @@ export const DEFAULT_BOTS_SETTINGS: BotsSettings = {
   recordAiExchanges: DEFAULT_BOT_RECORD_AI_EXCHANGES,
   recordAiMetrics: DEFAULT_BOT_RECORD_AI_METRICS,
   messageMaxHops: DEFAULT_BOT_MESSAGE_MAX_HOPS,
+  messageCollapseMaxLines: DEFAULT_BOT_MESSAGE_COLLAPSE_MAX_LINES,
 }
 
 /** Default state for all experimental preview features (every toggle off by default). */
@@ -1113,6 +1115,10 @@ export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT
     'messageMaxHops' in obj
       ? (parseNonNegativeSafeInt(obj.messageMaxHops) ?? base.messageMaxHops)
       : base.messageMaxHops
+  const messageCollapseMaxLines =
+    'messageCollapseMaxLines' in obj
+      ? (parseNonNegativeSafeInt(obj.messageCollapseMaxLines) ?? base.messageCollapseMaxLines)
+      : base.messageCollapseMaxLines
   return {
     resumeCompactIdleMs,
     resumeCompactMinTokens,
@@ -1120,6 +1126,7 @@ export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT
     recordAiExchanges,
     recordAiMetrics,
     messageMaxHops,
+    messageCollapseMaxLines,
   }
 }
 

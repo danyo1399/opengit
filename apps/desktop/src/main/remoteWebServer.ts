@@ -114,6 +114,7 @@ import { profileSkillAttachmentsDir } from './profileSkillAttachmentStore'
 import { validReasoningEffort } from '../shared/settings'
 import { isBotTaskKind, isBotTaskStatus, type BotTaskKind, type BotTaskStatus } from '../shared/botTasks'
 import { safeRoutineTimezone } from '../shared/routines'
+import { MESSAGE_COLLAPSE_MAX_LINES, normalizeMessageCollapseMaxLines } from '../shared/messageCollapse'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
 import type { AiModelRef, ThemeId } from '../shared/types'
 import type { WorkflowRunRecord, WorkflowsApi } from '../shared/workflows'
@@ -298,6 +299,7 @@ export interface CreateRemoteWebServerOptions {
   bots: Omit<BotsApi, OptionalRemoteBotsApiMethods> & Partial<Pick<BotsApi, OptionalRemoteBotsApiMethods>>
   getBotHomeDir?: (botId: string) => string | null
   getTimezone?: () => string
+  getMessageCollapseMaxLines?: () => number
   mcp?: Pick<McpApi, 'list'>
   workflows?: Pick<WorkflowsApi, 'list' | 'get' | 'listActions' | 'listRuns' | 'getRun'>
   getWorkflows?: () => Pick<WorkflowsApi, 'list' | 'get' | 'listActions' | 'listRuns' | 'getRun'> | null
@@ -578,6 +580,15 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
     return normalizeRemoteWebPort(port, fallback)
   }
 
+  let latestCollapseMaxLinesOverride: number | null = null
+  const resolveMessageCollapseMaxLines = (): number => {
+    if (options.getMessageCollapseMaxLines) {
+      return normalizeMessageCollapseMaxLines(options.getMessageCollapseMaxLines())
+    }
+    return latestCollapseMaxLinesOverride ?? MESSAGE_COLLAPSE_MAX_LINES
+  }
+  let lastBroadcastCollapseMaxLines = resolveMessageCollapseMaxLines()
+
   let currentSettings: RemoteWebSettings = {
     enabled: options.initialSettings?.enabled ?? DEFAULT_REMOTE_WEB_SETTINGS.enabled,
     port: normalizePort(options.initialSettings?.port, DEFAULT_REMOTE_WEB_SETTINGS.port),
@@ -808,7 +819,21 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
 
   const attachEventBusListeners = (): void => {
     if (!options.eventBus || eventUnsubscribes.length > 0) return
+    lastBroadcastCollapseMaxLines = resolveMessageCollapseMaxLines()
+    const emitCollapseMaxLinesIfChanged = (rawValue: unknown): void => {
+      const next = normalizeMessageCollapseMaxLines(rawValue)
+      latestCollapseMaxLinesOverride = next
+      if (next === lastBroadcastCollapseMaxLines) return
+      lastBroadcastCollapseMaxLines = next
+      broadcastSse('bots:settings', { messageCollapseMaxLines: next })
+    }
     eventUnsubscribes.push(
+      options.eventBus.subscribe('bot.settings', (payload) => {
+        emitCollapseMaxLinesIfChanged(payload.messageCollapseMaxLines)
+      }),
+      options.eventBus.subscribe('settings.changed', (payload) => {
+        emitCollapseMaxLinesIfChanged(payload.bots?.messageCollapseMaxLines)
+      }),
       options.eventBus.subscribe('bot.list', (payload) => {
         broadcastSse('bots:list', {
           bots: payload.bots.map(sanitizeBotSummaryForWeb),
@@ -1529,6 +1554,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           models: list.models,
           ...(list.cliHarnesses !== undefined ? { cliHarnesses: list.cliHarnesses } : {}),
           mcpServers: sanitizeMcpServersForWeb(mcpList.servers),
+          messageCollapseMaxLines: resolveMessageCollapseMaxLines(),
           degraded: sanitizeDegradedInfoForWeb(list.degraded),
         }
         sendJson(res, 200, body, responseHeaders)

@@ -233,6 +233,7 @@ export interface BotTranscriptItemProps {
   highlighted?: boolean
   highlightSeq?: number
   collapseSessionEpoch?: string | number | null
+  messageCollapseMaxLines?: number
 }
 
 export const BotTranscriptItem = memo(function BotTranscriptItem({
@@ -265,6 +266,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
   highlighted = false,
   highlightSeq,
   collapseSessionEpoch,
+  messageCollapseMaxLines,
 }: BotTranscriptItemProps) {
   const allowMutations = !readOnly
   const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
@@ -425,6 +427,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <BotMarkdownBody
                     source={item.text}
@@ -507,6 +510,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <BotMarkdownBody
                     source={item.text}
@@ -620,6 +624,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 autoExpand={highlighted}
                 autoExpandSeq={highlightSeq}
                 contentSignature={item.text}
+                maxLines={messageCollapseMaxLines}
               >
                 <div className="og-bots__bubble-text">{item.text}</div>
               </CollapsibleMessageBody>
@@ -727,6 +732,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 autoExpand={highlighted}
                 autoExpandSeq={highlightSeq}
                 contentSignature={item.text}
+                maxLines={messageCollapseMaxLines}
               >
                 <BotMarkdownBody
                   source={item.text}
@@ -871,6 +877,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 autoExpand={highlighted}
                 autoExpandSeq={highlightSeq}
                 contentSignature={item.message}
+                maxLines={messageCollapseMaxLines}
               >
                 <BotMarkdownBody
                   source={item.message}
@@ -966,6 +973,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                   autoExpand={highlighted}
                   autoExpandSeq={highlightSeq}
                   contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
                 >
                   <BotMarkdownBody
                     source={item.text}

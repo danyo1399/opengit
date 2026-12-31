@@ -374,6 +374,7 @@ export interface RemoteWebBotListResponse {
   models: AgentModelInfo[]
   cliHarnesses?: BotCliHarnessInfo[]
   mcpServers: RemoteWebMcpServerSummary[]
+  messageCollapseMaxLines: number
   degraded?: RemoteWebDegradedInfo | null
 }
 
@@ -543,6 +544,7 @@ export interface RemoteWebSseEventMap {
   'bots:routines': BotRoutinesChangedPayload
   'bots:tasks': BotTasksChangedPayload
   'bots:workflows': RemoteWebWorkflowsChangedEvent
+  'bots:settings': { messageCollapseMaxLines: number }
   'mcp:changed': { servers: RemoteWebMcpServerSummary[] }
 }
 

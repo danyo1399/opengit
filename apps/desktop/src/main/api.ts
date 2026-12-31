@@ -779,6 +779,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     bots: bots.api,
     getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
     getTimezone: () => bots.getUserContext().timezone,
+    getMessageCollapseMaxLines: () => bots.getMessageCollapseMaxLines(),
     mcp: mcp.api,
     getWorkflows: () => workflowsServiceRef?.api ?? null,
     eventBus: events,

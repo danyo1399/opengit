@@ -70,11 +70,17 @@ import type {
   RemoteWebExternalSkillSourceRecord,
   RemoteWebMcpServerSummary,
   RemoteWebSkillLibraryListResponse,
+  RemoteWebSseEventMap,
   RemoteWebWorkflowDetailResponse,
   RemoteWebWorkflowRunDetailResponse,
   RemoteWebWorkflowSummary,
   RemoteWebWorkflowsChangedEvent,
 } from '@shared/remoteWeb'
+import {
+  applyMessageCollapseMaxHeightCssVar,
+  MESSAGE_COLLAPSE_MAX_LINES,
+  normalizeMessageCollapseMaxLines,
+} from '@shared/messageCollapse'
 import type { BotRoutine, BotRoutinesChangedPayload } from '@shared/routines'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort, ThemeId } from '@shared/types'
@@ -133,6 +139,12 @@ export function applyDocumentTheme(theme: ThemeId): void {
   }
 }
 
+function applyDocumentCollapseMaxLines(maxLines: number): void {
+  if (typeof document !== 'undefined') {
+    applyMessageCollapseMaxHeightCssVar(document.documentElement, maxLines)
+  }
+}
+
 export function parseBotIdFromPathname(pathname: string): string | null {
   const match = /^\/b\/([^/]+)\/?$/.exec(pathname)
   if (!match) return null
@@ -171,6 +183,7 @@ export interface RemoteBotsStore {
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   cliHarnesses: BotCliHarnessInfo[]
+  messageCollapseMaxLines: number
 
   activeBotId: string | null
   loadingBotId: string | null
@@ -417,6 +430,7 @@ const INITIAL_DATA_STATE = {
   defaultModel: null as AgentModelInfo | null,
   defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
   cliHarnesses: [] as BotCliHarnessInfo[],
+  messageCollapseMaxLines: MESSAGE_COLLAPSE_MAX_LINES,
   activeBotId: null as string | null,
   loadingBotId: null as string | null,
   transcripts: {} as Record<string, AgentTranscript>,
@@ -1038,6 +1052,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           })
       },
       onEvent: (name, payload) => {
+        if (name === 'bots:settings') {
+          const data = payload as RemoteWebSseEventMap['bots:settings']
+          const messageCollapseMaxLines = normalizeMessageCollapseMaxLines(data.messageCollapseMaxLines)
+          applyDocumentCollapseMaxLines(messageCollapseMaxLines)
+          set({ messageCollapseMaxLines })
+          return
+        }
         if (name === 'bots:list') {
           const data = payload as {
             bots: RemoteWebBotSummary[]
@@ -1624,6 +1645,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       }
       await bestEffortUnsubscribeBrowserPush()
       lastAutoExpandedActiveBotId = null
+      applyDocumentCollapseMaxLines(MESSAGE_COLLAPSE_MAX_LINES)
       set({
         authStatus: 'unauthenticated',
         sessionNotice: null,
@@ -1656,6 +1678,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       pendingWorkflowRunDetailRefetch.clear()
       invalidateAllToolOutputs()
       eventBatcher.clearAll()
+      applyDocumentCollapseMaxLines(MESSAGE_COLLAPSE_MAX_LINES)
       set({
         authStatus: 'unauthenticated',
         sessionNotice: notice ?? 'Your session expired. Sign in again.',
@@ -1708,6 +1731,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       try {
         const list = await remoteApi.listBots()
         const degraded = list.degraded ?? null
+        const messageCollapseMaxLines = normalizeMessageCollapseMaxLines(list.messageCollapseMaxLines)
+        applyDocumentCollapseMaxLines(messageCollapseMaxLines)
         let removal: ReturnType<typeof resolveActiveBotRemoval> | null = null
         set((state) => {
           removal = resolveActiveBotRemoval(
@@ -1732,6 +1757,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             defaultModel: list.defaultModel,
             defaultReasoningEffort: list.defaultReasoningEffort,
             ...(list.cliHarnesses !== undefined ? { cliHarnesses: list.cliHarnesses } : {}),
+            messageCollapseMaxLines,
             degraded,
             loaded: true,
             loading: false,

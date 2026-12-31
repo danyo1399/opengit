@@ -351,6 +351,12 @@ export interface BotsSettings {
    * while keeping cycle detection, hourly budgets, and team fan-out limits enforced.
    */
   messageMaxHops: number
+  /**
+   * Visual line threshold after which completed bot chat message bodies collapse behind a
+   * Show more / Show less toggle (defaults to `30`).
+   * Any non-negative safe integer is accepted; `0` disables message collapsing (unlimited).
+   */
+  messageCollapseMaxLines: number
 }
 
 /** Opt-in experimental feature toggles; every toggle defaults to off. */

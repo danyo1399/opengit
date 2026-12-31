@@ -41,8 +41,9 @@ import { createQueuesService } from '../src/main/queues'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { defaultBotSettings } from '../src/shared/bots'
+import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, buildDir, launchApp, openBotsWindow, type LaunchedApp } from './harness'
+import { AI_KEY, buildDir, launchApp, openBotsWindow, releaseDataFolder, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -71,9 +72,9 @@ function makeNumberedLines(prefix: string, count: number): string {
   return Array.from({ length: count }, (_, idx) => `${prefix} line ${idx + 1}`).join('\n')
 }
 
-function makeLongMarkdownWithLinks(prefix: string): string {
+function makeLongMarkdownWithLinks(prefix: string, itemCount = 34): string {
   const middle = Array.from(
-    { length: 18 },
+    { length: itemCount },
     (_, idx) => `- ${prefix} body item ${idx + 1}: verified layout line for collapse threshold`,
   ).join('\n')
   return [
@@ -98,7 +99,7 @@ function makeWrappedSingleParagraph(prefix: string, repeats: number): string {
   ).join(' ')
 }
 
-function makeVeryTallMarkdown(prefix: string, lineCount = 48): string {
+function makeVeryTallMarkdown(prefix: string, lineCount = 68): string {
   return [
     `${prefix}_TOP_ANCHOR`,
     '',
@@ -163,12 +164,12 @@ async function startControlledDesktopStreamServer(): Promise<{
         }
         const parsed = JSON.parse(raw) as { stream?: boolean }
         const firstHalf = Array.from(
-          { length: 24 },
+          { length: 34 },
           (_, i) => `- Desktop streamed item ${i + 1}: live streaming output`,
         ).join('\n')
         const secondHalf = Array.from(
-          { length: 24 },
-          (_, i) => `- Desktop streamed item ${i + 25}: settled streaming output`,
+          { length: 34 },
+          (_, i) => `- Desktop streamed item ${i + 35}: settled streaming output`,
         ).join('\n')
         if (parsed.stream) {
           res.writeHead(200, {
@@ -276,11 +277,11 @@ function createControlledRemoteStreamBackend(): {
         },
         async prompt() {
           streaming = true
-          const firstHalf = Array.from({ length: 18 }, (_, i) => `- Streamed item ${i + 1}: live delta output`).join('\n')
+          const firstHalf = Array.from({ length: 32 }, (_, i) => `- Streamed item ${i + 1}: live delta output`).join('\n')
           emit({ type: 'text', delta: `${firstHalf}\n` })
           startedResolve()
           await releaseFinish
-          const secondHalf = Array.from({ length: 6 }, (_, i) => `- Streamed item ${i + 19}: final delta output`).join('\n')
+          const secondHalf = Array.from({ length: 14 }, (_, i) => `- Streamed item ${i + 33}: final delta output`).join('\n')
           emit({ type: 'text', delta: `${secondHalf}\n\nSTREAM_FINAL_MARKER` })
           emit({ type: 'message_end' })
           streaming = false
@@ -310,9 +311,9 @@ function createControlledRemoteStreamBackend(): {
   }
 }
 
-describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
+describe('Collapsible long bot chat messages E2E (Issues #195, #229, #242)', () => {
   test(
-    'Desktop E2E: collapses >15-line messages across Bot chat and Channel participant drawer with keyboard/ARIA, clipped focusables, full copy/pin/quote, jump auto-expand, and reset',
+    'Desktop E2E: collapses >30-line messages across Bot chat and Channel participant drawer with keyboard/ARIA, clipped focusables, full copy/pin/quote, jump auto-expand, and reset',
     async () => {
       const fixture = await createFixture(async (f) => {
         await f.write('README.md', '# issue 195 e2e\n')
@@ -345,16 +346,16 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       expect(createdSub.ok).toBe(true)
       const subId = createdSub.value.id
 
-      const shortUserText = makeNumberedLines('ShortUser', 15)
-      const wrappedUserText = makeWrappedSingleParagraph('WRAPPED_NO_NEWLINES', 24)
+      const shortUserText = makeNumberedLines('ShortUser', 30)
+      const wrappedUserText = makeWrappedSingleParagraph('WRAPPED_NO_NEWLINES', 48)
       const longAssistantText = makeLongMarkdownWithLinks('ASSISTANT')
       const longOriginBotText = makeLongMarkdownWithLinks('ORIGINBOT')
       const longOutgoingText = makeLongMarkdownWithLinks('OUTGOING')
       const longSystemText = makeLongMarkdownWithLinks('SYSTEM')
       const longNotificationText = makeLongMarkdownWithLinks('NOTIFICATION')
-      const longToolOutput = makeNumberedLines('ToolOutput', 24)
-      const longRoutineText = makeNumberedLines('RoutineTrigger', 24)
-      const longNoticeText = makeNumberedLines('NoticeText', 24)
+      const longToolOutput = makeNumberedLines('ToolOutput', 40)
+      const longRoutineText = makeNumberedLines('RoutineTrigger', 40)
+      const longNoticeText = makeNumberedLines('NoticeText', 40)
 
       const db = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
       const baseTs = 1_700_000_000_000
@@ -511,7 +512,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       // Reveal thinking & tools so we can also assert tool rows are never clamped
       await botsPage.getByTestId('bot-toggle-traces').click()
 
-      // 1. Exact 15-line message is NOT collapsed and has no toggle
+      // 1. Exact 30-line message is NOT collapsed and has no toggle
       const shortRow = botsPage.locator(`[data-message-id="${shortUserId}"]`)
       await shortRow.scrollIntoViewIfNeeded()
       await expect
@@ -542,7 +543,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         expect(controlsId).toBeTruthy()
         expect(await row.locator(`[id="${controlsId}"]`).count()).toBe(1)
 
-        // Verify visual height cap (~15 lines), mask fade applied, and footer/timestamp visible
+        // Verify visual height cap (~30 lines), mask fade applied, and footer/timestamp visible
         const metrics = await row.evaluate((el) => {
           const vp = el.querySelector<HTMLElement>('.og-msg-collapse__viewport')
           const content = el.querySelector<HTMLElement>('.og-msg-collapse__content')
@@ -563,7 +564,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
           }
         })
         expect(metrics).not.toBeNull()
-        expect(metrics!.vpHeight).toBeLessThanOrEqual(15 * metrics!.lh + 4)
+        expect(metrics!.vpHeight).toBeLessThanOrEqual(30 * metrics!.lh + 4)
         expect(metrics!.contentHeight).toBeGreaterThan(metrics!.vpHeight + 10)
         expect(metrics!.maskImage).not.toBe('none')
         expect(metrics!.maskImage).toContain('gradient')
@@ -714,7 +715,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
   )
 
   test(
-    'Remote Web E2E: collapses >15-line messages with responsive/Display Zoom re-evaluation, streaming -> settled collapse, jump auto-expand, keyboard/ARIA/hidden-focusables, zero inline styles, and zero CSP violations',
+    'Remote Web E2E: collapses >30-line messages with responsive/Display Zoom re-evaluation, streaming -> settled collapse, jump auto-expand, keyboard/ARIA/hidden-focusables, zero inline styles, and zero CSP violations',
     async () => {
       const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-collapse-remote-e2e-'))
       cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
@@ -767,13 +768,13 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
 
         shortId = seed.insertMessage(
           'bot-rw-195',
-          { kind: 'user', text: makeNumberedLines('RwShort', 15), origin: { kind: 'user' } },
+          { kind: 'user', text: makeNumberedLines('RwShort', 30), origin: { kind: 'user' } },
           baseTs + 1000,
         )
-        // Borderline single wrapped paragraph: ~12 lines at 680px desktop bubble width, >15 lines at 390px mobile or 150% zoom
+        // Borderline single wrapped paragraph: <=30 lines at 1280px desktop bubble width, >30 lines at 390px mobile or 150% zoom
         borderlineId = seed.insertMessage(
           'bot-rw-195',
-          { kind: 'assistant', text: makeWrappedSingleParagraph('BORDERLINE_WRAP', 14), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeWrappedSingleParagraph('BORDERLINE_WRAP', 26), thinking: '', streaming: false },
           baseTs + 2000,
         )
         longAssistantId = seed.insertMessage(
@@ -830,7 +831,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
           'bot-rw-195',
           {
             kind: 'user',
-            text: makeNumberedLines('RwRoutine', 22),
+            text: makeNumberedLines('RwRoutine', 38),
             origin: {
               kind: 'system',
               source: 'routine',
@@ -843,7 +844,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         )
         seed.insertMessage(
           'bot-rw-195',
-          { kind: 'notice', tone: 'info', text: makeNumberedLines('RwNotice', 22) },
+          { kind: 'notice', tone: 'info', text: makeNumberedLines('RwNotice', 38) },
           baseTs + 9000,
         )
         quoteJumpId = seed.insertMessage(
@@ -876,6 +877,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         webDistDir: path.join(buildDir, 'remote-web'),
         bots: bots.api,
         getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+        getMessageCollapseMaxLines: () => bots.getMessageCollapseMaxLines(),
         eventBus,
         initialSettings: { enabled: true, port: 0 },
         allowEphemeralPort: true,
@@ -1137,7 +1139,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         middleTallId = db.insertMessage(
           mainId,
-          { kind: 'assistant', text: makeVeryTallMarkdown('MIDDLE_TALL', 55), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('MIDDLE_TALL', 72), thinking: '', streaming: false },
           baseTs + 40_000,
         )
         for (let i = 19; i <= 25; i++) {
@@ -1154,7 +1156,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         db.insertMessage(
           mainId,
-          { kind: 'assistant', text: makeVeryTallMarkdown('NON_FINAL_LONG', 44), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('NON_FINAL_LONG', 64), thinking: '', streaming: false },
           baseTs + 90_000,
         )
         db.insertMessage(
@@ -1164,7 +1166,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         )
         finalLongId = db.insertMessage(
           mainId,
-          { kind: 'assistant', text: makeVeryTallMarkdown('FINAL_LONG', 52), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('FINAL_LONG', 68), thinking: '', streaming: false },
           baseTs + 92_000,
         )
 
@@ -1183,7 +1185,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         drawerFinalLongId = db.insertMessage(
           subId,
-          { kind: 'assistant', text: makeVeryTallMarkdown('DRAWER_FINAL', 48), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('DRAWER_FINAL', 66), thinking: '', streaming: false },
           baseTs + 50_000,
         )
       } finally {
@@ -1212,7 +1214,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         visibleNonFinalId = db2.insertMessage(
           nonFinalBotId,
-          { kind: 'assistant', text: makeVeryTallMarkdown('VISIBLE_NON_FINAL', 44), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('VISIBLE_NON_FINAL', 64), thinking: '', streaming: false },
           baseTs + 90_000,
         )
         db2.insertMessage(
@@ -1524,7 +1526,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         middleLongId = seed.insertMessage(
           'bot-rw-229',
-          { kind: 'assistant', text: makeVeryTallMarkdown('RW_MIDDLE', 44), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('RW_MIDDLE', 64), thinking: '', streaming: false },
           baseTs + 40_000,
         )
         for (let i = 19; i <= 24; i++) {
@@ -1541,7 +1543,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         }
         finalLongId = seed.insertMessage(
           'bot-rw-229',
-          { kind: 'assistant', text: makeVeryTallMarkdown('RW_FINAL', 48), thinking: '', streaming: false },
+          { kind: 'assistant', text: makeVeryTallMarkdown('RW_FINAL', 68), thinking: '', streaming: false },
           baseTs + 88_000,
         )
       } finally {
@@ -1564,6 +1566,7 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
         webDistDir: path.join(buildDir, 'remote-web'),
         bots: bots.api,
         getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+        getMessageCollapseMaxLines: () => bots.getMessageCollapseMaxLines(),
         eventBus,
         initialSettings: { enabled: true, port: 0 },
         allowEphemeralPort: true,
@@ -1691,6 +1694,8 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
           // Allow virtualizer overscan measurements from the jump to settle before toggling.
           await page.waitForTimeout(150)
           const middleToggle = middleRow.getByTestId('bot-message-collapse-toggle')
+          await middleToggle.scrollIntoViewIfNeeded()
+          await page.waitForTimeout(80)
           const beforeMiddleAnchor = await page.evaluate((msgId) => {
             const scroller = document.querySelector<HTMLElement>('[data-testid="bot-transcript"]')!
             const row = document.querySelector<HTMLElement>(`[data-message-id="${msgId}"]`)!
@@ -1789,5 +1794,404 @@ describe('Collapsible long bot chat messages E2E (Issue #195)', () => {
       await verifySurface('webkit-mobile', true)
     },
     180_000,
+  )
+
+  test(
+    'Desktop E2E (Issue #242): Preferences › Bots › Chat validates, saves 0/custom/Reset, persists across restart, and live-updates dedicated Bots window and Team drawer without reload',
+    async () => {
+      const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-collapse-prefs-e2e-'))
+      cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+      const readStoredCollapseMaxLines = async (targetPage: LaunchedApp['page']): Promise<number> => {
+        const res = (await targetPage.evaluate(() => window.opengit.invoke('app.getSettings', []))) as {
+          ok: boolean
+          value: { bots: { messageCollapseMaxLines: number } }
+        }
+        expect(res.ok).toBe(true)
+        return res.value.bots.messageCollapseMaxLines
+      }
+
+      const openBotsChatTab = async (targetPage: LaunchedApp['page']) => {
+        await targetPage.getByRole('button', { name: 'Preferences' }).first().click()
+        await targetPage.getByTestId('preferences').waitFor()
+        await targetPage.getByRole('button', { name: 'Bots', exact: true }).click()
+        await targetPage.getByTestId('preferences-bots').waitFor()
+        await targetPage.getByTestId('bots-tab-chat').click()
+        const panel = targetPage.getByTestId('bots-tabpanel-chat')
+        await panel.waitFor({ state: 'visible' })
+        return panel
+      }
+
+      app = await launchApp({ userDataDir })
+      let { page } = app
+      await page.getByTestId('welcome-view').waitFor()
+
+      // Fresh profile defaults to 30 visual lines.
+      expect(await readStoredCollapseMaxLines(page)).toBe(30)
+
+      // Seed a top-level bot + direct sub-bot with 20-line and 38-line messages.
+      const createdMain = (await page.evaluate(() =>
+        window.opengit.invoke('bots.create', [{ name: 'Prefs Bot', about: 'Collapse prefs bot.' }]),
+      )) as { ok: boolean; value: { id: string } }
+      expect(createdMain.ok).toBe(true)
+      const mainId = createdMain.value.id
+
+      const createdSub = (await page.evaluate(
+        (parentBotId: string) =>
+          window.opengit.invoke('bots.create', [{ name: 'Prefs Sub', about: 'Sub bot.', parentBotId }]),
+        mainId,
+      )) as { ok: boolean; value: { id: string } }
+      expect(createdSub.ok).toBe(true)
+      const subId = createdSub.value.id
+
+      const db = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
+      const baseTs = 1_700_000_000_000
+      let mediumMsgId: number
+      let longMsgId: number
+      let subMediumMsgId: number
+      try {
+        mediumMsgId = db.insertMessage(
+          mainId,
+          { kind: 'assistant', text: makeLongMarkdownWithLinks('MED20', 14), thinking: '', streaming: false },
+          baseTs + 1000,
+        )
+        longMsgId = db.insertMessage(
+          mainId,
+          { kind: 'assistant', text: makeLongMarkdownWithLinks('LONG38', 34), thinking: '', streaming: false },
+          baseTs + 2000,
+        )
+        subMediumMsgId = db.insertMessage(
+          subId,
+          { kind: 'assistant', text: makeLongMarkdownWithLinks('SUB20', 14), thinking: '', streaming: false },
+          baseTs + 3000,
+        )
+      } finally {
+        db.close()
+      }
+
+      // Open Preferences › Bots › Chat in main window.
+      let panel = await openBotsChatTab(page)
+      let input = page.getByTestId('bots-message-collapse-max-lines')
+      let resetBtn = page.getByTestId('bots-message-collapse-max-lines-reset')
+
+      expect(await input.inputValue()).toBe('30')
+      expect(await input.getAttribute('placeholder')).toBe('30')
+      expect(await panel.textContent()).toContain('0 for unlimited')
+      expect(await resetBtn.isDisabled()).toBe(true)
+      expect(await page.getByTestId('bots-message-collapse-max-lines-status').count()).toBe(0)
+
+      // Inline validation rejects invalid values without mutating stored setting.
+      for (const invalid of ['', '   ', '-1', '12.5', 'abc', '9007199254740992']) {
+        await input.fill(invalid)
+        await input.press('Enter')
+        await expect.poll(() => input.getAttribute('aria-invalid')).toBe('true')
+        await panel.locator('.og-error-text').waitFor({ state: 'visible' })
+        expect(await readStoredCollapseMaxLines(page)).toBe(30)
+      }
+
+      // Escape reverts draft back to saved value and clears error.
+      await input.focus()
+      await input.press('Escape')
+      expect(await input.inputValue()).toBe('30')
+      expect(await input.getAttribute('aria-invalid')).toBeNull()
+      expect(await panel.locator('.og-error-text').count()).toBe(0)
+
+      // Open dedicated Bots window side-by-side.
+      const botsPage = await openBotsWindow(app)
+      await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage.getByTestId('bot-transcript-list').waitFor()
+
+      const medRow = botsPage.locator(`[data-message-id="${mediumMsgId}"]`)
+      const longRow = botsPage.locator(`[data-message-id="${longMsgId}"]`)
+
+      // At default 30: ~20-line message is uncollapsed; ~40-line message is collapsed with bottom link clipped.
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await medRow.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+      await expect
+        .poll(() => longRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      expect(
+        await longRow.evaluate((el) =>
+          el.querySelector<HTMLAnchorElement>('a[href*="long38-bottom"]')?.getAttribute('tabindex'),
+        ),
+      ).toBe('-1')
+
+      // Lower threshold live to 8 lines -> dedicated Bots window updates IMMEDIATELY without reload.
+      await input.fill('8')
+      await input.press('Enter')
+      await expect.poll(() => readStoredCollapseMaxLines(page)).toBe(8)
+      expect(await resetBtn.isDisabled()).toBe(false)
+
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      expect(await medRow.getByTestId('bot-message-collapse-toggle').isVisible()).toBe(true)
+      const medMetricsAt8 = await medRow.evaluate((el) => {
+        const vp = el.querySelector<HTMLElement>('.og-msg-collapse__viewport')!
+        const cs = getComputedStyle(vp)
+        return { lh: parseFloat(cs.lineHeight), vpHeight: vp.getBoundingClientRect().height }
+      })
+      expect(medMetricsAt8.vpHeight).toBeLessThanOrEqual(8 * medMetricsAt8.lh + 4)
+
+      // Team participant drawer also applies the live threshold of 8 lines.
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-members-view').waitFor()
+      await botsPage
+        .locator(`[data-testid="bot-team-participant"][data-bot-id="${subId}"]`)
+        .getByTestId('team-member-transcript')
+        .click()
+      const drawer = botsPage.getByTestId('bot-team-transcript-drawer')
+      await drawer.waitFor()
+      const subMedRow = drawer.locator(`[data-message-id="${subMediumMsgId}"]`)
+      await expect
+        .poll(() => subMedRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+
+      // Set threshold to 0 (unlimited / collapsing disabled) -> live-uncollapses drawer AND main chat, restores focusables.
+      await input.fill('0')
+      await input.press('Enter')
+      await expect.poll(() => readStoredCollapseMaxLines(page)).toBe(0)
+      await page.getByTestId('bots-message-collapse-max-lines-status').waitFor({ state: 'visible' })
+      expect(await page.getByTestId('bots-message-collapse-max-lines-status').textContent()).toBe(
+        'Unlimited (collapsing disabled)',
+      )
+
+      await expect
+        .poll(() => subMedRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await subMedRow.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+
+      // Close drawer and return to chat view -> both messages uncollapsed, zero toggles, bottom link restored.
+      await botsPage.keyboard.press('Escape')
+      await botsPage.getByTestId('bot-members-toggle').click()
+      await botsPage.getByTestId('bot-transcript-list').waitFor()
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await expect
+        .poll(() => longRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await botsPage.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+      const restoredFocusables = await longRow.evaluate((el) => ({
+        bottomTab: el.querySelector<HTMLAnchorElement>('a[href*="long38-bottom"]')?.getAttribute('tabindex'),
+        bottomAria: el.querySelector<HTMLAnchorElement>('a[href*="long38-bottom"]')?.getAttribute('aria-hidden'),
+        copyTab: el.querySelector<HTMLButtonElement>('[data-testid="markdown-code-copy"]')?.getAttribute('tabindex'),
+      }))
+      expect(restoredFocusables).toEqual({ bottomTab: null, bottomAria: null, copyTab: null })
+
+      // Restart Electron app and verify 0 persists in settings.json, API, and Preferences UI.
+      await app.close()
+      app = null
+      await releaseDataFolder(userDataDir)
+
+      const storedUnlimited = JSON.parse(await fs.readFile(path.join(userDataDir, 'settings.json'), 'utf8')) as {
+        bots?: { messageCollapseMaxLines?: number }
+      }
+      expect(storedUnlimited.bots?.messageCollapseMaxLines).toBe(0)
+
+      app = await launchApp({ userDataDir })
+      page = app.page
+      await page.getByTestId('welcome-view').waitFor()
+      expect(await readStoredCollapseMaxLines(page)).toBe(0)
+
+      panel = await openBotsChatTab(page)
+      input = page.getByTestId('bots-message-collapse-max-lines')
+      resetBtn = page.getByTestId('bots-message-collapse-max-lines-reset')
+      expect(await input.inputValue()).toBe('0')
+      await page.getByTestId('bots-message-collapse-max-lines-status').waitFor({ state: 'visible' })
+      expect(await resetBtn.isDisabled()).toBe(false)
+
+      // Open Bots window -> still 0 (zero toggles), then Reset restores 30 live!
+      const botsPage2 = await openBotsWindow(app)
+      await botsPage2.locator(`[data-testid="bot-row"][data-bot-id="${mainId}"] button.og-bots__row-btn`).click()
+      await botsPage2.getByTestId('bot-transcript-list').waitFor()
+      expect(await botsPage2.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+
+      await resetBtn.click()
+      await expect.poll(() => readStoredCollapseMaxLines(page)).toBe(30)
+      expect(await input.inputValue()).toBe('30')
+      expect(await page.getByTestId('bots-message-collapse-max-lines-status').count()).toBe(0)
+      expect(await resetBtn.isDisabled()).toBe(true)
+
+      const medRow2 = botsPage2.locator(`[data-message-id="${mediumMsgId}"]`)
+      const longRow2 = botsPage2.locator(`[data-message-id="${longMsgId}"]`)
+      await expect
+        .poll(() => longRow2.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await expect
+        .poll(() => medRow2.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await medRow2.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+    },
+    120_000,
+  )
+
+  test(
+    'Remote Web E2E (Issue #242): applies initial configured threshold from GET /api/bots and live SSE bots:settings updates (custom N -> 0 unlimited -> 30) without reload or CSP violations',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-collapse-rw-242-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const controlled = createControlledRemoteStreamBackend()
+      const dbPath = path.join(dataDir, 'bots.sqlite')
+      const seed = openBotsDb(dbPath)
+      const baseTs = 1_700_000_000_000
+      let medId: number
+      let longId: number
+      try {
+        seed.insertBot({
+          id: 'bot-rw-242',
+          name: 'Remote Live Threshold Bot',
+          parentBotId: null,
+          createdAt: baseTs,
+          updatedAt: baseTs,
+          about: 'Remote live collapse threshold test bot.',
+          model: { provider: REMOTE_MODEL.provider, id: REMOTE_MODEL.id },
+          reasoningEffort: null,
+          settings: defaultBotSettings(),
+          piSessionFile: null,
+          greeted: true,
+          lastMessage: 'Ready',
+          lastMessageAt: baseTs + 10_000,
+          unread: 0,
+        })
+        medId = seed.insertMessage(
+          'bot-rw-242',
+          { kind: 'assistant', text: makeLongMarkdownWithLinks('RWMED', 14), thinking: '', streaming: false },
+          baseTs + 1000,
+        )
+        longId = seed.insertMessage(
+          'bot-rw-242',
+          { kind: 'assistant', text: makeLongMarkdownWithLinks('RWLONG', 34), thinking: '', streaming: false },
+          baseTs + 2000,
+        )
+      } finally {
+        seed.close()
+      }
+
+      const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+      const eventBus = createEventBus({ sharedDb })
+      const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+      const bots = createBotsApi({
+        dataDir: () => dataDir,
+        backend: controlled.backend,
+        eventBus,
+        queues,
+        initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, messageCollapseMaxLines: 10 },
+        emitEvent: () => undefined,
+      })
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        bots: bots.api,
+        getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+        getMessageCollapseMaxLines: () => bots.getMessageCollapseMaxLines(),
+        eventBus,
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        queues.shutdown()
+        bots.shutdown()
+        eventBus.dispose()
+        sharedDb.close()
+      })
+
+      const status = await server.start()
+      const { apiKey: key } = await server.api.generateApiKey()
+      const baseUrl = `http://127.0.0.1:${status.port}`
+
+      browser = await chromium.launch()
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+      const page = await context.newPage()
+
+      const cspErrors: string[] = []
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspErrors.push(msg.text())
+        }
+      })
+      await page.addInitScript(() => {
+        ;(window as unknown as { __cspViolations: string[] }).__cspViolations = []
+        window.addEventListener('securitypolicyviolation', (ev) => {
+          ;(window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+            `${ev.violatedDirective}:${ev.blockedURI}`,
+          )
+        })
+      })
+
+      await page.goto(baseUrl)
+      await page.getByTestId('remote-login-key').fill(key)
+      await page.getByTestId('remote-login-submit').click()
+      await page.locator('[data-testid="bot-row"][data-bot-id="bot-rw-242"] button.rw-bot-row__btn').click()
+      await page.getByTestId('bot-transcript-list').waitFor()
+
+      const medRow = page.locator(`[data-message-id="${medId}"]`)
+      const longRow = page.locator(`[data-message-id="${longId}"]`)
+
+      // 1. Initial load uses configured 10-line threshold from GET /api/bots -> both messages collapse to <=10lh.
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await expect
+        .poll(() => longRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      const medMetricsAt10 = await medRow.evaluate((el) => {
+        const vp = el.querySelector<HTMLElement>('.og-msg-collapse__viewport')!
+        const cs = getComputedStyle(vp)
+        return {
+          lh: parseFloat(cs.lineHeight),
+          vpHeight: vp.getBoundingClientRect().height,
+          cssVar: document.documentElement.style.getPropertyValue('--og-msg-collapse-max-height'),
+          bottomTab: el.querySelector<HTMLAnchorElement>('a[href*="rwmed-bottom"]')?.getAttribute('tabindex'),
+        }
+      })
+      expect(medMetricsAt10.cssVar).toBe('10lh')
+      expect(medMetricsAt10.vpHeight).toBeLessThanOrEqual(10 * medMetricsAt10.lh + 4)
+      expect(medMetricsAt10.bottomTab).toBe('-1')
+
+      // 2. Live SSE update to 0 (unlimited) -> immediately uncollapses both messages and restores focusables without reload.
+      bots.syncBotsSettings({ ...DEFAULT_BOTS_SETTINGS, messageCollapseMaxLines: 0 })
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      await expect
+        .poll(() => longRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await page.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+      const afterUnlimited = await medRow.evaluate((el) => ({
+        cssVar: document.documentElement.style.getPropertyValue('--og-msg-collapse-max-height'),
+        bottomTab: el.querySelector<HTMLAnchorElement>('a[href*="rwmed-bottom"]')?.getAttribute('tabindex'),
+        bottomAria: el.querySelector<HTMLAnchorElement>('a[href*="rwmed-bottom"]')?.getAttribute('aria-hidden'),
+      }))
+      expect(afterUnlimited).toEqual({ cssVar: '', bottomTab: null, bottomAria: null })
+
+      // 3. Live SSE update back to 30 -> ~20-line stays uncollapsed, ~40-line re-collapses at <=30lh.
+      bots.syncBotsSettings({ ...DEFAULT_BOTS_SETTINGS, messageCollapseMaxLines: 30 })
+      await expect
+        .poll(() => longRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('true')
+      await expect
+        .poll(() => medRow.locator('[data-testid="bot-message-body"]').getAttribute('data-collapsed'))
+        .toBe('false')
+      expect(await medRow.getByTestId('bot-message-collapse-toggle').count()).toBe(0)
+      expect(await longRow.getByTestId('bot-message-collapse-toggle').isVisible()).toBe(true)
+
+      const cspCheck = await page.evaluate(() => ({
+        nonVlistInlineStyles:
+          document.querySelector('.rw-main')?.querySelectorAll(':not(.og-vlist)[style]').length ?? 0,
+        cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      }))
+      expect(cspCheck.nonVlistInlineStyles).toBe(0)
+      expect(cspCheck.cspViolations).toEqual([])
+      expect(cspErrors).toEqual([])
+      expect(cspCheck.overflowX).toBe(false)
+    },
+    120_000,
   )
 })

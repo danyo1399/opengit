@@ -1687,6 +1687,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: () => undefined,
       })
@@ -1849,6 +1850,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: () => undefined,
       })
@@ -2030,6 +2032,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
               recordAiExchanges: false,
               recordAiMetrics: true,
               messageMaxHops: 5,
+              messageCollapseMaxLines: 30,
             },
             emitEvent: (channel, payload) => {
               if (channel === 'bots:event') {
@@ -2269,6 +2272,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: () => undefined,
       })
@@ -2364,6 +2368,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: () => undefined,
       })
@@ -2512,6 +2517,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: (channel, payload) => {
           if (channel === 'bots:event') {
@@ -2811,6 +2817,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
           recordAiExchanges: false,
           recordAiMetrics: true,
           messageMaxHops: 5,
+          messageCollapseMaxLines: 30,
         },
         emitEvent: (channel, payload) => {
           if (channel === 'bots:event') {

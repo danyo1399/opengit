@@ -1,14 +1,86 @@
 /**
- * Shared pure logic for collapsing long bot chat message bodies to 15 visual lines.
+ * Shared pure logic for collapsing long bot chat message bodies after a configurable
+ * visual line threshold (default 30 visual lines; 0 = unlimited / collapsing disabled).
  * Zero React, DOM, Electron, or Node-only dependencies so it can be shared across
  * Desktop, Remote Web, and unit tests.
  */
 
-export const MESSAGE_COLLAPSE_MAX_LINES = 15
+export const MESSAGE_COLLAPSE_MAX_LINES = 30
+export const MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR = '--og-msg-collapse-max-height'
 export const MESSAGE_COLLAPSE_FALLBACK_LINE_HEIGHT_RATIO = 1.45
 export const MESSAGE_COLLAPSE_FALLBACK_FONT_SIZE_PX = 13
-/** Sub-pixel rounding cushion so an exact 15-line message never false-positives as overflowing. */
+/** Sub-pixel rounding cushion so an exact N-line message never false-positives as overflowing. */
 export const MESSAGE_COLLAPSE_TOLERANCE_PX = 2
+
+export interface CollapseMaxHeightStyleTarget {
+  style: {
+    setProperty: (property: string, value: string | null) => void
+    removeProperty?: (property: string) => void
+    cssText?: string
+  }
+  removeAttribute?: (qualifiedName: string) => void
+}
+
+/**
+ * Normalize a persisted or remote `messageCollapseMaxLines` value.
+ * Valid values are non-negative safe integers (`0` = unlimited / disabled; `>= 1` = visual line threshold).
+ * Missing or invalid values fall back to `fallback` (default `30`).
+ */
+export function normalizeMessageCollapseMaxLines(
+  value: unknown,
+  fallback = MESSAGE_COLLAPSE_MAX_LINES,
+): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return value
+  }
+  return fallback
+}
+
+/**
+ * Validate raw text input from Preferences › Bots › Chat for `messageCollapseMaxLines`.
+ * Accepts non-negative safe whole numbers (`0` = unlimited); rejects blanks, negatives,
+ * fractions, non-numeric text, and unsafe integers.
+ */
+export function parseMessageCollapseMaxLinesInput(
+  value: string,
+): { value: number } | { error: string } {
+  const trimmed = value.trim()
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    return { error: 'Enter a non-negative whole number of lines (0 for unlimited).' }
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return {
+      error: `Enter a whole number up to ${Number.MAX_SAFE_INTEGER.toLocaleString('en-US')} (0 for unlimited).`,
+    }
+  }
+  return { value: parsed }
+}
+
+/**
+ * Apply or remove `--og-msg-collapse-max-height` via CSP-safe CSSOM (`style.setProperty` /
+ * `style.removeProperty`) on the document/transcript root.
+ * Sets `<N>lh` when `maxLines > 0`, and removes the custom property when `maxLines <= 0`
+ * (collapsing disabled).
+ */
+export function applyMessageCollapseMaxHeightCssVar(
+  target: CollapseMaxHeightStyleTarget | null | undefined,
+  maxLines: number,
+): void {
+  if (!target) return
+  if (Number.isSafeInteger(maxLines) && maxLines > 0) {
+    target.style.setProperty(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR, `${maxLines}lh`)
+    return
+  }
+  if (target.style.removeProperty) {
+    target.style.removeProperty(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR)
+  } else {
+    target.style.setProperty(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR, '')
+  }
+  if (target.removeAttribute && target.style.cssText === '') {
+    target.removeAttribute('style')
+  }
+}
 
 export interface RectBoundsLike {
   readonly top: number
@@ -81,12 +153,16 @@ export function isElementClippedByViewport(
   return elementRect.bottom > viewportRect.bottom + tolerancePx
 }
 
-/** True when the message body should be visually clamped to 15 lines. */
+/** True when the message body should be visually clamped to `maxLines` lines. */
 export function shouldMessageBodyBeCollapsed(input: {
   overflows: boolean
   expanded: boolean
   streaming?: boolean
+  maxLines?: number
 }): boolean {
+  if (input.maxLines !== undefined && (!Number.isFinite(input.maxLines) || input.maxLines <= 0)) {
+    return false
+  }
   return !input.streaming && input.overflows && !input.expanded
 }
 
@@ -94,7 +170,11 @@ export function shouldMessageBodyBeCollapsed(input: {
 export function shouldShowMessageCollapseToggle(input: {
   overflows: boolean
   streaming?: boolean
+  maxLines?: number
 }): boolean {
+  if (input.maxLines !== undefined && (!Number.isFinite(input.maxLines) || input.maxLines <= 0)) {
+    return false
+  }
   return !input.streaming && input.overflows
 }
 

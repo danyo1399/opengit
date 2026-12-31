@@ -143,6 +143,7 @@ import {
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
 import { isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import { applyMessageCollapseMaxHeightCssVar } from '@shared/messageCollapse'
 import {
   formatReasoningOptionLabel,
   isChatHeaderCollapsed,
@@ -1827,6 +1828,7 @@ function BotChatPanel({
   const teamLastViewedSeq = useRemoteBots((state) => state.teamLastViewedSeqById[bot.id] ?? 0)
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const zoomPercent = useRemoteBots((state) => state.zoomPercent)
+  const messageCollapseMaxLines = useRemoteBots((state) => state.messageCollapseMaxLines)
   const themePreference = useRemoteBots((state) => state.themePreference)
   const serverTheme = useRemoteBots((state) => state.serverTheme)
   const { canInstall, triggerInstall } = usePwaInstall()
@@ -3396,6 +3398,7 @@ function BotChatPanel({
                               highlighted={highlighted}
                               highlightSeq={highlighted ? highlightState?.seq : undefined}
                               collapseSessionEpoch={`${conversationClearedAt ?? 0}:${reconnectEpoch}`}
+                              messageCollapseMaxLines={messageCollapseMaxLines}
                               liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
                               deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
                               cachedToolOutput={cachedToolOutput}
@@ -3939,7 +3942,12 @@ export function App() {
   const themePreference = useRemoteBots((state) => state.themePreference)
   const serverTheme = useRemoteBots((state) => state.serverTheme)
   const zoomPercent = useRemoteBots((state) => state.zoomPercent)
+  const messageCollapseMaxLines = useRemoteBots((state) => state.messageCollapseMaxLines)
   const toasts = useRemoteBots((state) => state.toasts)
+
+  useLayoutEffect(() => {
+    applyMessageCollapseMaxHeightCssVar(document.documentElement, messageCollapseMaxLines)
+  }, [messageCollapseMaxLines])
 
   const {
     bootstrap,

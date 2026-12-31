@@ -89,18 +89,24 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
     const tablist = page.getByRole('tablist', { name: 'Bots preferences' })
     await tablist.waitFor()
     const aboutMeTab = page.getByRole('tab', { name: 'About me', exact: true })
+    const chatTab = page.getByRole('tab', { name: 'Chat', exact: true })
     const commTab = page.getByRole('tab', { name: 'Communication', exact: true })
     const idleTab = page.getByRole('tab', { name: 'Idle compaction', exact: true })
     const diagnosticsTab = page.getByRole('tab', { name: 'Diagnostics', exact: true })
 
     expect(await aboutMeTab.getAttribute('aria-selected')).toBe('true')
+    expect(await chatTab.getAttribute('aria-selected')).toBe('false')
     expect(await commTab.getAttribute('aria-selected')).toBe('false')
     expect(await idleTab.getAttribute('aria-selected')).toBe('false')
     expect(await diagnosticsTab.getAttribute('aria-selected')).toBe('false')
     await page.getByRole('tabpanel', { name: 'About me' }).waitFor({ state: 'visible' })
 
-    // Keyboard tab navigation: ArrowRight -> Communication -> ArrowRight -> Idle compaction -> ArrowRight -> Diagnostics -> Home -> About me -> End -> Diagnostics -> ArrowLeft -> Idle compaction -> ArrowLeft -> Communication -> ArrowLeft -> About me.
+    // Keyboard tab navigation: About me -> Chat -> Communication -> Idle compaction -> Diagnostics -> Home -> End -> reverse.
     await aboutMeTab.focus()
+    await page.keyboard.press('ArrowRight')
+    expect(await chatTab.getAttribute('aria-selected')).toBe('true')
+    await page.getByTestId('bots-message-collapse-max-lines').waitFor({ state: 'visible' })
+
     await page.keyboard.press('ArrowRight')
     expect(await commTab.getAttribute('aria-selected')).toBe('true')
     await page.getByTestId('bots-message-max-hops').waitFor({ state: 'visible' })
@@ -125,6 +131,9 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
 
     await page.keyboard.press('ArrowLeft')
     expect(await commTab.getAttribute('aria-selected')).toBe('true')
+
+    await page.keyboard.press('ArrowLeft')
+    expect(await chatTab.getAttribute('aria-selected')).toBe('true')
 
     await page.keyboard.press('ArrowLeft')
     expect(await aboutMeTab.getAttribute('aria-selected')).toBe('true')

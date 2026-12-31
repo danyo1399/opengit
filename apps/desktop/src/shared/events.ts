@@ -44,6 +44,11 @@ export interface BotMessageEvent {
   at: number
 }
 
+/** High-level domain fact published when profile-level bot display settings change. */
+export interface BotSettingsChangedEvent {
+  messageCollapseMaxLines: number
+}
+
 /** High-level domain fact published when an attachment is stored for a bot. */
 export interface AttachmentAddedEvent {
   botId: string
@@ -133,6 +138,7 @@ export interface EventMap {
   'bot.routineFailure': AppEvents['bots:routine-failed']
   'bot.tasks': AppEvents['bots:tasks']
   'bot.metrics': AppEvents['bots:metrics']
+  'bot.settings': BotSettingsChangedEvent
   'bot.settled': BotSettledEvent
   'bot.message': BotMessageEvent
   'attachment.added': AttachmentAddedEvent

@@ -60,6 +60,7 @@ import {
   type BotTeamParticipant,
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { openContextMenu, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -124,6 +125,7 @@ export function ParticipantTranscriptDrawer({
 }) {
   const botId = participant.botId
   const allBots = useBots((state) => state.bots)
+  const messageCollapseMaxLines = useApp((state) => state.settings.bots.messageCollapseMaxLines)
   const transcript = useBots((state) => state.transcripts[botId] ?? null)
   const transcriptPagination = useBots((state) => state.transcriptPagination[botId] ?? null)
   const storedAttachments = useBots((state) => state.attachmentsByBot[botId])
@@ -668,6 +670,7 @@ export function ParticipantTranscriptDrawer({
                               cachedToolOutput={cachedToolOutput}
                               onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
                               collapseSessionEpoch={conversationClearedAt}
+                              messageCollapseMaxLines={messageCollapseMaxLines}
                             />
                           </VirtualTranscriptRow>
                         )

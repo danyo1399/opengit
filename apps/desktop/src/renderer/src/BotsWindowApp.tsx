@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { BotSubView } from '@shared/botsWindow'
 import { stepZoom } from '@shared/settings'
+import { applyMessageCollapseMaxHeightCssVar } from '@shared/messageCollapse'
 import type { AppSettings, MenuAction } from '@shared/types'
 import { api, useAppEvent } from '@renderer/api/client'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
@@ -36,6 +37,7 @@ function applyBotsWindowTheme(settings: AppSettings): void {
   const root = document.documentElement
   root.dataset.theme = settings.theme
   root.dataset.uiScale = settings.uiScale
+  applyMessageCollapseMaxHeightCssVar(root, settings.bots.messageCollapseMaxLines)
   void setHighlightTheme(settings.theme)
 }
 

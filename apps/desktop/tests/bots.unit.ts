@@ -2786,6 +2786,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 5,
+      messageCollapseMaxLines: 30,
     })
     expect(defaultBotSettings()).toEqual({ showThinkingAndTools: false })
 
@@ -5241,6 +5242,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       recordAiExchanges: false,
       recordAiMetrics: false,
       messageMaxHops: 0,
+      messageCollapseMaxLines: 0,
     })
     expect(writtenTargets).toEqual([])
 

@@ -21,6 +21,7 @@ import {
   type GraphColumnKey,
 } from '@shared/settings'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
+import { parseMessageCollapseMaxLinesInput } from '@shared/messageCollapse'
 import { AGENTS, type AgentDef } from '@shared/agents'
 import { CUSTOM_TERMINAL } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
@@ -2889,7 +2890,7 @@ function TimezonePicker({
   )
 }
 
-type BotsPrefTabId = 'about-me' | 'communication' | 'idle-compaction' | 'diagnostics'
+type BotsPrefTabId = 'about-me' | 'chat' | 'communication' | 'idle-compaction' | 'diagnostics'
 
 /** Profile-level settings for persistent AI bots. */
 function BotsSection() {
@@ -2903,6 +2904,7 @@ function BotsSection() {
   useEffect(() => {
     if (
       requestedSubTab === 'about-me' ||
+      requestedSubTab === 'chat' ||
       requestedSubTab === 'communication' ||
       requestedSubTab === 'idle-compaction' ||
       requestedSubTab === 'diagnostics'
@@ -3004,6 +3006,7 @@ function BotsSection() {
   const savedIdleMinutes = String(Math.round(bots.resumeCompactIdleMs / 60_000))
   const savedMinTokens = String(bots.resumeCompactMinTokens)
   const savedMaxHops = String(bots.messageMaxHops)
+  const savedCollapseMaxLines = String(bots.messageCollapseMaxLines)
 
   const [idleMinutesText, setIdleMinutesText] = useState(savedIdleMinutes)
   const [idleMinutesError, setIdleMinutesError] = useState<string | undefined>()
@@ -3011,6 +3014,8 @@ function BotsSection() {
   const [minTokensError, setMinTokensError] = useState<string | undefined>()
   const [maxHopsText, setMaxHopsText] = useState(savedMaxHops)
   const [maxHopsError, setMaxHopsError] = useState<string | undefined>()
+  const [collapseMaxLinesText, setCollapseMaxLinesText] = useState(savedCollapseMaxLines)
+  const [collapseMaxLinesError, setCollapseMaxLinesError] = useState<string | undefined>()
 
   useEffect(() => {
     setIdleMinutesText(savedIdleMinutes)
@@ -3026,6 +3031,32 @@ function BotsSection() {
     setMaxHopsText(savedMaxHops)
     setMaxHopsError(undefined)
   }, [savedMaxHops, profiles.current])
+
+  useEffect(() => {
+    setCollapseMaxLinesText(savedCollapseMaxLines)
+    setCollapseMaxLinesError(undefined)
+  }, [savedCollapseMaxLines, profiles.current])
+
+  const commitMessageCollapseMaxLines = () => {
+    const parsed = parseMessageCollapseMaxLinesInput(collapseMaxLinesText)
+    if ('error' in parsed) {
+      setCollapseMaxLinesError(parsed.error)
+      return
+    }
+    setCollapseMaxLinesError(undefined)
+    setCollapseMaxLinesText(String(parsed.value))
+    if (parsed.value !== bots.messageCollapseMaxLines) {
+      void update({ bots: { messageCollapseMaxLines: parsed.value } })
+    }
+  }
+
+  const resetMessageCollapseMaxLines = () => {
+    setCollapseMaxLinesError(undefined)
+    setCollapseMaxLinesText(String(DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines))
+    if (bots.messageCollapseMaxLines !== DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines) {
+      void update({ bots: { messageCollapseMaxLines: DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines } })
+    }
+  }
 
   const commitMessageMaxHops = () => {
     const parsed = parseMessageMaxHopsInput(maxHopsText)
@@ -3209,6 +3240,61 @@ function BotsSection() {
               </div>
             </div>
           </div>
+        </Group>
+      ),
+    },
+    {
+      id: 'chat',
+      label: 'Chat',
+      testId: 'bots-tab-chat',
+      content: (
+        <Group>
+          <Row
+            label="Collapse long messages after (lines)"
+            hint={`Collapse long bot chat messages after this many rendered visual lines with a Show more / Show less toggle (default ${DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines}; enter 0 for unlimited / collapsing disabled). Applies to Desktop and Remote Web bot chats.`}
+          >
+            <div className="og-pref__inline og-pref__default-branch og-pref__bots-hops">
+              <TextField
+                mono
+                inputMode="numeric"
+                aria-label="Collapse long messages after (lines)"
+                data-testid="bots-message-collapse-max-lines"
+                placeholder={String(DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines)}
+                value={collapseMaxLinesText}
+                error={collapseMaxLinesError}
+                hint={
+                  !collapseMaxLinesError && bots.messageCollapseMaxLines === 0 ? (
+                    <span data-testid="bots-message-collapse-max-lines-status">Unlimited (collapsing disabled)</span>
+                  ) : undefined
+                }
+                onChange={(event) => {
+                  setCollapseMaxLinesText(event.target.value)
+                  if (collapseMaxLinesError) setCollapseMaxLinesError(undefined)
+                }}
+                onBlur={commitMessageCollapseMaxLines}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.currentTarget.blur()
+                  } else if (event.key === 'Escape') {
+                    setCollapseMaxLinesText(savedCollapseMaxLines)
+                    setCollapseMaxLinesError(undefined)
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                data-testid="bots-message-collapse-max-lines-reset"
+                disabled={
+                  bots.messageCollapseMaxLines === DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines &&
+                  collapseMaxLinesText === String(DEFAULT_BOTS_SETTINGS.messageCollapseMaxLines) &&
+                  !collapseMaxLinesError
+                }
+                onClick={resetMessageCollapseMaxLines}
+              >
+                Reset
+              </Button>
+            </div>
+          </Row>
         </Group>
       ),
     },

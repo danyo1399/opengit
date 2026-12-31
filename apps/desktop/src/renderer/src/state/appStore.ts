@@ -10,6 +10,7 @@ import { EMPTY_REPO_PINS, normalizePinnedRefsList, normalizePinnedWorktreesList,
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, liveServerInstanceKey, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
+import { applyMessageCollapseMaxHeightCssVar } from '@shared/messageCollapse'
 import type { DatabaseAlert } from '@shared/notifications'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
@@ -167,6 +168,7 @@ function applyTheme(settings: AppSettings): void {
   const root = document.documentElement
   root.dataset.theme = settings.theme
   root.dataset.uiScale = settings.uiScale
+  applyMessageCollapseMaxHeightCssVar(root, settings.bots.messageCollapseMaxLines)
   void setHighlightTheme(settings.theme)
 }
 

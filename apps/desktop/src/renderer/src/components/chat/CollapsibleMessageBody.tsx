@@ -2,10 +2,11 @@
  * Shared CSP-safe collapsible message body wrapper for bot chat transcripts
  * (Desktop `BotTranscriptItem` and Remote Web `TranscriptBubble`).
  *
- * Measures actual rendered height against 15 computed body line-heights,
- * re-evaluates on resize/zoom/font/content changes, hides clipped focusable
- * descendants from keyboard/assistive navigation while collapsed, stays
- * expanded during streaming, and auto-expands on search/quote jump highlight.
+ * Measures actual rendered height against the configured body line-height threshold
+ * (default 30 visual lines; `0` disables collapsing), re-evaluates on threshold,
+ * resize, zoom, font, and content changes, hides clipped focusable descendants from
+ * keyboard/assistive navigation while collapsed, stays expanded during streaming,
+ * and auto-expands on search/quote jump highlight.
  * Zero inline styles and zero Electron/preload dependencies.
  */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
@@ -196,6 +197,8 @@ export interface CollapsibleMessageBodyProps {
   autoExpandSeq?: number
   /** Content signature triggering re-measurement when body text changes. */
   contentSignature?: string
+  /** Profile visual line threshold (`0` disables collapsing; defaults to 30). */
+  maxLines?: number
   /** Optional className added to the outer wrapper. */
   className?: string
   /** Optional data-testid for the outer wrapper (defaults to 'bot-message-body'). */
@@ -210,6 +213,7 @@ export function CollapsibleMessageBody({
   autoExpand = false,
   autoExpandSeq,
   contentSignature,
+  maxLines,
   className,
   testId = 'bot-message-body',
   children,
@@ -246,26 +250,47 @@ export function CollapsibleMessageBody({
     setCollapseState(state)
   }
 
+  const effectiveMaxLines =
+    maxLines === undefined || !Number.isFinite(maxLines)
+      ? MESSAGE_COLLAPSE_MAX_LINES
+      : maxLines <= 0
+        ? 0
+        : Math.floor(maxLines)
+  const collapseDisabled = effectiveMaxLines <= 0
+
   const effectiveExpanded = state.expanded
 
   const isCollapsed = shouldMessageBodyBeCollapsed({
     overflows,
     expanded: effectiveExpanded,
     streaming,
+    maxLines: effectiveMaxLines,
   })
-  // Proactively cap viewport max-height to 15lh on initial unmeasured mount when not
-  // streaming/expanded so tall messages entering virtualized overscan never flash or
-  // measure at full multi-screen height before useLayoutEffect confirms overflow.
-  // Short messages (<= 15 lines) are unaffected by max-height: 15lh and drop the clamp
-  // immediately once measured.
-  const isClamped = !streaming && !effectiveExpanded && (!measured || overflows)
-  const showToggle = shouldShowMessageCollapseToggle({ overflows, streaming })
+  // Proactively cap viewport max-height on initial unmeasured mount when collapsing is
+  // enabled and not streaming/expanded so tall messages entering virtualized overscan
+  // never flash or measure at full multi-screen height before useEffect confirms overflow.
+  // Short messages (<= maxLines) are unaffected by the CSS variable max-height and drop
+  // the clamp immediately once measured; when maxLines <= 0, clamping is skipped completely.
+  const isClamped = !collapseDisabled && !streaming && !effectiveExpanded && (!measured || overflows)
+  const showToggle = shouldShowMessageCollapseToggle({
+    overflows,
+    streaming,
+    maxLines: effectiveMaxLines,
+  })
 
   const isCollapsedRef = useRef(isCollapsed)
   isCollapsedRef.current = isCollapsed
 
   const measure = useRef<() => void>(() => {})
   measure.current = () => {
+    if (collapseDisabled) {
+      lastMaxHeightPxRef.current = 0
+      setMeasureState((prev) =>
+        prev.overflows || !prev.measured ? { measured: true, overflows: false } : prev,
+      )
+      syncClippedFocusables(null, null, false, 0, savedFocusMapRef.current)
+      return
+    }
     const viewportEl = viewportRef.current
     const contentEl = contentRef.current
     if (!viewportEl || !contentEl || streaming) {
@@ -281,10 +306,10 @@ export function CollapsibleMessageBody({
         ? window.getComputedStyle(viewportEl)
         : null
     const lineHeightPx = parseComputedLineHeightPx(style?.lineHeight, style?.fontSize)
-    const thresholdPx = computeMessageCollapseThresholdPx(lineHeightPx, MESSAGE_COLLAPSE_MAX_LINES)
+    const thresholdPx = computeMessageCollapseThresholdPx(lineHeightPx, effectiveMaxLines)
     lastMaxHeightPxRef.current = thresholdPx
     const contentHeight = Math.max(contentEl.scrollHeight, contentEl.offsetHeight)
-    const nextOverflows = doesMessageBodyOverflow(contentHeight, lineHeightPx, MESSAGE_COLLAPSE_MAX_LINES)
+    const nextOverflows = doesMessageBodyOverflow(contentHeight, lineHeightPx, effectiveMaxLines)
     setMeasureState((prev) =>
       prev.measured && prev.overflows === nextOverflows
         ? prev
@@ -301,31 +326,36 @@ export function CollapsibleMessageBody({
   // clamping while `--clamped` already caps overflowing bodies on initial render.
   useEffect(() => {
     measure.current()
-  }, [resetKey, variant, streaming, contentSignature])
+  }, [resetKey, variant, streaming, contentSignature, effectiveMaxLines])
 
   // Synchronously notify the enclosing virtualizer row ONLY when a post-mount
-  // state commit changes toggle visibility or collapsed/expanded height (never
-  // on initial mount, so parent applySpacers always runs first). User-initiated
-  // Show more / Show less toggles pass `{ preserveScroll: true }` so the
-  // transcript viewport stays anchored instead of jumping to bottom.
+  // state commit changes toggle visibility, collapsed/expanded state, or the
+  // active clamped line threshold (never on initial mount, so parent applySpacers
+  // always runs first). User-initiated Show more / Show less toggles pass
+  // `{ preserveScroll: true }` so the transcript viewport stays anchored instead
+  // of jumping to bottom; automatic maxLines changes pass `undefined`.
   const prevRowLayoutRef = useRef<{
     resetKey: string
     showToggle: boolean
     isCollapsed: boolean
+    maxLines: number
   } | null>(null)
   useLayoutEffect(() => {
     const prev = prevRowLayoutRef.current
-    prevRowLayoutRef.current = { resetKey, showToggle, isCollapsed }
+    prevRowLayoutRef.current = { resetKey, showToggle, isCollapsed, maxLines: effectiveMaxLines }
     const isUserToggle = pendingUserToggleRef.current
     pendingUserToggleRef.current = false
     if (!prev) return
-    if (prev.showToggle !== showToggle || prev.isCollapsed !== isCollapsed) {
+    const collapseStateChanged = prev.showToggle !== showToggle || prev.isCollapsed !== isCollapsed
+    const clampedThresholdChanged =
+      prev.maxLines !== effectiveMaxLines && (isCollapsed || prev.isCollapsed)
+    if (collapseStateChanged || clampedThresholdChanged) {
       const preserveScroll = isUserToggle && prev.resetKey === resetKey
       notifyVirtualRowHeightRef.current?.(preserveScroll ? { preserveScroll: true } : undefined)
     }
-  }, [resetKey, showToggle, isCollapsed, collapseState])
+  }, [resetKey, showToggle, isCollapsed, effectiveMaxLines, collapseState])
 
-  // Update clipped focusable elements whenever collapse state or content changes.
+  // Update clipped focusable elements whenever collapse state, threshold, or content changes.
   useEffect(() => {
     syncClippedFocusables(
       viewportRef.current,
@@ -334,7 +364,7 @@ export function CollapsibleMessageBody({
       lastMaxHeightPxRef.current,
       savedFocusMapRef.current,
     )
-  }, [isCollapsed, overflows, measured, contentSignature, resetKey])
+  }, [isCollapsed, overflows, measured, contentSignature, resetKey, effectiveMaxLines])
 
   // Clean up any modified focusable attributes on unmount.
   useEffect(
@@ -346,7 +376,7 @@ export function CollapsibleMessageBody({
 
   // Re-evaluate overflow on container/content resize, Display Zoom, UI scale, and font loading.
   useEffect(() => {
-    if (streaming) return
+    if (streaming || collapseDisabled) return
     const contentEl = contentRef.current
     const viewportEl = viewportRef.current
     if (!contentEl || !viewportEl) return
@@ -368,7 +398,7 @@ export function CollapsibleMessageBody({
       ro?.disconnect()
       unsubGlobal()
     }
-  }, [streaming, resetKey])
+  }, [streaming, collapseDisabled, resetKey])
 
   return (
     <div
@@ -380,7 +410,7 @@ export function CollapsibleMessageBody({
       )}
       data-testid={testId}
       data-collapsible="true"
-      data-overflow={overflows && !streaming ? 'true' : 'false'}
+      data-overflow={overflows && !streaming && !collapseDisabled ? 'true' : 'false'}
       data-collapsed={isCollapsed ? 'true' : 'false'}
     >
       <div

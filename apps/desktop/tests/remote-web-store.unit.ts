@@ -172,6 +172,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     remoteApiMock.openBot.mockImplementation(async (botId) => ({
@@ -219,6 +220,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     remoteApiMock.openBot.mockImplementation(async (botId) => ({
@@ -244,6 +246,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
 
@@ -269,6 +272,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     await useRemoteBots.getState().hydrate()
@@ -297,6 +301,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     remoteApiMock.openBot.mockImplementation(async (botId) => {
@@ -389,6 +394,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     await useRemoteBots.getState().hydrate()
@@ -405,6 +411,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     await useRemoteBots.getState().hydrate()
@@ -428,6 +435,7 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
       mcpServers: [],
+      messageCollapseMaxLines: 30,
       degraded: null,
     })
     await useRemoteBots.getState().bootstrap()
@@ -460,5 +468,44 @@ describe('Remote Web store: reconnect channel refresh & hydrate deleted-sub-bot 
     expect(useRemoteBots.getState().teamCardsLastEventByTeam[leaderA.id]).toBeUndefined()
     expect(useRemoteBots.getState().teamCardsRevisionByTeam[leaderB.id]).toBe(1)
     expect(useRemoteBots.getState().teamCardsLastEventByTeam[leaderB.id]?.seq).toBe(2)
+  })
+
+  it('hydrates messageCollapseMaxLines from GET /api/bots, updates live on bots:settings SSE, and resets on unauthorized (#242)', async () => {
+    const bot = makeWebBot({ id: 'collapse-bot', name: 'Collapse Bot' })
+    remoteApiMock.getSession.mockResolvedValueOnce({
+      authenticated: true,
+      apiKeyConfigured: true,
+      theme: 'dark',
+    })
+    remoteApiMock.listBots.mockResolvedValueOnce({
+      bots: [bot],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      mcpServers: [],
+      messageCollapseMaxLines: 14,
+      degraded: null,
+    })
+
+    await useRemoteBots.getState().bootstrap()
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(14)
+
+    capturedStreamHandlers!.onEvent('bots:settings', { messageCollapseMaxLines: 0 })
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(0)
+
+    capturedStreamHandlers!.onEvent('bots:settings', { messageCollapseMaxLines: 45 })
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(45)
+
+    // Invalid SSE value falls back safely to default 30
+    capturedStreamHandlers!.onEvent('bots:settings', { messageCollapseMaxLines: -5 })
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(30)
+
+    // Unauthorized reset restores default 30
+    capturedStreamHandlers!.onEvent('bots:settings', { messageCollapseMaxLines: 10 })
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(10)
+    useRemoteBots.getState().handleUnauthorized('Expired')
+    expect(useRemoteBots.getState().messageCollapseMaxLines).toBe(30)
   })
 })

@@ -283,4 +283,55 @@ describe('main/settings persistence isolation and write serialization', () => {
     const reloadedLarge = await (await import('../src/main/settings')).loadSettings()
     expect(reloadedLarge.bots.messageMaxHops).toBe(Number.MAX_SAFE_INTEGER)
   })
+
+  it('defaults legacy or invalid bots settings messageCollapseMaxLines to 30 and persists 0 and custom values across reload (#242)', async () => {
+    await fs.writeFile(
+      path.join(activeDir, 'settings.json'),
+      `${JSON.stringify(
+        {
+          bots: {
+            resumeCompactIdleMs: 30 * 60_000,
+            resumeCompactMinTokens: 80_000,
+            proactiveIdleCompact: false,
+            recordAiExchanges: true,
+            recordAiMetrics: true,
+            messageMaxHops: 5,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+    const loaded = await loadSettings()
+    expect(loaded.bots.messageCollapseMaxLines).toBe(30)
+
+    const custom = await updateSettings({ bots: { messageCollapseMaxLines: 12 } })
+    expect(custom.bots.messageCollapseMaxLines).toBe(12)
+
+    vi.resetModules()
+    const reloadedCustom = await (await import('../src/main/settings')).loadSettings()
+    expect(reloadedCustom.bots.messageCollapseMaxLines).toBe(12)
+
+    const unlimited = await (await import('../src/main/settings')).updateSettings({
+      bots: { messageCollapseMaxLines: 0 },
+    })
+    expect(unlimited.bots.messageCollapseMaxLines).toBe(0)
+
+    vi.resetModules()
+    const reloadedUnlimited = await (await import('../src/main/settings')).loadSettings()
+    expect(reloadedUnlimited.bots.messageCollapseMaxLines).toBe(0)
+
+    // Corrupted/invalid persisted value normalizes safely to default 30
+    await fs.writeFile(
+      path.join(activeDir, 'settings.json'),
+      `${JSON.stringify({ bots: { messageCollapseMaxLines: -4 } }, null, 2)}\n`,
+      'utf8',
+    )
+    vi.resetModules()
+    const reloadedInvalid = await (await import('../src/main/settings')).loadSettings()
+    expect(reloadedInvalid.bots.messageCollapseMaxLines).toBe(30)
+  })
 })

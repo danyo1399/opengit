@@ -116,6 +116,7 @@ import {
   validReasoningEffort,
 } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { useWorkflows } from '@renderer/state/workflowsStore'
 import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
@@ -1309,6 +1310,7 @@ function BotChatView({
   onActiveSubViewChange?: (subView: BotSubView) => void
 }) {
   const allBots = useBots((state) => state.bots)
+  const messageCollapseMaxLines = useApp((state) => state.settings.bots.messageCollapseMaxLines)
   const groups = useBots((state) => state.groups)
   const degraded = useBots((state) => state.degraded)
   const models = useBots((state) => state.models)
@@ -3225,6 +3227,7 @@ function BotChatView({
                             highlighted={highlighted}
                             highlightSeq={highlighted ? highlightState?.seq : undefined}
                             collapseSessionEpoch={conversationClearedAt}
+                            messageCollapseMaxLines={messageCollapseMaxLines}
                           />
                         </VirtualTranscriptRow>
                       )

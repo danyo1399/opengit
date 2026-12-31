@@ -25,6 +25,7 @@ import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types
 import type { AgentVersionStatus } from './antigravityVersion'
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings, sanitizeUserContextNameForPrompt } from './userContext'
+import { MESSAGE_COLLAPSE_MAX_LINES } from './messageCollapse'
 import { recordTranscriptItemsChange } from './transcriptProjection'
 import type { BotTeamSummary } from './botTeams'
 import type { BotActiveTasksSummary } from './botTasks'
@@ -1798,6 +1799,7 @@ export const BOT_RULE_PROMPT_MAX_TOKENS = 4_000
 export const BOT_SKILL_PROMPT_MAX_ITEMS = 50
 export const BOT_SKILL_PROMPT_MAX_TOKENS = 4_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
+export const DEFAULT_BOT_MESSAGE_COLLAPSE_MAX_LINES = MESSAGE_COLLAPSE_MAX_LINES
 export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 1
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
 export const DEFAULT_BOT_HOURLY_TOKEN_BUDGET = 100_000

@@ -820,6 +820,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 5,
+      messageCollapseMaxLines: 30,
     })
 
     const { DatabaseSync } = require('node:sqlite') as {

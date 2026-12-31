@@ -2348,7 +2348,7 @@ body,
   white-space: pre-wrap;
 }
 
-/* Collapsible message bodies (> 15 visual lines collapsed by default, CSP-safe) */
+/* Collapsible message bodies (configurable visual line threshold, default 30 lines, CSP-safe) */
 .og-msg-collapse {
   display: flex;
   flex-direction: column;
@@ -2373,14 +2373,7 @@ body,
 .og-msg-collapse__viewport--clamped,
 .og-msg-collapse__viewport--collapsed {
   overflow: hidden;
-  max-height: calc(15 * 1.45em);
-  max-height: 15lh;
-}
-
-.og-msg-collapse__viewport--markdown.og-msg-collapse__viewport--clamped,
-.og-msg-collapse__viewport--markdown.og-msg-collapse__viewport--collapsed {
-  max-height: calc(15 * 1.5em);
-  max-height: 15lh;
+  max-height: var(--og-msg-collapse-max-height, 30lh);
 }
 
 .og-msg-collapse__viewport--collapsed {

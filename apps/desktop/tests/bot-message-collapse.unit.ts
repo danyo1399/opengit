@@ -4,13 +4,17 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  applyMessageCollapseMaxHeightCssVar,
   buildMessageCollapseResetKey,
   computeMessageCollapseThresholdPx,
   createInitialMessageCollapseState,
   doesMessageBodyOverflow,
   isElementClippedByViewport,
+  MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR,
   MESSAGE_COLLAPSE_MAX_LINES,
+  normalizeMessageCollapseMaxLines,
   parseComputedLineHeightPx,
+  parseMessageCollapseMaxLinesInput,
   reconcileMessageCollapseState,
   shouldMessageBodyBeCollapsed,
   shouldShowMessageCollapseToggle,
@@ -72,38 +76,119 @@ const remoteBaseProps = {
   onInspectAttachment: vi.fn(),
 }
 
-describe('Message body collapse pure threshold & geometry helpers (Issue #195)', () => {
-  it('computes effective line-height and 15-line overflow threshold accurately including sub-pixel rounding', () => {
-    expect(MESSAGE_COLLAPSE_MAX_LINES).toBe(15)
+describe('Message body collapse pure threshold & geometry helpers (Issues #195, #242)', () => {
+  it('computes effective line-height and default 30-line, custom N, and 0 (unlimited) overflow thresholds accurately', () => {
+    expect(MESSAGE_COLLAPSE_MAX_LINES).toBe(30)
     expect(parseComputedLineHeightPx('20.8px', '13px')).toBeCloseTo(20.8, 4)
     expect(parseComputedLineHeightPx('normal', '13px')).toBeCloseTo(18.85, 4)
     expect(parseComputedLineHeightPx(undefined, undefined)).toBeCloseTo(18.85, 4)
 
-    // Desktop plain text: 13px * 1.45 = 18.85px -> 15 lines = 282.75px (rounded scrollHeight = 283)
+    // Desktop plain text: 13px * 1.45 = 18.85px -> 30 lines = 565.5px (rounded scrollHeight = 566)
     const plainLh = 18.85
-    expect(computeMessageCollapseThresholdPx(plainLh)).toBeCloseTo(282.75, 4)
-    expect(doesMessageBodyOverflow(14 * plainLh, plainLh)).toBe(false)
-    expect(doesMessageBodyOverflow(15 * plainLh, plainLh)).toBe(false)
-    expect(doesMessageBodyOverflow(Math.round(15 * plainLh), plainLh)).toBe(false)
-    expect(doesMessageBodyOverflow(16 * plainLh, plainLh)).toBe(true)
+    expect(computeMessageCollapseThresholdPx(plainLh)).toBeCloseTo(565.5, 4)
+    expect(doesMessageBodyOverflow(29 * plainLh, plainLh)).toBe(false)
+    expect(doesMessageBodyOverflow(30 * plainLh, plainLh)).toBe(false)
+    expect(doesMessageBodyOverflow(Math.round(30 * plainLh), plainLh)).toBe(false)
+    expect(doesMessageBodyOverflow(31 * plainLh, plainLh)).toBe(true)
 
-    // Desktop Markdown: 13px * 1.6 = 20.8px -> 15 lines = 312px
+    // Desktop Markdown: 13px * 1.6 = 20.8px -> 30 lines = 624px
     const mdLh = 20.8
-    expect(doesMessageBodyOverflow(312, mdLh)).toBe(false)
-    expect(doesMessageBodyOverflow(314, mdLh)).toBe(false)
-    expect(doesMessageBodyOverflow(315, mdLh)).toBe(true)
-    expect(doesMessageBodyOverflow(16 * mdLh, mdLh)).toBe(true)
+    expect(doesMessageBodyOverflow(624, mdLh)).toBe(false)
+    expect(doesMessageBodyOverflow(626, mdLh)).toBe(false)
+    expect(doesMessageBodyOverflow(627, mdLh)).toBe(true)
+    expect(doesMessageBodyOverflow(31 * mdLh, mdLh)).toBe(true)
 
-    // Remote Web system bubble: 11.5px * 1.5 = 17.25px -> 15 lines = 258.75px
+    // Custom positive N (e.g. 10 lines): 10 * 20.8 = 208px
+    expect(computeMessageCollapseThresholdPx(mdLh, 10)).toBeCloseTo(208, 4)
+    expect(doesMessageBodyOverflow(208, mdLh, 10)).toBe(false)
+    expect(doesMessageBodyOverflow(210, mdLh, 10)).toBe(false)
+    expect(doesMessageBodyOverflow(211, mdLh, 10)).toBe(true)
+
+    // Remote Web system bubble: 11.5px * 1.5 = 17.25px -> 30 lines = 517.5px
     const sysLh = 17.25
-    expect(doesMessageBodyOverflow(259, sysLh)).toBe(false)
-    expect(doesMessageBodyOverflow(16 * sysLh, sysLh)).toBe(true)
+    expect(doesMessageBodyOverflow(518, sysLh)).toBe(false)
+    expect(doesMessageBodyOverflow(31 * sysLh, sysLh)).toBe(true)
+
+    // 0 (unlimited / collapsing disabled) and negative maxLines disable overflow, clamping, and toggle completely
+    expect(computeMessageCollapseThresholdPx(mdLh, 0)).toBe(0)
+    expect(computeMessageCollapseThresholdPx(mdLh, -5)).toBe(0)
+    expect(doesMessageBodyOverflow(50_000, mdLh, 0)).toBe(false)
+    expect(doesMessageBodyOverflow(50_000, mdLh, -5)).toBe(false)
+    expect(shouldMessageBodyBeCollapsed({ overflows: true, expanded: false, maxLines: 0 })).toBe(false)
+    expect(shouldMessageBodyBeCollapsed({ overflows: true, expanded: false, maxLines: -1 })).toBe(false)
+    expect(shouldShowMessageCollapseToggle({ overflows: true, maxLines: 0 })).toBe(false)
+    expect(shouldShowMessageCollapseToggle({ overflows: true, maxLines: -1 })).toBe(false)
+    expect(shouldMessageBodyBeCollapsed({ overflows: true, expanded: false, maxLines: 10 })).toBe(true)
+    expect(shouldShowMessageCollapseToggle({ overflows: true, maxLines: 10 })).toBe(true)
 
     // Invalid/non-positive inputs never falsely overflow
     expect(doesMessageBodyOverflow(0, mdLh)).toBe(false)
     expect(doesMessageBodyOverflow(-10, mdLh)).toBe(false)
     expect(doesMessageBodyOverflow(500, 0)).toBe(false)
     expect(doesMessageBodyOverflow(Number.NaN, mdLh)).toBe(false)
+  })
+
+  it('normalizes persisted thresholds, validates Preferences input, and applies/removes the CSSOM custom property cleanly (#242)', () => {
+    expect(normalizeMessageCollapseMaxLines(undefined)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(null)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(0)).toBe(0)
+    expect(normalizeMessageCollapseMaxLines(12)).toBe(12)
+    expect(normalizeMessageCollapseMaxLines(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER)
+    expect(normalizeMessageCollapseMaxLines(-1)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(15.5)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(Number.NaN)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(Number.POSITIVE_INFINITY)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines(Number.MAX_SAFE_INTEGER + 1)).toBe(30)
+    expect(normalizeMessageCollapseMaxLines('30')).toBe(30)
+
+    expect(parseMessageCollapseMaxLinesInput('0')).toEqual({ value: 0 })
+    expect(parseMessageCollapseMaxLinesInput(' 30 ')).toEqual({ value: 30 })
+    expect(parseMessageCollapseMaxLinesInput(String(Number.MAX_SAFE_INTEGER))).toEqual({
+      value: Number.MAX_SAFE_INTEGER,
+    })
+    for (const invalid of ['', '   ', '-1', '12.5', 'abc', 'NaN', '9007199254740992']) {
+      const result = parseMessageCollapseMaxLinesInput(invalid)
+      expect('error' in result, `expected error for ${JSON.stringify(invalid)}`).toBe(true)
+    }
+
+    // CSP-safe CSSOM application and cleanup
+    const props = new Map<string, string>()
+    let removedStyleAttr = false
+    const fakeTarget = {
+      style: {
+        setProperty: (name: string, val: string | null) => {
+          if (val === null || val === '') props.delete(name)
+          else props.set(name, val)
+        },
+        removeProperty: (name: string) => {
+          props.delete(name)
+        },
+        get cssText() {
+          return [...props.entries()].map(([k, v]) => `${k}: ${v};`).join(' ')
+        },
+      },
+      removeAttribute: (attr: string) => {
+        if (attr === 'style') removedStyleAttr = true
+      },
+    }
+
+    applyMessageCollapseMaxHeightCssVar(fakeTarget, 12)
+    expect(props.get(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR)).toBe('12lh')
+    expect(removedStyleAttr).toBe(false)
+
+    applyMessageCollapseMaxHeightCssVar(fakeTarget, 0)
+    expect(props.has(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR)).toBe(false)
+    expect(removedStyleAttr).toBe(true)
+
+    // Preserves unrelated CSS custom properties on the same element
+    removedStyleAttr = false
+    props.set('--rw-zoom', '1.2')
+    applyMessageCollapseMaxHeightCssVar(fakeTarget, 25)
+    expect(props.get(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR)).toBe('25lh')
+    applyMessageCollapseMaxHeightCssVar(fakeTarget, 0)
+    expect(props.has(MESSAGE_COLLAPSE_MAX_HEIGHT_CSS_VAR)).toBe(false)
+    expect(props.get('--rw-zoom')).toBe('1.2')
+    expect(removedStyleAttr).toBe(false)
   })
 
   it('classifies visible vs clipped focusable descendants relative to the collapsed viewport', () => {
@@ -410,7 +495,35 @@ describe('Desktop BotTranscriptItem and Remote Web TranscriptBubble coverage (Is
     expect(rwActivity).not.toContain('data-collapsible="true"')
   })
 
-  it('uses CSP-safe CSS rules with 15lh cap, fade mask, focus-visible styling, and zero inline styles', () => {
+  it('skips clamped/collapsed classes completely when messageCollapseMaxLines is 0 on Desktop and Remote Web (#242)', () => {
+    const item = {
+      kind: 'assistant' as const,
+      id: '301',
+      text: Array.from({ length: 40 }, (_, i) => `Line ${i + 1}`).join('\n'),
+      thinking: '',
+      streaming: false,
+      at: 3000,
+    }
+    const desktopDisabledHtml = renderToStaticMarkup(
+      createElement(BotTranscriptItem, { ...desktopBaseProps, messageCollapseMaxLines: 0, item }),
+    )
+    expect(desktopDisabledHtml).toContain('data-collapsible="true"')
+    expect(desktopDisabledHtml).not.toContain('og-msg-collapse__viewport--clamped')
+    expect(desktopDisabledHtml).not.toContain('og-msg-collapse__viewport--collapsed')
+    expect(desktopDisabledHtml).not.toContain('data-testid="bot-message-collapse-toggle"')
+    expect(desktopDisabledHtml).not.toContain(' style="')
+
+    const rwDisabledHtml = renderToStaticMarkup(
+      createElement(TranscriptBubble, { ...remoteBaseProps, messageCollapseMaxLines: 0, item }),
+    )
+    expect(rwDisabledHtml).toContain('data-collapsible="true"')
+    expect(rwDisabledHtml).not.toContain('og-msg-collapse__viewport--clamped')
+    expect(rwDisabledHtml).not.toContain('og-msg-collapse__viewport--collapsed')
+    expect(rwDisabledHtml).not.toContain('data-testid="bot-message-collapse-toggle"')
+    expect(rwDisabledHtml).not.toContain(' style="')
+  })
+
+  it('uses CSP-safe CSS rules with dynamic var(--og-msg-collapse-max-height, 30lh) cap, fade mask, focus-visible styling, and zero inline styles', () => {
     const botsCss = readFileSync(
       join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'bots.css'),
       'utf8',
@@ -429,7 +542,8 @@ describe('Desktop BotTranscriptItem and Remote Web TranscriptBubble coverage (Is
       ['Remote Web styles.css', remoteCss],
     ] as const) {
       expect(css, label).toContain('.og-msg-collapse__viewport--collapsed')
-      expect(css, label).toContain('max-height: 15lh;')
+      expect(css, label).toContain('max-height: var(--og-msg-collapse-max-height, 30lh);')
+      expect(css, label).not.toContain('max-height: 15lh;')
       expect(css, label).toContain('mask-image:')
       expect(css, label).toContain('.og-msg-collapse__toggle:focus-visible')
     }

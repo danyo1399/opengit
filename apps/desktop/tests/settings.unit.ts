@@ -254,6 +254,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 5,
+      messageCollapseMaxLines: 30,
     })
     expect(DEFAULT_SETTINGS.bots).toEqual(DEFAULT_BOTS_SETTINGS)
   })
@@ -270,6 +271,7 @@ describe('profile-level bots idle compaction settings', () => {
         resumeCompactMinTokens: 0,
         proactiveIdleCompact: false,
         messageMaxHops: 0,
+        messageCollapseMaxLines: 0,
       }),
     ).toEqual({
       resumeCompactIdleMs: 0,
@@ -278,6 +280,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 0,
+      messageCollapseMaxLines: 0,
     })
 
     expect(
@@ -288,6 +291,7 @@ describe('profile-level bots idle compaction settings', () => {
         recordAiExchanges: false,
         recordAiMetrics: false,
         messageMaxHops: Number.MAX_SAFE_INTEGER,
+        messageCollapseMaxLines: Number.MAX_SAFE_INTEGER,
       }),
     ).toEqual({
       resumeCompactIdleMs: 90_000,
@@ -296,6 +300,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: false,
       recordAiMetrics: false,
       messageMaxHops: Number.MAX_SAFE_INTEGER,
+      messageCollapseMaxLines: Number.MAX_SAFE_INTEGER,
     })
 
     const customBase = {
@@ -305,6 +310,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: false,
       recordAiMetrics: false,
       messageMaxHops: 12,
+      messageCollapseMaxLines: 40,
     }
     expect(
       normalizeBotsSettings(
@@ -315,6 +321,7 @@ describe('profile-level bots idle compaction settings', () => {
           recordAiExchanges: 'yes',
           recordAiMetrics: 'yes',
           messageMaxHops: -1,
+          messageCollapseMaxLines: -1,
         },
         customBase,
       ),
@@ -326,6 +333,7 @@ describe('profile-level bots idle compaction settings', () => {
           resumeCompactIdleMs: Number.POSITIVE_INFINITY,
           resumeCompactMinTokens: '1000',
           messageMaxHops: 5.5,
+          messageCollapseMaxLines: 30.5,
         },
         customBase,
       ),
@@ -335,6 +343,7 @@ describe('profile-level bots idle compaction settings', () => {
       normalizeBotsSettings(
         {
           messageMaxHops: Number.MAX_SAFE_INTEGER + 1,
+          messageCollapseMaxLines: Number.MAX_SAFE_INTEGER + 1,
         },
         customBase,
       ),
@@ -344,6 +353,7 @@ describe('profile-level bots idle compaction settings', () => {
       normalizeBotsSettings(
         {
           messageMaxHops: Number.POSITIVE_INFINITY,
+          messageCollapseMaxLines: Number.POSITIVE_INFINITY,
         },
         customBase,
       ),
@@ -353,6 +363,7 @@ describe('profile-level bots idle compaction settings', () => {
       normalizeBotsSettings(
         {
           messageMaxHops: '0',
+          messageCollapseMaxLines: '0',
         },
         customBase,
       ),
@@ -370,6 +381,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 5,
+      messageCollapseMaxLines: 30,
     })
 
     const adjustedThreshold = mergeSettings(disabledProactive, {
@@ -382,6 +394,7 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 5,
+      messageCollapseMaxLines: 30,
     })
 
     const unlimitedHops = mergeSettings(adjustedThreshold, {
@@ -394,12 +407,19 @@ describe('profile-level bots idle compaction settings', () => {
       recordAiExchanges: true,
       recordAiMetrics: true,
       messageMaxHops: 0,
+      messageCollapseMaxLines: 30,
     })
 
-    const highHops = mergeSettings(unlimitedHops, {
-      bots: { messageMaxHops: 250_000 },
+    const unlimitedCollapse = mergeSettings(unlimitedHops, {
+      bots: { messageCollapseMaxLines: 0 },
+    })
+    expect(unlimitedCollapse.bots.messageCollapseMaxLines).toBe(0)
+
+    const highHops = mergeSettings(unlimitedCollapse, {
+      bots: { messageMaxHops: 250_000, messageCollapseMaxLines: 120 },
     })
     expect(highHops.bots.messageMaxHops).toBe(250_000)
+    expect(highHops.bots.messageCollapseMaxLines).toBe(120)
 
     const unrelated = mergeSettings(highHops, { wordDiff: false })
     expect(unrelated.bots).toEqual(highHops.bots)
@@ -410,6 +430,7 @@ describe('profile-level bots idle compaction settings', () => {
         resumeCompactMinTokens: -10,
         proactiveIdleCompact: 'nope' as unknown as boolean,
         messageMaxHops: -3,
+        messageCollapseMaxLines: -3,
       },
     })
     expect(invalid.bots).toEqual(highHops.bots)

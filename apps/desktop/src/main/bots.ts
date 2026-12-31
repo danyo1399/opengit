@@ -966,6 +966,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
   /** Read the current profile-level user context (`{ name, timezone, aboutMe }`). */
   getUserContext: () => UserContextSettings
+  /** Read the current profile-level bot message collapse line threshold (`0` = unlimited). */
+  getMessageCollapseMaxLines: () => number
   /** Return the currently resolved shell tool (`'bash'` or `'powershell'`) for bot command parity. */
   getActiveShellTool: () => AiWindowsShellTool
   /** Handle an `opengit-media://` protocol request for stored attachments, thumbnails, and scoped path-only media. */
@@ -15738,6 +15740,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     cancelWaitTarget,
     reconcileWaitTasksOnStartup,
     getUserContext: () => ({ ...userContext }),
+    getMessageCollapseMaxLines: () => botsSettings.messageCollapseMaxLines,
     getActiveShellTool: activeShellTool,
     handleMediaRequest(request: Request): Promise<Response> {
       return handleBotMediaRequest(request, {
@@ -15815,9 +15818,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       broadcastList()
     },
     syncBotsSettings(next: BotsSettings) {
+      const prevCollapseMaxLines = botsSettings.messageCollapseMaxLines
       botsSettings = normalizeBotsSettings(next)
       communicationGuard.setMaxHops(botsSettings.messageMaxHops)
       if (closed) return
+      if (botsSettings.messageCollapseMaxLines !== prevCollapseMaxLines) {
+        options.eventBus?.publish('bot.settings', {
+          messageCollapseMaxLines: botsSettings.messageCollapseMaxLines,
+        })
+      }
       const store = db
       for (const live of resolvedLive.values()) {
         if (live.disposed) continue

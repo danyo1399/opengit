@@ -1164,6 +1164,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:routines',
   'bots:tasks',
   'bots:workflows',
+  'bots:settings',
   'mcp:changed',
 ]
 

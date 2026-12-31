@@ -2057,4 +2057,93 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       await fs.rm(dir, { recursive: true, force: true })
     }
   })
+
+  test('serves messageCollapseMaxLines in GET /api/bots and broadcasts live deduplicated bots:settings SSE updates (#242)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-collapse-unit-'))
+    const webDist = path.join(dir, 'dist')
+    await fs.mkdir(webDist, { recursive: true })
+    await fs.writeFile(path.join(webDist, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+    const eventBus = createEventBus()
+    let currentCollapseMaxLines = 18
+    const { bots: botsStub, mcp } = makeMockBots(path.join(dir, 'bots', 'helper'))
+
+    const srv = createRemoteWebServer({
+      dataDir: () => dir,
+      bots: botsStub,
+      mcp,
+      getMessageCollapseMaxLines: () => currentCollapseMaxLines,
+      eventBus,
+      webDistDir: webDist,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+
+    try {
+      const status = await srv.start()
+      const { apiKey: key } = await srv.api.generateApiKey()
+      const loginRes = await fetch(`${status.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: key }),
+      })
+      const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+
+      // Initial GET /api/bots includes messageCollapseMaxLines
+      const listRes = await fetch(`${status.url}/api/bots`, { headers: { Cookie: cookie } })
+      expect(listRes.status).toBe(200)
+      const listBody = (await listRes.json()) as { messageCollapseMaxLines: number }
+      expect(listBody.messageCollapseMaxLines).toBe(18)
+
+      // Connect SSE and verify live bots:settings broadcasts on bot.settings / settings.changed with deduplication
+      const controller = new AbortController()
+      const sseRes = await fetch(`${status.url}/api/events`, {
+        headers: { Cookie: cookie, Accept: 'text/event-stream' },
+        signal: controller.signal,
+      })
+      expect(sseRes.status).toBe(200)
+      const reader = sseRes.body!.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      const readUntil = async (needle: string): Promise<string> => {
+        const deadline = Date.now() + 4000
+        while (!buffer.includes(needle) && Date.now() < deadline) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          buffer += decoder.decode(chunk.value, { stream: true })
+        }
+        return buffer
+      }
+
+      await readUntil(': connected')
+
+      currentCollapseMaxLines = 0
+      eventBus.publish('bot.settings', { messageCollapseMaxLines: 0 })
+      // Duplicate publish with same value must be deduped
+      eventBus.publish('bot.settings', { messageCollapseMaxLines: 0 })
+      await readUntil('"messageCollapseMaxLines":0')
+
+      currentCollapseMaxLines = 42
+      eventBus.publish('bot.settings', { messageCollapseMaxLines: 42 })
+      await readUntil('"messageCollapseMaxLines":42')
+
+      controller.abort()
+
+      const settingsFrames = buffer
+        .split('\n\n')
+        .filter((frame) => frame.startsWith('event: bots:settings'))
+      expect(settingsFrames).toEqual([
+        'event: bots:settings\ndata: {"messageCollapseMaxLines":0}',
+        'event: bots:settings\ndata: {"messageCollapseMaxLines":42}',
+      ])
+
+      // Subsequent GET /api/bots reflects updated value
+      const listRes2 = await fetch(`${status.url}/api/bots`, { headers: { Cookie: cookie } })
+      const listBody2 = (await listRes2.json()) as { messageCollapseMaxLines: number }
+      expect(listBody2.messageCollapseMaxLines).toBe(42)
+    } finally {
+      await srv.close()
+      eventBus.dispose()
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
 })
