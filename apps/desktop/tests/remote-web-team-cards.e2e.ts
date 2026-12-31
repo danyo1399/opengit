@@ -194,6 +194,86 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       await page.getByTestId('boards-archived-section').waitFor()
       expect(await page.getByTestId('archived-card-restore-btn').count()).toBe(1)
 
+      // 5d. Round-2 regression: direct REST create/update rejects null labels/assignees with invalid_input, preserves existing values, and allows explicit [] clearing
+      const restCall = async (method: string, urlPath: string, payload: Record<string, unknown>) =>
+        await page.evaluate(
+          async ({ m, p, body }) => {
+            const res = await fetch(p, {
+              method: m,
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            })
+            return {
+              status: res.status,
+              json: (await res.json()) as Record<string, unknown>,
+            }
+          },
+          { m: method, p: urlPath, body: payload },
+        )
+
+      const createNullLabelsRes = await restCall('POST', `/api/bots/${leader.id}/cards`, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'REST Null Labels',
+        labels: null,
+      })
+      expect(createNullLabelsRes.status).toBe(400)
+      expect(String(createNullLabelsRes.json.error ?? '')).toMatch(/labels must be an array/i)
+
+      const createNullAssigneesRes = await restCall('POST', `/api/bots/${leader.id}/cards`, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'REST Null Assignees',
+        assigneeBotIds: null,
+      })
+      expect(createNullAssigneesRes.status).toBe(400)
+      expect(String(createNullAssigneesRes.json.error ?? '')).toMatch(/assigneeBotIds must be an array/i)
+
+      const patchNullLabelsRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { labels: null },
+      )
+      expect(patchNullLabelsRes.status).toBe(400)
+      expect(String(patchNullLabelsRes.json.error ?? '')).toMatch(/labels must be an array/i)
+
+      const patchNullAssigneesRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { assigneeBotIds: null },
+      )
+      expect(patchNullAssigneesRes.status).toBe(400)
+      expect(String(patchNullAssigneesRes.json.error ?? '')).toMatch(/assigneeBotIds must be an array/i)
+
+      const patchNullAddAssigneesRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { addAssigneeBotIds: null },
+      )
+      expect(patchNullAddAssigneesRes.status).toBe(400)
+      expect(String(patchNullAddAssigneesRes.json.error ?? '')).toMatch(/addAssigneeBotIds must be an array/i)
+
+      const patchNullRemoveAssigneesRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { removeAssigneeBotIds: null },
+      )
+      expect(patchNullRemoveAssigneesRes.status).toBe(400)
+      expect(String(patchNullRemoveAssigneesRes.json.error ?? '')).toMatch(/removeAssigneeBotIds must be an array/i)
+
+      const intactViaRest = await botsMgr.api.getTeamCard(leader.id, sseCardRecord.id)
+      expect(intactViaRest.labels).toEqual(['sse'])
+
+      const clearViaRestRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { labels: [], assigneeBotIds: [], expectedVersion: intactViaRest.version },
+      )
+      expect(clearViaRestRes.status).toBe(200)
+      expect(clearViaRestRes.json.labels).toEqual([])
+      expect(clearViaRestRes.json.assignees).toEqual([])
+
       // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)
       await page.goto(`${status.url!}/b/sub-worker-rw`, { waitUntil: 'domcontentloaded' })
       await page.getByTestId('bot-chat-title').filter({ hasText: 'RW Worker' }).waitFor()

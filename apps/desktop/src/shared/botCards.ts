@@ -197,7 +197,7 @@ export function validateOptionalColorToken(
 }
 
 export function validateCardLabels(raw: unknown): BotCardValidationResult<string[]> {
-  if (raw === undefined || raw === null) {
+  if (raw === undefined) {
     return { ok: true, value: [] }
   }
   if (!Array.isArray(raw)) {

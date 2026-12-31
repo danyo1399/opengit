@@ -447,7 +447,7 @@ export function createBotTeamCardsService(
     rawRefs: unknown,
     teamMembers: readonly BotRecord[],
   ): StoredCardAssigneeSnapshot[] {
-    if (rawRefs === undefined || rawRefs === null) return []
+    if (rawRefs === undefined) return []
     if (!Array.isArray(rawRefs)) {
       throw new BotTeamCardError('invalid_input', 'assigneeBotIds must be an array of team member IDs or @handles.')
     }

@@ -21,6 +21,7 @@ import {
   reconcileCardDetailRefresh,
   replayTeamCardEvents,
   resolveVerticalCardMoveAnchor,
+  validateCardLabels,
   type BotTeamCardDetail,
   type BotTeamCardEvent,
   type BotTeamCardsLiveEventPayload,
@@ -942,7 +943,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
   it('rejects defined malformed tool arguments and executes all 17 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
     const dir = await makeTempDir()
-    const { db, registry, leaderA, memberA1 } = await createTestHarness()
+    const { db, service, registry, leaderA, memberA1 } = await createTestHarness()
 
     const mcpBridge = createBotMcpBridgeServer()
     closeables.push(() => {
@@ -1058,17 +1059,72 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
         name: 'create_team_column',
         args: { boardId, name: 'Bad Pos Col', position: 'middle' },
       },
-      // Non-array labels must NOT be silently dropped!
+      // Non-array labels (string and null) and non-string array entries must NOT be silently dropped!
       {
         session: memberSession,
         name: 'create_team_card',
         args: { boardId, columnId: todoColId, title: 'Bad Labels', labels: 'bug' },
       },
-      // Non-array assigneeBotIds must NOT be silently dropped!
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Null Labels', labels: null },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Numeric Label Entry', labels: [123] },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Null Assignees', assigneeBotIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Null Assignee Entry', assigneeBotIds: [null] },
+      },
+      // Non-array / null labels & assignees on update_team_card must NOT clear existing data!
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, labels: null },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, labels: [42] },
+      },
       {
         session: memberSession,
         name: 'update_team_card',
         args: { cardId, assigneeBotIds: '@qa-helper' },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, assigneeBotIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, addAssigneeBotIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, removeAssigneeBotIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, addAssigneeBotIds: [42] },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, removeAssigneeBotIds: [null] },
       },
       // Non-boolean includeArchived must be rejected!
       {
@@ -1104,7 +1160,94 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       expect((direct.details as { code?: string })?.code).toBe('invalid_input')
     }
 
-    // Zero events were appended by any of the malformed calls!
+    // Zero events were appended by any of the malformed calls, and existing labels/assignees remain intact!
     expect(db.teamCards.getLatestSeq(leaderA.id)).toBe(seqBeforeInvalid)
+    const intactCard = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
+    expect(intactCard.labels).toEqual(['mcp'])
+    expect(intactCard.assignees.map((a) => a.botId)).toEqual([memberA1.id])
+
+    // 4. Direct service & validator consistency: null fails with invalid_input, explicit [] clears cleanly
+    expect(validateCardLabels(undefined)).toEqual({ ok: true, value: [] })
+    expect(validateCardLabels([])).toEqual({ ok: true, value: [] })
+    expect(validateCardLabels(null).ok).toBe(false)
+
+    const expectServiceInvalid = (fn: () => unknown) => {
+      try {
+        fn()
+        throw new Error('Expected BotTeamCardError')
+      } catch (err) {
+        expect(err).toBeInstanceOf(BotTeamCardError)
+        expect((err as BotTeamCardError).code).toBe('invalid_input')
+      }
+    }
+
+    expectServiceInvalid(() =>
+      service.createCard({ kind: 'user', teamId: leaderA.id }, {
+        boardId,
+        columnId: todoColId,
+        title: 'Direct null labels',
+        labels: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.createCard({ kind: 'user', teamId: leaderA.id }, {
+        boardId,
+        columnId: todoColId,
+        title: 'Direct null assignees',
+        assigneeBotIds: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
+        labels: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
+        assigneeBotIds: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
+        addAssigneeBotIds: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
+        removeAssigneeBotIds: null as unknown as string[],
+      }),
+    )
+
+    // Still intact after direct service rejections
+    const stillIntact = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
+    expect(stillIntact.labels).toEqual(['mcp'])
+    expect(stillIntact.assignees.map((a) => a.botId)).toEqual([memberA1.id])
+
+    // Explicit empty arrays [] still work on create_team_card and clear labels/assignees on update_team_card
+    const emptyCreateRes = await rpc(memberSession, 'tools/call', {
+      name: 'create_team_card',
+      arguments: {
+        boardId,
+        columnId: todoColId,
+        title: 'Explicit Empty Arrays',
+        labels: [],
+        assigneeBotIds: [],
+      },
+    })
+    expect(emptyCreateRes.result?.isError).toBeFalsy()
+
+    const clearRes = await rpc(memberSession, 'tools/call', {
+      name: 'update_team_card',
+      arguments: {
+        cardId,
+        labels: [],
+        assigneeBotIds: [],
+        expectedVersion: stillIntact.version,
+      },
+    })
+    expect(clearRes.result?.isError).toBeFalsy()
+    const clearedCard = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
+    expect(clearedCard.labels).toEqual([])
+    expect(clearedCard.assignees).toEqual([])
   })
 })

@@ -223,7 +223,15 @@ function passOptionalString(p: Record<string, unknown>, field: string): string |
 function passOptionalStringArray(p: Record<string, unknown>, field: string): string[] | undefined {
   const v = p[field]
   if (v === undefined) return undefined
-  return v as string[]
+  if (!Array.isArray(v)) {
+    throw new BotTeamCardError('invalid_input', `${field} must be an array of strings.`)
+  }
+  for (const item of v) {
+    if (typeof item !== 'string') {
+      throw new BotTeamCardError('invalid_input', `${field} entries must be strings.`)
+    }
+  }
+  return v
 }
 
 function passOptionalNumber(p: Record<string, unknown>, field: string): number | undefined {
