@@ -150,6 +150,8 @@ export interface CatalogTool {
   /** Optional concise prompt snippet shown in pi's tool list. */
   promptSnippet?: string
   parameters: JSONSchema
+  /** Optional compatibility shim normalizing legacy argument shapes before Pi schema validation. */
+  prepareArguments?: (args: unknown) => unknown
   category: BotToolCategory
   /** Execution handler receiving the generalized `ToolContext`. */
   handler: (ctx: ToolContext, args: unknown) => Promise<ToolResult>
@@ -1103,6 +1105,7 @@ export class ToolCatalog {
           description: tool.description,
           ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
           parameters: tool.parameters,
+          ...(tool.prepareArguments ? { prepareArguments: tool.prepareArguments } : {}),
           readOnlySafe: entry.readOnlySafe,
           execute: (params, signal, toolCallId) => {
             const botName = resolveBotName()

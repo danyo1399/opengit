@@ -14,6 +14,7 @@
  * - Solo-team `getTeam` contract for top-level bots with zero team members.
  */
 import { existsSync, promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -34,6 +35,7 @@ import type {
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
 import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
+import { createPiBackend, wrapAgentCustomTool } from '../src/main/piBackend'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb, verifyBotsFtsIntegrity } from '../src/main/botsDb'
 import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import { migrateDatabase } from '../src/main/db/migrator'
@@ -826,5 +828,200 @@ describe('Non-advertised legacy channel tool aliases, workflow permissions, list
     if (deniedRes.status === 'failed') {
       expect(deniedRes.error).toMatch(/permission|not allowed|denied/i)
     }
+  })
+
+  it('normalizes list_bots({ scope: "channel" }) via Pi prepareArguments before validateToolArguments without advertising "channel" in enum, while still rejecting invalid scopes', async () => {
+    const dir = await makeTempDir('opengit-pi-list-bots-compat-')
+    const sharedCatalog = new BotToolRegistry()
+    const fake = createMinimalBackend()
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      toolCatalog: sharedCatalog,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const leader = await mgr.api.create({ name: 'Pi Leader', about: 'Leads Pi team.' })
+    const member = await mgr.api.create({ name: 'Pi Team Member', about: 'Direct member.', parentBotId: leader.id })
+
+    // 1. Verify wrapAgentCustomTool forwards prepareArguments and keeps advertised schema strict.
+    const toolSet = sharedCatalog.buildSessionToolSet({
+      botId: leader.id,
+      botName: leader.name,
+      homeDir: leader.homeDir,
+      getProfileIdentity: defaultBotProfileIdentity,
+      emit: () => undefined,
+    })
+    const listBotsCustom = toolSet.customTools.find((t) => t.name === 'list_bots')!
+    expect(listBotsCustom).toBeDefined()
+    const scopeProp = (listBotsCustom.parameters as { properties?: { scope?: { enum?: string[] } } }).properties?.scope
+    expect(scopeProp?.enum).toEqual(['team', 'children', 'descendants', 'peers', 'all'])
+    expect(scopeProp?.enum).not.toContain('channel')
+
+    const wrappedListBots = wrapAgentCustomTool(listBotsCustom)
+    expect(typeof wrappedListBots.prepareArguments).toBe('function')
+    expect(wrappedListBots.prepareArguments?.({ scope: 'channel', search: 'Pi' })).toEqual({
+      scope: 'team',
+      search: 'Pi',
+    })
+    expect(wrappedListBots.prepareArguments?.({ scope: ' CHANNEL ' })).toEqual({ scope: 'team' })
+    expect(wrappedListBots.prepareArguments?.({ scope: 'bogus_scope' })).toEqual({ scope: 'bogus_scope' })
+
+    // 2. End-to-end real createPiBackend turn exercising Pi's agent-loop prepareArguments + validateToolArguments:
+    let step = 0
+    let advertisedListBotsEnum: string[] | undefined
+    let channelScopeToolResult = ''
+    let invalidScopeToolResult = ''
+
+    const fakeAi = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        const body = JSON.parse(raw) as {
+          tools?: Array<{
+            function?: {
+              name?: string
+              parameters?: { properties?: { scope?: { enum?: string[] } } }
+            }
+          }>
+          messages?: Array<{ role?: string; content?: unknown }>
+        }
+
+        if (step === 0) {
+          step = 1
+          const listBotsDecl = (body.tools ?? []).find((t) => t.function?.name === 'list_bots')
+          advertisedListBotsEnum = listBotsDecl?.function?.parameters?.properties?.scope?.enum
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: 'assistant',
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call-list-channel',
+                          type: 'function',
+                          function: {
+                            name: 'list_bots',
+                            arguments: JSON.stringify({ scope: 'channel' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+
+        if (step === 1) {
+          step = 2
+          const toolMsg = (body.messages ?? []).filter((m) => m.role === 'tool').at(-1)
+          channelScopeToolResult =
+            typeof toolMsg?.content === 'string' ? toolMsg.content : JSON.stringify(toolMsg?.content ?? '')
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: 'assistant',
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call-list-invalid',
+                          type: 'function',
+                          function: {
+                            name: 'list_bots',
+                            arguments: JSON.stringify({ scope: 'bogus_scope' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+
+        const toolMsg = (body.messages ?? []).filter((m) => m.role === 'tool').at(-1)
+        invalidScopeToolResult =
+          typeof toolMsg?.content === 'string' ? toolMsg.content : JSON.stringify(toolMsg?.content ?? '')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => fakeAi.listen(0, '127.0.0.1', resolve))
+    closeables.push(() => new Promise<void>((resolve) => fakeAi.close(() => resolve())))
+    const aiPort = (fakeAi.address() as { port: number }).port
+
+    const piBackend = createPiBackend({
+      agentDir: () => path.join(dir, 'agent-runtime'),
+      initialSettings: {
+        providers: [
+          {
+            id: 'standin-pi-compat',
+            kind: 'custom',
+            name: 'Stand-in Pi Compat',
+            api: 'openai-completions',
+            baseUrl: `http://127.0.0.1:${aiPort}/v1`,
+            apiKey: 'test-key',
+            enabled: true,
+            models: [{ id: 'compat-model', name: 'Compat Model', images: false, reasoning: false }],
+          },
+        ],
+        defaultModel: { provider: 'standin-pi-compat', id: 'compat-model' },
+        chatModel: { provider: 'standin-pi-compat', id: 'compat-model' },
+        chatDisabledModels: [],
+      },
+    })
+    closeables.push(() => piBackend.shutdown())
+
+    const session = await piBackend.createChatSession({
+      cwd: leader.homeDir,
+      preferredModel: { provider: 'standin-pi-compat', id: 'compat-model' },
+      includeGitTool: false,
+      toolSet,
+      customTools: toolSet.customTools,
+      noContextFiles: true,
+      beforeToolCall: async () => undefined,
+    })
+    closeables.push(() => session.dispose())
+
+    await session.prompt('Check list_bots scope compatibility')
+
+    // Advertised schema enum sent to the model strictly excludes 'channel'.
+    expect(advertisedListBotsEnum).toEqual(['team', 'children', 'descendants', 'peers', 'all'])
+    // Deprecated scope 'channel' succeeded through Pi's prepareArguments -> validateToolArguments -> execute!
+    expect(channelScopeToolResult).toContain(member.id)
+    expect(channelScopeToolResult).toContain('Pi Team Member')
+    expect(channelScopeToolResult).not.toMatch(/validation failed/i)
+    // Invalid scope was NOT normalized and was rejected by Pi's real validateToolArguments!
+    expect(invalidScopeToolResult).toMatch(/validation failed|bogus_scope|enum|must be equal/i)
   })
 })

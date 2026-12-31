@@ -12482,7 +12482,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const claimedBy = claimed.claimedBy
       let reservedMessageId: number | undefined
-      if (claimed.payload.origin?.kind === 'bot') {
+      const payload = normalizeBotInboxItem(claimed.payload) ?? claimed.payload
+
+      if (payload.origin?.kind === 'bot') {
         const store = ensureDb()
         const lastItem = live.transcript.items[live.transcript.items.length - 1]
         if (lastItem?.kind === 'assistant' && lastItem.streaming && live.pendingAssistantReservedId === null) {
@@ -12497,7 +12499,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           live,
           claimed.id,
           {
-            ...claimed.payload,
+            ...payload,
             steering: true,
             blockedReason: null,
           },
@@ -12509,7 +12511,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             claimedBy,
             decrementAttempt: true,
             availableAt: originalAvailableAt,
-            payload: { ...claimed.payload, steering: false },
+            payload: { ...payload, steering: false },
           })
         } catch {
           // Ignore rollback error.

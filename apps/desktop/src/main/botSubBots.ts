@@ -1747,6 +1747,14 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       },
       additionalProperties: false,
     },
+    prepareArguments(args: unknown) {
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return args
+      const rec = args as Record<string, unknown>
+      if (typeof rec.scope === 'string' && rec.scope.trim().toLowerCase() === 'channel') {
+        return { ...rec, scope: 'team' }
+      }
+      return args
+    },
     summarize(args) {
       return toolSummary('list_bots', args)
     },

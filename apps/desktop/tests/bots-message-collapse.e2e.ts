@@ -2,7 +2,7 @@
  * End-to-end tests for collapsing long bot chat message bodies to 15 visual lines
  * by default (Issue #195):
  * - Desktop Electron E2E:
- *   - Bot chat (`BotsPane`) and read-only Channel participant transcript drawer (`BotChannelView`)
+ *   - Bot chat (`BotsPane`) and read-only Team participant transcript drawer (`BotTeamView`)
  *   - All 6 eligible message kinds (assistant, incoming bot-origin, outgoing direct bot,
  *     human user including wrapped single-paragraph with zero newlines, non-routine system-origin,
  *     notification card)

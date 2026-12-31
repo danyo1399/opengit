@@ -582,7 +582,7 @@ export function forwardAgentSessionEvent(
   }
 }
 
-function wrapAgentCustomTool(
+export function wrapAgentCustomTool(
   tool: AgentCustomTool,
   options?: { overrideName?: string; hiddenDeclarations?: readonly string[] },
 ): ToolDefinition {
@@ -593,6 +593,9 @@ function wrapAgentCustomTool(
     description: tool.description,
     ...(tool.promptSnippet && !options?.overrideName ? { promptSnippet: tool.promptSnippet } : {}),
     parameters: tool.parameters as ToolDefinition['parameters'],
+    ...(tool.prepareArguments
+      ? { prepareArguments: tool.prepareArguments as ToolDefinition['prepareArguments'] }
+      : {}),
     ...(hidden && hidden.length > 0
       ? {
           prepareLoadout: () => ({ hiddenDeclarations: [...hidden] }),

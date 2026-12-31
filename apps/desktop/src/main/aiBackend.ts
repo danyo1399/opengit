@@ -169,6 +169,8 @@ export interface AgentCustomTool {
   promptSnippet?: string
   /** JSON Schema object describing the tool's input parameters. */
   parameters: Record<string, unknown>
+  /** Optional compatibility shim normalizing legacy argument shapes before Pi schema validation. */
+  prepareArguments?: (args: unknown) => unknown
   /** When true, remains active and allowed even when the session is in read-only tool mode. */
   readOnlySafe?: boolean
   execute(params: Record<string, unknown>, signal?: AbortSignal, toolCallId?: string): Promise<AgentCustomToolResult>
