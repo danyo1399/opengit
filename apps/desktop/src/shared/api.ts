@@ -11,6 +11,7 @@ import type {
   ExternalSkillSourceRecord,
   ExternalSkillSourceRescanResult,
   LibrarySkillDeleteImpact,
+  RemoveBotSkillAmendmentResult,
   SaveLibrarySkillInput,
   SaveLibrarySkillResult,
   SetSkillIncludeAllResult,
@@ -1311,6 +1312,8 @@ export interface BotsApi {
     librarySkillId: number,
     options?: { name?: string; unlinkLibrary?: boolean },
   ): Promise<DuplicateLibrarySkillToBotResult>
+  /** Remove one bot's text amendment from a managed Skill Library skill without modifying the shared skill or inclusion. */
+  removeBotSkillAmendment(botId: string, librarySkillId: number): Promise<RemoveBotSkillAmendmentResult>
   /** List configured external skill source folders for the active profile. */
   listExternalSkillSources(): Promise<ExternalSkillSourceRecord[]>
   /** Register a read-only external skill source folder (validates directory and scans immediately). */

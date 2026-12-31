@@ -375,6 +375,9 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'get_skill',
       'add_skill',
       'remove_skill',
+      'amend_skill',
+      'remove_skill_amendment',
+      'list_skill_amendments',
       'save_memory',
       'list_memories',
       'get_memory',
@@ -429,6 +432,24 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       approval: 'none',
       mutating: true,
       readOnlySafe: false,
+    })
+    expect(registry.get('amend_skill')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.get('remove_skill_amendment')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.get('list_skill_amendments')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
     })
     expect(registry.get('create_issue')).toMatchObject({
       category: 'opengit-action',
@@ -512,6 +533,9 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(toolSet.readOnlyTools).not.toContain('remove_rule')
     expect(toolSet.readOnlyTools).not.toContain('add_skill')
     expect(toolSet.readOnlyTools).not.toContain('remove_skill')
+    expect(toolSet.readOnlyTools).not.toContain('amend_skill')
+    expect(toolSet.readOnlyTools).not.toContain('remove_skill_amendment')
+    expect(toolSet.readOnlyTools).toContain('list_skill_amendments')
     expect(toolSet.readOnlyTools).not.toContain('bash')
     expect(toolSet.readOnlyTools).not.toContain('powershell')
     expect(toolSet.readOnlyTools).not.toContain('write')
@@ -964,7 +988,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(36)
+    expect(BOTS_SCHEMA_VERSION).toBe(37)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }

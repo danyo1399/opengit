@@ -17,19 +17,25 @@
 import { formatBotSearchHistorySummary, toolSummary } from '../shared/agentChat'
 import {
   BOT_MEMORY_TAG_MAX_CHARS,
+  BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS,
+  BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS,
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_NAME_MAX_CHARS,
   EXTERNAL_FILE_HANDLE_PREFIX,
   LIBRARY_ATTACHMENT_HANDLE_PREFIX,
   detectSkillScriptRuntime,
+  evaluateEffectiveSkillInclusion,
   extractSkillScriptManifest,
   formatAttachmentBytes,
   formatLibraryAttachmentHandle,
+  formatSkillHandle,
   parseSkillHandle,
   resolveMemoryOutgoingLinks,
   skillContentError,
   skillNameError,
   unwrapWikilinkTarget,
+  validateBotSkillAmendmentContent,
+  validateBotSkillAmendmentSummary,
   validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentRecord,
@@ -48,6 +54,7 @@ import {
   computeExternalSkillFingerprint,
   computeLibrarySkillFingerprint,
   computeLocalSkillFingerprint,
+  resolveEffectiveSkillsForBot,
   resolveSingleEffectiveSkill,
   searchEffectiveSkillsForBot,
 } from './effectiveSkills'
@@ -68,6 +75,9 @@ export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'get_skill',
   'add_skill',
   'remove_skill',
+  'amend_skill',
+  'remove_skill_amendment',
+  'list_skill_amendments',
   'save_memory',
   'list_memories',
   'get_memory',
@@ -208,6 +218,12 @@ export interface CreateRetrievalBotToolsOptions {
     skillRef: string
     loadedHash: string | null
   }) => void
+  /** Optional callback fired when a bot saves or removes a per-bot Skill Library amendment (broadcasts Knowledge + Skill Library without rewriting AGENTS.md). */
+  onSkillAmendmentChanged?: (event: {
+    botId: string
+    profileSkillId: number
+    action: 'saved' | 'removed'
+  }) => void | Promise<void>
 }
 
 function formatAttachmentAuditList(attachments: readonly Pick<BotAttachmentRecord, 'id' | 'originalName'>[]): string {
@@ -290,6 +306,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     onAttachmentsRemoved,
     onPinsChanged,
     onSkillLoaded,
+    onSkillAmendmentChanged,
   } = options
 
   const searchHistoryTool: BotTool = {
@@ -1201,7 +1218,10 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           return `- ${skill.name}: ${desc} (id: ${skill.localId})`
         }
         if (skill.source === 'library') {
-          return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: library)`
+          const amendedNote = skill.amendment
+            ? `, amended${skill.amendment.summary ? `: ${skill.amendment.summary}` : ''}`
+            : ''
+          return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: library${amendedNote})`
         }
         return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: external, origin: ${skill.sourceLabel}/${skill.relativePath})`
       })
@@ -1218,6 +1238,19 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
             inclusionOrigin: skill.inclusionOrigin,
             name: skill.name,
             description: skill.description,
+            ...(skill.source === 'library'
+              ? {
+                  amended: Boolean(skill.amendment),
+                  ...(skill.amendment
+                    ? {
+                        amendment: {
+                          summary: skill.amendment.summary,
+                          updatedAt: skill.amendment.updatedAt,
+                        },
+                      }
+                    : {}),
+                }
+              : {}),
             ...(skill.source === 'external'
               ? { sourceId: skill.sourceId, sourceLabel: skill.sourceLabel, relativePath: skill.relativePath }
               : {}),
@@ -1391,9 +1424,10 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       if (effective.source === 'library') {
         const lib = effective.profileSkill
+        const amendment = effective.amendment
         const attachments = db.skillLibrary.listProfileAttachments(lib.id)
         if (isSelf) {
-          const loadedHash = computeLibrarySkillFingerprint(lib, attachments)
+          const loadedHash = computeLibrarySkillFingerprint(lib, attachments, amendment)
           db.upsertLoadedSkill({
             botId: targetBotId,
             source: 'library',
@@ -1409,7 +1443,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           })
         }
         const sections: string[] = [
-          `Skill "${lib.name}" (handle: ${effective.handle}, source: Skill Library [read-only])`,
+          ...(amendment
+            ? [
+                'NOTICE: This bot has a bot-specific amendment attached to this shared Skill Library skill. Where the amendment at the end conflicts with the original skill below, the amendment supersedes conflicting original details.',
+              ]
+            : []),
+          `Skill "${lib.name}" (handle: ${effective.handle}, source: Skill Library [read-only${amendment ? ', amended' : ''}])`,
           ...(lib.description ? [`Description: ${lib.description}`] : []),
           lib.content,
         ]
@@ -1451,6 +1490,20 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
               : 'Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions):'
           sections.push(`${attHeader}\n${attLines.join('\n')}`)
         }
+        if (amendment) {
+          const amendmentLines: string[] = [
+            '---',
+            '',
+            '## Bot-specific amendment (supersedes conflicting details in the original skill above)',
+            '',
+            'Precedence rule: Where this amendment conflicts with the original shared skill above, follow this amendment. For all non-conflicting details, follow both the original skill and this amendment.',
+            ...(amendment.summary ? [`Summary: ${amendment.summary}`] : []),
+            `Updated: ${new Date(amendment.updatedAt).toISOString()}`,
+            '',
+            amendment.content,
+          ]
+          sections.push(amendmentLines.join('\n'))
+        }
         return {
           text: sections.join('\n\n'),
           details: {
@@ -1461,6 +1514,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
             skillRefId: String(lib.id),
             handle: effective.handle,
             readOnly: true,
+            amended: Boolean(amendment),
+            ...(amendment
+              ? {
+                  amendment: {
+                    summary: amendment.summary,
+                    content: amendment.content,
+                    createdAt: amendment.createdAt,
+                    updatedAt: amendment.updatedAt,
+                  },
+                }
+              : {}),
             inclusionOrigin: effective.inclusionOrigin,
             skill: {
               id: lib.id,
@@ -2829,6 +2893,518 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     },
   }
 
+  const resolveManagedLibrarySkillForAmendment = (
+    db: BotsDb,
+    targetBotId: string,
+    targetSuffix: string,
+    params: Record<string, unknown>,
+    opts: { allowInactiveAmendment?: boolean } = {},
+  ):
+    | { ok: true; profileSkill: ReturnType<BotsDb['skillLibrary']['getProfileSkill']> & object; active: boolean }
+    | { ok: false; text: string; details: Record<string, unknown> } => {
+    const rawName = typeof params.name === 'string' ? params.name.trim() : ''
+    const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
+    const rawIdStr =
+      typeof params.id === 'number'
+        ? String(params.id)
+        : typeof params.id === 'string'
+          ? params.id.trim()
+          : ''
+
+    if (!rawName && !hasIdArg) {
+      return {
+        ok: false,
+        text: 'Provide either a managed Skill Library skill name, handle (e.g. "library:4"), or numeric id.',
+        details: { error: 'missing-skill-identifier' },
+      }
+    }
+
+    const parsedIdHandle = rawIdStr ? parseSkillHandle(rawIdStr) : null
+    const parsedNameHandle = rawName ? parseSkillHandle(rawName) : null
+
+    for (const parsed of [parsedIdHandle, parsedNameHandle]) {
+      if (!parsed) continue
+      if (parsed.source === 'external') {
+        return {
+          ok: false,
+          text: `External skill "${formatSkillHandle('external', parsed.id)}" is read-only and cannot be amended. Only included managed Skill Library skills support per-bot amendments.`,
+          details: { error: 'external-skill-readonly', skillSource: 'external', skillRefId: parsed.id },
+        }
+      }
+      if (parsed.source === 'local') {
+        return {
+          ok: false,
+          text: `Skill "${formatSkillHandle('local', parsed.id)}" is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
+          details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: parsed.id },
+        }
+      }
+    }
+
+    let explicitLibraryId: number | null = null
+    if (parsedIdHandle?.source === 'library') {
+      explicitLibraryId = Number(parsedIdHandle.id)
+    } else if (hasIdArg) {
+      const parsedNum = parsePositiveIntId(params.id)
+      if (parsedNum === null) {
+        return {
+          ok: false,
+          text: 'Provide a valid positive numeric library skill id or "library:<id>" handle.',
+          details: { error: 'invalid-skill-id' },
+        }
+      }
+      explicitLibraryId = parsedNum
+    }
+    if (parsedNameHandle?.source === 'library') {
+      const nameLibId = Number(parsedNameHandle.id)
+      if (explicitLibraryId !== null && explicitLibraryId !== nameLibId) {
+        return {
+          ok: false,
+          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
+          details: { error: 'ambiguous-skill', ambiguous: true },
+        }
+      }
+      explicitLibraryId = nameLibId
+    }
+
+    const { effective } = resolveEffectiveSkillsForBot(db, targetBotId)
+    const slugName = parsedNameHandle ? '' : rawName
+
+    // Resolve by slug name when provided.
+    let byNameEntry = null
+    if (slugName) {
+      const effRes = resolveSingleEffectiveSkill(db, targetBotId, { name: slugName, touch: false })
+      if (effRes.ok) {
+        byNameEntry = effRes.skill
+        if (byNameEntry.source === 'external') {
+          return {
+            ok: false,
+            text: `External skill "${byNameEntry.name}" (${byNameEntry.handle}) is read-only and cannot be amended. Only included managed Skill Library skills support per-bot amendments.`,
+            details: { error: 'external-skill-readonly', skillSource: 'external', skillRefId: byNameEntry.externalId },
+          }
+        }
+        if (byNameEntry.source === 'local') {
+          return {
+            ok: false,
+            text: `Skill "${byNameEntry.name}" (${byNameEntry.handle}) is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
+            details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: String(byNameEntry.localId) },
+          }
+        }
+      }
+    }
+
+    // Resolve by library id when provided.
+    const byIdEntry =
+      explicitLibraryId !== null
+        ? (effective.find(
+            (e): e is Extract<(typeof effective)[number], { source: 'library' }> =>
+              e.source === 'library' && e.libraryId === explicitLibraryId,
+          ) ?? null)
+        : null
+
+    if (byNameEntry && byNameEntry.source === 'library' && explicitLibraryId !== null) {
+      if (byNameEntry.libraryId !== explicitLibraryId) {
+        return {
+          ok: false,
+          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
+          details: { error: 'ambiguous-skill', ambiguous: true },
+        }
+      }
+      return { ok: true, profileSkill: byNameEntry.profileSkill, active: true }
+    }
+
+    if (byNameEntry && byNameEntry.source === 'library') {
+      return { ok: true, profileSkill: byNameEntry.profileSkill, active: true }
+    }
+
+    if (byIdEntry && !slugName) {
+      return { ok: true, profileSkill: byIdEntry.profileSkill, active: true }
+    }
+
+    // If bare numeric id matched a local skill and not an included library skill, report clearly.
+    if (explicitLibraryId !== null && !parsedIdHandle && !slugName) {
+      const localMatch = effective.find((e) => e.source === 'local' && e.localId === explicitLibraryId)
+      if (localMatch && !db.skillLibrary.getProfileSkill(explicitLibraryId)) {
+        return {
+          ok: false,
+          text: `Skill "${localMatch.name}" (${localMatch.handle}) is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
+          details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: String(explicitLibraryId) },
+        }
+      }
+    }
+
+    // Fallback check against profile_skills (for non-included errors or inactive amendment removal).
+    const libById = explicitLibraryId !== null ? db.skillLibrary.getProfileSkill(explicitLibraryId) : null
+    const libByName = slugName ? db.skillLibrary.getProfileSkillByName(slugName) : null
+    const candidate = libById ?? libByName
+
+    if (candidate) {
+      if (libById && libByName && libById.id !== libByName.id) {
+        return {
+          ok: false,
+          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
+          details: { error: 'ambiguous-skill', ambiguous: true },
+        }
+      }
+      if (opts.allowInactiveAmendment) {
+        const existingAmendment = db.skillLibrary.getAmendment(targetBotId, candidate.id)
+        if (existingAmendment) {
+          return { ok: true, profileSkill: candidate, active: false }
+        }
+      }
+      return {
+        ok: false,
+        text: `Skill Library skill "${candidate.name}" (${formatSkillHandle('library', candidate.id)}) is not effectively included${targetSuffix || ' for this bot'}. Only effectively included managed Skill Library skills can be amended.`,
+        details: {
+          error: 'skill-not-included',
+          skillSource: 'library',
+          skillRefId: String(candidate.id),
+        },
+      }
+    }
+
+    const label = slugName ? `"${slugName}"` : rawIdStr || rawName
+    return {
+      ok: false,
+      text: `Managed Skill Library skill ${label} was not found${targetSuffix || ' for this bot'}.`,
+      details: { error: 'skill-not-found' },
+    }
+  }
+
+  const amendSkillTool: BotTool = {
+    name: 'amend_skill',
+    label: 'Amend skill',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: `Attach or update a removable bot-specific text amendment on an included managed Skill Library skill (≤${BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS} chars)`,
+    description:
+      `Attach or update a single bot-specific Markdown text amendment on an effectively included managed Skill Library skill for this bot (or an owned direct team member when botId is passed by its team leader). Amendments layer onto this bot’s effective skill view (with explicit precedence over conflicting original details) without mutating the shared Skill Library skill or affecting other bots. External folder skills and bot-local skills cannot be amended. Calling amend_skill again for the same skill replaces the bot’s amendment. Content is required non-empty Markdown (≤${BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS} chars); summary is an optional single-line summary (≤${BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS} chars).`,
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        name: {
+          type: 'string',
+          description: 'Slug name or handle (e.g. "release-checklist" or "library:4") of the included managed Skill Library skill.',
+        },
+        id: {
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+          description: 'Numeric library skill id or handle (e.g. 4 or "library:4") from list_skills.',
+        },
+        summary: {
+          type: 'string',
+          description: `Optional concise single-line summary of what this amendment changes (≤${BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS} chars).`,
+        },
+        content: {
+          type: 'string',
+          description: `Required Markdown amendment instructions superseding conflicting details in the shared skill (≤${BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS} chars).`,
+        },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('amend_skill', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      let db: BotsDb
+      try {
+        db = getDb()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { text: message, details: { saved: false, error: message }, isError: true }
+      }
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { saved: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const contentCheck = validateBotSkillAmendmentContent(params.content)
+      if (!contentCheck.ok) {
+        return { text: contentCheck.error, details: { saved: false, error: 'invalid-content' }, isError: true }
+      }
+      const summaryCheck = validateBotSkillAmendmentSummary(params.summary)
+      if (!summaryCheck.ok) {
+        return { text: summaryCheck.error, details: { saved: false, error: 'invalid-summary' }, isError: true }
+      }
+
+      const resolved = resolveManagedLibrarySkillForAmendment(db, targetBotId, targetSuffix, params)
+      if (!resolved.ok) {
+        return {
+          text: resolved.text,
+          details: { saved: false, ...(isSelf ? {} : { targetBotId }), ...resolved.details },
+          isError: true,
+        }
+      }
+
+      const lib = resolved.profileSkill
+      let saved
+      try {
+        saved = db.skillLibrary.upsertAmendment({
+          botId: targetBotId,
+          profileSkillId: lib.id,
+          summary: summaryCheck.summary,
+          content: contentCheck.content,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { text: message, details: { saved: false, error: message }, isError: true }
+      }
+
+      if (isSelf) {
+        const attachments = db.skillLibrary.listProfileAttachments(lib.id)
+        const updatedHash = computeLibrarySkillFingerprint(lib, attachments, saved.amendment)
+        db.updateLoadedSkillIfPresent({
+          botId: targetBotId,
+          source: 'library',
+          skillRef: String(lib.id),
+          skillNameAtLoad: lib.name,
+          loadedHash: updatedHash,
+        })
+        onSkillLoaded?.({
+          botId: targetBotId,
+          source: 'library',
+          skillRef: String(lib.id),
+          loadedHash: updatedHash,
+        })
+      }
+
+      await onSkillAmendmentChanged?.({
+        botId: targetBotId,
+        profileSkillId: lib.id,
+        action: 'saved',
+      })
+
+      const handle = formatSkillHandle('library', lib.id)
+      const verb = saved.updated ? 'Updated' : 'Saved'
+      const summarySuffix = saved.amendment.summary ? `: ${saved.amendment.summary}` : ''
+      const msg = `${verb} bot-specific amendment for Skill Library skill "${lib.name}" (${handle})${targetSuffix}${summarySuffix}.`
+      return {
+        text: msg,
+        activityDetail: redact(msg),
+        details: {
+          saved: true,
+          updated: saved.updated,
+          ...(isSelf ? {} : { targetBotId }),
+          handle,
+          profileSkillId: lib.id,
+          skillName: lib.name,
+          amendment: saved.amendment,
+        },
+      }
+    },
+  }
+
+  const removeSkillAmendmentTool: BotTool = {
+    name: 'remove_skill_amendment',
+    label: 'Remove skill amendment',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Remove this bot’s text amendment from a managed Skill Library skill without affecting the shared skill',
+    description:
+      'Delete this bot’s (or an owned direct team member’s via optional botId) bot-specific amendment from a managed Skill Library skill. Leaves the shared Skill Library skill and inclusion unchanged and reverts the bot’s effective view to the original shared skill.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        name: {
+          type: 'string',
+          description: 'Slug name or handle (e.g. "release-checklist" or "library:4") of the managed Skill Library skill.',
+        },
+        id: {
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+          description: 'Numeric library skill id or handle (e.g. 4 or "library:4").',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('remove_skill_amendment', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      let db: BotsDb
+      try {
+        db = getDb()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { text: message, details: { removed: false, error: message }, isError: true }
+      }
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { removed: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const resolved = resolveManagedLibrarySkillForAmendment(db, targetBotId, targetSuffix, params, {
+        allowInactiveAmendment: true,
+      })
+      if (!resolved.ok) {
+        return {
+          text: resolved.text,
+          details: { removed: false, ...(isSelf ? {} : { targetBotId }), ...resolved.details },
+          isError: true,
+        }
+      }
+
+      const lib = resolved.profileSkill
+      const handle = formatSkillHandle('library', lib.id)
+      const deleted = db.skillLibrary.deleteAmendment(targetBotId, lib.id)
+      if (!deleted) {
+        return {
+          text: `No amendment exists for Skill Library skill "${lib.name}" (${handle})${targetSuffix}.`,
+          details: { removed: false, ...(isSelf ? {} : { targetBotId }), handle, profileSkillId: lib.id },
+          isError: true,
+        }
+      }
+
+      if (isSelf) {
+        const attachments = db.skillLibrary.listProfileAttachments(lib.id)
+        const updatedHash = computeLibrarySkillFingerprint(lib, attachments, null)
+        db.updateLoadedSkillIfPresent({
+          botId: targetBotId,
+          source: 'library',
+          skillRef: String(lib.id),
+          skillNameAtLoad: lib.name,
+          loadedHash: updatedHash,
+        })
+        onSkillLoaded?.({
+          botId: targetBotId,
+          source: 'library',
+          skillRef: String(lib.id),
+          loadedHash: updatedHash,
+        })
+      }
+
+      await onSkillAmendmentChanged?.({
+        botId: targetBotId,
+        profileSkillId: lib.id,
+        action: 'removed',
+      })
+
+      const msg = `Removed bot-specific amendment from Skill Library skill "${lib.name}" (${handle})${targetSuffix}.`
+      return {
+        text: msg,
+        activityDetail: redact(msg),
+        details: {
+          removed: true,
+          ...(isSelf ? {} : { targetBotId }),
+          handle,
+          profileSkillId: lib.id,
+          skillName: lib.name,
+          amendment: deleted,
+        },
+      }
+    },
+  }
+
+  const listSkillAmendmentsTool: BotTool = {
+    name: 'list_skill_amendments',
+    label: 'List skill amendments',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List this bot’s (or an owned direct team member’s) saved Skill Library amendments',
+    description:
+      'List all bot-specific amendments saved for this bot (or an owned direct team member when botId is passed by its team leader), including skill handle, name, summary, updated timestamp, and whether the amendment is currently active (skill effectively included) or inactive (skill currently excluded).',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('list_skill_amendments', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      let db: BotsDb
+      try {
+        db = getDb()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { text: message, details: { count: 0, amendments: [], error: message }, isError: true }
+      }
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { count: 0, amendments: [], code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const rows = db.skillLibrary.listAmendmentsForBot(targetBotId)
+      if (rows.length === 0) {
+        return {
+          text: `No Skill Library amendments saved${targetSuffix}.`,
+          details: { count: 0, amendments: [], ...(isSelf ? {} : { targetBotId }) },
+        }
+      }
+
+      const inclusions = db.skillLibrary.listInclusionsForBot(targetBotId)
+      const modeBySkillId = new Map<string, 'inherit' | 'include' | 'exclude'>()
+      for (const inc of inclusions) {
+        if (inc.skillSource === 'library') modeBySkillId.set(inc.skillRefId, inc.mode)
+      }
+
+      const items = rows.flatMap((am) => {
+        const lib = db.skillLibrary.getProfileSkill(am.profileSkillId)
+        if (!lib) return []
+        const mode = modeBySkillId.get(String(lib.id)) ?? 'inherit'
+        const active = evaluateEffectiveSkillInclusion(lib.includeInAllBots, mode).effective
+        return [
+          {
+            handle: formatSkillHandle('library', lib.id),
+            profileSkillId: lib.id,
+            name: lib.name,
+            summary: am.summary,
+            active,
+            createdAt: am.createdAt,
+            updatedAt: am.updatedAt,
+          },
+        ]
+      })
+
+      const lines = items.map((item) => {
+        const status = item.active ? 'active' : 'inactive'
+        const summaryPart = item.summary ? ` — ${item.summary}` : ''
+        return `- ${item.name} (${item.handle}, ${status}, updated: ${new Date(item.updatedAt).toISOString()})${summaryPart}`
+      })
+
+      return {
+        text: `Found ${items.length} skill ${items.length === 1 ? 'amendment' : 'amendments'}${targetSuffix}:\n${lines.join('\n')}`,
+        details: {
+          count: items.length,
+          ...(isSelf ? {} : { targetBotId }),
+          amendments: items,
+        },
+      }
+    },
+  }
+
   return [
     searchHistoryTool,
     readMessageTool,
@@ -2843,6 +3419,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     getSkillTool,
     addSkillTool,
     removeSkillTool,
+    amendSkillTool,
+    removeSkillAmendmentTool,
+    listSkillAmendmentsTool,
     saveMemoryTool,
     listMemoriesTool,
     getMemoryTool,

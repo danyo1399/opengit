@@ -699,8 +699,8 @@ describe('v35 -> v36 migration, baseline lookup, rollup N/A exclusion, and inspe
 
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(36)
-    expect(db.getSchemaVersion()).toBe(36)
+    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(db.getSchemaVersion()).toBe(37)
 
     // Verify legacy row diagnosis reports isLegacyMetricRow = true cleanly
     const legacyDiag = db.metrics.getExchangeCacheDiagnosis('ex-legacy-v35')

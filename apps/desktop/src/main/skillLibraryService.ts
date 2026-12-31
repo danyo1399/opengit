@@ -28,6 +28,7 @@ import {
   type ExternalSkillSummary,
   type LibrarySkillDeleteImpact,
   type ProfileSkillAttachmentRecord,
+  type RemoveBotSkillAmendmentResult,
   type SaveLibrarySkillInput,
   type SaveLibrarySkillResult,
   type SetSkillIncludeAllResult,
@@ -44,6 +45,7 @@ import type { ImageThumbnailGenerator } from './botMedia'
 import type { BotsDb } from './botsDb'
 import {
   buildBotSkillInclusionsList,
+  buildSkillAmendmentsList,
   buildSkillBotRefs,
   buildSkillLibrarySummaries,
   listEffectivelyIncludingBotIds,
@@ -138,6 +140,11 @@ export interface SkillLibraryService {
     librarySkillId: number,
     options?: { name?: string; unlinkLibrary?: boolean },
   ): Promise<DuplicateLibrarySkillToBotResult>
+  removeBotSkillAmendment(
+    botId: string,
+    librarySkillId: number,
+    opts?: SkillLibraryMutationOptions,
+  ): Promise<RemoveBotSkillAmendmentResult>
   listExternalSkillSources(): Promise<ExternalSkillSourceRecord[]>
   addExternalSkillSource(input: { rootPath: string; label?: string }): Promise<ExternalSkillSourceRecord>
   setExternalSkillSourceEnabled(sourceId: string, enabled: boolean): Promise<ExternalSkillSourceRecord>
@@ -712,11 +719,13 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         if (!summary) return null
         const attachments = store.skillLibrary.listProfileAttachments(numericId)
         const bots = buildSkillBotRefs(store, 'library', String(numericId), summary.includeInAllBots)
+        const amendments = buildSkillAmendmentsList(store, numericId, summary.includeInAllBots)
         return {
           source: 'library',
           skill: summary,
           attachments,
           bots,
+          amendments,
         }
       }
 
@@ -1011,6 +1020,9 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         skill.includeInAllBots,
       )
       const attachments = store.skillLibrary.listProfileAttachments(skill.id)
+      const amendments = store.skillLibrary.listAmendmentsForSkill(skill.id)
+      const botsById = new Map(store.listBots().map((b) => [b.id, b.name]))
+      const amendedBotNames = amendments.map((am) => botsById.get(am.botId) ?? am.botId)
       const referencingTemplates = deps.getCliAgentTemplateSkillImpact?.(skill.id) ?? []
       const referencingBotTemplates = deps.getBotTemplateSkillImpact?.(skill.id) ?? []
       return {
@@ -1019,6 +1031,8 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         effectiveBotCount: effectiveBots.length,
         effectiveBots,
         attachmentCount: attachments.length,
+        amendmentCount: amendments.length,
+        amendedBotNames,
         cliAgentTemplateCount: referencingTemplates.length,
         cliAgentTemplateNames: referencingTemplates.map((t) => t.name),
         botTemplateCount: referencingBotTemplates.length,
@@ -1043,6 +1057,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         String(existing.id),
         existing.includeInAllBots,
       )
+      const amendedBotIds = store.skillLibrary.listAmendmentsForSkill(skillId).map((am) => am.botId)
       const deleted = store.skillLibrary.deleteProfileSkill(skillId)
       if (!deleted) {
         return { deleted: false, detachedBotIds: [], detachedBotNames: [] }
@@ -1055,16 +1070,17 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
 
       const detachedBotIds = effectiveBots.map((b) => b.id)
       const detachedBotNames = effectiveBots.map((b) => b.name)
+      const knowledgeBroadcastIds = uniqueBotIds([...detachedBotIds, ...amendedBotIds])
       if (detachedBotIds.length > 0) {
         await deps.refreshBotsAgentsMd(detachedBotIds)
-        for (const botId of detachedBotIds) {
-          deps.broadcastKnowledge(botId)
-        }
+      }
+      for (const botId of knowledgeBroadcastIds) {
+        deps.broadcastKnowledge(botId)
       }
       deps.broadcastSkillLibrary({
         reason: 'library-skill-deleted',
         at: deps.now(),
-        affectedBotIds: detachedBotIds,
+        affectedBotIds: knowledgeBroadcastIds,
       })
 
       if (!mutationOpts?.skipActivityLog) {
@@ -1359,6 +1375,54 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         unlinkedLibrary: shouldUnlink,
         copiedAttachments,
       }
+    },
+
+    async removeBotSkillAmendment(
+      botId: string,
+      librarySkillId: number,
+      mutationOpts?: SkillLibraryMutationOptions,
+    ): Promise<RemoveBotSkillAmendmentResult> {
+      const store = deps.ensureDb()
+      const startedAt = deps.now()
+      const bot = store.getBot(botId)
+      if (!bot) throw new Error('That bot no longer exists.')
+      if (!Number.isInteger(librarySkillId) || librarySkillId <= 0) {
+        throw new Error(`Invalid library skill ID: ${String(librarySkillId)}`)
+      }
+      const libSkill = store.skillLibrary.getProfileSkill(librarySkillId)
+      if (!libSkill) {
+        throw new Error(`Library skill #${librarySkillId} was not found.`)
+      }
+
+      const deleted = store.skillLibrary.deleteAmendment(botId, librarySkillId)
+      if (!deleted) {
+        return { removed: false, botId, profileSkillId: librarySkillId }
+      }
+
+      // Intentionally leave bot_loaded_skills untouched so the bot receives a normal next-turn stale-skill notice,
+      // and do NOT rewrite AGENTS.md (catalog stays strictly name: description).
+      deps.broadcastKnowledge(botId)
+      deps.broadcastSkillLibrary({
+        reason: 'skill-amendment-removed',
+        at: deps.now(),
+        affectedBotIds: [botId],
+      })
+
+      if (!mutationOpts?.skipActivityLog) {
+        deps.recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Remove bot skill amendment',
+          detail: `Removed amendment for "${libSkill.name}" (library:${libSkill.id}) on ${bot.name}`,
+          durationMs: Math.max(0, deps.now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
+
+      return { removed: true, botId, profileSkillId: librarySkillId }
     },
 
     async listExternalSkillSources(): Promise<ExternalSkillSourceRecord[]> {

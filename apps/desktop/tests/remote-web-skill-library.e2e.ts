@@ -75,10 +75,11 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
       const eventBus = createEventBus()
       cleanups.push(async () => eventBus.dispose())
 
+      const toolCatalog = new BotToolRegistry()
       const botsSvc = createBotsApi({
         backend: createMinimalBackend(),
         dataDir: () => dataDir,
-        toolCatalog: new BotToolRegistry(),
+        toolCatalog,
         eventBus,
         defaultExternalSkillsDir: extRoot,
       })
@@ -231,12 +232,78 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
       await page.getByTestId('skill-library-list').filter({ hasText: 'alpha-local' }).waitFor({ timeout: 10_000 })
 
       // Live SSE update: mutate Skill Library directly on backend and verify UI updates live via bots:skill-library SSE!
-      await botsSvc.api.saveLibrarySkill({
+      const sseLib = await botsSvc.api.saveLibrarySkill({
         name: 'sse-live-skill',
         description: 'Pushed from backend over SSE',
-        content: '# SSE Live',
+        content: '# SSE Live\n\nOriginal shared instructions.',
       })
       await page.getByTestId('skill-library-list').filter({ hasText: 'sse-live-skill' }).waitFor({ timeout: 10_000 })
+
+      // Per-bot Skill Library amendments E2E on Remote Web:
+      // Include sse-live-skill on RW Alpha and attach an amendment via bot tool catalog -> live SSE updates!
+      await botsSvc.api.setBotSkillInclusion(botAlpha.id, { source: 'library', id: String(sseLib.skill.id) }, 'include')
+      const amendRes = await toolCatalog.executeTool(
+        'amend_skill',
+        {
+          name: 'sse-live-skill',
+          summary: 'RW Alpha local tweak',
+          content: '**Important:** Use `rw-staging` endpoint.',
+        },
+        {
+          botId: botAlpha.id,
+          homeDir: botsSvc.getBotContext(botAlpha.id)!.homeDir,
+          profileIdentity: {
+            profileId: 'rw-e2e',
+            profileName: 'Remote Test',
+            authorName: 'Test',
+            email: 'test@example.com',
+          },
+          emit: () => undefined,
+        },
+      )
+      expect(amendRes.isError).toBeFalsy()
+
+      // Skill Library summary shows "1 amendment"; detail shows Bot amendments (1) with Active status, summary, Markdown, Copy, and delete impact warning.
+      const sseLibRow = page.locator('[data-testid="skill-library-item"]').filter({ hasText: 'sse-live-skill' })
+      await sseLibRow.getByTestId('skill-library-amendment-count').filter({ hasText: '1 amendment' }).waitFor({ timeout: 10_000 })
+      await sseLibRow.getByTestId('skill-library-open').click()
+      await page.getByTestId('skill-library-amendments-heading').filter({ hasText: 'Bot amendments (1)' }).waitFor({ timeout: 10_000 })
+      const rwAmItem = page.getByTestId('skill-library-amendment-item')
+      await rwAmItem.getByTestId('skill-library-amendment-bot-name').filter({ hasText: 'RW Alpha' }).waitFor()
+      await rwAmItem.getByTestId('skill-library-amendment-status').filter({ hasText: 'Active' }).waitFor()
+      await rwAmItem.getByTestId('skill-library-amendment-summary').filter({ hasText: 'RW Alpha local tweak' }).waitFor()
+      await rwAmItem.getByTestId('skill-library-amendment-content').filter({ hasText: 'rw-staging' }).waitFor()
+      await rwAmItem.getByTestId('skill-library-amendment-copy').waitFor()
+
+      // Delete dialog warns about the 1 bot-specific amendment (cancel without deleting).
+      await page.getByTestId('skill-library-detail-delete').click()
+      const rwDelAmendDialog = page.getByRole('dialog').filter({ hasText: /Delete library skill "sse-live-skill"/i })
+      await rwDelAmendDialog.waitFor()
+      await expect(rwDelAmendDialog.innerText()).resolves.toMatch(/1 bot-specific amendment.*RW Alpha/i)
+      await rwDelAmendDialog.getByRole('button', { name: 'Cancel' }).click()
+
+      // Open RW Alpha Bot Knowledge -> verify Amended badge on row, detail view amendment section, and confirmed Remove amendment!
+      await page.locator('[data-testid="bot-row"]', { hasText: 'RW Alpha' }).locator('.rw-bot-row__btn').click()
+      await page.getByTestId('bot-chat-title').filter({ hasText: 'RW Alpha' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('bot-knowledge-toggle').click()
+      const rwAmendedRow = page
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+        .filter({ hasText: 'sse-live-skill' })
+      await rwAmendedRow.getByTestId('bot-knowledge-amended-badge').filter({ hasText: 'Amended' }).waitFor({ timeout: 10_000 })
+      await rwAmendedRow.getByTestId('bot-knowledge-open-shared').click()
+      await page.getByTestId('bot-shared-skill-amendment').waitFor({ timeout: 10_000 })
+      await page.getByTestId('bot-shared-skill-amendment-summary').filter({ hasText: 'RW Alpha local tweak' }).waitFor()
+      await page.getByTestId('bot-shared-skill-remove-amendment').click()
+      const rwRemoveAmDialog = page.getByRole('dialog').filter({ hasText: /Remove amendment for "sse-live-skill"/i })
+      await rwRemoveAmDialog.waitFor()
+      await rwRemoveAmDialog.getByRole('button', { name: 'Remove amendment' }).click()
+      await vi.waitFor(async () => {
+        expect(await page.getByTestId('bot-shared-skill-amendment').count()).toBe(0)
+      }, { timeout: 10_000 })
+
+      // Navigate back to Skill Library via header action to continue delete check.
+      await page.getByTestId('bot-skill-detail-back').click()
+      await page.getByTestId('bot-knowledge-open-library').click()
 
       // Delete rw-checklist (RW Alpha opted out and RW Beta duplicated/unlinked -> 0 bots, or include on RW Beta via SSE first).
       await botsSvc.api.setBotSkillInclusion(botAlpha.id, { source: 'library', id: '1' }, 'include')

@@ -37,6 +37,10 @@ export const EXTERNAL_SKILL_MAX_INLINE_TEXT_BYTES = 512 * 1024
 export const EXTERNAL_SKILL_MAX_SCAN_DEPTH = 4
 export const EXTERNAL_SKILL_MAX_BUNDLES_PER_SOURCE = 500
 
+/** Validation caps for removable per-bot Skill Library amendments. */
+export const BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS = 65_536
+export const BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS = 240
+
 export const EXTERNAL_SKILL_IGNORED_DIR_NAMES: ReadonlySet<string> = new Set([
   '.git',
   '.hg',
@@ -194,6 +198,56 @@ export function validateExternalSkillName(
   return { ok: true, name: trimmed }
 }
 
+// eslint-disable-next-line no-control-regex
+const AMENDMENT_CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g
+
+/**
+ * Validate required Markdown content for a per-bot Skill Library amendment
+ * (non-empty trimmed Markdown, <= `BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS` = 65,536 chars).
+ */
+export function validateBotSkillAmendmentContent(
+  content: unknown,
+): { ok: true; content: string } | { ok: false; error: string } {
+  if (typeof content !== 'string') {
+    return { ok: false, error: 'Amendment content is required.' }
+  }
+  const trimmed = content.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Amendment content is required.' }
+  }
+  if (trimmed.length > BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Amendment content must be ${BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS} characters or fewer (${trimmed.length}/${BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS}).`,
+    }
+  }
+  return { ok: true, content: trimmed }
+}
+
+/**
+ * Validate and normalize an optional single-line summary for a per-bot Skill Library amendment
+ * (control characters stripped, line breaks/tabs collapsed to single spaces, trimmed, <= 240 chars).
+ */
+export function validateBotSkillAmendmentSummary(
+  summary: unknown,
+): { ok: true; summary: string } | { ok: false; error: string } {
+  if (summary === undefined || summary === null) {
+    return { ok: true, summary: '' }
+  }
+  if (typeof summary !== 'string') {
+    return { ok: false, error: 'Amendment summary must be a string.' }
+  }
+  const stripped = summary.replace(AMENDMENT_CONTROL_CHARS_RE, '')
+  const normalized = normalizeSkillDescription(stripped)
+  if (normalized.length > BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Amendment summary must be ${BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS} characters or fewer (${normalized.length}/${BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS}).`,
+    }
+  }
+  return { ok: true, summary: normalized }
+}
+
 /** Build the opaque local Electron media URL for a profile Skill Library attachment. */
 export function libraryAttachmentMediaUrl(attachmentId: string): string {
   return `${BOT_MEDIA_PROTOCOL}://library-attachment/${encodeURIComponent(attachmentId)}`
@@ -283,6 +337,35 @@ export interface ProfileSkillBotRef {
   includedViaAllBots: boolean
 }
 
+/** Per-bot text amendment attached to a managed Skill Library skill (shown on Skill Library detail). */
+export interface ProfileSkillAmendmentDetail {
+  botId: string
+  botName: string
+  parentBotId: string | null
+  profileSkillId: number
+  summary: string
+  content: string
+  active: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+/** Per-bot amendment metadata attached to a Bot Knowledge inclusion item. */
+export interface BotSkillInclusionAmendment {
+  summary: string
+  content: string
+  active: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+/** Result returned when removing a bot's amendment from a managed Skill Library skill. */
+export interface RemoveBotSkillAmendmentResult {
+  removed: boolean
+  botId: string
+  profileSkillId: number
+}
+
 /** Managed profile-level Skill Library entry summary. */
 export interface ProfileSkillSummary {
   source: 'library'
@@ -297,6 +380,7 @@ export interface ProfileSkillSummary {
   effectiveBotCount: number
   explicitIncludeCount: number
   optedOutBotCount: number
+  amendmentCount: number
   conflicts: SkillConflictInfo[]
   createdAt: number
   updatedAt: number
@@ -336,6 +420,7 @@ export interface ProfileSkillDetail {
   skill: ProfileSkillSummary
   attachments: ProfileSkillAttachmentRecord[]
   bots: ProfileSkillBotRef[]
+  amendments: ProfileSkillAmendmentDetail[]
 }
 
 export interface ExternalSkillDetail {
@@ -391,6 +476,7 @@ export interface BotSkillInclusionItem {
   sourceId?: string
   sourceLabel?: string
   relativePath?: string
+  amendment?: BotSkillInclusionAmendment | null
   updatedAt: number
   lastUsedAt: number | null
 }
@@ -417,6 +503,9 @@ export interface LibrarySkillDeleteImpact {
   effectiveBotCount: number
   effectiveBots: Array<{ id: string; name: string; via: 'explicit' | 'inherited' }>
   attachmentCount: number
+  /** Per-bot text amendments that will be cascade-deleted with this managed library skill. */
+  amendmentCount: number
+  amendedBotNames: string[]
   /** Active CLI Agent Templates referencing this managed library skill (fail preflight if deleted). */
   cliAgentTemplateCount?: number
   cliAgentTemplateNames?: string[]

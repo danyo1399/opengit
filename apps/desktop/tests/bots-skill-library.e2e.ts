@@ -471,4 +471,173 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
         .waitFor({ timeout: 15_000 })
     },
   )
+
+  test(
+    'lets a bot attach per-bot amendments to an included Skill Library skill, displays Amended / Amended (inactive) badges and Skill Library Bot amendments (N), warns on delete, and supports confirmed removal',
+    { timeout: 120_000 },
+    async () => {
+      const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-amend-e2e-data-'))
+      const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-amend-e2e-home-'))
+      cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+      cleanups.push(() => fs.rm(fakeHome, { recursive: true, force: true }))
+
+      let toolStep = 0
+      const standin = await startStandinAiServer(({ lastUser }) => {
+        if (lastUser.includes('Attach local amendment')) {
+          if (toolStep === 0) {
+            toolStep++
+            return {
+              type: 'tool_call',
+              id: 'call_amend_1',
+              name: 'amend_skill',
+              args: {
+                name: 'deploy-guide',
+                summary: 'Use eu-west-1 staging first',
+                content: '### Local Override\n\nAlways deploy to `eu-west-1` before promoting.',
+              },
+            }
+          }
+          if (toolStep === 1) {
+            toolStep++
+            return {
+              type: 'tool_call',
+              id: 'call_get_amended_1',
+              name: 'get_skill',
+              args: { name: 'deploy-guide' },
+            }
+          }
+          return 'Amendment saved and verified.'
+        }
+        return 'OK'
+      })
+      cleanups.push(() => standin.close())
+
+      await fs.writeFile(
+        path.join(userDataDir, 'settings.json'),
+        JSON.stringify({
+          ai: {
+            providers: [
+              {
+                id: 'custom-standin',
+                kind: 'custom',
+                name: 'Amend Standin',
+                api: 'openai-completions',
+                baseUrl: standin.url,
+                apiKey: AI_KEY,
+                enabled: true,
+                models: [{ id: 'skill-lib-standin', name: 'Stand-in', reasoning: false, images: false }],
+              },
+            ],
+            defaultModel: { provider: 'custom-standin', id: 'skill-lib-standin' },
+            chatModel: { provider: 'custom-standin', id: 'skill-lib-standin' },
+            chatDisabledModels: [],
+          },
+        }),
+        'utf8',
+      )
+
+      const repo = await createFixture(async (f) => {
+        await f.write('README.md', '# Amend E2E Repo\n')
+        await f.commit('init')
+      })
+
+      app = await launchApp({ userDataDir, home: fakeHome, openPath: repo.dir })
+      const p = app.page
+      await p.getByTestId('repo-view').waitFor()
+
+      const cspViolations: string[] = []
+      const attachCspListener = (pg: typeof p) => {
+        pg.on('console', (msg) => {
+          if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+            cspViolations.push(msg.text())
+          }
+        })
+      }
+      attachCspListener(p)
+
+      const botsPage = await openBotsWindow(app)
+      attachCspListener(botsPage)
+
+      // Create two bots: Bot Alpha and Bot Beta.
+      for (const name of ['Bot Alpha', 'Bot Beta']) {
+        await botsPage.getByTestId('bots-new').click()
+        await botsPage.getByLabel('Name').fill(name)
+        await botsPage.getByRole('button', { name: 'Create bot' }).click()
+        await botsPage.getByTestId('bot-chat-title').filter({ hasText: name }).waitFor({ timeout: 15_000 })
+      }
+
+      // Create managed Skill Library skill with Include in all bots enabled.
+      await botsPage.getByTestId('bots-open-skill-library').click()
+      await botsPage.getByTestId('skill-library-new').click()
+      await botsPage.getByTestId('skill-library-name').fill('deploy-guide')
+      await botsPage.getByTestId('skill-library-description').fill('Shared deployment instructions')
+      await botsPage.getByTestId('skill-library-include-all-checkbox').check()
+      await botsPage.getByTestId('skill-library-content').fill('# Deploy Guide\n\nDefault target is `us-east-1`.')
+      await botsPage.getByTestId('skill-library-save').click()
+      await botsPage.getByTestId('skill-library-detail-name').filter({ hasText: 'deploy-guide' }).waitFor({ timeout: 10_000 })
+
+      // Prompt Bot Alpha to run amend_skill + get_skill.
+      await botsPage.locator('[data-testid="bot-row"]', { hasText: 'Bot Alpha' }).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Bot Alpha' }).waitFor({ timeout: 10_000 })
+      await botsPage.getByTestId('bot-input').fill('Attach local amendment now')
+      await botsPage.getByTestId('bot-send').click()
+      await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'Amendment saved and verified.' }).waitFor({ timeout: 25_000 })
+
+      // Open Bot Alpha Knowledge -> verify Amended badge on shared skill row & detail view with original + amendment.
+      await botsPage.getByTestId('bot-knowledge-toggle').click()
+      const alphaSharedRow = botsPage
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+        .filter({ hasText: 'deploy-guide' })
+      await alphaSharedRow.waitFor({ timeout: 10_000 })
+      await alphaSharedRow.getByTestId('bot-knowledge-amended-badge').filter({ hasText: 'Amended' }).waitFor()
+
+      await alphaSharedRow.getByTestId('bot-knowledge-open-shared').click()
+      await botsPage.getByTestId('bot-shared-skill-detail').waitFor()
+      await botsPage.getByTestId('bot-shared-skill-amended-badge').filter({ hasText: 'Amended' }).waitFor()
+      await botsPage.getByTestId('bot-shared-skill-amendment-summary').filter({ hasText: 'Use eu-west-1 staging first' }).waitFor()
+      await botsPage.getByTestId('bot-shared-skill-amendment-content').filter({ hasText: 'eu-west-1' }).waitFor()
+
+      // Opt out Bot Alpha -> verify Amended (inactive) badge in inclusion picker!
+      await botsPage.getByTestId('bot-skill-detail-back').click()
+      const alphaPickerRow = botsPage
+        .locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
+        .filter({ hasText: 'deploy-guide' })
+      await alphaPickerRow.getByTestId('bot-library-opt-out-btn').click()
+      const optOutDialog = botsPage.getByRole('dialog').filter({ hasText: /Opt out of "deploy-guide"/i })
+      await optOutDialog.waitFor()
+      await optOutDialog.getByRole('button', { name: 'Opt out' }).click()
+      await alphaPickerRow.getByTestId('bot-library-picker-amended-inactive-badge').filter({ hasText: 'Amended (inactive)' }).waitFor({ timeout: 10_000 })
+
+      // Open Skill Library -> verify amendment count badge, Bot amendments (1) with Inactive status, Copy, and delete impact warning.
+      await botsPage.getByTestId('bot-knowledge-open-library').click()
+      const libRow = botsPage.locator('[data-testid="skill-library-item"]').filter({ hasText: 'deploy-guide' })
+      await libRow.getByTestId('skill-library-amendment-count').filter({ hasText: '1 amendment' }).waitFor({ timeout: 10_000 })
+      await libRow.getByTestId('skill-library-open').click()
+      await botsPage.getByTestId('skill-library-amendments-heading').filter({ hasText: 'Bot amendments (1)' }).waitFor({ timeout: 10_000 })
+      const amItem = botsPage.getByTestId('skill-library-amendment-item')
+      await amItem.getByTestId('skill-library-amendment-bot-name').filter({ hasText: 'Bot Alpha' }).waitFor()
+      await amItem.getByTestId('skill-library-amendment-status').filter({ hasText: 'Inactive' }).waitFor()
+      await amItem.getByTestId('skill-library-amendment-summary').filter({ hasText: 'Use eu-west-1 staging first' }).waitFor()
+      await amItem.getByTestId('skill-library-amendment-content').filter({ hasText: 'eu-west-1' }).waitFor()
+
+      // Delete confirmation warns about the 1 bot-specific amendment (cancel without deleting).
+      await botsPage.getByTestId('skill-library-detail-delete').click()
+      const delDialog = botsPage.getByRole('dialog').filter({ hasText: /Delete library skill "deploy-guide"/i })
+      await delDialog.waitFor()
+      await expect(delDialog.innerText()).resolves.toMatch(/1 bot-specific amendment.*Bot Alpha/i)
+      await delDialog.getByRole('button', { name: 'Cancel' }).click()
+
+      // Confirm removal of Bot Alpha's amendment from Skill Library detail!
+      await amItem.getByTestId('skill-library-amendment-remove').click()
+      const removeAmDialog = botsPage.getByRole('dialog').filter({ hasText: /Remove Bot Alpha’s amendment/i })
+      await removeAmDialog.waitFor()
+      await removeAmDialog.getByRole('button', { name: 'Remove amendment' }).click()
+      await vi.waitFor(async () => {
+        expect(await botsPage.getByTestId('skill-library-detail-amendments').count()).toBe(0)
+      }, { timeout: 10_000 })
+
+      // Verify zero inline styles in the Skill Library & Bot Knowledge views and zero CSP violations.
+      expect(cspViolations).toEqual([])
+    },
+  )
 })

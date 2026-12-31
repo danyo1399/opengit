@@ -56,6 +56,7 @@ import {
   type ExternalSkillSourceRecord,
   type ExternalSkillSourceRescanResult,
   type MessageQuote,
+  type RemoveBotSkillAmendmentResult,
   type SaveBotMemoryInput,
   type SaveBotMemoryResult,
   type SaveBotSkillInput,
@@ -274,6 +275,7 @@ export interface BotStoreState {
     librarySkillId: number,
     options?: { name?: string },
   ) => Promise<DuplicateLibrarySkillToBotResult>
+  removeBotSkillAmendment: (botId: string, librarySkillId: number) => Promise<RemoveBotSkillAmendmentResult>
   addExternalSkillSource: (input: { rootPath: string; label?: string }) => Promise<ExternalSkillSourceRecord>
   setExternalSkillSourceEnabled: (sourceId: string, enabled: boolean) => Promise<ExternalSkillSourceRecord>
   removeExternalSkillSource: (sourceId: string) => Promise<boolean>
@@ -2464,6 +2466,18 @@ export const useBots = create<BotStoreState>()((set, get) => {
       void get().loadBotAttachments(botId, { force: true })
       void get().loadBotSkillInclusions(botId, { force: true })
       return created
+    },
+
+    removeBotSkillAmendment: async (botId, librarySkillId) => {
+      const result = await api.bots.removeBotSkillAmendment(botId, librarySkillId)
+      set((state) => ({
+        skillLibraryRevision: state.skillLibraryRevision + 1,
+      }))
+      void get().loadBotSkillInclusions(botId, { force: true })
+      if (get().skillLibraryLoaded) {
+        void get().loadSkillLibrary({ force: true })
+      }
+      return result
     },
 
     addExternalSkillSource: async (input) => {

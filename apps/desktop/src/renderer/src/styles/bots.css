@@ -3083,6 +3083,91 @@
   color: var(--danger);
 }
 
+.og-bots__knowledge-badge--amended {
+  background: color-mix(in srgb, #a855f7 16%, transparent);
+  color: #9333ea;
+}
+
+.og-bots__knowledge-badge--amended-inactive {
+  background: color-mix(in srgb, var(--text-muted) 16%, transparent);
+  color: var(--text-muted);
+}
+
+.og-bots__skill-amendments-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.og-bots__skill-amendments-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.og-bots__skill-amendment-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, #a855f7 32%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, #a855f7 5%, var(--bg-panel));
+}
+
+.og-bots__skill-amendment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.og-bots__skill-amendment-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.og-bots__skill-amendment-bot-name {
+  font-weight: 600;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+}
+
+.og-bots__skill-amendment-updated {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-bots__skill-amendment-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-bots__skill-amendment-precedence {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-bots__skill-amendment-summary {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.og-bots__skill-amendment-content {
+  font-size: var(--font-size-sm);
+}
+
 .og-bots__skill-toggle-row {
   display: flex;
   align-items: flex-start;

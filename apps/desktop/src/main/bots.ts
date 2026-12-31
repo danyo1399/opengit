@@ -10899,6 +10899,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         onSkillLoaded: ({ botId, source, skillRef }) => {
           suppressPendingSkillNotice(botId, source, skillRef, session)
         },
+        onSkillAmendmentChanged: ({ botId, action }) => {
+          broadcastKnowledge(botId)
+          broadcastSkillLibrary({
+            reason: action === 'saved' ? 'skill-amendment-saved' : 'skill-amendment-removed',
+            at: now(),
+            affectedBotIds: [botId],
+          })
+        },
       })
       registerSkillScriptBotTools(registry, {
         getDb: ensureDb,
@@ -14288,6 +14296,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       skillLibraryService.copyBotSkillToLibrary(botId, knowledgeId, opts),
     duplicateLibrarySkillToBot: (botId, librarySkillId, opts) =>
       skillLibraryService.duplicateLibrarySkillToBot(botId, librarySkillId, opts),
+    removeBotSkillAmendment: (botId, librarySkillId) =>
+      skillLibraryService.removeBotSkillAmendment(botId, librarySkillId),
     listExternalSkillSources: () => skillLibraryService.listExternalSkillSources(),
     addExternalSkillSource: (input) => skillLibraryService.addExternalSkillSource(input),
     setExternalSkillSourceEnabled: (sourceId, enabled) =>
@@ -15011,6 +15021,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
       onSkillLoaded: ({ botId, source, skillRef }) => {
         suppressPendingSkillNotice(botId, source, skillRef)
+      },
+      onSkillAmendmentChanged: ({ botId, action }) => {
+        broadcastKnowledge(botId)
+        broadcastSkillLibrary({
+          reason: action === 'saved' ? 'skill-amendment-saved' : 'skill-amendment-removed',
+          at: now(),
+          affectedBotIds: [botId],
+        })
       },
     })
     registerSkillScriptBotTools(sharedCatalog, {

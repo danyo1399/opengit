@@ -341,10 +341,11 @@ async function createBotsEnv(options?: {
   cleanups.push(() => eventBus.dispose())
   const fakePi = options?.backend ? null : createFakePiBackend()
   const events: Array<{ botId: string; event: unknown }> = []
+  const toolCatalog = new BotToolRegistry()
   const svc = createBotsApi({
     backend: options?.backend ?? fakePi!.backend,
     dataDir: () => dataDir,
-    toolCatalog: new BotToolRegistry(),
+    toolCatalog,
     eventBus,
     defaultExternalSkillsDir: externalDefaultDir,
     initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, recordAiExchanges: true },
@@ -356,6 +357,7 @@ async function createBotsEnv(options?: {
     dataDir,
     svc,
     bots: svc.api,
+    toolCatalog,
     events,
     fakePi,
     openDb: () => {
@@ -368,7 +370,7 @@ async function createBotsEnv(options?: {
 
 describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
   it('upgrades a real v28 database to v29 with PK, FK cascade, nullable notified_hash, and zero backfill', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(36)
+    expect(BOTS_SCHEMA_VERSION).toBe(37)
     const dir = await makeTempDir('opengit-v28-v29-')
     const dbPath = path.join(dir, 'bots.sqlite')
 
@@ -404,7 +406,7 @@ describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
     // Re-open with openBotsDb -> upgrades v28 -> v29 cleanly.
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(36)
+    expect(db.getSchemaVersion()).toBe(37)
 
     // No backfill: existing bots start with 0 load records.
     expect(db.listLoadedSkillsForBot('bot-owner')).toEqual([])
@@ -1323,4 +1325,121 @@ describe('CLI-backed bot parity: <turn-instructions> prefix, deferred ack/retry,
     const turnsAfter5 = (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt')
     expect(turnsAfter5[4].prompt).not.toContain('Stale loaded skills')
   }, 30_000)
+})
+
+describe('Per-bot Skill Library amendment fingerprints and stale-skill notices (Issue #234)', () => {
+  it('keeps unamended library fingerprints byte-identical to pre-v37 hashes and distinguishes self vs team-leader/owner/shared changes', async () => {
+    const env = await createBotsEnv()
+    const leader = await env.bots.create({ name: 'Leader', about: '' })
+    const member = await env.bots.create({ name: 'Member', about: '', parentBotId: leader.id })
+
+    const lib = await env.bots.saveLibrarySkill({
+      name: 'release-gate',
+      description: 'Release gate rules',
+      content: '# Release Gate\n\nFollow the checklist.',
+    })
+    await env.bots.setBotSkillInclusion(leader.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    await env.bots.setBotSkillInclusion(member.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+
+    const db = env.openDb()
+    const profileSkill = db.skillLibrary.getProfileSkill(lib.skill.id)!
+    const attachments = db.skillLibrary.listProfileAttachments(lib.skill.id)
+
+    // 1. Unamended library skill fingerprint is byte-identical to pre-v37 computeSkillFingerprint without amendment key.
+    const preV37Hash = computeSkillFingerprint({
+      source: 'library',
+      name: profileSkill.name,
+      description: profileSkill.description,
+      content: profileSkill.content,
+      attachments: [],
+    })
+    const unamendedHash = computeLibrarySkillFingerprint(profileSkill, attachments)
+    const unamendedNullHash = computeLibrarySkillFingerprint(profileSkill, attachments, null)
+    expect(unamendedHash).toBe(preV37Hash)
+    expect(unamendedNullHash).toBe(preV37Hash)
+
+    // Simulate pre-v37 loaded row -> zero spurious stale notices after upgrade!
+    db.upsertLoadedSkill({
+      botId: member.id,
+      source: 'library',
+      skillRef: String(lib.skill.id),
+      skillNameAtLoad: lib.skill.name,
+      loadedHash: preV37Hash,
+    })
+    expect(detectStaleLoadedSkillsForBot(db, member.id)).toEqual([])
+
+    const exec = (botId: string, toolName: string, args: Record<string, unknown>) =>
+      env.toolCatalog.executeTool(toolName, args, {
+        botId,
+        homeDir: env.svc.getBotContext(botId)!.homeDir,
+        profileIdentity: {
+          profileId: 'p1',
+          profileName: 'Default',
+          authorName: 'Test',
+          email: 'test@example.com',
+        },
+        emit: () => undefined,
+      })
+
+    // 2. Self amend_skill updates own loaded row -> NO spurious self stale notice!
+    const selfAmend = await exec(member.id, 'amend_skill', {
+      name: 'release-gate',
+      summary: 'Self fix',
+      content: 'Run smoke test first.',
+    })
+    expect(selfAmend.isError).toBeFalsy()
+    expect(detectStaleLoadedSkillsForBot(db, member.id)).toEqual([])
+
+    // 3. Self remove_skill_amendment updates own loaded row -> NO spurious self stale notice!
+    const selfRemove = await exec(member.id, 'remove_skill_amendment', { name: 'release-gate' })
+    expect(selfRemove.isError).toBeFalsy()
+    expect(detectStaleLoadedSkillsForBot(db, member.id)).toEqual([])
+
+    // 4. Team-leader botId amend_skill leaves member's loaded row untouched -> member DOES get stale notice!
+    const leaderAmend = await exec(leader.id, 'amend_skill', {
+      botId: member.id,
+      name: 'release-gate',
+      summary: 'Leader override',
+      content: 'Verify staging metrics before deploy.',
+    })
+    expect(leaderAmend.isError).toBeFalsy()
+    const staleAfterLeader = detectStaleLoadedSkillsForBot(db, member.id)
+    expect(staleAfterLeader).toHaveLength(1)
+    expect(staleAfterLeader[0]).toMatchObject({
+      kind: 'updated',
+      source: 'library',
+      handle: formatSkillHandle('library', lib.skill.id),
+    })
+
+    // Member re-loads skill via get_skill -> loaded hash now includes the amendment -> no longer stale!
+    const reload = await exec(member.id, 'get_skill', { name: 'release-gate' })
+    expect(reload.isError).toBeFalsy()
+    expect(detectStaleLoadedSkillsForBot(db, member.id)).toEqual([])
+
+    // 5. Owner UI removeBotSkillAmendment leaves member's loaded row untouched -> member DOES get stale notice!
+    await env.bots.removeBotSkillAmendment(member.id, lib.skill.id)
+    const staleAfterOwnerRemove = detectStaleLoadedSkillsForBot(db, member.id)
+    expect(staleAfterOwnerRemove).toHaveLength(1)
+    expect(staleAfterOwnerRemove[0].kind).toBe('updated')
+
+    // 6. Member amends again, reloads, then shared skill is edited -> member DOES get stale notice, AND amendment survives!
+    await exec(member.id, 'amend_skill', {
+      name: 'release-gate',
+      summary: 'Keep local note',
+      content: 'Local check',
+    })
+    await exec(member.id, 'get_skill', { name: 'release-gate' })
+    expect(detectStaleLoadedSkillsForBot(db, member.id)).toEqual([])
+
+    await env.bots.saveLibrarySkill({
+      id: lib.skill.id,
+      name: 'release-gate',
+      description: 'Release gate rules v2',
+      content: '# Release Gate v2\n\nUpdated upstream instructions.',
+    })
+    const staleAfterUpstreamEdit = detectStaleLoadedSkillsForBot(db, member.id)
+    expect(staleAfterUpstreamEdit).toHaveLength(1)
+    expect(staleAfterUpstreamEdit[0].kind).toBe('updated')
+    expect(db.skillLibrary.getAmendment(member.id, lib.skill.id)?.content).toBe('Local check')
+  })
 })

@@ -19,6 +19,8 @@ import {
   formatLibraryAttachmentHandle,
   isValidBotSkillInclusionMode,
   isValidSharedSkillSourceKind,
+  validateBotSkillAmendmentContent,
+  validateBotSkillAmendmentSummary,
   type BotSkillInclusionMode,
   type ExternalSkillFileEntry,
   type ExternalSkillStatus,
@@ -83,6 +85,28 @@ export interface BotSkillInclusionRowRecord {
   includedAt: number | null
   updatedAt: number
   lastUsedAt: number | null
+}
+
+export interface BotSkillAmendmentRowRecord {
+  botId: string
+  profileSkillId: number
+  summary: string
+  content: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface UpsertBotSkillAmendmentInput {
+  botId: string
+  profileSkillId: number
+  summary?: string | null
+  content: string
+  now?: number
+}
+
+export interface UpsertBotSkillAmendmentResult {
+  amendment: BotSkillAmendmentRowRecord
+  updated: boolean
 }
 
 export interface UpsertProfileSkillInput {
@@ -246,6 +270,14 @@ export interface SkillLibraryDb {
   ): void
   deleteInclusionsForSkill(skillSource: SharedSkillSourceKind, skillRefId: string): number
 
+  // Per-bot Skill Library amendments (schema v37+)
+  getAmendment(botId: string, profileSkillId: number): BotSkillAmendmentRowRecord | null
+  listAmendmentsForBot(botId: string): BotSkillAmendmentRowRecord[]
+  listAmendmentsForSkill(profileSkillId: number): BotSkillAmendmentRowRecord[]
+  listAllAmendments(): BotSkillAmendmentRowRecord[]
+  upsertAmendment(input: UpsertBotSkillAmendmentInput): UpsertBotSkillAmendmentResult
+  deleteAmendment(botId: string, profileSkillId: number): BotSkillAmendmentRowRecord | null
+
   // Profile UI state flag helpers
   getUiFlag(key: string): string | null
   setUiFlag(key: string, value: string, now?: number): void
@@ -382,6 +414,17 @@ function rowToInclusion(row: Record<string, unknown>): BotSkillInclusionRowRecor
     includedAt: row.included_at === null || row.included_at === undefined ? null : Number(row.included_at),
     updatedAt: Number(row.updated_at ?? 0),
     lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
+  }
+}
+
+function rowToAmendment(row: Record<string, unknown>): BotSkillAmendmentRowRecord {
+  return {
+    botId: String(row.bot_id),
+    profileSkillId: Number(row.profile_skill_id),
+    summary: String(row.summary ?? ''),
+    content: String(row.content ?? ''),
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
   }
 }
 
@@ -553,6 +596,31 @@ export function createSkillLibraryDb(db: SqliteDatabase): SkillLibraryDb {
   `)
   const stmtDeleteInclusionsForSkill = db.prepare(
     'DELETE FROM bot_skill_inclusions WHERE skill_source = ? AND skill_ref_id = ?',
+  )
+
+  // Per-bot Skill Library amendments statements
+  const stmtGetAmendment = db.prepare(
+    'SELECT * FROM bot_skill_amendments WHERE bot_id = ? AND profile_skill_id = ?',
+  )
+  const stmtListAmendmentsForBot = db.prepare(
+    'SELECT * FROM bot_skill_amendments WHERE bot_id = ? ORDER BY updated_at DESC, profile_skill_id ASC',
+  )
+  const stmtListAmendmentsForSkill = db.prepare(
+    'SELECT * FROM bot_skill_amendments WHERE profile_skill_id = ? ORDER BY updated_at DESC, bot_id ASC',
+  )
+  const stmtListAllAmendments = db.prepare(
+    'SELECT * FROM bot_skill_amendments ORDER BY updated_at DESC, profile_skill_id ASC, bot_id ASC',
+  )
+  const stmtUpsertAmendment = db.prepare(`
+    INSERT INTO bot_skill_amendments (bot_id, profile_skill_id, summary, content, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(bot_id, profile_skill_id) DO UPDATE SET
+      summary = excluded.summary,
+      content = excluded.content,
+      updated_at = excluded.updated_at
+  `)
+  const stmtDeleteAmendment = db.prepare(
+    'DELETE FROM bot_skill_amendments WHERE bot_id = ? AND profile_skill_id = ?',
   )
 
   // UI state statements (reusing existing bot_ui_state table)
@@ -1332,6 +1400,67 @@ export function createSkillLibraryDb(db: SqliteDatabase): SkillLibraryDb {
     deleteInclusionsForSkill(skillSource, skillRefId) {
       const res = stmtDeleteInclusionsForSkill.run(skillSource, skillRefId)
       return Number(res.changes)
+    },
+
+    // Per-bot Skill Library amendments
+    getAmendment(botId, profileSkillId) {
+      if (!botId || !Number.isInteger(profileSkillId) || profileSkillId <= 0) return null
+      const row = stmtGetAmendment.get(botId, profileSkillId)
+      return row ? rowToAmendment(row) : null
+    },
+
+    listAmendmentsForBot(botId) {
+      if (!botId) return []
+      return stmtListAmendmentsForBot.all(botId).map(rowToAmendment)
+    },
+
+    listAmendmentsForSkill(profileSkillId) {
+      if (!Number.isInteger(profileSkillId) || profileSkillId <= 0) return []
+      return stmtListAmendmentsForSkill.all(profileSkillId).map(rowToAmendment)
+    },
+
+    listAllAmendments() {
+      return stmtListAllAmendments.all().map(rowToAmendment)
+    },
+
+    upsertAmendment(input) {
+      if (!input.botId || !input.botId.trim()) {
+        throw new Error('botId is required for skill amendment.')
+      }
+      if (!Number.isInteger(input.profileSkillId) || input.profileSkillId <= 0) {
+        throw new Error('profileSkillId must be a positive integer.')
+      }
+      const contentCheck = validateBotSkillAmendmentContent(input.content)
+      if (!contentCheck.ok) throw new Error(contentCheck.error)
+      const summaryCheck = validateBotSkillAmendmentSummary(input.summary)
+      if (!summaryCheck.ok) throw new Error(summaryCheck.error)
+      const now = input.now ?? Date.now()
+      return runTx(() => {
+        const existing = stmtGetAmendment.get(input.botId, input.profileSkillId)
+        stmtUpsertAmendment.run(
+          input.botId,
+          input.profileSkillId,
+          summaryCheck.summary,
+          contentCheck.content,
+          now,
+          now,
+        )
+        const saved = stmtGetAmendment.get(input.botId, input.profileSkillId)
+        return {
+          amendment: rowToAmendment(saved!),
+          updated: Boolean(existing),
+        }
+      }, 'IMMEDIATE')
+    },
+
+    deleteAmendment(botId, profileSkillId) {
+      if (!botId || !Number.isInteger(profileSkillId) || profileSkillId <= 0) return null
+      return runTx(() => {
+        const existing = stmtGetAmendment.get(botId, profileSkillId)
+        if (!existing) return null
+        stmtDeleteAmendment.run(botId, profileSkillId)
+        return rowToAmendment(existing)
+      }, 'IMMEDIATE')
     },
 
     getUiFlag(key) {

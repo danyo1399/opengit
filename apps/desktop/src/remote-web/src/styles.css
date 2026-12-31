@@ -3785,6 +3785,79 @@ body,
   color: var(--warning, #d97706);
 }
 
+.rw-pill--amended {
+  background: color-mix(in srgb, #a855f7 18%, transparent);
+  color: #c084fc;
+}
+
+.rw-pill--amended-inactive {
+  background: color-mix(in srgb, var(--text-muted) 18%, transparent);
+  color: var(--text-muted);
+}
+
+.rw-skill-amendments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rw-skill-amendments__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rw-skill-amendment-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, #a855f7 32%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, #a855f7 6%, var(--bg-panel));
+}
+
+.rw-skill-amendment-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rw-skill-amendment-card__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rw-skill-amendment-card__bot {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.rw-skill-amendment-card__precedence {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.rw-skill-amendment-card__summary {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.rw-skill-amendment-card__content {
+  font-size: 13px;
+}
+
 .rw-knowledge-item--clickable {
   padding: 0;
 }

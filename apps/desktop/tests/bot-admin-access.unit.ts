@@ -158,8 +158,8 @@ describe('Bot admin access — schema migration, authorization, workflow exclusi
 
     const db = openBotsDb(dbPath)
     try {
-      expect(BOTS_SCHEMA_VERSION).toBe(36)
-      expect(db.getSchemaVersion()).toBe(36)
+      expect(BOTS_SCHEMA_VERSION).toBe(37)
+      expect(db.getSchemaVersion()).toBe(37)
       const existing = db.getBot('existing-bot')
       expect(existing).not.toBeNull()
       expect(existing!.adminAccess).toBe(false)
@@ -666,6 +666,52 @@ describe('Bot admin access — schema migration, authorization, workflow exclusi
           confirm: true,
         })).isError,
       ).toBe(true)
+
+      // Issue #234 coordination: admin_update_library_skill preserves per-bot amendments, and
+      // admin_delete_library_skill reports amendmentCount in impact preview and cascades amendments on confirm.
+      const amendableSkill = await execAs(adminBot, 'admin_create_library_skill', {
+        name: 'admin-amended-skill',
+        description: 'Managed skill with per-bot amendment',
+        content: '# Upstream v1',
+        includeInAllBots: true,
+      })
+      expect(amendableSkill.isError).toBeFalsy()
+      const amendableSkillId = (amendableSkill.details as { skill: { id: number } }).skill.id
+      const botAmended = await execAs(regularBot, 'amend_skill', {
+        name: 'admin-amended-skill',
+        summary: 'Regular bot local adjustment',
+        content: 'Use local endpoint for testing.',
+      })
+      expect(botAmended.isError).toBeFalsy()
+
+      const adminUpdated = await execAs(adminBot, 'admin_update_library_skill', {
+        skillId: amendableSkillId,
+        name: 'admin-amended-skill',
+        description: 'Managed skill v2',
+        content: '# Upstream v2',
+      })
+      expect(adminUpdated.isError).toBeFalsy()
+      const regularAfterAdminUpdate = await execAs(regularBot, 'get_skill', { name: 'admin-amended-skill' })
+      expect(regularAfterAdminUpdate.text).toContain('# Upstream v2')
+      expect(regularAfterAdminUpdate.text).toContain('Use local endpoint for testing.')
+
+      const deletePreview = await execAs(adminBot, 'admin_delete_library_skill', {
+        skillId: amendableSkillId,
+      })
+      expect(deletePreview.isError).toBeFalsy()
+      expect(
+        (deletePreview.details as { impact?: { amendmentCount?: number; amendedBotNames?: string[] } }).impact,
+      ).toMatchObject({
+        amendmentCount: 1,
+        amendedBotNames: [regularBot.name],
+      })
+
+      const deleteConfirmed = await execAs(adminBot, 'admin_delete_library_skill', {
+        skillId: amendableSkillId,
+        confirm: true,
+      })
+      expect(deleteConfirmed.isError).toBeFalsy()
+      expect(bots.getDb()!.skillLibrary.listAmendmentsForSkill(amendableSkillId)).toHaveLength(0)
 
       // --- DOMAIN 4: MCP SERVERS & MANAGED SECRETS ---
       const secretsRes = await execAs(adminBot, 'admin_list_secrets')

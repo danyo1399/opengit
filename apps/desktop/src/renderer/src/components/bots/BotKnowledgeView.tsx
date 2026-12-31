@@ -605,6 +605,7 @@ function IncludedSharedSkillDetailView({
   onBackToKnowledge,
   onDuplicateToBot,
   onOpenInLibrary,
+  onRemoveAmendment,
   onUnlinkOrOptOut,
   onPreviewImage,
 }: {
@@ -615,6 +616,7 @@ function IncludedSharedSkillDetailView({
   onBackToKnowledge: () => void
   onDuplicateToBot?: () => void
   onOpenInLibrary?: () => void
+  onRemoveAmendment?: () => void
   onUnlinkOrOptOut: () => void
   onPreviewImage?: (item: ImagePreviewItem) => void
 }) {
@@ -622,6 +624,7 @@ function IncludedSharedSkillDetailView({
   const managedDetail = detail?.source === 'library' ? detail : null
   const externalDetail = detail?.source === 'external' ? detail : null
   const displayName = entry.name ?? entry.relativePath ?? entry.id
+  const amendment = !isExternal ? (entry.amendment ?? null) : null
 
   return (
     <>
@@ -694,6 +697,14 @@ function IncludedSharedSkillDetailView({
               data-testid="bot-shared-skill-all-bots-badge"
             >
               Included via all bots
+            </span>
+          )}
+          {amendment && (
+            <span
+              className="og-bots__knowledge-badge og-bots__knowledge-badge--amended"
+              data-testid="bot-shared-skill-amended-badge"
+            >
+              Amended
             </span>
           )}
           <h2 className="og-bots__skill-detail-name" data-testid="bot-skill-detail-name" title={displayName}>
@@ -842,6 +853,57 @@ function IncludedSharedSkillDetailView({
                   copyCodeBlocks
                 />
               </div>
+            )}
+
+            {amendment && (
+              <section
+                className="og-bots__skill-amendment-card"
+                aria-label="Bot-specific amendment"
+                data-testid="bot-shared-skill-amendment"
+              >
+                <div className="og-bots__skill-amendment-head">
+                  <div className="og-bots__skill-amendment-title-group">
+                    <span className="og-bots__knowledge-badge og-bots__knowledge-badge--amended">
+                      Bot-specific amendment
+                    </span>
+                    <span className="og-bots__skill-amendment-updated" data-testid="bot-shared-skill-amendment-updated">
+                      Updated {new Date(amendment.updatedAt).toLocaleString()}
+                    </span>
+                  </div>
+                  {onRemoveAmendment && (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      icon={Trash2}
+                      disabled={degraded}
+                      data-testid="bot-shared-skill-remove-amendment"
+                      onClick={onRemoveAmendment}
+                    >
+                      Remove amendment
+                    </Button>
+                  )}
+                </div>
+                <p className="og-bots__skill-amendment-precedence">
+                  Supersedes conflicting details in the original shared skill above for this bot only.
+                </p>
+                {amendment.summary && (
+                  <p
+                    className="og-bots__skill-amendment-summary selectable"
+                    data-testid="bot-shared-skill-amendment-summary"
+                  >
+                    {amendment.summary}
+                  </p>
+                )}
+                <div className="og-bots__skill-amendment-content" data-testid="bot-shared-skill-amendment-content">
+                  <MarkdownView
+                    source={amendment.content}
+                    path=""
+                    repoPath=""
+                    onOpenFile={() => undefined}
+                    copyCodeBlocks
+                  />
+                </div>
+              </section>
             )}
           </>
         )}
@@ -1461,7 +1523,7 @@ export function BotKnowledgeView({
     if (!trimmedQuery) return includedSharedSkills
     const needle = trimmedQuery.toLowerCase()
     return includedSharedSkills.filter((entry) => {
-      const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''}`.toLowerCase()
+      const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''} ${entry.amendment?.summary ?? ''} ${entry.amendment?.content ?? ''}`.toLowerCase()
       return hay.includes(needle)
     })
   }, [includedSharedSkills, filter, trimmedQuery, activeTagFilter.length])
@@ -1642,6 +1704,26 @@ export function BotKnowledgeView({
     [bot.name, handleSetInclusion],
   )
 
+  const handleRemoveSkillAmendment = useCallback(
+    async (entry: BotSkillInclusionItem) => {
+      if (entry.source !== 'library' || !entry.amendment) return
+      const confirmed = await confirm({
+        title: `Remove amendment for "${entry.name ?? entry.id}"?`,
+        description: `This removes ${bot.name}’s bot-specific amendment and reverts it to the original shared Skill Library instructions. The shared skill and inclusion remain unchanged.`,
+        confirmLabel: 'Remove amendment',
+        danger: true,
+      })
+      if (!confirmed) return
+      try {
+        await useBots.getState().removeBotSkillAmendment(bot.id, Number(entry.id))
+        toast('info', `Removed amendment for "${entry.name ?? entry.id}"`, `${bot.name} now uses the original shared skill.`)
+      } catch (cause) {
+        toast('error', 'Could not remove amendment', errorMessage(cause))
+      }
+    },
+    [bot.id, bot.name],
+  )
+
   const handleCreateTag = async (event: FormEvent) => {
     event.preventDefault()
     const parsed = validateMemoryTag(newTagName)
@@ -1731,6 +1813,11 @@ export function BotKnowledgeView({
           onOpenInLibrary={
             onOpenSkillLibrary
               ? () => onOpenSkillLibrary({ source: selectedSharedEntry.source, id: selectedSharedEntry.id })
+              : undefined
+          }
+          onRemoveAmendment={
+            selectedSharedEntry.source === 'library' && selectedSharedEntry.amendment
+              ? () => void handleRemoveSkillAmendment(selectedSharedEntry)
               : undefined
           }
           onUnlinkOrOptOut={() => void handleRemoveSharedFromBot(selectedSharedEntry)}
@@ -2166,6 +2253,14 @@ export function BotKnowledgeView({
                                       Included via all bots
                                     </span>
                                   )}
+                                  {!isExternal && entry.amendment && (
+                                    <span
+                                      className="og-bots__knowledge-badge og-bots__knowledge-badge--amended"
+                                      data-testid="bot-knowledge-amended-badge"
+                                    >
+                                      Amended
+                                    </span>
+                                  )}
                                   <span className="og-bots__knowledge-skill-name" data-testid="bot-knowledge-skill-name">
                                     {entry.name ?? entry.relativePath}
                                   </span>
@@ -2559,6 +2654,23 @@ export function BotKnowledgeView({
                                     {entry.mode === 'exclude' && (
                                       <span className="og-bots__knowledge-badge og-bots__knowledge-badge--warn">
                                         Opted out
+                                      </span>
+                                    )}
+                                    {!isExternal && entry.amendment && (
+                                      <span
+                                        className={cx(
+                                          'og-bots__knowledge-badge',
+                                          entry.effective
+                                            ? 'og-bots__knowledge-badge--amended'
+                                            : 'og-bots__knowledge-badge--amended-inactive',
+                                        )}
+                                        data-testid={
+                                          entry.effective
+                                            ? 'bot-library-picker-amended-badge'
+                                            : 'bot-library-picker-amended-inactive-badge'
+                                        }
+                                      >
+                                        {entry.effective ? 'Amended' : 'Amended (inactive)'}
                                       </span>
                                     )}
                                     {unavailable && (

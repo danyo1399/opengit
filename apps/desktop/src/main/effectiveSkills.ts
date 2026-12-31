@@ -28,6 +28,7 @@ import {
   type ExternalSkillFileEntry,
   type ExternalSkillSourceRecord,
   type ExternalSkillSummary,
+  type ProfileSkillAmendmentDetail,
   type ProfileSkillAttachmentRecord,
   type ProfileSkillBotRef,
   type ProfileSkillSummary,
@@ -37,6 +38,7 @@ import {
 } from '../shared/skillLibrary'
 import type { BotsDb } from './botsDb'
 import type {
+  BotSkillAmendmentRowRecord,
   BotSkillInclusionRowRecord,
   ProfileExternalSkillRowRecord,
   ProfileSkillRowRecord,
@@ -71,6 +73,7 @@ export type EffectiveSkillEntry =
       inclusionOrigin: 'explicit' | 'inherited'
       readOnly: true
       profileSkill: ProfileSkillRowRecord
+      amendment: BotSkillAmendmentRowRecord | null
     }
   | {
       source: 'external'
@@ -170,6 +173,10 @@ export function resolveEffectiveSkillsForBot(db: BotsDb, botId: string): Effecti
   for (const s of sources) sourceById.set(s.id, s)
   const externalSkills = db.skillLibrary.listExternalSkills()
   const inclusions = indexInclusions(db.skillLibrary.listInclusionsForBot(botId))
+  const amendmentsBySkillId = new Map<number, BotSkillAmendmentRowRecord>()
+  for (const am of db.skillLibrary.listAmendmentsForBot(botId)) {
+    amendmentsBySkillId.set(am.profileSkillId, am)
+  }
 
   const effective: EffectiveSkillEntry[] = []
   const occupiedKeys = new Map<string, { source: SkillSourceKind; name: string }>()
@@ -217,6 +224,7 @@ export function resolveEffectiveSkillsForBot(db: BotsDb, botId: string): Effecti
       inclusionOrigin: evalRes.includedViaAllBots ? 'inherited' : 'explicit',
       readOnly: true,
       profileSkill: lib,
+      amendment: amendmentsBySkillId.get(lib.id) ?? null,
     })
     if (nameKey) occupiedKeys.set(nameKey, { source: 'library', name: lib.name })
   }
@@ -349,6 +357,46 @@ export function searchEffectiveSkillsForBot(
       if (eff && !ranked.has(handle)) {
         ranked.set(handle, { item: eff, rank: hit.rank })
       }
+    }
+
+    // 4. Active per-bot amendment matches (summary/content, including combined skill+amendment queries).
+    const terms: string[] = []
+    const tokenPattern = /"([^"]+)"|(\S+)/g
+    let tokenMatch: RegExpExecArray | null
+    while ((tokenMatch = tokenPattern.exec(query)) !== null) {
+      const rawTerm = (tokenMatch[1] ?? tokenMatch[2] ?? '').trim().toLowerCase()
+      if (rawTerm && /[\p{L}\p{N}]/u.test(rawTerm)) terms.push(rawTerm)
+    }
+    const lowerQuery = query.toLowerCase()
+    const strictAmendmentMatches: Array<{ item: EffectiveSkillEntry; rank: number }> = []
+    const fallbackAmendmentMatches: Array<{ item: EffectiveSkillEntry; rank: number }> = []
+
+    for (const eff of effective) {
+      if (eff.source !== 'library' || !eff.amendment || ranked.has(eff.handle)) continue
+      const summaryLower = eff.amendment.summary.toLowerCase()
+      const contentLower = eff.amendment.content.toLowerCase()
+      const amendmentOnly = `${summaryLower}\n${contentLower}`
+      const combined = `${eff.name.toLowerCase()}\n${eff.description.toLowerCase()}\n${eff.content.toLowerCase()}\n${amendmentOnly}`
+      if (terms.length === 0) {
+        if (amendmentOnly.includes(lowerQuery)) {
+          strictAmendmentMatches.push({ item: eff, rank: summaryLower.includes(lowerQuery) ? -0.5 : 0 })
+        }
+      } else if (terms.every((t) => combined.includes(t)) && terms.some((t) => amendmentOnly.includes(t))) {
+        const hitsSummary = terms.some((t) => summaryLower.includes(t))
+        strictAmendmentMatches.push({ item: eff, rank: hitsSummary ? -0.5 : 0 })
+      } else if (terms.length > 1 && terms.some((t) => amendmentOnly.includes(t))) {
+        fallbackAmendmentMatches.push({ item: eff, rank: 1 })
+      }
+    }
+
+    const chosenAmendmentMatches =
+      strictAmendmentMatches.length > 0
+        ? strictAmendmentMatches
+        : ranked.size === 0
+          ? fallbackAmendmentMatches
+          : []
+    for (const match of chosenAmendmentMatches) {
+      ranked.set(match.item.handle, match)
     }
 
     results = [...ranked.values()]
@@ -743,6 +791,12 @@ export function buildSkillLibrarySummaries(
   const allExternal = db.skillLibrary.listExternalSkills()
   const allInclusions = db.skillLibrary.listAllInclusions()
   const allAttachments = db.skillLibrary.listAllProfileAttachments()
+  const allAmendments = db.skillLibrary.listAllAmendments()
+
+  const amendmentCountBySkillId = new Map<number, number>()
+  for (const am of allAmendments) {
+    amendmentCountBySkillId.set(am.profileSkillId, (amendmentCountBySkillId.get(am.profileSkillId) ?? 0) + 1)
+  }
 
   const sourceById = new Map<string, ProfileSkillSourceRowRecord>()
   for (const s of allSources) sourceById.set(s.id, s)
@@ -846,6 +900,7 @@ export function buildSkillLibrarySummaries(
       attachmentCount: atts.length,
       scriptCount,
       ...counts,
+      amendmentCount: amendmentCountBySkillId.get(skill.id) ?? 0,
       conflicts,
       createdAt: skill.createdAt,
       updatedAt: skill.updatedAt,
@@ -955,6 +1010,37 @@ export function buildSkillBotRefs(
   })
 }
 
+/** Build the per-bot `ProfileSkillAmendmentDetail[]` list for a managed Skill Library detail view. */
+export function buildSkillAmendmentsList(
+  db: BotsDb,
+  profileSkillId: number,
+  includeInAllBots: boolean,
+): ProfileSkillAmendmentDetail[] {
+  const amendments = db.skillLibrary.listAmendmentsForSkill(profileSkillId)
+  if (amendments.length === 0) return []
+  const botsById = new Map(db.listBots().map((b) => [b.id, b]))
+  const incRows = db.skillLibrary.listInclusionsForSkill('library', String(profileSkillId))
+  const modeByBot = new Map<string, BotSkillInclusionMode>()
+  for (const row of incRows) modeByBot.set(row.botId, row.mode)
+
+  return amendments.map((am) => {
+    const bot = botsById.get(am.botId)
+    const mode = modeByBot.get(am.botId) ?? 'inherit'
+    const active = evaluateEffectiveSkillInclusion(includeInAllBots, mode).effective
+    return {
+      botId: am.botId,
+      botName: bot?.name ?? am.botId,
+      parentBotId: bot?.parentBotId ?? null,
+      profileSkillId: am.profileSkillId,
+      summary: am.summary,
+      content: am.content,
+      active,
+      createdAt: am.createdAt,
+      updatedAt: am.updatedAt,
+    }
+  })
+}
+
 /** Build the per-bot `BotSkillInclusionItem[]` list for a bot's Knowledge panel & inclusion picker (FR-4, FR-15, FR-23). */
 export function buildBotSkillInclusionsList(db: BotsDb, botId: string): BotSkillInclusionItem[] {
   const { conflictedExternalById } = resolveEffectiveSkillsForBot(db, botId)
@@ -964,6 +1050,10 @@ export function buildBotSkillInclusionsList(db: BotsDb, botId: string): BotSkill
   const sourceById = new Map(allSources.map((s) => [s.id, s]))
   const allExternal = db.skillLibrary.listExternalSkills()
   const allAttachments = db.skillLibrary.listAllProfileAttachments()
+  const amendmentsBySkillId = new Map<number, BotSkillAmendmentRowRecord>()
+  for (const am of db.skillLibrary.listAmendmentsForBot(botId)) {
+    amendmentsBySkillId.set(am.profileSkillId, am)
+  }
 
   const attsBySkillId = new Map<number, ProfileSkillAttachmentRecord[]>()
   for (const att of allAttachments) {
@@ -980,6 +1070,7 @@ export function buildBotSkillInclusionsList(db: BotsDb, botId: string): BotSkill
     const evalRes = evaluateEffectiveSkillInclusion(lib.includeInAllBots, mode)
     const atts = attsBySkillId.get(lib.id) ?? []
     const scriptCount = atts.filter((a) => detectSkillScriptRuntime(a.originalName) !== null).length
+    const am = amendmentsBySkillId.get(lib.id) ?? null
     items.push({
       source: 'library',
       id: String(lib.id),
@@ -996,6 +1087,15 @@ export function buildBotSkillInclusionsList(db: BotsDb, botId: string): BotSkill
       validationError: null,
       attachmentCount: atts.length,
       scriptCount,
+      amendment: am
+        ? {
+            summary: am.summary,
+            content: am.content,
+            active: evalRes.effective,
+            createdAt: am.createdAt,
+            updatedAt: am.updatedAt,
+          }
+        : null,
       updatedAt: lib.updatedAt,
       lastUsedAt: inc?.lastUsedAt ?? null,
     })
@@ -1088,6 +1188,8 @@ export interface ComputeSkillFingerprintInput {
   contentHash?: string | null
   attachments?: readonly SkillFingerprintAttachmentEntry[]
   manifestTruncated?: boolean
+  /** Optional per-bot text amendment (included in hashed payload ONLY when present for backward-compatible hashes). */
+  amendment?: { summary: string; content: string } | null
 }
 
 /**
@@ -1120,7 +1222,7 @@ export function computeSkillFingerprint(input: ComputeSkillFingerprintInput): st
       )
     })
 
-  const payload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     v: 1,
     source: input.source,
     name: input.name,
@@ -1129,7 +1231,14 @@ export function computeSkillFingerprint(input: ComputeSkillFingerprintInput): st
     contentHash: input.contentHash ?? null,
     manifestTruncated: Boolean(input.manifestTruncated),
     manifest: normalizedManifest,
-  })
+  }
+  if (input.amendment) {
+    payloadObj.amendment = {
+      summary: input.amendment.summary,
+      content: input.amendment.content,
+    }
+  }
+  const payload = JSON.stringify(payloadObj)
   return createHash('sha256').update(payload).digest('hex')
 }
 
@@ -1160,6 +1269,7 @@ export function computeLibrarySkillFingerprint(
     ProfileSkillAttachmentRecord,
     'id' | 'originalName' | 'mimeType' | 'sizeBytes' | 'contentHash'
   >[],
+  amendment?: Pick<BotSkillAmendmentRowRecord, 'summary' | 'content'> | null,
 ): string {
   return computeSkillFingerprint({
     source: 'library',
@@ -1175,6 +1285,7 @@ export function computeLibrarySkillFingerprint(
       runtime: detectSkillScriptRuntime(att.originalName),
       contentHash: att.contentHash ?? null,
     })),
+    ...(amendment ? { amendment: { summary: amendment.summary, content: amendment.content } } : {}),
   })
 }
 
@@ -1217,7 +1328,7 @@ export function computeEffectiveSkillFingerprint(
   }
   if (entry.source === 'library') {
     const attachments = db.skillLibrary.listProfileAttachments(entry.libraryId)
-    return computeLibrarySkillFingerprint(entry.profileSkill, attachments)
+    return computeLibrarySkillFingerprint(entry.profileSkill, attachments, entry.amendment)
   }
   return computeExternalSkillFingerprint(entry.externalSkill)
 }

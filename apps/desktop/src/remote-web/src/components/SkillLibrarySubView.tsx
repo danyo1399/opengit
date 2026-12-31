@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookMarked,
+  Copy,
   Download,
   Eye,
   Globe,
@@ -34,6 +35,7 @@ import {
   skillNameError,
   skillScriptRuntimeLabel,
   validateSkillDescription,
+  type ProfileSkillAmendmentDetail,
   type ProfileSkillSummary,
   type SharedSkillSourceKind,
 } from '@shared/bots'
@@ -367,6 +369,7 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
     loadSkillLibrary,
     setLibrarySkillIncludeInAllBots,
     deleteLibrarySkill,
+    removeBotSkillAmendment,
     setExternalSkillSourceEnabled,
     removeExternalSkillSource,
     rescanExternalSkillSources,
@@ -528,7 +531,15 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
       impact && impact.effectiveBots.length > 0 ? ` (${impact.effectiveBots.map((b) => b.name).join(', ')})` : ''
     const templateNames = impact?.cliAgentTemplateNames ?? []
     const botTemplateNames = impact?.botTemplateNames ?? []
+    const amendmentCount = impact?.amendmentCount ?? skill.amendmentCount
+    const amendedBotNames = impact?.amendedBotNames ?? []
     const templateWarnings: string[] = []
+    if (amendmentCount > 0) {
+      const amendedBotSuffix = amendedBotNames.length > 0 ? ` (${amendedBotNames.join(', ')})` : ''
+      templateWarnings.push(
+        `${amendmentCount} bot-specific ${amendmentCount === 1 ? 'amendment' : 'amendments'}${amendedBotSuffix} will also be permanently deleted.`,
+      )
+    }
     if (templateNames.length > 0) {
       templateWarnings.push(
         `Referenced by ${templateNames.length} CLI Agent ${templateNames.length === 1 ? 'Template' : 'Templates'} (${templateNames.join(', ')}), which will fail launch/resume preflight until updated.`,
@@ -563,6 +574,34 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
           )
         } catch (cause) {
           pushToast('error', `Could not delete "${skill.name}"`, remoteErrorMessage(cause))
+          throw cause
+        }
+      },
+    })
+  }
+
+  const handleCopyAmendment = async (amendment: ProfileSkillAmendmentDetail) => {
+    try {
+      await navigator.clipboard.writeText(amendment.content)
+      pushToast('info', `Copied ${amendment.botName}’s amendment`, 'Paste it into the shared skill editor if integrating upstream.')
+    } catch (cause) {
+      pushToast('error', 'Could not copy amendment', remoteErrorMessage(cause))
+    }
+  }
+
+  const requestRemoveAmendment = (skillName: string, amendment: ProfileSkillAmendmentDetail) => {
+    setConfirmState({
+      title: `Remove ${amendment.botName}’s amendment?`,
+      description: `This permanently deletes ${amendment.botName}’s bot-specific amendment on "${skillName}". The shared Skill Library skill and ${amendment.botName}’s inclusion remain unchanged.`,
+      confirmLabel: 'Remove amendment',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await removeBotSkillAmendment(amendment.botId, amendment.profileSkillId)
+          if (mode.view === 'detail') await fetchDetail(mode.source, mode.id)
+          pushToast('info', `Removed ${amendment.botName}’s amendment`, `"${skillName}" was left unchanged.`)
+        } catch (cause) {
+          pushToast('error', 'Could not remove amendment', remoteErrorMessage(cause))
           throw cause
         }
       },
@@ -880,6 +919,7 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                       {detail.skill.effectiveBotCount === 1 ? 'bot' : 'bots'}
                     </span>
                     <span>Opted out: {detail.skill.optedOutBotCount}</span>
+                    {detail.amendments.length > 0 && <span>Amendments: {detail.amendments.length}</span>}
                   </div>
                   {actionError && (
                     <div className="rw-form-error" role="alert" data-testid="skill-library-include-all-error">
@@ -960,6 +1000,84 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                 <div className="rw-skill-detail__content" data-testid="skill-library-detail-content">
                   <MarkdownContent source={detail.skill.content} />
                 </div>
+
+                {detail.amendments.length > 0 && (
+                  <section
+                    className="rw-skill-amendments"
+                    aria-label="Bot amendments"
+                    data-testid="skill-library-detail-amendments"
+                  >
+                    <div className="rw-field__label" data-testid="skill-library-amendments-heading">
+                      Bot amendments ({detail.amendments.length})
+                    </div>
+                    <ul className="rw-skill-amendments__list">
+                      {detail.amendments.map((am) => (
+                        <li
+                          key={am.botId}
+                          className="rw-skill-amendment-card"
+                          data-testid="skill-library-amendment-item"
+                          data-bot-id={am.botId}
+                          data-active={am.active ? 'true' : 'false'}
+                        >
+                          <div className="rw-skill-amendment-card__head">
+                            <div className="rw-skill-amendment-card__meta">
+                              <strong
+                                className="rw-skill-amendment-card__bot"
+                                data-testid="skill-library-amendment-bot-name"
+                              >
+                                {am.botName}
+                              </strong>
+                              <span
+                                className={cx('rw-pill', am.active ? 'rw-pill--amended' : 'rw-pill--amended-inactive')}
+                                data-testid="skill-library-amendment-status"
+                              >
+                                {am.active ? 'Active' : 'Inactive'}
+                              </span>
+                              <span className="rw-chip__meta" data-testid="skill-library-amendment-updated">
+                                Updated {new Date(am.updatedAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="rw-knowledge-item__actions">
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--sm"
+                                data-testid="skill-library-amendment-copy"
+                                onClick={() => void handleCopyAmendment(am)}
+                              >
+                                <Copy className="rw-icon" aria-hidden />
+                                <span>Copy amendment</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--danger rw-btn--sm"
+                                disabled={degraded}
+                                data-testid="skill-library-amendment-remove"
+                                onClick={() => requestRemoveAmendment(detail.skill.name, am)}
+                              >
+                                <Trash2 className="rw-icon" aria-hidden />
+                                <span>Remove</span>
+                              </button>
+                            </div>
+                          </div>
+                          {am.summary && (
+                            <p
+                              className="rw-skill-amendment-card__summary selectable"
+                              data-testid="skill-library-amendment-summary"
+                            >
+                              {am.summary}
+                            </p>
+                          )}
+                          <div
+                            className="rw-skill-amendment-card__content"
+                            data-testid="skill-library-amendment-content"
+                          >
+                            <MarkdownContent source={am.content} />
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
               </>
             ) : (
               <>
@@ -1239,6 +1357,11 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                           {skill.effectiveBotCount > 0 && (
                             <span className="rw-pill" data-testid="skill-library-bot-count">
                               {skill.effectiveBotCount} {skill.effectiveBotCount === 1 ? 'bot' : 'bots'}
+                            </span>
+                          )}
+                          {skill.amendmentCount > 0 && (
+                            <span className="rw-pill rw-pill--amended" data-testid="skill-library-amendment-count">
+                              {skill.amendmentCount} {skill.amendmentCount === 1 ? 'amendment' : 'amendments'}
                             </span>
                           )}
                           {skill.attachmentCount > 0 && (

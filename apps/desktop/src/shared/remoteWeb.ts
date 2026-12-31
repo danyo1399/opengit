@@ -65,6 +65,7 @@ import type {
   ExternalSkillFileEntry,
   ExternalSkillSourceRecord,
   ExternalSkillSummary,
+  ProfileSkillAmendmentDetail,
   ProfileSkillAttachmentRecord,
   ProfileSkillBotRef,
   ProfileSkillSummary,
@@ -424,6 +425,7 @@ export type RemoteWebSkillLibraryDetailResponse =
       skill: ProfileSkillSummary
       attachments: RemoteWebLibraryAttachmentRecord[]
       bots: ProfileSkillBotRef[]
+      amendments: ProfileSkillAmendmentDetail[]
     }
   | {
       source: 'external'

@@ -610,6 +610,7 @@ export function KnowledgeSubView({
   const setBotSkillInclusion = useRemoteBots((state) => state.setBotSkillInclusion)
   const copyBotSkillToLibrary = useRemoteBots((state) => state.copyBotSkillToLibrary)
   const duplicateLibrarySkillToBot = useRemoteBots((state) => state.duplicateLibrarySkillToBot)
+  const removeBotSkillAmendment = useRemoteBots((state) => state.removeBotSkillAmendment)
   const createBotMemoryTag = useRemoteBots((state) => state.createBotMemoryTag)
   const renameBotMemoryTag = useRemoteBots((state) => state.renameBotMemoryTag)
   const deleteBotMemoryTag = useRemoteBots((state) => state.deleteBotMemoryTag)
@@ -769,7 +770,7 @@ export function KnowledgeSubView({
     if (!trimmedQuery) return includedSharedSkills
     const needle = trimmedQuery.toLowerCase()
     return includedSharedSkills.filter((entry) => {
-      const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''}`.toLowerCase()
+      const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''} ${entry.amendment?.summary ?? ''} ${entry.amendment?.content ?? ''}`.toLowerCase()
       return hay.includes(needle)
     })
   }, [includedSharedSkills, filter, trimmedQuery, activeTagFilter.length])
@@ -951,10 +952,30 @@ export function KnowledgeSubView({
     })
   }
 
+  const requestRemoveSkillAmendment = (entry: BotSkillInclusionItem) => {
+    if (entry.source !== 'library' || !entry.amendment) return
+    setConfirmState({
+      title: `Remove amendment for "${entry.name ?? entry.id}"?`,
+      description: `This removes ${bot.name}’s bot-specific amendment and reverts it to the original shared Skill Library instructions. The shared skill and inclusion remain unchanged.`,
+      confirmLabel: 'Remove amendment',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await removeBotSkillAmendment(bot.id, Number(entry.id))
+          pushToast('info', `Removed amendment for "${entry.name ?? entry.id}"`, `${bot.name} now uses the original shared skill.`)
+        } catch (cause) {
+          pushToast('error', 'Could not remove amendment', remoteErrorMessage(cause))
+          throw cause
+        }
+      },
+    })
+  }
+
   if (selectedSharedEntry) {
     const isExternal = selectedSharedEntry.source === 'external'
     const managedDetail = sharedDetail?.source === 'library' ? sharedDetail : null
     const externalDetail = sharedDetail?.source === 'external' ? sharedDetail : null
+    const amendment = !isExternal ? (selectedSharedEntry.amendment ?? null) : null
     return (
       <div className="rw-subview" data-testid="bot-knowledge-view">
         <div className="rw-subview__head" data-testid="bot-shared-skill-detail-header">
@@ -977,6 +998,11 @@ export function KnowledgeSubView({
             {selectedSharedEntry.includedViaAllBots && (
               <span className="rw-pill rw-pill--all-bots" data-testid="bot-shared-skill-all-bots-badge">
                 Included via all bots
+              </span>
+            )}
+            {amendment && (
+              <span className="rw-pill rw-pill--amended" data-testid="bot-shared-skill-amended-badge">
+                Amended
               </span>
             )}
             <span className="rw-knowledge-item__name" data-testid="bot-skill-detail-name">
@@ -1101,6 +1127,46 @@ export function KnowledgeSubView({
                     source={managedDetail ? managedDetail.skill.content : (externalDetail?.content ?? '')}
                   />
                 </div>
+              )}
+              {amendment && (
+                <section
+                  className="rw-skill-amendment-card"
+                  aria-label="Bot-specific amendment"
+                  data-testid="bot-shared-skill-amendment"
+                >
+                  <div className="rw-skill-amendment-card__head">
+                    <div className="rw-skill-amendment-card__meta">
+                      <span className="rw-pill rw-pill--amended">Bot-specific amendment</span>
+                      <span className="rw-chip__meta" data-testid="bot-shared-skill-amendment-updated">
+                        Updated {new Date(amendment.updatedAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="rw-btn rw-btn--danger rw-btn--sm"
+                      disabled={degraded}
+                      data-testid="bot-shared-skill-remove-amendment"
+                      onClick={() => requestRemoveSkillAmendment(selectedSharedEntry)}
+                    >
+                      <Trash2 className="rw-icon" aria-hidden />
+                      <span>Remove amendment</span>
+                    </button>
+                  </div>
+                  <p className="rw-skill-amendment-card__precedence">
+                    Supersedes conflicting details in the original shared skill above for this bot only.
+                  </p>
+                  {amendment.summary && (
+                    <p
+                      className="rw-skill-amendment-card__summary selectable"
+                      data-testid="bot-shared-skill-amendment-summary"
+                    >
+                      {amendment.summary}
+                    </p>
+                  )}
+                  <div className="rw-skill-amendment-card__content" data-testid="bot-shared-skill-amendment-content">
+                    <MarkdownContent source={amendment.content} />
+                  </div>
+                </section>
               )}
             </>
           )}
@@ -1841,6 +1907,11 @@ export function KnowledgeSubView({
                                   Included via all bots
                                 </span>
                               )}
+                              {!isExternal && entry.amendment && (
+                                <span className="rw-pill rw-pill--amended" data-testid="bot-knowledge-amended-badge">
+                                  Amended
+                                </span>
+                              )}
                               <span className="rw-knowledge-item__name" data-testid="bot-knowledge-skill-name">
                                 {entry.name ?? entry.relativePath}
                               </span>
@@ -2140,6 +2211,21 @@ export function KnowledgeSubView({
                                 <span className="rw-pill rw-pill--all-bots">Included via all bots</span>
                               )}
                               {entry.mode === 'exclude' && <span className="rw-pill rw-pill--warn">Opted out</span>}
+                              {!isExternal && entry.amendment && (
+                                <span
+                                  className={cx(
+                                    'rw-pill',
+                                    entry.effective ? 'rw-pill--amended' : 'rw-pill--amended-inactive',
+                                  )}
+                                  data-testid={
+                                    entry.effective
+                                      ? 'bot-library-picker-amended-badge'
+                                      : 'bot-library-picker-amended-inactive-badge'
+                                  }
+                                >
+                                  {entry.effective ? 'Amended' : 'Amended (inactive)'}
+                                </span>
+                              )}
                               {unavailable && <span className="rw-pill rw-pill--failed">{entry.status}</span>}
                               {hasConflict && <span className="rw-pill rw-pill--warn">Conflict</span>}
                             </div>

@@ -254,6 +254,7 @@ type OptionalRemoteBotsApiMethods =
   | 'setBotSkillInclusion'
   | 'copyBotSkillToLibrary'
   | 'duplicateLibrarySkillToBot'
+  | 'removeBotSkillAmendment'
   | 'listExternalSkillSources'
   | 'addExternalSkillSource'
   | 'setExternalSkillSourceEnabled'
@@ -1899,6 +1900,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
                 skill: sanitizeManagedSkillForRemoteWeb(detail.skill),
                 attachments: detail.attachments.map(sanitizeLibraryAttachmentForRemoteWeb),
                 bots: detail.bots,
+                amendments: detail.amendments,
               }
             : {
                 source: 'external',
@@ -3270,6 +3272,22 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           ...(unlinkLibrary !== undefined ? { unlinkLibrary } : {}),
         })
         sendJson(res, 200, duplicated, responseHeaders)
+        return
+      }
+
+      // DELETE /api/bots/:botId/skill-library/:librarySkillId/amendment
+      if (sub === 'skill-library' && segments.length === 6 && segments[5] === 'amendment') {
+        if (method !== 'DELETE') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+          return
+        }
+        if (!options.bots.removeBotSkillAmendment) throw new HttpError(501, 'Skill Library is unavailable.')
+        const librarySkillId = Number(segments[4])
+        if (!Number.isInteger(librarySkillId) || librarySkillId <= 0) {
+          throw new HttpError(400, 'Invalid library skill ID.')
+        }
+        const removed = await options.bots.removeBotSkillAmendment(botId, librarySkillId)
+        sendJson(res, 200, removed, responseHeaders)
         return
       }
 

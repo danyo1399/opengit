@@ -1882,6 +1882,17 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'remove_skill':
       return withTargetBot(text('name') || (input.id !== undefined ? `#${String(input.id)}` : ''))
+    case 'amend_skill': {
+      const target = text('name') || (input.id !== undefined ? String(input.id) : '')
+      const summary = text('summary').replace(/\s+/g, ' ').trim()
+      const combined = target && summary ? `${target}: ${summary}` : target || summary
+      const base = combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      return withTargetBot(base)
+    }
+    case 'remove_skill_amendment':
+      return withTargetBot(text('name') || (input.id !== undefined ? String(input.id) : ''))
+    case 'list_skill_amendments':
+      return withTargetBot('all')
     case 'save_memory': {
       const title = text('name') || text('title') || (input.id !== undefined ? `#${String(input.id)}` : '')
       const summary = text('summary').replace(/\s+/g, ' ').trim()
@@ -2340,6 +2351,8 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'list_skills':
     case 'get_skill':
     case 'remove_skill':
+    case 'remove_skill_amendment':
+    case 'list_skill_amendments':
     case 'list_memories':
     case 'get_memory':
     case 'remove_memory':
@@ -2431,6 +2444,18 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const parts = [
         ...(name ? [`name: ${name}`] : []),
         ...(description ? [`description: ${description}`] : []),
+        ...(content ? [content] : []),
+      ]
+      const full = parts.join('\n\n')
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'amend_skill': {
+      const target = (text('name') || (input.id !== undefined ? String(input.id) : '')).trim()
+      const summaryText = text('summary').trim()
+      const content = text('content').trim()
+      const parts = [
+        ...(target ? [`skill: ${target}`] : []),
+        ...(summaryText ? [`summary: ${summaryText}`] : []),
         ...(content ? [content] : []),
       ]
       const full = parts.join('\n\n')

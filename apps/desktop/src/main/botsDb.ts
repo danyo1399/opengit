@@ -423,7 +423,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 36
+export const BOTS_SCHEMA_VERSION = 37
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -4004,6 +4004,29 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
           db.exec(`ALTER TABLE bot_metrics_rollups ADD COLUMN ${col} ${def};`)
         }
       }
+    },
+  },
+  {
+    version: 37,
+    description: 'Add bot_skill_amendments table for removable per-bot text amendments to managed Skill Library skills',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_skill_amendments (
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          profile_skill_id  INTEGER NOT NULL REFERENCES profile_skills(id) ON DELETE CASCADE,
+          summary           TEXT NOT NULL DEFAULT '',
+          content           TEXT NOT NULL,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, profile_skill_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_amendments_skill
+          ON bot_skill_amendments(profile_skill_id, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_amendments_bot
+          ON bot_skill_amendments(bot_id, updated_at DESC);
+      `)
     },
   },
 ]

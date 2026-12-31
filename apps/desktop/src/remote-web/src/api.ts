@@ -31,6 +31,7 @@ import type {
   DuplicateLibrarySkillToBotResult,
   ExternalSkillSourceRescanResult,
   LibrarySkillDeleteImpact,
+  RemoveBotSkillAmendmentResult,
   SaveBotMemoryInput,
   SaveBotMemoryResult,
   SaveLibrarySkillResult,
@@ -629,6 +630,13 @@ export const remoteApi = {
     return requestJson<DuplicateLibrarySkillToBotResult>(
       `/api/bots/${encodeURIComponent(botId)}/skill-library/${encodeURIComponent(String(librarySkillId))}/duplicate`,
       { method: 'POST', body: options ?? {} },
+    )
+  },
+
+  removeBotSkillAmendment(botId: string, librarySkillId: number): Promise<RemoveBotSkillAmendmentResult> {
+    return requestJson<RemoveBotSkillAmendmentResult>(
+      `/api/bots/${encodeURIComponent(botId)}/skill-library/${encodeURIComponent(String(librarySkillId))}/amendment`,
+      { method: 'DELETE' },
     )
   },
 

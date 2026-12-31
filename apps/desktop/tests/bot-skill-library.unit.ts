@@ -18,6 +18,8 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AiBackend } from '../src/main/aiBackend'
 import { extractSkillUsageMetrics, parseSkillToolCallInput } from '../src/shared/botMetrics'
 import {
+  BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS,
+  BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS,
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   EXTERNAL_SKILL_DESCRIPTION_MAX_CHARS,
   LIBRARY_SKILL_DESCRIPTION_MAX_CHARS,
@@ -84,17 +86,18 @@ async function createTestBotsEnv(options?: { defaultExternalSkillsDir?: string }
   const events: Array<{ type: string; payload: unknown }> = []
   const eventBus = createEventBus()
   closeables.push(() => eventBus.dispose())
+  const toolCatalog = new BotToolRegistry()
   const svc = createBotsApi({
     backend: createMinimalBackend(),
     dataDir: () => dataDir,
-    toolCatalog: new BotToolRegistry(),
+    toolCatalog,
     eventBus,
     defaultExternalSkillsDir: externalDefaultDir,
     emitEvent: (botId, event) => events.push({ type: 'event', payload: { botId, event } }),
     emitSkillLibraryEvent: (payload) => events.push({ type: 'skill-library', payload }),
   })
   closeables.push(() => svc.shutdown())
-  return { dataDir, svc, bots: svc.api, events, externalDefaultDir, eventBus }
+  return { dataDir, svc, bots: svc.api, toolCatalog, events, externalDefaultDir, eventBus }
 }
 
 async function createExternalBundle(
@@ -235,12 +238,12 @@ describe('Schema migration v26 -> v27 and FTS5 integrity (TR-1, TR-9, TR-10)', (
     })
     rawPreBackup.close()
     expect(migRes.from).toBe(26)
-    expect(migRes.to).toBe(36)
+    expect(migRes.to).toBe(37)
     expect(listBackupSnapshots(backupDir, 'bots').length).toBeGreaterThanOrEqual(1)
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(36)
+    expect(BOTS_SCHEMA_VERSION).toBe(37)
 
     expect(db.getBot('bot-legacy-v26')?.name).toBe('Legacy Bot')
     const migratedKnowledge = db.listKnowledge('bot-legacy-v26')
@@ -251,7 +254,7 @@ describe('Schema migration v26 -> v27 and FTS5 integrity (TR-1, TR-9, TR-10)', (
     const raw = openSqliteConnection(dbPath)
     closeables.push(() => raw.close())
     expect(() => verifyBotsFtsIntegrity(raw)).not.toThrow()
-    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
+    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
 
     // Verify v26 metric row survived with default skill_source = 'local'.
     const v26Metric = raw
@@ -1441,6 +1444,7 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       lastUsedAt: null,
       inclusionOrigin: 'explicit',
       readOnly: true,
+      amendment: null,
       profileSkill: {
         id,
         name,
@@ -2117,5 +2121,531 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     })
     expect(rejected.text).not.toContain('hello remote')
     expect(rejected.text).toMatch(/not included|not found|denied/i)
+  })
+})
+
+describe('Removable per-bot Skill Library amendments (Issue #234)', () => {
+  it('migrates v36 -> v37 forward-only preserving existing skills/inclusions and supports amendment CRUD + validation bounds', async () => {
+    const dir = await makeTempDir('opengit-skill-amend-mig-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'bots',
+      migrations: BOTS_MIGRATIONS.filter((m) => m.version <= 36),
+    })
+    const now = Date.now()
+    raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, about, settings, greeted, unread, pinned)
+       VALUES ('bot-v36', 'Bot v36', ?, ?, '', '{}', 0, 0, 0)`,
+    ).run(now, now)
+    raw.prepare(
+      `INSERT INTO profile_skills (name, name_key, description, content, include_in_all_bots, created_at, updated_at)
+       VALUES ('deploy-check', 'deploy-check', 'Deploy steps', '# Original Deploy', 0, ?, ?)`,
+    ).run(now, now)
+    const skillRow = raw.prepare("SELECT id FROM profile_skills WHERE name_key = 'deploy-check'").get() as { id: number }
+    raw.prepare(
+      `INSERT INTO bot_skill_inclusions (bot_id, skill_source, skill_ref_id, mode, included_at, updated_at)
+       VALUES ('bot-v36', 'library', ?, 'include', ?, ?)`,
+    ).run(String(skillRow.id), now, now)
+    raw.close()
+
+    // Open at v37 -> applies migration v37 cleanly without altering v36 rows.
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(37)
+    const rawVerify = openSqliteConnection(dbPath)
+    closeables.push(() => rawVerify.close())
+    expect(() => verifyBotsFtsIntegrity(rawVerify)).not.toThrow()
+
+    const tables = (
+      rawVerify.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
+    ).map((r) => r.name)
+    expect(tables).toContain('bot_skill_amendments')
+
+    const existingSkill = db.skillLibrary.getProfileSkill(skillRow.id)
+    expect(existingSkill?.name).toBe('deploy-check')
+    expect(db.skillLibrary.getInclusion('bot-v36', 'library', String(skillRow.id))?.mode).toBe('include')
+
+    // Validation caps: empty content, >65,536 chars content, >240 chars summary, control-char/newline stripping in summary.
+    expect(() =>
+      db.skillLibrary.upsertAmendment({ botId: 'bot-v36', profileSkillId: skillRow.id, content: '   ' }),
+    ).toThrow(/required/i)
+    expect(() =>
+      db.skillLibrary.upsertAmendment({
+        botId: 'bot-v36',
+        profileSkillId: skillRow.id,
+        content: 'a'.repeat(BOT_SKILL_AMENDMENT_CONTENT_MAX_CHARS + 1),
+      }),
+    ).toThrow(/65536/)
+    expect(() =>
+      db.skillLibrary.upsertAmendment({
+        botId: 'bot-v36',
+        profileSkillId: skillRow.id,
+        content: 'Valid content',
+        summary: 's'.repeat(BOT_SKILL_AMENDMENT_SUMMARY_MAX_CHARS + 1),
+      }),
+    ).toThrow(/240/)
+
+    const created = db.skillLibrary.upsertAmendment({
+      botId: 'bot-v36',
+      profileSkillId: skillRow.id,
+      summary: '  Use staging\n\tcluster\u0007 first  ',
+      content: 'Use `staging-v2` before prod.',
+      now: 1000,
+    })
+    expect(created.updated).toBe(false)
+    expect(created.amendment.summary).toBe('Use staging cluster first')
+    expect(created.amendment.createdAt).toBe(1000)
+    expect(created.amendment.updatedAt).toBe(1000)
+
+    // Updating replaces the single amendment for (bot, skill) while preserving createdAt.
+    const replaced = db.skillLibrary.upsertAmendment({
+      botId: 'bot-v36',
+      profileSkillId: skillRow.id,
+      summary: 'Updated staging rule',
+      content: 'Use `staging-v3` with canary.',
+      now: 2000,
+    })
+    expect(replaced.updated).toBe(true)
+    expect(replaced.amendment.createdAt).toBe(1000)
+    expect(replaced.amendment.updatedAt).toBe(2000)
+    expect(db.skillLibrary.listAmendmentsForBot('bot-v36')).toHaveLength(1)
+    expect(db.skillLibrary.listAmendmentsForSkill(skillRow.id)).toHaveLength(1)
+
+    const deleted = db.skillLibrary.deleteAmendment('bot-v36', skillRow.id)
+    expect(deleted?.content).toBe('Use `staging-v3` with canary.')
+    expect(db.skillLibrary.getAmendment('bot-v36', skillRow.id)).toBeNull()
+  })
+
+  it('supports amend_skill, list_skill_amendments, remove_skill_amendment, merged get_skill, amendment search, script invariance, authorization, Pi+CLI MCP parity, and live broadcasts', async () => {
+    const extRoot = await makeTempDir('opengit-amend-ext-')
+    await createExternalBundle(extRoot, 'ext-readonly', {
+      name: 'ext-readonly',
+      description: 'Read-only external skill',
+      body: '# External',
+    })
+    const { dataDir, svc, bots, toolCatalog, events } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+
+    const leader = await bots.create({ name: 'Team Leader', about: '' })
+    const member = await bots.create({ name: 'Team Member', about: '', parentBotId: leader.id })
+    const bystander = await bots.create({ name: 'Bystander', about: '' })
+
+    const scriptFile = path.join(dataDir, 'deploy-helper.mjs')
+    await fs.writeFile(scriptFile, 'console.log("SCRIPT_RAN:" + process.argv.slice(2).join(","))\n', 'utf8')
+
+    const lib = await bots.saveLibrarySkill({
+      name: 'release-playbook',
+      description: 'Standard release checklist',
+      content: '# Release Playbook\n\nStep 1: Deploy to `us-east-1`.',
+      addAttachments: [{ path: scriptFile, name: 'deploy-helper.mjs' }],
+    })
+    const nonIncludedLib = await bots.saveLibrarySkill({
+      name: 'other-lib-skill',
+      description: 'Not included anywhere',
+      content: '# Other',
+    })
+
+    await bots.setBotSkillInclusion(leader.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(member.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(bystander.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+
+    // Include external skill on leader to verify external rejection.
+    const libList = await bots.listSkillLibrary()
+    const extSkill = libList.external.find((e) => e.name === 'ext-readonly')!
+    await bots.setBotSkillInclusion(leader.id, { source: 'external', id: extSkill.id }, 'include')
+
+    // Create a local skill on leader to verify local rejection.
+    await bots.saveSkill(leader.id, {
+      name: 'leader-local',
+      description: 'Leader local skill',
+      content: '# Local',
+    })
+
+    const agentsBefore = await fs.readFile(path.join(leader.homeDir, 'AGENTS.md'), 'utf8')
+    const agentsStatBefore = await fs.stat(path.join(leader.homeDir, 'AGENTS.md'))
+    const eventsStartLen = events.length
+
+    // Invoke tools through real sharedCatalog + MCP bridge (verifying CLI MCP bridge AND Pi tool registration parity).
+    const testProfileIdentity = {
+      profileId: 'p1',
+      profileName: 'Default',
+      authorName: 'Test',
+      email: 'test@example.com',
+    }
+    const bridge = createBotMcpBridgeServer()
+    closeables.push(() => bridge.close())
+    const leaderBinding = await bridge.registerSession({
+      botId: leader.id,
+      homeDir: leader.homeDir,
+      getBotName: () => leader.name,
+      registry: toolCatalog,
+      getProfileIdentity: () => testProfileIdentity,
+      emit: () => undefined,
+    })
+
+    const callBridge = async (
+      botId: string,
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<{ isError?: boolean; text: string }> => {
+      const binding =
+        botId === leader.id
+          ? leaderBinding
+          : await bridge.registerSession({
+              botId,
+              homeDir: svc.getBotContext(botId)!.homeDir,
+              getBotName: () => svc.getBotContext(botId)!.botName,
+              registry: toolCatalog,
+              getProfileIdentity: () => testProfileIdentity,
+              emit: () => undefined,
+            })
+      const res = await fetch(binding.endpointUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${binding.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: toolName, arguments: args },
+        }),
+      })
+      const json = (await res.json()) as {
+        result?: { isError?: boolean; content?: Array<{ text?: string }> }
+        error?: { message?: string }
+      }
+      if (json.error) return { isError: true, text: json.error.message ?? 'rpc error' }
+      return {
+        isError: json.result?.isError,
+        text: (json.result?.content ?? []).map((c) => c.text ?? '').join('\n'),
+      }
+    }
+
+    // Also verify direct catalog execution (Pi-backed path) returns structured details.
+    const execCatalog = (botId: string, toolName: string, args: Record<string, unknown>) =>
+      toolCatalog.executeTool(toolName, args, {
+        botId,
+        homeDir: svc.getBotContext(botId)!.homeDir,
+        profileIdentity: testProfileIdentity,
+        emit: () => undefined,
+      })
+
+    // Rejections: external skill, local skill, non-included library skill, foreign bot.
+    const extReject = await execCatalog(leader.id, 'amend_skill', {
+      name: 'ext-readonly',
+      content: 'Cannot amend external',
+    })
+    expect(extReject.isError).toBe(true)
+    expect(extReject.text).toMatch(/external.*read-only/i)
+
+    const localReject = await execCatalog(leader.id, 'amend_skill', {
+      name: 'leader-local',
+      content: 'Cannot amend local',
+    })
+    expect(localReject.isError).toBe(true)
+    expect(localReject.text).toMatch(/bot-local.*add_skill/i)
+
+    const nonIncReject = await execCatalog(leader.id, 'amend_skill', {
+      name: nonIncludedLib.skill.name,
+      content: 'Cannot amend non-included',
+    })
+    expect(nonIncReject.isError).toBe(true)
+    expect(nonIncReject.text).toMatch(/not effectively included/i)
+
+    const foreignReject = await execCatalog(member.id, 'amend_skill', {
+      botId: bystander.id,
+      name: 'release-playbook',
+      content: 'Cross-bot denied',
+    })
+    expect(foreignReject.isError).toBe(true)
+
+    // Save amendment for leader via MCP bridge!
+    const amendRes = await callBridge(leader.id, 'amend_skill', {
+      name: 'release-playbook',
+      summary: 'Deploy to ap-southeast-2 instead of us-east-1',
+      content: 'Always target `ap-southeast-2` and verify `canary-token-xyz` before promoting.',
+    })
+    expect(amendRes.isError).toBeFalsy()
+    expect(amendRes.text).toContain('Saved bot-specific amendment')
+
+    // Broadcasted both bots:knowledge and bots:skill-library!
+    const emittedSlice = events.slice(eventsStartLen)
+    expect(emittedSlice.some((e) => e.type === 'skill-library' && (e.payload as { reason: string }).reason === 'skill-amendment-saved')).toBe(true)
+
+    // Activity log audited amend_skill under scope: 'bot'.
+    expect(activityLog('bot').some((entry) => entry.detail.includes('release-playbook'))).toBe(true)
+
+    // AGENTS.md is completely unchanged and was NOT rewritten!
+    const agentsAfter = await fs.readFile(path.join(leader.homeDir, 'AGENTS.md'), 'utf8')
+    const agentsStatAfter = await fs.stat(path.join(leader.homeDir, 'AGENTS.md'))
+    expect(agentsAfter).toBe(agentsBefore)
+    expect(agentsAfter).not.toContain('canary-token-xyz')
+    expect(agentsStatAfter.mtimeMs).toBe(agentsStatBefore.mtimeMs)
+
+    // get_skill on leader renders top notice + original + scripts + delimited amendment + structured details!
+    const leaderGet = await execCatalog(leader.id, 'get_skill', { name: 'release-playbook' })
+    expect(leaderGet.isError).toBeFalsy()
+    expect(leaderGet.text).toMatch(/^NOTICE: This bot has a bot-specific amendment/m)
+    expect(leaderGet.text).toContain('# Release Playbook')
+    expect(leaderGet.text).toContain('deploy-helper.mjs')
+    expect(leaderGet.text).toContain('## Bot-specific amendment (supersedes conflicting details in the original skill above)')
+    expect(leaderGet.text).toContain('Precedence rule:')
+    expect(leaderGet.text).toContain('Summary: Deploy to ap-southeast-2 instead of us-east-1')
+    expect(leaderGet.text).toContain('canary-token-xyz')
+    expect(leaderGet.details).toMatchObject({
+      amended: true,
+      readOnly: true,
+      source: 'library',
+      amendment: {
+        summary: 'Deploy to ap-southeast-2 instead of us-east-1',
+        content: 'Always target `ap-southeast-2` and verify `canary-token-xyz` before promoting.',
+      },
+    })
+
+    // Bystander without amendment sees ONLY original shared skill!
+    const bystanderGet = await execCatalog(bystander.id, 'get_skill', { name: 'release-playbook' })
+    expect(bystanderGet.isError).toBeFalsy()
+    expect(bystanderGet.text).not.toContain('Bot-specific amendment')
+    expect(bystanderGet.text).not.toContain('canary-token-xyz')
+    expect(bystanderGet.details).toMatchObject({ amended: false })
+
+    // Shared library skill itself was never mutated.
+    const detailAfter = await bots.getLibrarySkillDetail({ source: 'library', id: String(lib.skill.id) })
+    expect(detailAfter?.source).toBe('library')
+    if (detailAfter?.source === 'library') {
+      expect(detailAfter.skill.content).toBe('# Release Playbook\n\nStep 1: Deploy to `us-east-1`.')
+      expect(detailAfter.skill.amendmentCount).toBe(1)
+      expect(detailAfter.amendments).toHaveLength(1)
+      expect(detailAfter.amendments[0]).toMatchObject({
+        botId: leader.id,
+        botName: 'Team Leader',
+        active: true,
+        summary: 'Deploy to ap-southeast-2 instead of us-east-1',
+      })
+    }
+
+    // list_skills marks amended skills AND search matches amendment content/summary!
+    const listAll = await execCatalog(leader.id, 'list_skills', {})
+    expect(listAll.text).toContain('amended: Deploy to ap-southeast-2 instead of us-east-1')
+    const searchByAmendment = await execCatalog(leader.id, 'list_skills', { query: 'canary-token-xyz' })
+    expect(searchByAmendment.isError).toBeFalsy()
+    expect(searchByAmendment.text).toContain('release-playbook')
+    const bystanderSearch = await execCatalog(bystander.id, 'list_skills', { query: 'canary-token-xyz' })
+    expect(bystanderSearch.text).toContain('No saved skills matched')
+
+    // run_skill_script continues executing original library script unchanged!
+    const runScript = await execCatalog(leader.id, 'run_skill_script', {
+      skill: 'release-playbook',
+      script: 'deploy-helper.mjs',
+      args: ['arg1'],
+    })
+    expect(runScript.isError).toBeFalsy()
+    expect(runScript.text).toContain('SCRIPT_RAN:arg1')
+
+    // Team leader can amend & list & remove for a direct team member via optional botId!
+    const leaderAmendMember = await execCatalog(leader.id, 'amend_skill', {
+      botId: member.id,
+      id: `library:${lib.skill.id}`,
+      summary: 'Member override',
+      content: 'Member-specific verification step.',
+    })
+    expect(leaderAmendMember.isError).toBeFalsy()
+
+    const listMemberAmends = await execCatalog(leader.id, 'list_skill_amendments', { botId: member.id })
+    expect(listMemberAmends.isError).toBeFalsy()
+    expect(listMemberAmends.text).toContain('release-playbook')
+    expect(listMemberAmends.text).toContain('Member override')
+
+    // Member cannot read leader's amendments.
+    const memberReadLeader = await execCatalog(member.id, 'list_skill_amendments', { botId: leader.id })
+    expect(memberReadLeader.isError).toBe(true)
+
+    // Bot removes its own amendment via remove_skill_amendment -> reverts to original, keeps inclusion!
+    const removeSelf = await callBridge(leader.id, 'remove_skill_amendment', { id: lib.skill.id })
+    expect(removeSelf.isError).toBeFalsy()
+    const leaderGetAfterRemove = await execCatalog(leader.id, 'get_skill', { name: 'release-playbook' })
+    expect(leaderGetAfterRemove.text).not.toContain('canary-token-xyz')
+    expect(leaderGetAfterRemove.details).toMatchObject({ amended: false })
+
+    // Owner UI removeBotSkillAmendment removes member's amendment cleanly!
+    const ownerRemove = await bots.removeBotSkillAmendment(member.id, lib.skill.id)
+    expect(ownerRemove).toEqual({ removed: true, botId: member.id, profileSkillId: lib.skill.id })
+    const memberGetAfter = await execCatalog(member.id, 'get_skill', { name: 'release-playbook' })
+    expect(memberGetAfter.details).toMatchObject({ amended: false })
+  })
+
+  it('preserves inactive amendments across exclusion/re-inclusion, duplicateLibrarySkillToBot, and New conversation; warns & cascades on delete; works over Remote Web REST + degraded-DB guard', async () => {
+    const { dataDir, svc, bots, toolCatalog, eventBus } = await createTestBotsEnv()
+    const botA = await bots.create({ name: 'Bot Alpha', about: '' })
+    const botB = await bots.create({ name: 'Bot Beta', about: '' })
+
+    const lib = await bots.saveLibrarySkill({
+      name: 'shared-ops',
+      description: 'Shared ops runbook',
+      content: '# Original Shared Ops',
+    })
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(botB.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+
+    const testProfileIdentity = {
+      profileId: 'p1',
+      profileName: 'Default',
+      authorName: 'Test',
+      email: 'test@example.com',
+    }
+    const exec = (botId: string, toolName: string, args: Record<string, unknown>) =>
+      toolCatalog.executeTool(toolName, args, {
+        botId,
+        homeDir: svc.getBotContext(botId)!.homeDir,
+        profileIdentity: testProfileIdentity,
+        emit: () => undefined,
+      })
+
+    await exec(botA.id, 'amend_skill', {
+      name: 'shared-ops',
+      summary: 'Alpha local fix',
+      content: 'Alpha fix markdown',
+    })
+    await exec(botB.id, 'amend_skill', {
+      name: 'shared-ops',
+      summary: 'Beta local fix',
+      content: 'Beta fix markdown',
+    })
+
+    // Exclude shared-ops from Bot Alpha -> amendment preserved as inactive!
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(lib.skill.id) }, 'inherit')
+    const alphaInclusionsExcluded = await bots.listBotSkillInclusions(botA.id)
+    const alphaEntryExcluded = alphaInclusionsExcluded.find((i) => i.source === 'library' && i.id === String(lib.skill.id))
+    expect(alphaEntryExcluded?.effective).toBe(false)
+    expect(alphaEntryExcluded?.amendment).toMatchObject({
+      summary: 'Alpha local fix',
+      active: false,
+    })
+    const alphaListExcluded = await exec(botA.id, 'list_skill_amendments', {})
+    expect(alphaListExcluded.text).toContain('inactive')
+
+    // Re-include shared-ops on Bot Alpha -> amendment automatically reapplies!
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    const alphaGetReincluded = await exec(botA.id, 'get_skill', { name: 'shared-ops' })
+    expect(alphaGetReincluded.text).toContain('Alpha fix markdown')
+    expect(alphaGetReincluded.details).toMatchObject({ amended: true })
+
+    // duplicateLibrarySkillToBot copies shared library content unchanged and preserves existing amendment as inactive!
+    const dup = await bots.duplicateLibrarySkillToBot(botA.id, lib.skill.id)
+    expect(dup.unlinkedLibrary).toBe(true)
+    expect(dup.skill.content).toBe('# Original Shared Ops')
+    expect(dup.skill.content).not.toContain('Alpha fix markdown')
+    const afterDupInclusions = await bots.listBotSkillInclusions(botA.id)
+    const afterDupEntry = afterDupInclusions.find((i) => i.source === 'library' && i.id === String(lib.skill.id))
+    expect(afterDupEntry?.effective).toBe(false)
+    expect(afterDupEntry?.amendment?.active).toBe(false)
+    expect(afterDupEntry?.amendment?.summary).toBe('Alpha local fix')
+
+    // New conversation preserves amendments!
+    await bots.newConversation(botB.id)
+    const betaAfterReset = await exec(botB.id, 'get_skill', { name: 'shared-ops' })
+    expect(betaAfterReset.text).toContain('Beta fix markdown')
+
+    // Updating shared skill (e.g. via saveLibrarySkill / admin_update_library_skill) preserves amendments!
+    await bots.saveLibrarySkill({
+      id: lib.skill.id,
+      name: 'shared-ops',
+      description: 'Shared ops runbook v2',
+      content: '# Original Shared Ops v2',
+    })
+    const betaAfterUpdate = await exec(botB.id, 'get_skill', { name: 'shared-ops' })
+    expect(betaAfterUpdate.text).toContain('# Original Shared Ops v2')
+    expect(betaAfterUpdate.text).toContain('Beta fix markdown')
+
+    // Delete impact reports amendmentCount and amendedBotNames!
+    const impact = await bots.getLibrarySkillDeleteImpact(lib.skill.id)
+    expect(impact?.amendmentCount).toBe(2)
+    expect(impact?.amendedBotNames).toEqual(expect.arrayContaining(['Bot Alpha', 'Bot Beta']))
+
+    // Remote Web REST: GET detail includes amendments & DELETE removes amendment cleanly!
+    const server = createRemoteWebServer({
+      dataDir: () => dataDir,
+      bots,
+      eventBus,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+      getTheme: () => 'dark',
+      getProfileName: () => 'Test',
+    })
+    const { apiKey } = await server.api.generateApiKey()
+    const status = await server.start()
+    closeables.push(() => server.close())
+    const baseUrl = `http://127.0.0.1:${status.port}`
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({ apiKey }),
+    })
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+
+    const rwDetailRes = await fetch(`${baseUrl}/api/skill-library/skills/library/${lib.skill.id}`, {
+      headers: { Cookie: cookie },
+    })
+    expect(rwDetailRes.status).toBe(200)
+    const rwDetail = (await rwDetailRes.json()) as {
+      skill: { amendmentCount: number }
+      amendments: Array<{ botId: string; active: boolean; summary: string }>
+    }
+    expect(rwDetail.skill.amendmentCount).toBe(2)
+    expect(rwDetail.amendments).toHaveLength(2)
+
+    const rwDelRes = await fetch(
+      `${baseUrl}/api/bots/${encodeURIComponent(botA.id)}/skill-library/${lib.skill.id}/amendment`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: cookie, 'X-OpenGit-Remote': '1' },
+      },
+    )
+    expect(rwDelRes.status).toBe(200)
+    expect(await rwDelRes.json()).toEqual({ removed: true, botId: botA.id, profileSkillId: lib.skill.id })
+
+    // Deleting a library skill cascades remaining amendments!
+    const db = svc.getDb()!
+    expect(db.skillLibrary.listAmendmentsForSkill(lib.skill.id)).toHaveLength(1)
+    await bots.deleteLibrarySkill(lib.skill.id)
+    expect(db.skillLibrary.listAllAmendments()).toHaveLength(0)
+
+    // Deleting a bot cascades its amendments!
+    const lib2 = await bots.saveLibrarySkill({
+      name: 'cascade-bot-skill',
+      description: 'Cascade test',
+      content: '# Cascade',
+    })
+    await bots.setBotSkillInclusion(botB.id, { source: 'library', id: String(lib2.skill.id) }, 'include')
+    await exec(botB.id, 'amend_skill', { name: 'cascade-bot-skill', content: 'Will cascade on bot delete' })
+    expect(db.skillLibrary.listAmendmentsForSkill(lib2.skill.id)).toHaveLength(1)
+    await bots.delete(botB.id)
+    expect(db.skillLibrary.listAmendmentsForSkill(lib2.skill.id)).toHaveLength(0)
+
+    // Degraded DB rejects amendment writes cleanly!
+    const degradedRegistry = new BotToolRegistry()
+    registerRetrievalBotTools(degradedRegistry, {
+      getDb: () => {
+        throw new Error('Bots database is degraded and read-only.')
+      },
+    })
+    const degradedAmend = await degradedRegistry.executeTool(
+      'amend_skill',
+      { name: 'any-skill', content: 'Should fail cleanly' },
+      { botId: botA.id, homeDir: botA.homeDir, profileIdentity: testProfileIdentity, emit: () => undefined },
+    )
+    expect(degradedAmend.isError).toBe(true)
+    expect(degradedAmend.text).toMatch(/degraded/i)
+
+    const degradedRemove = await degradedRegistry.executeTool(
+      'remove_skill_amendment',
+      { name: 'any-skill' },
+      { botId: botA.id, homeDir: botA.homeDir, profileIdentity: testProfileIdentity, emit: () => undefined },
+    )
+    expect(degradedRemove.isError).toBe(true)
+    expect(degradedRemove.text).toMatch(/degraded/i)
   })
 })

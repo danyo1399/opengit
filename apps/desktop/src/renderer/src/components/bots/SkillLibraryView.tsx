@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookMarked,
+  Copy,
   ExternalLink,
   Eye,
   FolderOpen,
@@ -47,6 +48,7 @@ import {
   type ExternalSkillDetail,
   type ExternalSkillSourceRecord,
   type ExternalSkillSummary,
+  type ProfileSkillAmendmentDetail,
   type ProfileSkillAttachmentRecord,
   type ProfileSkillDetail,
   type ProfileSkillSummary,
@@ -797,7 +799,15 @@ export function SkillLibraryView({
         : ''
     const templateNames = impact?.cliAgentTemplateNames ?? []
     const botTemplateNames = impact?.botTemplateNames ?? []
+    const amendmentCount = impact?.amendmentCount ?? skill.amendmentCount
+    const amendedBotNames = impact?.amendedBotNames ?? []
     const templateWarnings: string[] = []
+    if (amendmentCount > 0) {
+      const amendedBotSuffix = amendedBotNames.length > 0 ? ` (${amendedBotNames.join(', ')})` : ''
+      templateWarnings.push(
+        `${amendmentCount} bot-specific ${amendmentCount === 1 ? 'amendment' : 'amendments'}${amendedBotSuffix} will also be permanently deleted.`,
+      )
+    }
     if (templateNames.length > 0) {
       templateWarnings.push(
         `Referenced by ${templateNames.length} CLI Agent ${templateNames.length === 1 ? 'Template' : 'Templates'} (${templateNames.join(', ')}), which will fail launch/resume preflight until updated.`,
@@ -833,6 +843,34 @@ export function SkillLibraryView({
       )
     } catch (cause) {
       toast('error', 'Could not delete library skill', errorMessage(cause))
+    }
+  }
+
+  const handleCopyAmendment = async (amendment: ProfileSkillAmendmentDetail) => {
+    try {
+      await navigator.clipboard.writeText(amendment.content)
+      toast('info', `Copied ${amendment.botName}’s amendment`, 'Paste it into the shared skill editor if integrating upstream.')
+    } catch (cause) {
+      toast('error', 'Could not copy amendment', errorMessage(cause))
+    }
+  }
+
+  const handleRemoveAmendment = async (skillName: string, amendment: ProfileSkillAmendmentDetail) => {
+    const confirmed = await confirm({
+      title: `Remove ${amendment.botName}’s amendment?`,
+      description: `This permanently deletes ${amendment.botName}’s bot-specific amendment on "${skillName}". The shared Skill Library skill and ${amendment.botName}’s inclusion remain unchanged.`,
+      confirmLabel: 'Remove amendment',
+      danger: true,
+    })
+    if (!confirmed) return
+    try {
+      await useBots.getState().removeBotSkillAmendment(amendment.botId, amendment.profileSkillId)
+      if (mode.view === 'detail') {
+        await loadDetail(mode.source, mode.id)
+      }
+      toast('info', `Removed ${amendment.botName}’s amendment`, `"${skillName}" was left unchanged.`)
+    } catch (cause) {
+      toast('error', 'Could not remove amendment', errorMessage(cause))
     }
   }
 
@@ -1047,6 +1085,13 @@ export function SkillLibraryView({
                   {managedDetail.skill.optedOutBotCount > 0 && (
                     <span> · {managedDetail.skill.optedOutBotCount} opted out</span>
                   )}
+                  {managedDetail.amendments.length > 0 && (
+                    <span>
+                      {' '}
+                      · {managedDetail.amendments.length}{' '}
+                      {managedDetail.amendments.length === 1 ? 'amendment' : 'amendments'}
+                    </span>
+                  )}
                 </div>
                 {toggleError && (
                   <div className="og-bots__skill-error" role="alert" data-testid="skill-library-include-all-error">
@@ -1140,6 +1185,97 @@ export function SkillLibraryView({
                   copyCodeBlocks
                 />
               </div>
+
+              {managedDetail.amendments.length > 0 && (
+                <section
+                  className="og-bots__skill-amendments-section"
+                  aria-label="Bot amendments"
+                  data-testid="skill-library-detail-amendments"
+                >
+                  <div className="og-bots__skill-detail-section-label" data-testid="skill-library-amendments-heading">
+                    Bot amendments ({managedDetail.amendments.length})
+                  </div>
+                  <ul className="og-bots__skill-amendments-list">
+                    {managedDetail.amendments.map((am) => (
+                      <li
+                        key={am.botId}
+                        className="og-bots__skill-amendment-card"
+                        data-testid="skill-library-amendment-item"
+                        data-bot-id={am.botId}
+                        data-active={am.active ? 'true' : 'false'}
+                      >
+                        <div className="og-bots__skill-amendment-head">
+                          <div className="og-bots__skill-amendment-title-group">
+                            <span
+                              className="og-bots__skill-amendment-bot-name"
+                              data-testid="skill-library-amendment-bot-name"
+                            >
+                              {am.botName}
+                            </span>
+                            <span
+                              className={cx(
+                                'og-bots__knowledge-badge',
+                                am.active
+                                  ? 'og-bots__knowledge-badge--amended'
+                                  : 'og-bots__knowledge-badge--amended-inactive',
+                              )}
+                              data-testid="skill-library-amendment-status"
+                            >
+                              {am.active ? 'Active' : 'Inactive'}
+                            </span>
+                            <span
+                              className="og-bots__skill-amendment-updated"
+                              data-testid="skill-library-amendment-updated"
+                            >
+                              Updated {new Date(am.updatedAt).toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="og-bots__skill-amendment-actions">
+                            <Button
+                              size="sm"
+                              icon={Copy}
+                              data-testid="skill-library-amendment-copy"
+                              onClick={() => void handleCopyAmendment(am)}
+                            >
+                              Copy amendment
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              icon={Trash2}
+                              disabled={degraded}
+                              data-testid="skill-library-amendment-remove"
+                              onClick={() => void handleRemoveAmendment(managedDetail.skill.name, am)}
+                            >
+                              Remove
+                            </Button>
+                          </div>
+                        </div>
+                        {am.summary && (
+                          <p
+                            className="og-bots__skill-amendment-summary selectable"
+                            data-testid="skill-library-amendment-summary"
+                          >
+                            {am.summary}
+                          </p>
+                        )}
+                        <div
+                          className="og-bots__skill-amendment-content"
+                          data-testid="skill-library-amendment-content"
+                        >
+                          <MarkdownView
+                            source={am.content}
+                            path=""
+                            repoPath=""
+                            onOpenFile={() => undefined}
+                            copyCodeBlocks
+                          />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
             </>
           ) : externalDetail ? (
             <>
@@ -1421,6 +1557,14 @@ export function SkillLibraryView({
                       {skill.effectiveBotCount > 0 && (
                         <span className="og-bots__knowledge-att-badge" data-testid="skill-library-bot-count">
                           {skill.effectiveBotCount} {skill.effectiveBotCount === 1 ? 'bot' : 'bots'}
+                        </span>
+                      )}
+                      {skill.amendmentCount > 0 && (
+                        <span
+                          className="og-bots__knowledge-badge og-bots__knowledge-badge--amended"
+                          data-testid="skill-library-amendment-count"
+                        >
+                          {skill.amendmentCount} {skill.amendmentCount === 1 ? 'amendment' : 'amendments'}
                         </span>
                       )}
                       {skill.attachmentCount > 0 && (
