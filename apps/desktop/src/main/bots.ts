@@ -1969,7 +1969,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 // Best-effort only.
               }
               const pendingMarkers = effectiveSource === 'chat' ? pendingCacheMarkersByBot.get(botId) : undefined
-              if (pendingMarkers && effectiveSource === 'chat') {
+              if (pendingMarkers && effectiveSource === 'chat' && capture.status === 'ok') {
                 pendingCacheMarkersByBot.delete(botId)
               }
               const isNewSession = Boolean(pendingMarkers?.isNewSession)

@@ -443,6 +443,9 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     SELECT cache_hit_rate, cache_read_tokens, cache_write_tokens, provider, model, api
     FROM bot_ai_exchange_metrics
     WHERE bot_id = ? AND source = ? AND status = 'ok'
+      AND COALESCE(provider, '') = ?
+      AND COALESCE(model, '') = ?
+      AND COALESCE(api, '') = ?
       AND cache_usage_status = 'reported'
       AND cache_hit_rate IS NOT NULL
     ORDER BY created_at DESC, rowid DESC
@@ -948,7 +951,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     const prevRow = stmtLatestComparable.get(input.botId, cleanSource)
     const previous = prevRow ? rowToComparableSnapshot(prevRow) : null
 
-    const recentRows = stmtRecentReportedComparable.all(input.botId, cleanSource)
+    const prov = input.provider?.trim() || ''
+    const mod = input.model?.trim() || ''
+    const apiStr = input.api?.trim() || ''
+
+    const recentRows = stmtRecentReportedComparable.all(input.botId, cleanSource, prov, mod, apiStr)
     let recentBaseline: CacheBaselineSummary | null = null
     if (recentRows.length > 0) {
       const rates = recentRows
@@ -974,9 +981,6 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       }
     }
 
-    const prov = input.provider?.trim() || ''
-    const mod = input.model?.trim() || ''
-    const apiStr = input.api?.trim() || ''
     const previousSameModelReportedCache = Boolean(
       (prov || mod) && stmtSameModelReportedCache.get(input.botId, cleanSource, prov, mod, apiStr),
     )

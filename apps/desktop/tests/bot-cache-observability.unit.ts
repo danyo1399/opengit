@@ -168,10 +168,31 @@ describe('normalized input-cache metrics, status, and 100%-cached savings', () =
     expect(customMissAfterReported.cacheUsageStatus).toBe('reported')
     expect(customMissAfterReported.cacheHitRate).toBe(0)
 
-    // 5. OpenAI nested `prompt_tokens_details.cached_tokens`
+    // 4b. Priced non-cache-reporting provider via Pi SDK (non-zero cost.input/output, cacheRead/cacheWrite = 0) -> unavailable!
+    const pricedNonCaching = normalizeExchangeUsageAndCost({
+      rawUsage: {
+        input: 800,
+        output: 120,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 920,
+        cost: { input: 0.0016, output: 0.00072, cacheRead: 0, cacheWrite: 0, total: 0.00232, totalFromProvider: false },
+      },
+      requestEstTokens: 800,
+      responseEstTokens: 120,
+      modelPricing: { input: 2, output: 6, cacheRead: 0, cacheWrite: 0 },
+      provider: 'mistral',
+      api: 'openai-completions',
+    })
+    expect(pricedNonCaching.usageSource).toBe('provider')
+    expect(pricedNonCaching.costSource).toBe('model_price')
+    expect(pricedNonCaching.cacheUsageStatus).toBe('unavailable')
+    expect(pricedNonCaching.cacheHitRate).toBeNull()
+
+    // 5. Realistic inclusive OpenAI Chat wire payload (`prompt_tokens` includes `cached_tokens`!)
     const openaiWire = normalizeExchangeUsageAndCost({
       rawUsage: {
-        prompt_tokens: 400,
+        prompt_tokens: 1_000,
         completion_tokens: 100,
         prompt_tokens_details: { cached_tokens: 600 },
       },
@@ -181,9 +202,68 @@ describe('normalized input-cache metrics, status, and 100%-cached savings', () =
       provider: 'custom-proxy',
     })
     expect(openaiWire.cacheUsageStatus).toBe('reported')
+    expect(openaiWire.uncachedInputTokens).toBe(400)
+    expect(openaiWire.inputTokens).toBe(400)
     expect(openaiWire.cacheReadTokens).toBe(600)
     expect(openaiWire.promptInputTokens).toBe(1_000)
+    expect(openaiWire.totalTokens).toBe(1_100)
     expect(openaiWire.cacheHitRate).toBeCloseTo(0.6, 6)
+
+    // 6. Realistic inclusive OpenAI Responses wire payload (`input_tokens` includes `input_tokens_details.cached_tokens`)
+    const openaiRespWire = normalizeExchangeUsageAndCost({
+      rawUsage: {
+        input_tokens: 1_000,
+        output_tokens: 50,
+        input_tokens_details: { cached_tokens: 800 },
+      },
+      requestEstTokens: 1_000,
+      responseEstTokens: 50,
+      modelPricing: null,
+      provider: 'openai',
+      api: 'openai-responses',
+    })
+    expect(openaiRespWire.uncachedInputTokens).toBe(200)
+    expect(openaiRespWire.cacheReadTokens).toBe(800)
+    expect(openaiRespWire.promptInputTokens).toBe(1_000)
+    expect(openaiRespWire.cacheHitRate).toBeCloseTo(0.8, 6)
+
+    // 7. Realistic inclusive Gemini wire payload (`promptTokenCount` includes `cachedContentTokenCount`)
+    const geminiWire = normalizeExchangeUsageAndCost({
+      rawUsage: {
+        promptTokenCount: 1_000,
+        candidatesTokenCount: 80,
+        cachedContentTokenCount: 750,
+      },
+      requestEstTokens: 1_000,
+      responseEstTokens: 80,
+      modelPricing: null,
+      provider: 'google',
+      api: 'google-generative-ai',
+    })
+    expect(geminiWire.uncachedInputTokens).toBe(250)
+    expect(geminiWire.cacheReadTokens).toBe(750)
+    expect(geminiWire.promptInputTokens).toBe(1_000)
+    expect(geminiWire.cacheHitRate).toBeCloseTo(0.75, 6)
+
+    // 8. Anthropic exclusive wire payload (`input_tokens` excludes `cache_read_input_tokens`)
+    const anthropicWire = normalizeExchangeUsageAndCost({
+      rawUsage: {
+        input_tokens: 200,
+        output_tokens: 50,
+        cache_read_input_tokens: 800,
+        cache_creation_input_tokens: 100,
+      },
+      requestEstTokens: 1_100,
+      responseEstTokens: 50,
+      modelPricing: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+      provider: 'anthropic',
+      api: 'anthropic-messages',
+    })
+    expect(anthropicWire.uncachedInputTokens).toBe(200)
+    expect(anthropicWire.cacheReadTokens).toBe(800)
+    expect(anthropicWire.cacheWriteTokens).toBe(100)
+    expect(anthropicWire.promptInputTokens).toBe(1_100)
+    expect(anthropicWire.cacheHitRate).toBeCloseTo(800 / 1_100, 6)
   })
 })
 
@@ -855,6 +935,171 @@ describe('v35 -> v36 migration, baseline lookup, rollup N/A exclusion, and inspe
     expect(rollupDash.kpis.cacheUnavailableRequestCount).toBe(1)
     expect(rollupDash.kpis.cacheEstimatedRequestCount).toBe(1)
   })
+
+  it('scopes rolling recentBaseline to (provider, model, api) so switching to a below-threshold model does not trigger a false sustained-degradation anomaly', () => {
+    const dir = makeTempDir('opengit-cache-model-switch-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+    const db = openBotsDb(dbPath)
+    cleanups.push(() => db.close())
+
+    const baseTs = 1_800_000_000_000
+    const lineage = createRootLineage({
+      botId: 'bot-switch-1',
+      botName: 'SwitchBot',
+      causeKind: 'user_prompt',
+      triggerKind: 'user',
+      now: baseTs,
+    })
+
+    // 4 high-hit-rate turns on anthropic/claude-sonnet (90% hit rate)
+    for (let i = 0; i < 4; i++) {
+      db.metrics.recordExchangeMetric({
+        exchangeId: `ex-claude-${i}`,
+        botId: 'bot-switch-1',
+        botName: 'SwitchBot',
+        sessionId: 'sess-1',
+        traceId: lineage.traceId,
+        turnId: lineage.turnId,
+        parentTurnId: null,
+        causeKind: 'user_prompt',
+        triggerKind: 'user',
+        delegationDepth: 0,
+        source: 'chat',
+        provider: 'anthropic',
+        model: 'claude-sonnet',
+        api: 'anthropic-messages',
+        reasoningLevel: 'off',
+        status: 'ok',
+        createdAt: baseTs + i * 5_000,
+        completedAt: baseTs + i * 5_000 + 200,
+        durationMs: 200,
+        httpAttemptCount: 1,
+        messageCount: i + 1,
+        toolCount: 1,
+        inputTokens: 200,
+        outputTokens: 50,
+        cacheReadTokens: 1_800,
+        cacheWriteTokens: 0,
+        promptInputTokens: 2_000,
+        reasoningTokens: 0,
+        totalTokens: 2_050,
+        usageSource: 'provider',
+        cacheUsageStatus: 'reported',
+        cacheHitRate: 0.9,
+        systemPromptHash: 'sys-1',
+        toolsHash: 'tools-1',
+        conversationPrefixHash: i === 0 ? 'pre-0' : `post-${i - 1}`,
+        conversationPostResponseHash: `post-${i}`,
+        inputCostUsd: 0.0006,
+        outputCostUsd: 0.00075,
+        cacheReadCostUsd: 0.00054,
+        cacheWriteCostUsd: 0,
+        totalCostUsd: 0.00189,
+        costSource: 'model_price',
+      })
+    }
+
+    // Switch to openai/gpt-4o with prompts below cache threshold (cacheRead = 0, cacheWrite = 0)
+    // Turn 1 on gpt-4o -> model_or_provider_changed (not anomaly)
+    db.metrics.recordExchangeMetric({
+      exchangeId: 'ex-gpt-1',
+      botId: 'bot-switch-1',
+      botName: 'SwitchBot',
+      sessionId: 'sess-1',
+      traceId: lineage.traceId,
+      turnId: lineage.turnId,
+      parentTurnId: null,
+      causeKind: 'user_prompt',
+      triggerKind: 'user',
+      delegationDepth: 0,
+      source: 'chat',
+      provider: 'openai',
+      model: 'gpt-4o',
+      api: 'openai-responses',
+      reasoningLevel: 'off',
+      status: 'ok',
+      createdAt: baseTs + 25_000,
+      completedAt: baseTs + 25_200,
+      durationMs: 200,
+      httpAttemptCount: 1,
+      messageCount: 5,
+      toolCount: 1,
+      inputTokens: 500,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      promptInputTokens: 500,
+      reasoningTokens: 0,
+      totalTokens: 550,
+      usageSource: 'provider',
+      cacheUsageStatus: 'reported',
+      cacheHitRate: 0,
+      systemPromptHash: 'sys-1',
+      toolsHash: 'tools-1',
+      conversationPrefixHash: 'post-3',
+      conversationPostResponseHash: 'post-4',
+      inputCostUsd: 0.00125,
+      outputCostUsd: 0.0005,
+      cacheReadCostUsd: 0,
+      cacheWriteCostUsd: 0,
+      totalCostUsd: 0.00175,
+      costSource: 'model_price',
+    })
+
+    // Turn 2 on gpt-4o (still below cache threshold, stable prefix) MUST NOT inherit Claude's 90% recentBaseline!
+    db.metrics.recordExchangeMetric({
+      exchangeId: 'ex-gpt-2',
+      botId: 'bot-switch-1',
+      botName: 'SwitchBot',
+      sessionId: 'sess-1',
+      traceId: lineage.traceId,
+      turnId: lineage.turnId,
+      parentTurnId: null,
+      causeKind: 'user_prompt',
+      triggerKind: 'user',
+      delegationDepth: 0,
+      source: 'chat',
+      provider: 'openai',
+      model: 'gpt-4o',
+      api: 'openai-responses',
+      reasoningLevel: 'off',
+      status: 'ok',
+      createdAt: baseTs + 30_000,
+      completedAt: baseTs + 30_200,
+      durationMs: 200,
+      httpAttemptCount: 1,
+      messageCount: 6,
+      toolCount: 1,
+      inputTokens: 600,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      promptInputTokens: 600,
+      reasoningTokens: 0,
+      totalTokens: 650,
+      usageSource: 'provider',
+      cacheUsageStatus: 'reported',
+      cacheHitRate: 0,
+      systemPromptHash: 'sys-1',
+      toolsHash: 'tools-1',
+      conversationPrefixHash: 'post-4',
+      conversationPostResponseHash: 'post-5',
+      inputCostUsd: 0.0015,
+      outputCostUsd: 0.0005,
+      cacheReadCostUsd: 0,
+      cacheWriteCostUsd: 0,
+      totalCostUsd: 0.002,
+      costSource: 'model_price',
+    })
+
+    const gpt1Diag = db.metrics.getExchangeCacheDiagnosis('ex-gpt-1')
+    expect(gpt1Diag?.cacheDiagnosis).toBe('model_or_provider_changed')
+    expect(gpt1Diag?.isCacheAnomaly).toBe(false)
+
+    const gpt2Diag = db.metrics.getExchangeCacheDiagnosis('ex-gpt-2')
+    expect(gpt2Diag?.cacheDiagnosis).toBeNull()
+    expect(gpt2Diag?.isCacheAnomaly).toBe(false)
+  })
 })
 
 describe('inspector Cache panel, side-by-side diffs, and degraded metrics-only SSR rendering (CSP-safe)', () => {
@@ -1188,7 +1433,7 @@ describe('createBotsApi metrics-only capture, privacy invariant, and session res
     expect(diag!.cacheDiagnosis).toBe('provider_cache_miss_with_stable_prefix')
     expect(diag!.isCacheAnomaly).toBe(true)
 
-    // Starting a new conversation marks the next exchange `is_new_session = 1` -> `conversation_prefix_changed`
+    // Starting a new conversation marks the next successful exchange `is_new_session = 1` -> `conversation_prefix_changed`
     await manager.api.newConversation(created.id)
     await manager.api.prompt(created.id, 'fresh session turn')
     await new Promise((r) => setTimeout(r, 40))
@@ -1199,5 +1444,172 @@ describe('createBotsApi metrics-only capture, privacy invariant, and session res
     expect(rowsAfterReset[3].is_new_session).toBe(1)
     expect(rowsAfterReset[3].cache_diagnosis).toBe('conversation_prefix_changed')
     expect(rowsAfterReset[3].is_cache_anomaly).toBe(0)
+  })
+
+  it('preserves pending isNewSession and afterCompaction markers across transient failed exchanges until the next ok exchange', async () => {
+    const dir = makeTempDir('opengit-cache-marker-retry-')
+    let nextCallShouldFail = false
+    let callSeq = 0
+    const modelInfo = {
+      provider: 'anthropic',
+      id: 'claude-sonnet-4',
+      name: 'Claude Sonnet 4',
+      images: false,
+    }
+    let emitOnSession: ((ev: AgentChatSessionEvent) => void) | null = null
+    let sinkOnSession: Parameters<AiBackend['createChatSession']>[0]['traceSink']
+
+    const fakeBackend: AiBackend = {
+      listCatalogProviders: async () => [],
+      listAvailableModels: async () => [modelInfo],
+      listChatModels: async () => [modelInfo],
+      resolveModel: async () => modelInfo,
+      complete: async () => ({ text: 'ok', model: modelInfo }),
+      runReadOnlyTask: async () => ({ text: 'ok', model: modelInfo }),
+      syncSettings: async () => undefined,
+      shutdown: () => undefined,
+      createChatSession: async (opts) => {
+        sinkOnSession = opts.traceSink
+        const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+        const emitEv = (event: AgentChatSessionEvent) => {
+          for (const l of listeners) l(event)
+        }
+        emitOnSession = emitEv
+        const handle: AgentChatSessionHandle = {
+          model: modelInfo,
+          isStreaming: false,
+          subscribe(listener) {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
+          async prompt(text) {
+            callSeq++
+            const ts = 1_800_000_100_000 + callSeq * 5_000
+            const isFailure = nextCallShouldFail
+            nextCallShouldFail = false
+            // Always send identical single-message payload to isolate marker survival specifically!
+            const payload = {
+              system: 'Stable system prompt',
+              tools: [],
+              messages: [{ role: 'user', content: text }],
+            }
+            sinkOnSession?.recordExchange({
+              source: 'chat',
+              sessionId: opts.sessionId ?? null,
+              provider: 'anthropic',
+              model: 'claude-sonnet-4',
+              api: 'anthropic-messages',
+              reasoningLevel: 'off',
+              status: isFailure ? 'error' : 'ok',
+              createdAt: ts,
+              completedAt: ts + 200,
+              durationMs: 200,
+              httpStatuses: [{ attempt: 1, status: isFailure ? 503 : 200, at: ts + 100 }],
+              canonicalContext: payload,
+              providerPayload: payload,
+              response: isFailure
+                ? null
+                : {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: `Reply ${callSeq}` }],
+                    usage:
+                      callSeq === 1
+                        ? { input: 200, output: 50, cacheRead: 1_800, cacheWrite: 0, totalTokens: 2_050 }
+                        : { input: 2_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 2_050 },
+                  },
+              error: isFailure ? 'HTTP 503 transient error' : null,
+              activeOrigin: sinkOnSession?.getActiveOrigin?.() ?? null,
+              activeLineage: sinkOnSession?.getActiveLineage?.() ?? null,
+              modelPricing: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+            })
+            if (isFailure) {
+              emitEv({ type: 'message_end', error: 'HTTP 503 transient error' })
+              emitEv({ type: 'settled', aborted: false })
+            } else {
+              emitEv({ type: 'text', delta: `Reply ${callSeq}` })
+              emitEv({ type: 'message_end' })
+              emitEv({ type: 'settled', aborted: false })
+            }
+          },
+          steer: async () => undefined,
+          abort: async () => undefined,
+          setModel: async () => modelInfo,
+          syncModel: async () => undefined,
+          compact: async () => {
+            emitOnSession?.({ type: 'notice', tone: 'info', text: 'Compacting conversation…' })
+            return { compacted: true, summary: 'Compacted summary', tokensBefore: 5_000 }
+          },
+          dispose: () => undefined,
+        }
+        return handle
+      },
+    }
+
+    const manager = createBotsApi({
+      dataDir: () => dir,
+      backend: fakeBackend,
+      emitEvent: () => undefined,
+      initialBotsSettings: {
+        ...DEFAULT_BOTS_SETTINGS,
+        recordAiExchanges: false,
+        recordAiMetrics: true,
+      },
+    })
+    cleanups.push(() => {
+      void manager.shutdown()
+    })
+    await manager.ready
+
+    const created = await manager.api.create({ name: 'MarkerRetryBot', about: 'Marker survival test' })
+
+    // 1. Initial cached baseline turn (ok)
+    await manager.api.prompt(created.id, 'initial')
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 2. newConversation -> transient HTTP 503 error -> successful retry must STILL carry is_new_session = 1!
+    await manager.api.newConversation(created.id)
+    nextCallShouldFail = true
+    await manager.api.prompt(created.id, 'transient failure after reset')
+    await new Promise((r) => setTimeout(r, 40))
+
+    await manager.api.prompt(created.id, 'successful retry after reset')
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 3. Manual compaction -> transient HTTP 503 error -> successful retry must STILL carry after_compaction = 1!
+    await manager.api.compact(created.id)
+    await new Promise((r) => setTimeout(r, 40))
+    nextCallShouldFail = true
+    await manager.api.prompt(created.id, 'transient failure after compaction')
+    await new Promise((r) => setTimeout(r, 40))
+
+    await manager.api.prompt(created.id, 'successful retry after compaction')
+    await new Promise((r) => setTimeout(r, 40))
+
+    const raw = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+    cleanups.push(() => raw.close())
+    const rows = raw
+      .prepare('SELECT status, is_new_session, after_compaction, cache_diagnosis, is_cache_anomaly FROM bot_ai_exchange_metrics WHERE bot_id = ? ORDER BY created_at ASC')
+      .all(created.id) as Array<Record<string, unknown>>
+
+    expect(rows).toHaveLength(5)
+    // Row 0: baseline ok
+    expect(rows[0].status).toBe('ok')
+    // Row 1: transient error after newConversation
+    expect(rows[1].status).toBe('error')
+    expect(rows[1].is_new_session).toBe(1)
+    // Row 2: successful retry after newConversation retained the marker!
+    expect(rows[2].status).toBe('ok')
+    expect(rows[2].is_new_session).toBe(1)
+    expect(rows[2].cache_diagnosis).toBe('conversation_prefix_changed')
+    expect(rows[2].is_cache_anomaly).toBe(0)
+    // Row 3: transient error after compaction
+    expect(rows[3].status).toBe('error')
+    expect(rows[3].after_compaction).toBe(1)
+    // Row 4: successful retry after compaction retained the marker!
+    expect(rows[4].status).toBe('ok')
+    expect(rows[4].after_compaction).toBe(1)
+    expect(rows[4].cache_diagnosis).toBe('conversation_prefix_changed')
+    expect(rows[4].is_cache_anomaly).toBe(0)
   })
 })

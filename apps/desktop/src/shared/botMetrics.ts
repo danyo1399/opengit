@@ -386,8 +386,12 @@ export function normalizeExchangeUsageAndCost(input: {
       ? (rec.input_tokens_details as Record<string, unknown>)
       : null
 
-  const rawInput = rec ? nonNegInt(rec.input ?? rec.input_tokens ?? rec.prompt_tokens) : null
-  const rawOutput = rec ? nonNegInt(rec.output ?? rec.output_tokens ?? rec.completion_tokens) : null
+  const rawInputRaw = rec
+    ? nonNegInt(rec.input ?? rec.input_tokens ?? rec.prompt_tokens ?? rec.promptTokenCount)
+    : null
+  const rawOutput = rec
+    ? nonNegInt(rec.output ?? rec.output_tokens ?? rec.completion_tokens ?? rec.candidatesTokenCount)
+    : null
   const rawCacheRead = rec
     ? nonNegInt(
         rec.cacheRead ??
@@ -404,7 +408,29 @@ export function normalizeExchangeUsageAndCost(input: {
   const rawReasoning = rec
     ? nonNegInt(rec.reasoning ?? rec.reasoning_tokens)
     : null
-  const rawTotal = rec ? nonNegInt(rec.totalTokens ?? rec.total_tokens) : null
+  const rawTotal = rec ? nonNegInt(rec.totalTokens ?? rec.total_tokens ?? rec.totalTokenCount) : null
+
+  // OpenAI Chat (`prompt_tokens` + `prompt_tokens_details.cached_tokens`), OpenAI Responses
+  // (`input_tokens` + `input_tokens_details.cached_tokens`), and Gemini (`promptTokenCount` +
+  // `cachedContentTokenCount`) report inclusive prompt totals that already include cached tokens,
+  // whereas Pi (`rec.input`) and Anthropic (`rec.input_tokens` + `rec.cache_read_input_tokens`)
+  // report uncached input tokens exclusively. Subtract `rawCacheRead` only for inclusive wire shapes.
+  const isInclusiveWireInput = Boolean(
+    rec &&
+      rec.input === undefined &&
+      rec.cache_read_input_tokens === undefined &&
+      rawInputRaw !== null &&
+      rawCacheRead !== null &&
+      rawCacheRead > 0 &&
+      (promptDetails?.cached_tokens !== undefined ||
+        inputDetails?.cached_tokens !== undefined ||
+        rec.cachedContentTokenCount !== undefined ||
+        (rec.prompt_tokens !== undefined && rec.cached_tokens !== undefined)),
+  )
+  const rawInput =
+    isInclusiveWireInput && rawInputRaw !== null && rawCacheRead !== null
+      ? Math.max(0, rawInputRaw - rawCacheRead)
+      : rawInputRaw
 
   const estIn = Math.max(0, Math.round(Number.isFinite(input.requestEstTokens) ? input.requestEstTokens : 0))
   const estOut = Math.max(0, Math.round(Number.isFinite(input.responseEstTokens) ? input.responseEstTokens : 0))
@@ -479,19 +505,12 @@ export function normalizeExchangeUsageAndCost(input: {
   const hasKnownCachePricing = Boolean(
     input.modelPricing && ((nonNegFloat(input.modelPricing.cacheRead) ?? 0) > 0 || (nonNegFloat(input.modelPricing.cacheWrite) ?? 0) > 0),
   )
-  const isZeroCostPiCustomStub = Boolean(
-    costObj &&
-      costObj.totalFromProvider !== true &&
-      (nonNegFloat(costObj.total) ?? 0) === 0 &&
-      (nonNegFloat(costObj.input) ?? 0) === 0 &&
-      (nonNegFloat(costObj.output) ?? 0) === 0 &&
-      (nonNegFloat(costObj.cacheRead) ?? 0) === 0 &&
-      (nonNegFloat(costObj.cacheWrite) ?? 0) === 0 &&
-      !hasKnownCachePricing,
-  )
+  // Pi SDK always zero-initializes `cacheRead: 0, cacheWrite: 0` alongside a `cost` sub-object
+  // even for priced providers that never report prompt-cache metrics (e.g. Mistral, Groq, Cerebras, Together).
+  // Treat `rec.cacheRead` / `rec.cacheWrite` as explicit cache reporting only when `costObj === null`.
   const hasExplicitNumericCacheFields = Boolean(
     rec &&
-      !isZeroCostPiCustomStub &&
+      costObj === null &&
       (nonNegInt(rec.cacheRead) !== null || nonNegInt(rec.cacheWrite) !== null),
   )
 
