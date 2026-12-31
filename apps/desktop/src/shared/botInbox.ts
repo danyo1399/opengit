@@ -76,6 +76,8 @@ export interface BotInboxRoutineMeta {
   scheduledFor: number
   triggerKind: 'scheduled' | 'retry' | 'catch-up' | 'manual'
   scheduleRevisionAtStart?: number
+  previousError?: string | null
+  previousSummary?: string | null
 }
 
 /** Serializable snapshot of a completed background command job coalesced into a wake prompt. */

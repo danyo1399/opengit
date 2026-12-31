@@ -19,7 +19,7 @@ import {
   type BotSummary,
   type BotToolOutputDetail,
 } from '@shared/bots'
-import { formatLocalDateTime } from '@shared/routines'
+import { formatLocalDateTime, formatLocalDateTimeWithZone } from '@shared/routines'
 import { buildMessageCollapseResetKey } from '@shared/messageCollapse'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
@@ -297,6 +297,20 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
               : origin.triggerKind === 'manual'
                 ? 'Manual'
                 : null
+        const currentTimeText =
+          origin.triggeredAt !== undefined
+            ? origin.timezone
+              ? formatLocalDateTimeWithZone(origin.triggeredAt, origin.timezone)
+              : formatBotMessageTime(origin.triggeredAt)
+            : null
+        const nextScheduledText =
+          origin.nextScheduledFor !== undefined
+            ? origin.nextScheduledFor !== null
+              ? `${origin.timezone ? formatLocalDateTimeWithZone(origin.nextScheduledFor, origin.timezone) : formatBotMessageTime(origin.nextScheduledFor)} (provisional)`
+              : origin.cronExpression || item.text?.includes('Next scheduled run: none (paused)')
+                ? 'None (paused)'
+                : 'None (one-off)'
+            : null
         return (
           <div
             className={cx('og-bots__row og-bots__row--routine-trigger', highlighted && 'og-bots__row--highlight')}
@@ -336,10 +350,30 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                       </dd>
                     </>
                   )}
+                  {currentTimeText && (
+                    <>
+                      <dt>Current time</dt>
+                      <dd data-testid="bot-routine-trigger-current-time">{currentTimeText}</dd>
+                    </>
+                  )}
                   {origin.scheduleLabel && (
                     <>
                       <dt>Schedule</dt>
                       <dd>{origin.scheduleLabel}</dd>
+                    </>
+                  )}
+                  {origin.cronExpression && (
+                    <>
+                      <dt>Cron</dt>
+                      <dd data-testid="bot-routine-trigger-cron">
+                        <code>{origin.cronExpression}</code>
+                      </dd>
+                    </>
+                  )}
+                  {nextScheduledText && (
+                    <>
+                      <dt>Next scheduled run</dt>
+                      <dd data-testid="bot-routine-trigger-next-run">{nextScheduledText}</dd>
                     </>
                   )}
                   {origin.timezone && (

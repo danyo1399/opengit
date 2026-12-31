@@ -887,7 +887,16 @@ export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: s
   }
 }
 
-function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): MessageOrigin | undefined {
+function sanitizeCronExpressionForWeb(value: string): string | undefined {
+  const cleaned = stripLocalPathsFromText(value)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned || undefined
+}
+
+export function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): MessageOrigin | undefined {
   if (!origin) return undefined
   if (origin.kind === 'bot') {
     const safeReplyTo = !origin.teamId ? parseDirectBotMessageReplyTo(origin.replyTo) : undefined
@@ -907,6 +916,18 @@ function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): Message
     }
   }
   if (origin.kind !== 'system') return origin
+  const safeTriggeredAt =
+    typeof origin.triggeredAt === 'number' && Number.isFinite(origin.triggeredAt)
+      ? Math.floor(origin.triggeredAt)
+      : undefined
+  const safeNextScheduledFor: number | null | undefined =
+    origin.nextScheduledFor === null
+      ? null
+      : typeof origin.nextScheduledFor === 'number' && Number.isFinite(origin.nextScheduledFor)
+        ? Math.floor(origin.nextScheduledFor)
+        : undefined
+  const safeCronExpression =
+    typeof origin.cronExpression === 'string' ? sanitizeCronExpressionForWeb(origin.cronExpression) : undefined
   return {
     kind: 'system',
     ...(origin.source ? { source: origin.source } : {}),
@@ -918,6 +939,9 @@ function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): Message
     ...(origin.maxAttempts !== undefined ? { maxAttempts: origin.maxAttempts } : {}),
     ...(origin.scheduleLabel ? { scheduleLabel: stripLocalPathsFromText(origin.scheduleLabel) } : {}),
     ...(origin.scheduledFor !== undefined ? { scheduledFor: origin.scheduledFor } : {}),
+    ...(safeTriggeredAt !== undefined ? { triggeredAt: safeTriggeredAt } : {}),
+    ...(safeNextScheduledFor !== undefined ? { nextScheduledFor: safeNextScheduledFor } : {}),
+    ...(safeCronExpression ? { cronExpression: safeCronExpression } : {}),
     ...(origin.timezone ? { timezone: origin.timezone } : {}),
     ...(origin.triggerKind ? { triggerKind: origin.triggerKind } : {}),
   }

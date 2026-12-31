@@ -1242,6 +1242,40 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(tRoutine.wrappers).toContain('origin')
     expect(tRoutine.newMessageStartIndex).toBe(2)
 
+    // Updated routine prompt format with Current time, Cron, Next scheduled run, and provisional Note:
+    const routineV2Msgs = msg([
+      {
+        role: 'user',
+        content: [
+          'Routine: Morning triage (id: r-1)',
+          'Run: run-2 (attempt 1 of 3)',
+          'Current time: 27 Dec 2026, 09:00 (Europe/London)',
+          'Schedule: Every day at 09:00 (Europe/London)',
+          'Cron: 0 9 * * *',
+          'Scheduled for: 27 Dec 2026, 09:00 (Europe/London)',
+          'Next scheduled run: 28 Dec 2026, 09:00 (Europe/London) (provisional)',
+          '',
+          'Instructions:',
+          'Summarize open pull requests.',
+          '',
+          'Note: Next scheduled run is provisional and may change if this routine is updated, paused, retried, or skipped. If you need to change future schedules, call `update_routine` or `create_routine` before `complete_routine`; call `get_routine` or `list_routines` to confirm authoritative state.',
+          'When you finish (after scheduling any next run if needed), call `complete_routine` with `routineId: "r-1"`, `runId: "run-2"`, and `outcome: "success"` or `"failed"`.',
+        ].join('\n'),
+      },
+    ])
+    const tRoutineV2 = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: routineV2Msgs,
+    })
+    expect(tRoutineV2.kind).toBe('system')
+    expect(tRoutineV2.originKind).toBe('routine')
+    expect(tRoutineV2.originLabel).toBe('Routine: Morning triage')
+    expect(tRoutineV2.label).toBe('Routine wake')
+    expect(tRoutineV2.preview).toBe('Routine: Morning triage — Summarize open pull requests.')
+    expect(tRoutineV2.preview).not.toContain('Note:')
+    expect(tRoutineV2.preview).not.toContain('provisional')
+    expect(tRoutineV2.wrappers).toContain('origin')
+
     const bgJobMsgs = msg([
       { role: 'user', content: '[System message (Background job):]\n\nBuild finished with exit code 0.' },
     ])
@@ -1618,7 +1652,7 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(compactionHtml).toContain('No chat user prompt')
     expect(compactionHtml).toContain('Keep todos.')
 
-    // System wake (routine) card displays routine origin label
+    // System wake (routine) card displays routine origin label with updated header fields & provisional Note:
     const routineDetail: BotAiExchangeDetail = {
       ...sampleDetail,
       id: 'ex-ui-routine',
@@ -1627,8 +1661,21 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
         messages: [
           {
             role: 'user',
-            content:
-              'Routine: Nightly audit (id: r-9)\nRun: run-9 (attempt 1 of 3)\nSchedule: Daily\nScheduled for: 2026-12-27\n\nInstructions:\nCheck CI failures.',
+            content: [
+              'Routine: Nightly audit (id: r-9)',
+              'Run: run-9 (attempt 1 of 3)',
+              'Current time: 27 Dec 2026, 02:00 (UTC)',
+              'Schedule: Every day at 02:00 (UTC)',
+              'Cron: 0 2 * * *',
+              'Scheduled for: 27 Dec 2026, 02:00 (UTC)',
+              'Next scheduled run: 28 Dec 2026, 02:00 (UTC) (provisional)',
+              '',
+              'Instructions:',
+              'Check CI failures.',
+              '',
+              'Note: Next scheduled run is provisional and may change if this routine is updated, paused, retried, or skipped.',
+              'When you finish, call `complete_routine`.',
+            ].join('\n'),
           },
         ],
       },
@@ -1643,5 +1690,7 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(routineHtml).toContain('Routine: Nightly audit')
     expect(routineHtml).toContain('Check CI failures.')
     expect(routineHtml).toContain('Origin wrapper (Routine)')
+    expect(routineHtml).toContain('Cron: 0 2 * * *')
+    expect(routineHtml).toContain('Next scheduled run: 28 Dec 2026, 02:00 (UTC) (provisional)')
   })
 })

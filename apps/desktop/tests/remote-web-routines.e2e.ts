@@ -104,8 +104,28 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
       items: [
         {
           kind: 'user',
+          id: '9',
+          text: 'Routine: Legacy check (id: rtn-legacy)\nRun: run-0 (attempt 1 of 3)\nInstructions:\nLegacy routine.',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            label: 'Routine: Legacy check',
+            routineId: 'rtn-legacy',
+            routineName: 'Legacy check',
+            runId: 'run-0',
+            attempt: 1,
+            maxAttempts: 3,
+            scheduleLabel: 'Every day at 08:00 (Europe/London)',
+            scheduledFor: Date.UTC(2026, 11, 25, 8, 0, 0),
+            timezone: 'Europe/London',
+            triggerKind: 'scheduled',
+          },
+          at: Date.UTC(2026, 11, 25, 8, 0, 0),
+        },
+        {
+          kind: 'user',
           id: '10',
-          text: 'Routine: Morning brief (id: rtn-daily)\nRun: run-1 (attempt 1 of 3)\nInstructions:\nReview overnight alerts.',
+          text: 'Routine: Morning brief (id: rtn-daily)\nRun: run-1 (attempt 1 of 3)\nCurrent time: 26 Dec 2026, 09:00:10 (Europe/London)\nSchedule: Every day at 09:00 (Europe/London)\nCron: 0 9 * * *\nScheduled for: 26 Dec 2026, 09:00 (Europe/London)\nNext scheduled run: 27 Dec 2026, 09:00 (Europe/London) (provisional)\n\nInstructions:\nReview overnight alerts.',
           origin: {
             kind: 'system',
             source: 'routine',
@@ -117,10 +137,13 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
             maxAttempts: 3,
             scheduleLabel: 'Every day at 09:00 (Europe/London)',
             scheduledFor: Date.UTC(2026, 11, 26, 9, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 9, 0, 10),
+            nextScheduledFor: Date.UTC(2026, 11, 27, 9, 0, 0),
+            cronExpression: '0 9 * * *',
             timezone: 'Europe/London',
             triggerKind: 'scheduled',
           },
-          at: Date.UTC(2026, 11, 26, 9, 0, 0),
+          at: Date.UTC(2026, 11, 26, 9, 0, 10),
         },
         {
           kind: 'assistant',
@@ -128,7 +151,7 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
           thinking: '',
           text: 'Morning brief complete: 0 incidents.',
           streaming: false,
-          at: Date.UTC(2026, 11, 26, 9, 0, 5),
+          at: Date.UTC(2026, 11, 26, 9, 0, 15),
         },
       ],
     }
@@ -313,15 +336,20 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     const page = await context.newPage()
 
     const cspErrors: string[] = []
+    const pageErrors: string[] = []
     page.on('console', (msg) => {
       if (/Content Security Policy|CSP/i.test(msg.text())) {
         cspErrors.push(msg.text())
+      }
+      if (msg.type() === 'error') {
+        pageErrors.push(msg.text())
       }
     })
     page.on('pageerror', (err) => {
       if (/Content Security Policy|CSP/i.test(err.message)) {
         cspErrors.push(err.message)
       }
+      pageErrors.push(err.message)
     })
 
     await page.goto(status.url!)
@@ -338,21 +366,45 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     )
     expect(await page.getByTestId('bot-routine-trigger').count()).toBe(0)
 
-    // 2. Overflow menu shows hiddenCount (1) and toggling reveals collapsed expandable <details> block
+    // 2. Overflow menu shows hiddenCount (2) and toggling reveals collapsed expandable <details> blocks
     await page.getByTestId('bot-menu').click()
     await expect.poll(() => page.getByTestId('bot-toggle-traces').innerText()).toContain(
-      'Show thinking & tool calls (1)',
+      'Show thinking & tool calls (2)',
     )
     await page.getByTestId('bot-toggle-traces').click()
-    await expect.poll(() => page.getByTestId('bot-routine-trigger').count()).toBe(1)
+    await expect
+      .poll(() => page.getByTestId('bot-transcript-list').getAttribute('data-total-count'))
+      .toBe('3')
+    await page.locator('.rw-transcript').evaluate((el) => {
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll'))
+    })
+    await expect.poll(() => page.getByTestId('bot-routine-trigger').count()).toBe(2)
 
-    const details = page.getByTestId('bot-routine-trigger').locator('details')
+    // Legacy routine trigger without new metadata renders cleanly without the new rows
+    const legacyDetails = page.locator('[data-testid="bot-routine-trigger"][data-routine-id="rtn-legacy"] details')
+    expect(await legacyDetails.getAttribute('open')).toBeNull()
+    await legacyDetails.locator('summary').click()
+    await expect.poll(() => legacyDetails.getAttribute('open')).toBe('')
+    expect(await legacyDetails.getByTestId('bot-routine-trigger-current-time').count()).toBe(0)
+    expect(await legacyDetails.getByTestId('bot-routine-trigger-cron').count()).toBe(0)
+    expect(await legacyDetails.getByTestId('bot-routine-trigger-next-run').count()).toBe(0)
+
+    // New cron routine trigger renders Current time, Cron, and provisional Next scheduled run in routine timezone
+    const details = page.locator('[data-testid="bot-routine-trigger"][data-routine-id="rtn-daily"] details')
     expect(await details.getAttribute('open')).toBeNull()
     await details.locator('summary').click()
     await expect.poll(() => details.getAttribute('open')).toBe('')
     const detailsText = await details.innerText()
     expect(detailsText).toContain('rtn-daily')
     expect(detailsText).toContain('Europe/London')
+    expect(await details.getByTestId('bot-routine-trigger-current-time').innerText()).toBe(
+      '26 Dec 2026, 09:00:10 (Europe/London)',
+    )
+    expect(await details.getByTestId('bot-routine-trigger-cron').innerText()).toBe('0 9 * * *')
+    expect(await details.getByTestId('bot-routine-trigger-next-run').innerText()).toBe(
+      '27 Dec 2026, 09:00 (Europe/London) (provisional)',
+    )
 
     // 3. Open Routines sub-view via mobile overflow sheet (inline sub-view icons collapsed on 390px mobile)
     await page.getByTestId('bot-menu').click()
@@ -386,27 +438,76 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     // Ensure EventSource onopen has settled before emitting SSE event
     await page.waitForTimeout(100)
 
-    // 5. Live SSE update pushes a new routine & timezone change without reload
+    // 5. Live SSE update pushes an active running cron routine (effective future provisional nextRunAt) & timezone change without reload
     timezone = 'America/New_York'
     const pushedRoutine: BotRoutine = {
       ...routines[0]!,
       id: 'rtn-sse',
       name: 'Live SSE routine',
       enabled: true,
-      status: 'active',
+      status: 'running',
+      nextRunAt: Date.UTC(2026, 11, 28, 14, 0, 0),
+      activeRun: {
+        id: 'run-live-1',
+        routineId: 'rtn-sse',
+        scheduledFor: Date.UTC(2026, 11, 27, 14, 0, 0),
+        attempt: 1,
+        maxAttempts: 3,
+        status: 'running',
+        triggerKind: 'scheduled',
+        retryable: null,
+        summary: null,
+        error: null,
+        startedAt: Date.UTC(2026, 11, 27, 14, 0, 0),
+        finishedAt: null,
+      },
       timezone,
       humanSchedule: 'Every day at 09:00 (America/New_York)',
     }
-    routines.push(pushedRoutine)
+    const pushedActiveOnce: BotRoutine = {
+      ...routines[0]!,
+      id: 'rtn-sse-once',
+      name: 'Active one-off',
+      scheduleKind: 'once',
+      runAt: Date.UTC(2026, 11, 27, 14, 0, 0),
+      cronExpression: null,
+      enabled: true,
+      status: 'running',
+      nextRunAt: null,
+      activeRun: {
+        id: 'run-live-once',
+        routineId: 'rtn-sse-once',
+        scheduledFor: Date.UTC(2026, 11, 27, 14, 0, 0),
+        attempt: 1,
+        maxAttempts: 3,
+        status: 'running',
+        triggerKind: 'scheduled',
+        retryable: null,
+        summary: null,
+        error: null,
+        startedAt: Date.UTC(2026, 11, 27, 14, 0, 0),
+        finishedAt: null,
+      },
+      timezone,
+      humanSchedule: 'Once on 27 Dec 2026, 09:00 (America/New_York)',
+    }
+    routines.push(pushedRoutine, pushedActiveOnce)
     eventBus.publish('bot.routines', { botId: 'ops', routines: [...routines], timezone })
 
-    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(2)
+    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(3)
     await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('America/New_York')
-    await expect
-      .poll(() => page.locator('[data-testid="bot-routine-row"]', { hasText: 'Live SSE routine' }).isVisible())
-      .toBe(true)
+    const sseCronRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Live SSE routine' })
+    await expect.poll(() => sseCronRow.isVisible()).toBe(true)
+    await expect.poll(() => sseCronRow.getByTestId('bot-routine-status').innerText()).toBe('Running')
+    await expect.poll(() => sseCronRow.getByTestId('bot-routine-next-run').innerText()).toContain(
+      '28 Dec 2026, 09:00 (America/New_York) (provisional)',
+    )
+    const sseOnceRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Active one-off' })
+    await expect.poll(() => sseOnceRow.getByTestId('bot-routine-status').innerText()).toBe('Running')
+    await expect.poll(() => sseOnceRow.getByTestId('bot-routine-next-run').innerText()).toContain('Not scheduled')
 
-    // Zero CSP violations!
+    // Zero CSP violations or page errors!
     expect(cspErrors).toEqual([])
+    expect(pageErrors).toEqual([])
   })
 })

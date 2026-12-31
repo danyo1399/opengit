@@ -384,6 +384,116 @@ describe('Shared BotTranscriptItem & readOnly mode (Issue #179)', () => {
     expect(routineHtml).toContain('data-testid="bot-routine-trigger"')
     expect(routineHtml).toContain('Routine · Nightly Audit')
     expect(routineHtml).toContain('Manual')
+    // Legacy routine origins lacking execution-time metadata omit the new rows cleanly.
+    expect(routineHtml).not.toContain('data-testid="bot-routine-trigger-current-time"')
+    expect(routineHtml).not.toContain('data-testid="bot-routine-trigger-cron"')
+    expect(routineHtml).not.toContain('data-testid="bot-routine-trigger-next-run"')
+    expect(routineHtml).not.toContain('style=')
+
+    // New cron routine trigger renders Current time, Cron, and provisional Next scheduled run in routine timezone.
+    const cronRoutineHtml = renderToStaticMarkup(
+      createElement(BotTranscriptItem, {
+        ...baseProps,
+        readOnly: true,
+        item: {
+          kind: 'user',
+          id: '15b',
+          text: 'Routine: Daily Brief (id: rt-cron)\nRun: run-cron (attempt 1 of 3)',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            routineId: 'rt-cron',
+            routineName: 'Daily Brief',
+            runId: 'run-cron',
+            attempt: 1,
+            maxAttempts: 3,
+            scheduleLabel: 'Every day at 09:00 (Europe/London)',
+            scheduledFor: Date.UTC(2026, 11, 26, 9, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 9, 0, 15),
+            nextScheduledFor: Date.UTC(2026, 11, 27, 9, 0, 0),
+            cronExpression: '0 9 * * *',
+            timezone: 'Europe/London',
+            triggerKind: 'scheduled',
+          },
+          at: Date.UTC(2026, 11, 26, 9, 0, 15),
+        },
+      }),
+    )
+    expect(cronRoutineHtml).toContain('data-testid="bot-routine-trigger-current-time"')
+    expect(cronRoutineHtml).toContain('26 Dec 2026, 09:00:15 (Europe/London)')
+    expect(cronRoutineHtml).toContain('data-testid="bot-routine-trigger-cron"')
+    expect(cronRoutineHtml).toContain('0 9 * * *')
+    expect(cronRoutineHtml).toContain('data-testid="bot-routine-trigger-next-run"')
+    expect(cronRoutineHtml).toContain('27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(cronRoutineHtml).not.toContain('style=')
+
+    // One-off routine trigger with nextScheduledFor: null renders None (one-off) and omits Cron.
+    const onceRoutineHtml = renderToStaticMarkup(
+      createElement(BotTranscriptItem, {
+        ...baseProps,
+        readOnly: true,
+        item: {
+          kind: 'user',
+          id: '15c',
+          text: 'Routine: One-off Ping (id: rt-once)\nRun: run-once (attempt 1 of 3)',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            routineId: 'rt-once',
+            routineName: 'One-off Ping',
+            runId: 'run-once',
+            attempt: 1,
+            maxAttempts: 3,
+            scheduleLabel: 'Once on 26 Dec 2026, 14:00 (UTC)',
+            scheduledFor: Date.UTC(2026, 11, 26, 14, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 14, 0, 0),
+            nextScheduledFor: null,
+            timezone: 'UTC',
+            triggerKind: 'scheduled',
+          },
+          at: Date.UTC(2026, 11, 26, 14, 0, 0),
+        },
+      }),
+    )
+    expect(onceRoutineHtml).toContain('data-testid="bot-routine-trigger-current-time"')
+    expect(onceRoutineHtml).not.toContain('data-testid="bot-routine-trigger-cron"')
+    expect(onceRoutineHtml).toContain('data-testid="bot-routine-trigger-next-run"')
+    expect(onceRoutineHtml).toContain('None (one-off)')
+    expect(onceRoutineHtml).not.toContain('style=')
+
+    // Paused cron manual trigger renders None (paused) alongside Cron.
+    const pausedCronHtml = renderToStaticMarkup(
+      createElement(BotTranscriptItem, {
+        ...baseProps,
+        readOnly: true,
+        item: {
+          kind: 'user',
+          id: '15d',
+          text: 'Routine: Paused Sync (id: rt-paused)\nRun: run-paused (attempt 1 of 1)\nNext scheduled run: none (paused)',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            routineId: 'rt-paused',
+            routineName: 'Paused Sync',
+            runId: 'run-paused',
+            attempt: 1,
+            maxAttempts: 1,
+            scheduleLabel: 'Every hour (UTC)',
+            scheduledFor: Date.UTC(2026, 11, 26, 14, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 14, 0, 0),
+            nextScheduledFor: null,
+            cronExpression: '0 * * * *',
+            timezone: 'UTC',
+            triggerKind: 'manual',
+          },
+          at: Date.UTC(2026, 11, 26, 14, 0, 0),
+        },
+      }),
+    )
+    expect(pausedCronHtml).toContain('data-testid="bot-routine-trigger-cron"')
+    expect(pausedCronHtml).toContain('0 * * * *')
+    expect(pausedCronHtml).toContain('None (paused)')
+    expect(pausedCronHtml).not.toContain('style=')
 
     const noticeHtml = renderToStaticMarkup(
       createElement(BotTranscriptItem, {

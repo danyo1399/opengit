@@ -955,6 +955,215 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     expect(fake2.prompts.some((p) => p.sessionId === botA.id && p.message.includes('Check queued manual work'))).toBe(true)
   })
 
+  it('refreshes queued routine trigger and retry prompt/origin at dispatch time with execution-time Current time and strictly future Next scheduled run', async () => {
+    const dir = await makeTempDir()
+    let currentNow = Date.UTC(2026, 11, 26, 10, 0, 0) // 26 Dec 2026, 10:00 UTC
+    let currentTz = 'UTC'
+    const holdTurn1 = deferred<void>()
+    const turn1Started = deferred<void>()
+    const holdTurn2 = deferred<void>()
+    const turn2Started = deferred<void>()
+    let routineSvcRef: ReturnType<typeof createRoutineService> | null = null
+
+    const fake = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes('Hold busy #1')) {
+          turn1Started.resolve()
+          await holdTurn1.promise
+          emit({ type: 'text', delta: 'Busy #1 done' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (message.includes('Hold busy #2')) {
+          turn2Started.resolve()
+          await holdTurn2.promise
+          emit({ type: 'text', delta: 'Busy #2 done' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        // First routine attempt fails explicitly so attempt 2 retry is scheduled with previousError + previousSummary
+        if (message.includes('attempt 1 of 3')) {
+          const runMatch = /Run:\s+(\S+)/.exec(message)
+          const rtnMatch = /\(id:\s+([^)]+)\)/.exec(message)
+          if (runMatch && rtnMatch) {
+            routineSvcRef?.completeRoutine(bot.id, {
+              routineId: rtnMatch[1]!,
+              runId: runMatch[1]!,
+              outcome: 'failed',
+              error: 'Upstream 503 timeout',
+              summary: 'Checked 2 of 4 repos',
+            })
+          }
+          emit({ type: 'text', delta: 'Attempt 1 failed' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (message.includes('attempt 2 of 3')) {
+          const runMatch = /Run:\s+(\S+)/.exec(message)
+          const rtnMatch = /\(id:\s+([^)]+)\)/.exec(message)
+          if (runMatch && rtnMatch) {
+            routineSvcRef?.completeRoutine(bot.id, {
+              routineId: rtnMatch[1]!,
+              runId: runMatch[1]!,
+              outcome: 'success',
+              summary: 'Recovered on attempt 2',
+            })
+          }
+          emit({ type: 'text', delta: 'Attempt 2 succeeded' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb.open()
+    const queues = createQueuesService({ sharedDb, now: () => currentNow, recordDeadLetterErrors: false })
+    const jobs = createJobsService({ sharedDb, now: () => currentNow, manual: true })
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      queues,
+      now: () => currentNow,
+      getRoutineService: () => routineSvcRef,
+      emitEvent: () => undefined,
+    })
+    const routines = createRoutineService({
+      getDb: () => bots.getDb(),
+      jobs,
+      bots: {
+        deliverRoutineTrigger: (input) => bots.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId) => bots.cancelQueuedRoutinePrompts(bId, rId),
+        getBotName: (bId) => bots.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => currentTz,
+      now: () => currentNow,
+    })
+    routineSvcRef = routines
+    queues.start()
+    jobs.start()
+    cleanups.push(() => {
+      jobs.shutdown()
+      queues.shutdown()
+      bots.shutdown()
+      sharedDb.close()
+    })
+
+    const bot = await bots.api.create({ name: 'Refresh Bot', about: 'Hourly worker' })
+    const { routine } = routines.createRoutine(bot.id, {
+      name: 'Hourly sync',
+      instructions: 'Sync repository mirrors.',
+      schedule: { kind: 'cron', expression: '0 * * * *' },
+    })
+
+    // 1. Make bot busy at 10:55, then advance to 11:00 and fire routine -> queued with stale 11:00 Current time & 12:00 Next!
+    currentNow = Date.UTC(2026, 11, 26, 10, 55, 0)
+    await bots.api.prompt(bot.id, 'Hold busy #1')
+    await turn1Started.promise
+
+    currentNow = Date.UTC(2026, 11, 26, 11, 0, 0)
+    jobs.pump()
+    await jobs.waitForIdle()
+    expect(bots.hasQueuedRoutinePrompt(bot.id, routine.id)).toBe(true)
+
+    // 2. While queued, time advances past 12:00 to 12:15 (and timezone stays UTC)!
+    //    Release turn 1 -> queued routine drains via post-settle path and MUST refresh Current time to 12:15 and Next to 13:00!
+    currentNow = Date.UTC(2026, 11, 26, 12, 15, 0)
+    holdTurn1.resolve()
+
+    await vi.waitFor(() => {
+      expect(fake.prompts.some((p) => p.message.includes('attempt 1 of 3'))).toBe(true)
+    })
+    const attempt1Prompt = fake.prompts.find((p) => p.message.includes('attempt 1 of 3'))!.message
+    expect(attempt1Prompt).toContain('Current time: 26 Dec 2026, 12:15 (UTC)')
+    expect(attempt1Prompt).toContain('Cron: 0 * * * *')
+    expect(attempt1Prompt).toContain('Scheduled for: 26 Dec 2026, 11:00 (UTC)')
+    expect(attempt1Prompt).toContain('Next scheduled run: 26 Dec 2026, 13:00 (UTC) (provisional)')
+
+    // Persisted transcript message & origin match the refreshed model prompt identically!
+    await vi.waitFor(() => {
+      const r = routines.getRoutine(bot.id, routine.id)
+      expect(r?.status).toBe('retrying')
+      expect(r?.pendingRetryAttempt).toBe(2)
+    })
+    const detail1 = await bots.api.open(bot.id)
+    const persistedAttempt1 = detail1.transcript.items.find(
+      (i) => i.kind === 'user' && i.origin?.kind === 'system' && i.origin.source === 'routine' && i.origin.attempt === 1,
+    )
+    expect(persistedAttempt1?.kind).toBe('user')
+    if (persistedAttempt1?.kind === 'user') {
+      expect(attempt1Prompt.endsWith(persistedAttempt1.text)).toBe(true)
+      expect(persistedAttempt1.text).toContain('Current time: 26 Dec 2026, 12:15 (UTC)')
+      expect(persistedAttempt1.text).toContain('Next scheduled run: 26 Dec 2026, 13:00 (UTC) (provisional)')
+      expect(persistedAttempt1.origin).toMatchObject({
+        kind: 'system',
+        source: 'routine',
+        triggeredAt: Date.UTC(2026, 11, 26, 12, 15, 0),
+        nextScheduledFor: Date.UTC(2026, 11, 26, 13, 0, 0),
+        cronExpression: '0 * * * *',
+      })
+    }
+
+    // 3. Make bot busy again before retry attempt 2 fires at 12:16 -> retry queues in bot.inbox with previousError & previousSummary
+    await bots.api.prompt(bot.id, 'Hold busy #2')
+    await turn2Started.promise
+
+    currentNow = Date.UTC(2026, 11, 26, 12, 16, 0)
+    jobs.pump()
+    await jobs.waitForIdle()
+    expect(bots.hasQueuedRoutinePrompt(bot.id, routine.id)).toBe(true)
+
+    // 4. Advance clock past 13:00 to 13:05 and switch timezone to Europe/London before releasing turn 2!
+    currentNow = Date.UTC(2026, 11, 26, 13, 5, 0)
+    currentTz = 'Europe/London'
+    holdTurn2.resolve()
+
+    await vi.waitFor(() => {
+      expect(fake.prompts.some((p) => p.message.includes('attempt 2 of 3'))).toBe(true)
+    })
+    const attempt2Prompt = fake.prompts.find((p) => p.message.includes('attempt 2 of 3'))!.message
+    expect(attempt2Prompt).toContain('Current time: 26 Dec 2026, 13:05 (Europe/London)')
+    expect(attempt2Prompt).toContain('Cron: 0 * * * *')
+    expect(attempt2Prompt).toContain('Next scheduled run: 26 Dec 2026, 14:00 (Europe/London) (provisional)')
+    expect(attempt2Prompt).toContain('Upstream 503 timeout')
+    expect(attempt2Prompt).toContain('Checked 2 of 4 repos')
+
+    await vi.waitFor(() => {
+      const r = routines.getRoutine(bot.id, routine.id)
+      expect(r?.lastRunStatus).toBe('succeeded')
+    })
+    const detail2 = await bots.api.open(bot.id)
+    const persistedAttempt2 = detail2.transcript.items.find(
+      (i) => i.kind === 'user' && i.origin?.kind === 'system' && i.origin.source === 'routine' && i.origin.attempt === 2,
+    )
+    expect(persistedAttempt2?.kind).toBe('user')
+    if (persistedAttempt2?.kind === 'user') {
+      expect(attempt2Prompt.endsWith(persistedAttempt2.text)).toBe(true)
+      expect(persistedAttempt2.text).toContain('Current time: 26 Dec 2026, 13:05 (Europe/London)')
+      expect(persistedAttempt2.text).toContain('Next scheduled run: 26 Dec 2026, 14:00 (Europe/London) (provisional)')
+      expect(persistedAttempt2.text).toContain('Upstream 503 timeout')
+      expect(persistedAttempt2.text).toContain('Checked 2 of 4 repos')
+      expect(persistedAttempt2.origin).toMatchObject({
+        kind: 'system',
+        source: 'routine',
+        attempt: 2,
+        triggeredAt: Date.UTC(2026, 11, 26, 13, 5, 0),
+        nextScheduledFor: Date.UTC(2026, 11, 26, 14, 0, 0),
+        cronExpression: '0 * * * *',
+        timezone: 'Europe/London',
+      })
+    }
+  })
+
   it('blocks manual compaction and proactive idle compaction while durable inbox items are pending, drains inbox after compaction finishes, and purges inbox + unlinked attachments on bot deletion', async () => {
     const dir = await makeTempDir()
     const compactCalls: string[] = []

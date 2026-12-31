@@ -4123,13 +4123,38 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return body ? `${turnInstructions}\n\n${body}` : turnInstructions
   }
 
+  function refreshRoutineItemForDispatch(item: BotInboxItem): BotInboxItem {
+    if (item.kind !== 'routine' || !item.routine?.routineId || !item.routine?.runId) {
+      return item
+    }
+    const routineService = options.getRoutineService?.() ?? null
+    if (typeof routineService?.refreshRoutineTriggerForDispatch !== 'function') {
+      return item
+    }
+    const refreshed = routineService.refreshRoutineTriggerForDispatch({
+      routineId: item.routine.routineId,
+      runId: item.routine.runId,
+      previousError: item.routine.previousError,
+      previousSummary: item.routine.previousSummary,
+    })
+    if (!refreshed) {
+      return item
+    }
+    return {
+      ...item,
+      text: refreshed.text,
+      origin: refreshed.origin,
+    }
+  }
+
   async function prepareInboxItemForDispatch(
     session: LiveBotSession,
     inboxId: string,
-    item: BotInboxItem,
+    rawItem: BotInboxItem,
     prepareOptions?: { messageId?: string },
   ): Promise<PreparedDispatchPrompt> {
     const store = ensureDb()
+    const item = refreshRoutineItemForDispatch(rawItem)
     const isCliBot = isCliSessionHandle(session.handle)
     const materialized = await materializeInboxAttachmentsForModel({
       botId: session.botId,
@@ -7765,6 +7790,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ...(input.scheduleRevisionAtStart !== undefined
           ? { scheduleRevisionAtStart: input.scheduleRevisionAtStart }
           : {}),
+        ...(input.previousError !== undefined ? { previousError: input.previousError } : {}),
+        ...(input.previousSummary !== undefined ? { previousSummary: input.previousSummary } : {}),
       },
       ...(input.lineage ? { lineage: input.lineage } : {}),
       createdAt: now(),

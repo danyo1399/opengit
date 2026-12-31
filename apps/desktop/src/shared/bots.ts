@@ -4087,6 +4087,21 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
       typeof rawSys.scheduledFor === 'number' && Number.isFinite(rawSys.scheduledFor)
         ? Math.floor(rawSys.scheduledFor)
         : undefined
+    const triggeredAt =
+      typeof rawSys.triggeredAt === 'number' && Number.isFinite(rawSys.triggeredAt)
+        ? Math.floor(rawSys.triggeredAt)
+        : undefined
+    const nextScheduledFor: number | null | undefined =
+      rawSys.nextScheduledFor === null
+        ? null
+        : typeof rawSys.nextScheduledFor === 'number' && Number.isFinite(rawSys.nextScheduledFor)
+          ? Math.floor(rawSys.nextScheduledFor)
+          : undefined
+    const rawCronExpression =
+      typeof rawSys.cronExpression === 'string'
+        ? rawSys.cronExpression.replace(QUOTE_CONTROL_CHARS_RE, '').replace(/[\r\n]+/g, ' ').trim()
+        : ''
+    const cronExpression = rawCronExpression ? rawCronExpression : undefined
     const timezone = typeof rawSys.timezone === 'string' && rawSys.timezone.trim() ? rawSys.timezone.trim() : undefined
     const rawTrigger = typeof rawSys.triggerKind === 'string' ? rawSys.triggerKind : undefined
     const triggerKind =
@@ -4106,6 +4121,9 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
       ...(maxAttempts !== undefined ? { maxAttempts } : {}),
       ...(scheduleLabel ? { scheduleLabel } : {}),
       ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+      ...(triggeredAt !== undefined ? { triggeredAt } : {}),
+      ...(nextScheduledFor !== undefined ? { nextScheduledFor } : {}),
+      ...(cronExpression ? { cronExpression } : {}),
       ...(timezone ? { timezone } : {}),
       ...(triggerKind ? { triggerKind } : {}),
     }

@@ -82,6 +82,8 @@ export interface RoutineTriggerDispatchInput {
   scheduledFor?: number
   triggerKind?: RoutineTriggerKind
   scheduleRevisionAtStart?: number
+  previousError?: string | null
+  previousSummary?: string | null
   /** Correlation/causation lineage for this routine run (metrics metadata only). */
   lineage?: BotQueuedLineage
 }
@@ -150,6 +152,12 @@ export interface RoutineService {
   onTimezoneChanged(nextTimezone?: string): void
   onBotDeleted(botId: string): void
   onRoutineTurnSettled(runId: string, settlement: RoutineTurnSettlement): void
+  refreshRoutineTriggerForDispatch(input: {
+    routineId: string
+    runId: string
+    previousError?: string | null
+    previousSummary?: string | null
+  }): { text: string; origin: Extract<MessageOrigin, { kind: 'system' }> } | null
   listRoutines(botId: string): BotRoutine[]
   getRoutine(botId: string, routineId: string): BotRoutine | null
   listRoutineRuns(botId: string, routineId: string, limit?: number): BotRoutineRun[]
@@ -191,8 +199,207 @@ function capDetail(value: unknown): string | null {
     : trimmed
 }
 
-function isRoutineRunnable(record: BotRoutineRecord): boolean {
+function isRoutineRunnable(record: Pick<BotRoutineRecord, 'enabled' | 'completedAt' | 'failedAt'>): boolean {
   return record.enabled && !isRoutineAutoFinished(record)
+}
+
+/**
+ * Compute the effective next scheduled run timestamp for a routine without mutating
+ * SQLite scheduler state. Branches explicitly on `scheduleKind === 'cron'` vs `'once'`
+ * so future non-scheduled kinds never run cron math.
+ */
+export function resolveEffectiveRoutineNextRunAt(
+  record: Pick<
+    BotRoutineRecord,
+    'scheduleKind' | 'runAt' | 'cronExpression' | 'enabled' | 'nextRunAt' | 'completedAt' | 'failedAt'
+  >,
+  options: {
+    activeRun?: Pick<BotRoutineRun, 'status' | 'scheduledFor' | 'triggerKind'> | null
+    pendingRetryAttempt?: number | null
+    timezone: string
+    nowMs: number
+  },
+): number | null {
+  if (!isRoutineRunnable(record)) {
+    return null
+  }
+
+  const isRunning = Boolean(options.activeRun && options.activeRun.status === 'running')
+  if (!isRunning && options.pendingRetryAttempt !== null && options.pendingRetryAttempt !== undefined) {
+    return record.nextRunAt
+  }
+
+  if (record.scheduleKind === 'cron') {
+    const isNonManualActive = isRunning && options.activeRun!.triggerKind !== 'manual'
+    const anchorMs = isNonManualActive
+      ? Math.max(options.nowMs, options.activeRun!.scheduledFor)
+      : options.nowMs
+    if (record.nextRunAt !== null && record.nextRunAt > options.nowMs && record.nextRunAt > anchorMs) {
+      return record.nextRunAt
+    }
+    if (!record.cronExpression) return null
+    try {
+      return computeNextCronOccurrence(record.cronExpression, safeRoutineTimezone(options.timezone), anchorMs)
+    } catch {
+      return null
+    }
+  }
+
+  if (record.scheduleKind === 'once') {
+    if (!isRunning) {
+      return record.nextRunAt
+    }
+    if (options.activeRun!.triggerKind === 'manual') {
+      if (record.runAt !== null && record.runAt > options.nowMs) {
+        return record.runAt
+      }
+      if (
+        options.pendingRetryAttempt !== null &&
+        options.pendingRetryAttempt !== undefined &&
+        record.nextRunAt !== null &&
+        record.nextRunAt > options.nowMs
+      ) {
+        return record.nextRunAt
+      }
+      return null
+    }
+    if (
+      record.nextRunAt !== null &&
+      record.nextRunAt > options.nowMs &&
+      record.nextRunAt > options.activeRun!.scheduledFor
+    ) {
+      return record.nextRunAt
+    }
+    return null
+  }
+
+  return null
+}
+
+export interface BuildRoutineTriggerPayloadInput {
+  routine: BotRoutineRecord
+  run: BotRoutineRun
+  timezone: string
+  triggeredAt: number
+  previousError?: string | null
+  previousSummary?: string | null
+}
+
+export interface BuiltRoutineTriggerPayload {
+  text: string
+  origin: Extract<MessageOrigin, { kind: 'system' }>
+  nextScheduledFor: number | null
+}
+
+/**
+ * Build the routine trigger prompt text and system-origin metadata for a routine run
+ * at execution time (used for both initial dispatch and queued dispatch-time refresh).
+ */
+export function buildRoutineTriggerPayload(
+  params: BuildRoutineTriggerPayloadInput,
+): BuiltRoutineTriggerPayload {
+  const { routine, run, triggeredAt, previousError, previousSummary } = params
+  const timezone = safeRoutineTimezone(params.timezone)
+  const humanSchedule = formatRoutineSchedule(routine, timezone)
+  const nextScheduledFor = resolveEffectiveRoutineNextRunAt(routine, {
+    activeRun: run,
+    pendingRetryAttempt: null,
+    timezone,
+    nowMs: triggeredAt,
+  })
+
+  const currentLocal = formatLocalDateTimeWithZone(triggeredAt, timezone)
+  const scheduledLocal = formatLocalDateTimeWithZone(run.scheduledFor, timezone)
+  const scheduledSuffix =
+    run.triggerKind === 'catch-up'
+      ? ' [catch-up — overdue occurrence]'
+      : run.triggerKind === 'manual'
+        ? ' [manual run]'
+        : ''
+
+  const nextScheduledLine =
+    nextScheduledFor !== null
+      ? routine.scheduleKind === 'once'
+        ? `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (one-off, provisional)`
+        : `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (provisional)`
+      : !routine.enabled
+        ? 'Next scheduled run: none (paused)'
+        : routine.scheduleKind === 'once'
+          ? 'Next scheduled run: none (one-off)'
+          : 'Next scheduled run: none'
+
+  const lines: string[] = [
+    `Routine: ${routine.name} (id: ${routine.id})`,
+    `Run: ${run.id} (attempt ${run.attempt} of ${run.maxAttempts})`,
+    `Current time: ${currentLocal}`,
+    `Schedule: ${humanSchedule}`,
+  ]
+
+  if (routine.scheduleKind === 'cron' && routine.cronExpression) {
+    lines.push(`Cron: ${routine.cronExpression}`)
+  }
+
+  lines.push(`Scheduled for: ${scheduledLocal}${scheduledSuffix}`, nextScheduledLine)
+
+  if (run.triggerKind === 'manual') {
+    lines.push('Trigger: manual run requested (does not shift the regular schedule or auto-retry).')
+  }
+
+  if (run.attempt > 1) {
+    const errDetail = previousError?.trim() || 'previous attempt failed'
+    const summaryPart = previousSummary?.trim() ? ` Previous summary: ${previousSummary.trim()}.` : ''
+    lines.push(
+      `Retry context (attempt ${run.attempt} of ${run.maxAttempts}): previous run failed with ${errDetail}.${summaryPart} Verify existing work and conversation transcript before repeating non-idempotent actions.`,
+    )
+  }
+
+  lines.push('', 'Instructions:', routine.instructions, '')
+
+  if (routine.scheduleKind === 'once') {
+    if (nextScheduledFor !== null) {
+      lines.push(
+        'Note: This is a one-off routine. The next scheduled run above is provisional and may change if this routine is updated or paused; after that scheduled run fires, it will not fire again automatically unless you call `update_routine` with a future schedule or create a follow-up routine with `create_routine`.',
+      )
+    } else {
+      lines.push(
+        'Note: This is a one-off routine. It will not fire again automatically unless you call `update_routine` with a future schedule or create a follow-up routine with `create_routine`.',
+      )
+    }
+  } else if (routine.scheduleKind === 'cron') {
+    lines.push(
+      'Note: Next scheduled run is provisional and may change if this routine is updated, paused, retried, or skipped. If you need to change future schedules, call `update_routine` or `create_routine` before `complete_routine`; call `get_routine` or `list_routines` to confirm authoritative state.',
+    )
+  }
+
+  lines.push(
+    `When you finish (after scheduling any next run if needed), call \`complete_routine\` with \`routineId: "${routine.id}"\`, \`runId: "${run.id}"\`, and \`outcome: "success"\` or \`"failed"\` (plus optional \`summary\`, \`error\`, and \`retryable\`).`,
+  )
+
+  const origin: Extract<MessageOrigin, { kind: 'system' }> = {
+    kind: 'system',
+    source: 'routine',
+    label: `Routine: ${routine.name}`,
+    routineId: routine.id,
+    routineName: routine.name,
+    runId: run.id,
+    attempt: run.attempt,
+    maxAttempts: run.maxAttempts,
+    scheduleLabel: humanSchedule,
+    scheduledFor: run.scheduledFor,
+    triggeredAt,
+    nextScheduledFor,
+    ...(routine.scheduleKind === 'cron' && routine.cronExpression
+      ? { cronExpression: routine.cronExpression }
+      : {}),
+    timezone,
+    triggerKind: run.triggerKind,
+  }
+
+  return {
+    text: lines.join('\n'),
+    origin,
+    nextScheduledFor,
+  }
 }
 
 function formatRetryBackoffLabel(ms: number): string {
@@ -235,8 +442,15 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const pendingRetry = getPendingRetryJobPayload(record.id)
     const pendingRetryAttempt = pendingRetry && typeof pendingRetry.attempt === 'number' ? pendingRetry.attempt : null
     const status = deriveRoutineStatus(record, { activeRun, pendingRetryAttempt })
+    const effectiveNextRunAt = resolveEffectiveRoutineNextRunAt(record, {
+      activeRun,
+      pendingRetryAttempt,
+      timezone,
+      nowMs: now(),
+    })
     return {
       ...record,
+      nextRunAt: effectiveNextRunAt,
       status,
       humanSchedule: formatRoutineSchedule(record, timezone),
       timezone,
@@ -331,55 +545,28 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
   }
 
-  const buildRoutinePromptText = (params: {
-    routine: BotRoutineRecord
-    run: BotRoutineRun
-    timezone: string
-    humanSchedule: string
+  const refreshRoutineTriggerForDispatch = (input: {
+    routineId: string
+    runId: string
     previousError?: string | null
     previousSummary?: string | null
-  }): string => {
-    const { routine, run, timezone, humanSchedule, previousError, previousSummary } = params
-    const scheduledLocal = formatLocalDateTimeWithZone(run.scheduledFor, timezone)
-    const scheduledSuffix =
-      run.triggerKind === 'catch-up'
-        ? ' [catch-up — overdue occurrence]'
-        : run.triggerKind === 'manual'
-          ? ' [manual run]'
-          : ''
-
-    const lines: string[] = [
-      `Routine: ${routine.name} (id: ${routine.id})`,
-      `Run: ${run.id} (attempt ${run.attempt} of ${run.maxAttempts})`,
-      `Schedule: ${humanSchedule}`,
-      `Scheduled for: ${scheduledLocal}${scheduledSuffix}`,
-    ]
-
-    if (run.triggerKind === 'manual') {
-      lines.push('Trigger: manual run requested (does not shift the regular schedule or auto-retry).')
+  }): { text: string; origin: Extract<MessageOrigin, { kind: 'system' }> } | null => {
+    const db = options.getDb()
+    if (!db) return null
+    const routine = db.getRoutine(input.routineId)
+    const run = db.getRoutineRun(input.runId)
+    if (!routine || !run || run.routineId !== routine.id || run.status !== 'running') {
+      return null
     }
-
-    if (run.attempt > 1) {
-      const errDetail = previousError?.trim() || 'previous attempt failed'
-      const summaryPart = previousSummary?.trim() ? ` Previous summary: ${previousSummary.trim()}.` : ''
-      lines.push(
-        `Retry context (attempt ${run.attempt} of ${run.maxAttempts}): previous run failed with ${errDetail}.${summaryPart} Verify existing work and conversation transcript before repeating non-idempotent actions.`,
-      )
-    }
-
-    lines.push('', 'Instructions:', routine.instructions, '')
-
-    if (routine.scheduleKind === 'once') {
-      lines.push(
-        'Note: This is a one-off routine. It will not fire again automatically unless you call `update_routine` with a future schedule or create a follow-up routine with `create_routine`.',
-      )
-    }
-
-    lines.push(
-      `When you finish (after scheduling any next run if needed), call \`complete_routine\` with \`routineId: "${routine.id}"\`, \`runId: "${run.id}"\`, and \`outcome: "success"\` or \`"failed"\` (plus optional \`summary\`, \`error\`, and \`retryable\`).`,
-    )
-
-    return lines.join('\n')
+    const { text, origin } = buildRoutineTriggerPayload({
+      routine,
+      run,
+      timezone: currentTimezone(),
+      triggeredAt: now(),
+      previousError: input.previousError,
+      previousSummary: input.previousSummary,
+    })
+    return { text, origin }
   }
 
   const dispatchRoutineRun = async (
@@ -395,7 +582,6 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     },
   ): Promise<{ run: BotRoutineRun; dispatched: boolean }> => {
     const timezone = currentTimezone()
-    const humanSchedule = formatRoutineSchedule(routine, timezone)
     const runId = `run-${randomUUID()}`
     const startedAt = now()
     const botName = getBotName(db, routine.botId)
@@ -455,29 +641,14 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     })
     broadcastBotRoutines(db, routine.botId, timezone)
 
-    const promptText = buildRoutinePromptText({
+    const { text: promptText, origin } = buildRoutineTriggerPayload({
       routine,
       run,
       timezone,
-      humanSchedule,
+      triggeredAt: startedAt,
       previousError: params.previousError,
       previousSummary: params.previousSummary,
     })
-
-    const origin: Extract<MessageOrigin, { kind: 'system' }> = {
-      kind: 'system',
-      source: 'routine',
-      label: `Routine: ${routine.name}`,
-      routineId: routine.id,
-      routineName: routine.name,
-      runId: run.id,
-      attempt: run.attempt,
-      maxAttempts: run.maxAttempts,
-      scheduleLabel: humanSchedule,
-      scheduledFor: run.scheduledFor,
-      timezone,
-      triggerKind: run.triggerKind,
-    }
 
     const result = await options.bots.deliverRoutineTrigger({
       botId: routine.botId,
@@ -490,6 +661,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       scheduledFor: run.scheduledFor,
       triggerKind: run.triggerKind,
       scheduleRevisionAtStart: routine.scheduleRevision,
+      ...(params.previousError !== undefined ? { previousError: params.previousError } : {}),
+      ...(params.previousSummary !== undefined ? { previousSummary: params.previousSummary } : {}),
       lineage: runLineage,
     })
 
@@ -1550,13 +1723,27 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     isError: true,
   })
 
+  const formatRoutineNextRunText = (routine: BotRoutine, timezone: string): string => {
+    if (routine.nextRunAt === null) return 'none'
+    const formatted = formatLocalDateTimeWithZone(routine.nextRunAt, timezone)
+    return routine.activeRun !== null ? `${formatted} (provisional)` : formatted
+  }
+
   const formatRoutineSummaryBlock = (routine: BotRoutine, timezone: string): string => {
     const lines = [
       `- ${routine.name} (id: ${routine.id})`,
       `  Status: ${routine.status}${routine.enabled ? '' : ' (disabled)'}`,
       `  Schedule: ${routine.humanSchedule}`,
-      `  Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, timezone) : 'none'}`,
     ]
+    if (routine.scheduleKind === 'cron' && routine.cronExpression) {
+      lines.push(`  Cron: ${routine.cronExpression}`)
+    }
+    lines.push(`  Next run: ${formatRoutineNextRunText(routine, timezone)}`)
+    if (routine.activeRun) {
+      lines.push(
+        `  Active run: ${routine.activeRun.id} (attempt ${routine.activeRun.attempt}/${routine.activeRun.maxAttempts}, trigger: ${routine.activeRun.triggerKind})`,
+      )
+    }
     if (routine.lastRunAt !== null) {
       lines.push(
         `  Last run: ${formatLocalDateTimeWithZone(routine.lastRunAt, timezone)} — ${routine.lastRunStatus ?? 'unknown'}`,
@@ -1733,8 +1920,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             `Routine: ${routine.name} (id: ${routine.id})${targetSuffix}`,
             `Status: ${routine.status} (enabled: ${routine.enabled})`,
             `Schedule: ${routine.humanSchedule}`,
+            ...(routine.scheduleKind === 'cron' && routine.cronExpression ? [`Cron: ${routine.cronExpression}`] : []),
             `Timezone: ${tz}`,
-            `Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}`,
+            `Next run: ${formatRoutineNextRunText(routine, tz)}`,
             `Last run: ${routine.lastRunAt !== null ? `${formatLocalDateTimeWithZone(routine.lastRunAt, tz)} (${routine.lastRunStatus ?? 'unknown'})` : 'never'}`,
           ]
           if (routine.lastRunSummary) lines.push(`Last summary: ${routine.lastRunSummary}`)
@@ -2076,6 +2264,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     onTimezoneChanged,
     onBotDeleted,
     onRoutineTurnSettled: finalizeRunInternal,
+    refreshRoutineTriggerForDispatch,
     listRoutines,
     getRoutine,
     listRoutineRuns,

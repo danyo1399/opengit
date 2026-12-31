@@ -6,7 +6,9 @@ import { clearActivity, activityLog } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb, type BotsDb } from '../src/main/botsDb'
 import {
+  buildRoutineTriggerPayload,
   createRoutineService,
+  resolveEffectiveRoutineNextRunAt,
   ROUTINE_FIRE_JOB_KIND,
   routineSchedulerKey,
   type RoutineService,
@@ -32,8 +34,13 @@ import {
   toolSummary,
   visibleBotTranscriptItems,
 } from '../src/shared/agentChat'
+import { formatOriginPrompt, parseMessageOrigin } from '../src/shared/bots'
 import { BotCompletionTracker } from '../src/shared/notifications'
-import { sanitizeChatEventForWeb, sanitizeTranscriptForWeb } from '../src/shared/remoteWeb'
+import {
+  sanitizeChatEventForWeb,
+  sanitizeMessageOriginForWeb,
+  sanitizeTranscriptForWeb,
+} from '../src/shared/remoteWeb'
 import {
   formatCronScheduleHuman,
   formatRoutineSchedule,
@@ -42,6 +49,7 @@ import {
   ROUTINE_RETRY_BACKOFF_MS,
   type BotRoutineFailureNotification,
   type BotRoutinesChangedPayload,
+  type RoutineScheduleKind,
 } from '../src/shared/routines'
 import type { AiBackend, AgentChatSessionHandle } from '../src/main/aiBackend'
 
@@ -1018,6 +1026,239 @@ describe('RoutineService scheduler, completion/retry state machine & bot tools',
     await pumpJobs()
     expect(deliveries).toHaveLength(0)
   })
+
+  it('includes Current time, Cron, provisional Next scheduled run, and provisional Note across daily, catch-up, retry, manual, paused, one-off, and DST triggers', async () => {
+    timezone = 'Europe/London'
+    clock.setNow(Date.UTC(2026, 11, 26, 8, 0, 0)) // 26 Dec 2026, 08:00 Europe/London
+
+    // 1. Daily recurring cron -> Next scheduled run is one day ahead (provisional)
+    const { routine: daily } = service.createRoutine('bot-1', {
+      name: 'Daily brief',
+      instructions: 'Summarize status.',
+      schedule: { kind: 'cron', expression: '0 9 * * *' },
+    })
+    clock.setNow(Date.UTC(2026, 11, 26, 9, 0, 0))
+    await pumpJobs()
+    const dailyTrigger = deliveries.at(-1)!
+    expect(dailyTrigger.text.split('\n')[0]).toBe(`Routine: Daily brief (id: ${daily.id})`)
+    expect(dailyTrigger.text.split('\n')[1]).toBe(`Run: ${dailyTrigger.runId} (attempt 1 of 3)`)
+    expect(dailyTrigger.text).toContain('Current time: 26 Dec 2026, 09:00 (Europe/London)')
+    expect(dailyTrigger.text).toContain('Schedule: Every day at 09:00 (Europe/London)')
+    expect(dailyTrigger.text).toContain('Cron: 0 9 * * *')
+    expect(dailyTrigger.text).toContain('Scheduled for: 26 Dec 2026, 09:00 (Europe/London)')
+    expect(dailyTrigger.text).toContain('Next scheduled run: 27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(dailyTrigger.text).toContain('Note: Next scheduled run is provisional')
+    expect(dailyTrigger.text).toContain('`update_routine` or `create_routine` before `complete_routine`')
+    expect(dailyTrigger.origin).toMatchObject({
+      triggeredAt: Date.UTC(2026, 11, 26, 9, 0, 0),
+      nextScheduledFor: Date.UTC(2026, 11, 27, 9, 0, 0),
+      cronExpression: '0 9 * * *',
+      timezone: 'Europe/London',
+    })
+
+    // 2. While daily cron is actively running, SQLite next_run_at stays at scheduledFor,
+    //    but DTO, get_routine, and list_routines report the effective future next run (provisional) + Cron + Active run!
+    expect(botsDb.getRoutine(daily.id)?.nextRunAt).toBe(Date.UTC(2026, 11, 26, 9, 0, 0))
+    const activeDto = service.getRoutine('bot-1', daily.id)!
+    expect(activeDto.status).toBe('running')
+    expect(activeDto.nextRunAt).toBe(Date.UTC(2026, 11, 27, 9, 0, 0))
+
+    const bot1Ctx = {
+      actor: { kind: 'bot' as const, botId: 'bot-1', botName: 'Alpha' },
+      botId: 'bot-1',
+      botName: 'Alpha',
+      profileIdentity: defaultBotProfileIdentity(),
+    }
+    const getActiveRes = await catalog.executeCatalogTool('get_routine', { routineId: daily.id }, bot1Ctx)
+    expect(getActiveRes.text).toContain('Cron: 0 9 * * *')
+    expect(getActiveRes.text).toContain('Next run: 27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(getActiveRes.text).toContain(`Active run: ${dailyTrigger.runId}`)
+    expect(getActiveRes.text).not.toContain('Next run: 26 Dec 2026, 09:00')
+
+    const listActiveRes = await catalog.executeCatalogTool('list_routines', {}, bot1Ctx)
+    expect(listActiveRes.text).toContain('Cron: 0 9 * * *')
+    expect(listActiveRes.text).toContain('Next run: 27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(listActiveRes.text).toContain(`Active run: ${dailyTrigger.runId}`)
+
+    // 3. Failed attempt 1 -> pending retry preserves retry backoff instant (NOT provisional);
+    //    active retry attempt 2 reports normal future cron slot (27 Dec 09:00) without shifting schedule!
+    service.onRoutineTurnSettled(dailyTrigger.runId, { aborted: false, manualAbort: false })
+    const retryingDto = service.getRoutine('bot-1', daily.id)!
+    expect(retryingDto.status).toBe('retrying')
+    expect(retryingDto.activeRun).toBeNull()
+    expect(retryingDto.pendingRetryAttempt).toBe(2)
+    expect(retryingDto.nextRunAt).toBe(Date.UTC(2026, 11, 26, 9, 1, 0))
+    const getRetryingRes = await catalog.executeCatalogTool('get_routine', { routineId: daily.id }, bot1Ctx)
+    expect(getRetryingRes.text).toContain('Next run: 26 Dec 2026, 09:01 (Europe/London)')
+    expect(getRetryingRes.text).not.toContain('(provisional)')
+
+    clock.setNow(Date.UTC(2026, 11, 26, 9, 1, 0))
+    await pumpJobs()
+    const retryTrigger = deliveries.at(-1)!
+    expect(retryTrigger.origin.attempt).toBe(2)
+    expect(retryTrigger.text).toContain('Current time: 26 Dec 2026, 09:01 (Europe/London)')
+    expect(retryTrigger.text).toContain('Cron: 0 9 * * *')
+    expect(retryTrigger.text).toContain('Next scheduled run: 27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(retryTrigger.origin.nextScheduledFor).toBe(Date.UTC(2026, 11, 27, 9, 0, 0))
+    expect(service.getRoutine('bot-1', daily.id)?.nextRunAt).toBe(Date.UTC(2026, 11, 27, 9, 0, 0))
+    service.completeRoutine('bot-1', { routineId: daily.id, runId: retryTrigger.runId, outcome: 'success' })
+    service.onRoutineTurnSettled(retryTrigger.runId, { aborted: false, manualAbort: false })
+
+    // 4. Manual run of enabled cron preserves upcoming slot; manual run of paused cron reports none (paused)
+    const { run: manualEnabledCron } = await service.runRoutineNow('bot-1', daily.id, 'user')
+    const manualEnabledTrigger = deliveries.at(-1)!
+    expect(manualEnabledTrigger.text).toContain('Current time: 26 Dec 2026, 09:01 (Europe/London)')
+    expect(manualEnabledTrigger.text).toContain('Cron: 0 9 * * *')
+    expect(manualEnabledTrigger.text).toContain('Next scheduled run: 27 Dec 2026, 09:00 (Europe/London) (provisional)')
+    expect(manualEnabledTrigger.origin.nextScheduledFor).toBe(Date.UTC(2026, 11, 27, 9, 0, 0))
+    service.completeRoutine('bot-1', { routineId: daily.id, runId: manualEnabledCron.id, outcome: 'success' })
+    service.onRoutineTurnSettled(manualEnabledCron.id, { aborted: false, manualAbort: false })
+
+    service.setRoutineEnabled('bot-1', daily.id, false, 'user')
+    const { run: manualPausedCron } = await service.runRoutineNow('bot-1', daily.id, 'user')
+    const manualPausedTrigger = deliveries.at(-1)!
+    expect(manualPausedTrigger.text).toContain('Cron: 0 9 * * *')
+    expect(manualPausedTrigger.text).toContain('Next scheduled run: none (paused)')
+    expect(manualPausedTrigger.origin.nextScheduledFor).toBeNull()
+    expect(manualPausedTrigger.origin.cronExpression).toBe('0 9 * * *')
+    service.completeRoutine('bot-1', { routineId: daily.id, runId: manualPausedCron.id, outcome: 'success' })
+    service.onRoutineTurnSettled(manualPausedCron.id, { aborted: false, manualAbort: false })
+
+    // 5. Catch-up overdue cron: Next scheduled run is strictly after execution nowMs (never past)
+    const overdueCronAt = Date.UTC(2026, 11, 26, 5, 0, 0)
+    botsDb.createRoutine({
+      id: 'rtn-catchup-cron',
+      botId: 'bot-1',
+      name: 'Hourly catch-up',
+      instructions: 'Catch up hourly.',
+      scheduleKind: 'cron',
+      runAt: null,
+      cronExpression: '0 * * * *',
+      enabled: true,
+      nextRunAt: overdueCronAt,
+      createdAt: overdueCronAt - 60_000,
+      updatedAt: overdueCronAt - 60_000,
+    })
+    service.reconcileOnStartup()
+    await pumpJobs()
+    const catchUpTrigger = deliveries.find((d) => d.routineId === 'rtn-catchup-cron')!
+    expect(catchUpTrigger.origin.triggerKind).toBe('catch-up')
+    expect(catchUpTrigger.text).toContain('Current time: 26 Dec 2026, 09:01 (Europe/London)')
+    expect(catchUpTrigger.text).toContain('Scheduled for: 26 Dec 2026, 05:00 (Europe/London) [catch-up — overdue occurrence]')
+    expect(catchUpTrigger.text).toContain('Next scheduled run: 26 Dec 2026, 10:00 (Europe/London) (provisional)')
+    expect(catchUpTrigger.origin.nextScheduledFor).toBe(Date.UTC(2026, 11, 26, 10, 0, 0))
+    expect(service.getRoutine('bot-1', 'rtn-catchup-cron')?.nextRunAt).toBe(Date.UTC(2026, 11, 26, 10, 0, 0))
+    service.completeRoutine('bot-1', { routineId: 'rtn-catchup-cron', runId: catchUpTrigger.runId, outcome: 'success' })
+    service.onRoutineTurnSettled(catchUpTrigger.runId, { aborted: false, manualAbort: false })
+
+    // 6. One-off routines: manual run on future one-off reports upcoming runAt (one-off, provisional),
+    //    scheduled active one-off reports none (one-off) and DTO nextRunAt === null UNLESS rescheduled mid-turn!
+    const { routine: oneOff } = service.createRoutine('bot-1', {
+      name: 'Release check',
+      instructions: 'Verify release tag.',
+      schedule: { kind: 'once', at: '2026-12-26T14:00:00' },
+    })
+    const { run: manualOneOff } = await service.runRoutineNow('bot-1', oneOff.id, 'user')
+    const manualOneOffTrigger = deliveries.at(-1)!
+    expect(manualOneOffTrigger.text).not.toContain('\nCron:')
+    expect(manualOneOffTrigger.text).toContain('Next scheduled run: 26 Dec 2026, 14:00 (Europe/London) (one-off, provisional)')
+    expect(manualOneOffTrigger.origin.nextScheduledFor).toBe(Date.UTC(2026, 11, 26, 14, 0, 0))
+    expect(manualOneOffTrigger.origin.cronExpression).toBeUndefined()
+    expect(service.getRoutine('bot-1', oneOff.id)?.nextRunAt).toBe(Date.UTC(2026, 11, 26, 14, 0, 0))
+    service.completeRoutine('bot-1', { routineId: oneOff.id, runId: manualOneOff.id, outcome: 'success' })
+    service.onRoutineTurnSettled(manualOneOff.id, { aborted: false, manualAbort: false })
+
+    clock.setNow(Date.UTC(2026, 11, 26, 14, 0, 0))
+    await pumpJobs()
+    const schedOneOffTrigger = deliveries.at(-1)!
+    expect(schedOneOffTrigger.text).not.toContain('\nCron:')
+    expect(schedOneOffTrigger.text).toContain('Next scheduled run: none (one-off)')
+    expect(schedOneOffTrigger.origin.nextScheduledFor).toBeNull()
+    expect(service.getRoutine('bot-1', oneOff.id)?.nextRunAt).toBeNull()
+    expect(botsDb.getRoutine(oneOff.id)?.nextRunAt).toBe(Date.UTC(2026, 11, 26, 14, 0, 0)) // SQLite untouched!
+    const getActiveOnceRes = await catalog.executeCatalogTool('get_routine', { routineId: oneOff.id }, bot1Ctx)
+    expect(getActiveOnceRes.text).toContain('Next run: none')
+    expect(getActiveOnceRes.text).not.toContain('Cron:')
+
+    // Mid-turn update_routine reschedules active one-off -> DTO preserves the new future nextRunAt!
+    service.updateRoutine('bot-1', oneOff.id, { schedule: { kind: 'once', at: '2026-12-26T16:30:00' } }, 'bot')
+    expect(service.getRoutine('bot-1', oneOff.id)?.nextRunAt).toBe(Date.UTC(2026, 11, 26, 16, 30, 0))
+    service.completeRoutine('bot-1', { routineId: oneOff.id, runId: schedOneOffTrigger.runId, outcome: 'success' })
+    service.onRoutineTurnSettled(schedOneOffTrigger.runId, { aborted: false, manualAbort: false })
+
+    // 7. DST transitions & forward-compatible non-cron scheduleKind safety in resolveEffectiveRoutineNextRunAt
+    const dstSpringRecord = {
+      id: 'rtn-dst-spring',
+      botId: 'bot-1',
+      name: 'DST Spring',
+      instructions: 'Check DST.',
+      scheduleKind: 'cron' as const,
+      runAt: null,
+      cronExpression: '30 2 * * *',
+      enabled: true,
+      nextRunAt: Date.UTC(2026, 2, 7, 7, 30, 0), // 2026-03-07 02:30 EST
+      completedAt: null,
+      failedAt: null,
+      lastRunAt: null,
+      lastRunStatus: null,
+      lastRunError: null,
+      lastRunSummary: null,
+      scheduleRevision: 0,
+      createdAt: 0,
+      updatedAt: 0,
+    }
+    const springPayload = buildRoutineTriggerPayload({
+      routine: dstSpringRecord,
+      run: {
+        id: 'run-dst-spring',
+        routineId: dstSpringRecord.id,
+        scheduledFor: Date.UTC(2026, 2, 7, 7, 30, 0),
+        attempt: 1,
+        maxAttempts: 3,
+        status: 'running',
+        triggerKind: 'scheduled',
+        retryable: null,
+        summary: null,
+        error: null,
+        startedAt: Date.UTC(2026, 2, 7, 7, 30, 0),
+        finishedAt: null,
+      },
+      timezone: 'America/New_York',
+      triggeredAt: Date.UTC(2026, 2, 7, 7, 30, 0),
+    })
+    // Skips nonexistent 2026-03-08 02:30 and jumps to 2026-03-09 02:30 EDT (06:30Z)
+    expect(springPayload.nextScheduledFor).toBe(Date.UTC(2026, 2, 9, 6, 30, 0))
+    expect(springPayload.text).toContain('Next scheduled run: 9 Mar 2026, 02:30 (America/New_York) (provisional)')
+
+    // Fall-back: 2026-11-01 01:30 EDT (05:30Z) -> next is 2026-11-02 01:30 EST (06:30Z), NOT the repeated 01:30!
+    const dstFallNext = resolveEffectiveRoutineNextRunAt(
+      { ...dstSpringRecord, cronExpression: '30 1 * * *', nextRunAt: Date.UTC(2026, 10, 1, 5, 30, 0) },
+      {
+        activeRun: { status: 'running', scheduledFor: Date.UTC(2026, 10, 1, 5, 30, 0), triggerKind: 'scheduled' },
+        pendingRetryAttempt: null,
+        timezone: 'America/New_York',
+        nowMs: Date.UTC(2026, 10, 1, 5, 30, 0),
+      },
+    )
+    expect(dstFallNext).toBe(Date.UTC(2026, 10, 2, 6, 30, 0))
+
+    // Future manual schedule kind (#230 forward-compatibility): never runs cron math, returns null
+    const unknownKindNext = resolveEffectiveRoutineNextRunAt(
+      {
+        ...dstSpringRecord,
+        scheduleKind: 'manual' as unknown as RoutineScheduleKind,
+        cronExpression: 'not-valid-cron',
+        nextRunAt: null,
+      },
+      {
+        activeRun: null,
+        pendingRetryAttempt: null,
+        timezone: 'UTC',
+        nowMs: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+    )
+    expect(unknownKindNext).toBeNull()
+  })
 })
 
 describe('BotsManager integration: no bot-to-bot budget consumption & bot-list preview', () => {
@@ -1165,6 +1406,9 @@ describe('Transcript projection, Remote Web sanitization & notifications', () =>
     maxAttempts: 3,
     scheduleLabel: 'Every day at 09:00 (Europe/London)',
     scheduledFor: Date.UTC(2026, 11, 26, 9, 0, 0),
+    triggeredAt: Date.UTC(2026, 11, 26, 9, 0, 5),
+    nextScheduledFor: Date.UTC(2026, 11, 27, 9, 0, 0),
+    cronExpression: '0 9 * * *',
     timezone: 'Europe/London',
     triggerKind: 'scheduled',
   }
@@ -1258,7 +1502,59 @@ describe('Transcript projection, Remote Web sanitization & notifications', () =>
       expect(sseEvent.origin.source).toBe('routine')
       expect(sseEvent.origin.routineId).toBe('rtn-abc')
       expect(sseEvent.origin.label).not.toContain('/Users/alice')
+      expect(sseEvent.origin.triggeredAt).toBe(Date.UTC(2026, 11, 26, 9, 0, 5))
+      expect(sseEvent.origin.nextScheduledFor).toBe(Date.UTC(2026, 11, 27, 9, 0, 0))
+      expect(sseEvent.origin.cronExpression).toBe('0 9 * * *')
     }
+
+    // parseMessageOrigin & sanitizeMessageOriginForWeb preserve step-syntax cron, null vs undefined nextScheduledFor,
+    // strip control chars/local paths, and keep formatOriginPrompt pass-through unchanged.
+    const parsedNew = parseMessageOrigin({
+      ...routineOrigin,
+      cronExpression: '*/15 * * * *\u0007',
+    })
+    expect(parsedNew).toMatchObject({
+      kind: 'system',
+      source: 'routine',
+      triggeredAt: Date.UTC(2026, 11, 26, 9, 0, 5),
+      nextScheduledFor: Date.UTC(2026, 11, 27, 9, 0, 0),
+      cronExpression: '*/15 * * * *',
+    })
+
+    const parsedNullNext = parseMessageOrigin({
+      kind: 'system',
+      source: 'routine',
+      routineId: 'rtn-once',
+      nextScheduledFor: null,
+    })
+    expect(parsedNullNext?.kind === 'system' && parsedNullNext.nextScheduledFor).toBeNull()
+
+    const parsedLegacy = parseMessageOrigin({
+      kind: 'system',
+      source: 'routine',
+      routineId: 'rtn-legacy',
+      timezone: 'UTC',
+    })
+    expect(parsedLegacy?.kind === 'system' && 'nextScheduledFor' in parsedLegacy).toBe(false)
+    expect(parsedLegacy?.kind === 'system' && 'triggeredAt' in parsedLegacy).toBe(false)
+    expect(parsedLegacy?.kind === 'system' && 'cronExpression' in parsedLegacy).toBe(false)
+
+    const sanitizedStepCron = sanitizeMessageOriginForWeb({
+      ...routineOrigin,
+      cronExpression: '*/15 * * * *\x00 /Users/alice/secret',
+    })
+    expect(sanitizedStepCron?.kind === 'system' && sanitizedStepCron.cronExpression).toBe('*/15 * * * * [local path]')
+    const sanitizedNullNext = sanitizeMessageOriginForWeb({
+      ...routineOrigin,
+      nextScheduledFor: null,
+      cronExpression: undefined,
+    })
+    expect(sanitizedNullNext?.kind === 'system' && sanitizedNullNext.nextScheduledFor).toBeNull()
+
+    // formatOriginPrompt passes routine prompts through verbatim
+    expect(formatOriginPrompt('Routine: Daily check (id: rtn-abc)\nRun: run-1', routineOrigin)).toBe(
+      'Routine: Daily check (id: rtn-abc)\nRun: run-1',
+    )
   })
 
   it('tracks routine completion notifications with Routine: <name> context', () => {

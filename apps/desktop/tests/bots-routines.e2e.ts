@@ -186,6 +186,10 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     let callSeq = 0
     let dynamicRescheduled = false
     let followUpCreated = false
+    let dailyInspectedActive = false
+    let dynamicTriggerPrompt = ''
+    let dailyTriggerPrompt = ''
+    let dailyActiveGetRoutineText = ''
 
     const ai = await startMultiTurnAi((req) => {
       // User asks bot to create both a cron routine and a one-off routine
@@ -221,6 +225,7 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
       const ids = extractRoutineAndRunIds(req.lastUser)
       if (ids) {
         if (req.lastUser.includes('Dynamic follow-up')) {
+          if (!dynamicTriggerPrompt) dynamicTriggerPrompt = req.lastUser
           if (!dynamicRescheduled) {
             dynamicRescheduled = true
             return {
@@ -262,7 +267,20 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
           return 'Dynamic follow-up ran, rescheduled itself, and created Follow-up check.'
         }
 
-        // Daily standup manual run
+        // Daily standup manual run: inspect active get_routine first, then complete_routine
+        if (!dailyTriggerPrompt) dailyTriggerPrompt = req.lastUser
+        if (!dailyInspectedActive) {
+          dailyInspectedActive = true
+          return {
+            type: 'tool_call',
+            id: `tc-${++callSeq}`,
+            name: 'get_routine',
+            args: { routineId: ids.routineId },
+          }
+        }
+        if (req.lastToolResult?.includes('Routine: Daily standup') && !dailyActiveGetRoutineText) {
+          dailyActiveGetRoutineText = req.lastToolResult
+        }
         if (!req.lastToolResult?.includes('Recorded "success"')) {
           return {
             type: 'tool_call',
@@ -317,6 +335,12 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     const expandedText = await triggerDetails.innerText()
     expect(expandedText).toContain('Routine ID')
     expect(expandedText).toContain('UTC')
+    expect(await triggerDetails.getByTestId('bot-routine-trigger-current-time').innerText()).toContain('(UTC)')
+    expect(await triggerDetails.getByTestId('bot-routine-trigger-next-run').innerText()).toBe('None (one-off)')
+    expect(await triggerDetails.getByTestId('bot-routine-trigger-cron').count()).toBe(0)
+    expect(dynamicTriggerPrompt).toContain('Current time:')
+    expect(dynamicTriggerPrompt).toContain('Next scheduled run: none (one-off)')
+    expect(dynamicTriggerPrompt).not.toContain('\nCron:')
 
     // Open Routines sub-view
     await botsPage.getByTestId('bot-routines-toggle').click()
@@ -346,6 +370,29 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     await dailyRow.getByTestId('bot-routine-run-now').click()
     await expect.poll(() => dailyRow.getByTestId('bot-routine-last-summary').innerText()).toContain('Standup summary ready.')
     expect(await dailyRow.getByTestId('bot-routine-next-run').innerText()).toBe(nextRunBefore)
+    expect(dailyTriggerPrompt).toContain('Current time:')
+    expect(dailyTriggerPrompt).toContain('Cron: 0 9 * * *')
+    expect(dailyTriggerPrompt).toContain('Next scheduled run:')
+    expect(dailyTriggerPrompt).toContain('(provisional)')
+    expect(dailyTriggerPrompt).toContain('Note: Next scheduled run is provisional')
+    expect(dailyActiveGetRoutineText).toContain('Cron: 0 9 * * *')
+    expect(dailyActiveGetRoutineText).toContain('(provisional)')
+    expect(dailyActiveGetRoutineText).toContain('Active run:')
+
+    // Switch back to chat briefly and verify the cron routine trigger card renders Current time, Cron, and provisional Next scheduled run
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await expect.poll(() => botsPage.getByTestId('bot-routine-trigger').count()).toBeGreaterThanOrEqual(2)
+    const cronTriggerDetails = botsPage
+      .locator('[data-testid="bot-routine-trigger"]', { hasText: 'Daily standup' })
+      .first()
+      .locator('details')
+    await cronTriggerDetails.locator('summary').click()
+    await expect.poll(() => cronTriggerDetails.getAttribute('open')).toBe('')
+    expect(await cronTriggerDetails.getByTestId('bot-routine-trigger-current-time').innerText()).toContain('(UTC)')
+    expect(await cronTriggerDetails.getByTestId('bot-routine-trigger-cron').innerText()).toBe('0 9 * * *')
+    expect(await cronTriggerDetails.getByTestId('bot-routine-trigger-next-run').innerText()).toContain('(provisional)')
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await botsPage.getByTestId('bot-routines-view').waitFor()
 
     // Profile timezone change -> updates UI timezone label & reschedules cron routine!
     await page.evaluate(async () => {
@@ -570,5 +617,7 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
 
     expect(caughtUpPrompt).toContain('catch-up')
     expect(caughtUpPrompt).toContain('rtn-restart-overdue')
+    expect(caughtUpPrompt).toContain('Current time:')
+    expect(caughtUpPrompt).toContain('Next scheduled run: none (one-off)')
   })
 })

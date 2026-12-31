@@ -173,7 +173,9 @@ function RoutineRow({
       <div className="og-bots__routine-meta">
         <span data-testid="bot-routine-next-run">
           <strong>Next:</strong>{' '}
-          {routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, timezone) : 'Not scheduled'}
+          {routine.nextRunAt !== null
+            ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+            : 'Not scheduled'}
         </span>
         <span data-testid="bot-routine-last-run">
           <strong>Last:</strong>{' '}

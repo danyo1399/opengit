@@ -79,6 +79,9 @@ export type MessageOrigin =
       maxAttempts?: number
       scheduleLabel?: string
       scheduledFor?: number
+      triggeredAt?: number
+      nextScheduledFor?: number | null
+      cronExpression?: string
       timezone?: string
       triggerKind?: 'scheduled' | 'retry' | 'catch-up' | 'manual'
     }

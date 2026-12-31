@@ -163,7 +163,9 @@ function RemoteRoutineRow({
       <div className="rw-routine-item__meta">
         <span data-testid="bot-routine-next-run">
           <strong>Next:</strong>{' '}
-          {routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, timezone) : 'Not scheduled'}
+          {routine.nextRunAt !== null
+            ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+            : 'Not scheduled'}
         </span>
         <span data-testid="bot-routine-last-run">
           <strong>Last:</strong>{' '}
