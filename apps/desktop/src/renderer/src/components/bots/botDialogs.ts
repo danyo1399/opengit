@@ -34,6 +34,7 @@ import { toast } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
+import { BotAdminAccessSection } from './BotAdminAccessSection'
 import { BotBackendSection } from './BotBackendSection'
 import { BotCliAgentTemplatesSection } from './BotCliAgentTemplatesSection'
 import {
@@ -353,8 +354,17 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
 
 /** Open the "Edit bot" dialog to update name, about, appearance, model/CLI config, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
-  const { bots, groups, models, defaultModel, cliHarnesses, updateBot, setBotAvatarImage, removeBotAvatarImage } =
-    useBots.getState()
+  const {
+    bots,
+    groups,
+    models,
+    defaultModel,
+    cliHarnesses,
+    updateBot,
+    setBotAdminAccess,
+    setBotAvatarImage,
+    removeBotAvatarImage,
+  } = useBots.getState()
   const isSubBot = bot.parentBotId !== null
   const parentBot = isSubBot ? (bots.find((candidate) => candidate.id === bot.parentBotId) ?? null) : null
   const parentBotName = isSubBot ? (parentBot?.name ?? bot.parentBotId) : null
@@ -402,6 +412,9 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
     imageError: null,
   }
   let appearanceRev = 0
+  const initialAdminAccess = Boolean(bot.adminAccess)
+  let adminAccessDraft = initialAdminAccess
+  let adminRev = 0
 
   return prompt<BotSummary>({
     title: isSubBot ? 'Edit team member' : 'Edit bot',
@@ -465,6 +478,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
     ],
     after: (form) => {
       void form.values._templateRev
+      void form.values._adminRev
       const selected = parseSelectedMcpServers(form.values.mcpServers, initialSelected)
       const piModelVal = form.values.model !== undefined ? String(form.values.model) : initialPiModel
       const cliModelVal = form.values.cliModel !== undefined ? String(form.values.cliModel) : initialCliModel
@@ -507,6 +521,15 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
             templateOverrides[templateId] = mode
             templateRev++
             form.setValue('_templateRev', String(templateRev))
+          },
+        }),
+        createElement(BotAdminAccessSection, {
+          checked: adminAccessDraft,
+          isSubBot,
+          onChange: (next) => {
+            adminAccessDraft = next
+            adminRev++
+            form.setValue('_adminRev', String(adminRev))
           },
         }),
       )
@@ -580,6 +603,11 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         })
       } else if (shouldRemoveImage) {
         saved = await removeBotAvatarImage(bot.id)
+      }
+
+      if (adminAccessDraft !== initialAdminAccess) {
+        const updatedAdmin = await setBotAdminAccess(bot.id, adminAccessDraft)
+        if (updatedAdmin) saved = updatedAdmin
       }
       return saved
     },

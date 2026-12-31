@@ -677,6 +677,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     locks,
     queues,
     mcp,
+    secrets,
     getProfileIdentity,
     toolCatalog,
     eventBus: events,

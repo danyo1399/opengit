@@ -1890,6 +1890,8 @@ export interface BotSummary {
   lastMessageAt: number | null
   unread: number
   pinned: boolean
+  /** User-granted admin delegate privilege (owner-only toggle, default false, no sub-bot inheritance). */
+  adminAccess?: boolean
   avatarKind: BotAvatarKind
   avatarColor: BotAvatarColorId
   avatarEmoji: string
@@ -3257,6 +3259,8 @@ export interface BotAgentsMdData {
   rules?: readonly BotPromptRule[]
   skills?: readonly BotPromptSkill[]
   userContext?: Partial<UserContextSettings>
+  /** When true, includes a concise Admin access section describing admin_* profile tools. */
+  adminAccess?: boolean
 }
 
 /**
@@ -3409,6 +3413,16 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '- Schedule one-off/cron routines in user’s timezone; always finish with `complete_routine`.',
     ].join('\n'),
   )
+  if (bot.adminAccess === true) {
+    sections.push(
+      [
+        '## Admin access',
+        '',
+        '- The user has granted you profile **Admin access** (`admin_*` tools) to manage Bot templates, CLI Agent templates, text-only managed Skill Library skills (plus read-only external catalog/rescan), and profile MCP servers (including Pi per-bot MCP assignments and managed secret name listing).',
+        '- Always reference secrets via `${secret:NAME}` placeholders (never raw secret literals or `!command` values in MCP `env`/`headers`/`oauth.clientSecret`); confirm destructive deletes explicitly; general bot CRUD/adminAccess changes, external/script-bearing skill mutations/inclusions, and OAuth browser sign-in remain owner-only.',
+      ].join('\n'),
+    )
+  }
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
   if (rulesSection) {
     sections.push(rulesSection)

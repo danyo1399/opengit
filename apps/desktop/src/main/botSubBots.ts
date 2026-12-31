@@ -1547,6 +1547,13 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       }
       const params = args as Record<string, unknown>
       for (const key of Object.keys(params)) {
+        if (key === 'adminAccess' || key === 'admin_access') {
+          return {
+            text: `Parameter "${key}" is owner-only and cannot be set via create_bot. Only the human user can grant or revoke Admin access in the Edit bot dialog.`,
+            details: { created: false, code: 'invalid_input', field: key },
+            isError: true,
+          }
+        }
         if (BOT_CREATE_FORBIDDEN_OVERRIDE_KEYS.has(key)) {
           return {
             text: `Parameter "${key}" is not allowed on create_bot. Direct raw backend, model, effort, MCP, instructions, skill, rule, routine, template-assignment, and provenance overrides are rejected. Call list_bot_templates and pass only { template, name, about }.`,
@@ -2198,6 +2205,13 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const params = args as Record<string, unknown>
 
       for (const key of Object.keys(params)) {
+        if (key === 'adminAccess' || key === 'admin_access') {
+          return {
+            text: `Field "${key}" is owner-only and cannot be modified via update_bot. Only the human user can grant or revoke Admin access in the Edit bot dialog.`,
+            details: { updated: false, code: 'invalid_args', field: key },
+            isError: true,
+          }
+        }
         if (BOT_UPDATE_FORBIDDEN_TEMPLATE_KEYS.has(key)) {
           return {
             text: `Field "${key}" is owner-only/immutable and cannot be modified via update_bot. Template assignments and provenance are managed by the owner in Preferences and Edit bot.`,

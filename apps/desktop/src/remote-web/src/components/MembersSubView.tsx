@@ -21,6 +21,7 @@ import {
   LoaderCircle,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -261,6 +262,16 @@ export function MembersSubView({
                           <span className="rw-team__role-tag">
                             {p.role === 'leader' ? 'Team leader' : 'Team member'}
                           </span>
+                          {summary?.adminAccess && !isLeft && (
+                            <span
+                              className="rw-admin-badge rw-team__admin-tag"
+                              data-testid="bot-admin-badge"
+                              title="Admin access granted"
+                            >
+                              <ShieldCheck className="rw-icon-2xs" aria-hidden />
+                              <span>Admin</span>
+                            </span>
+                          )}
                           {isCliParticipant && !isLeft && (
                             <span className="rw-team__cli-tag">
                               <Terminal className="rw-icon-xs" aria-hidden />

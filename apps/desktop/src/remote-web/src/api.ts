@@ -296,6 +296,13 @@ export const remoteApi = {
     })
   },
 
+  setBotAdminAccess(botId: string, adminAccess: boolean): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/admin-access`, {
+      method: 'POST',
+      body: { adminAccess },
+    })
+  },
+
   createGroup(name?: string): Promise<BotGroup> {
     return requestJson<BotGroup>('/api/bot-groups', {
       method: 'POST',

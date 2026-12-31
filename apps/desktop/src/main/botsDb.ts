@@ -210,6 +210,7 @@ export interface BotRecord {
   idleCompactionAnchorAt: number | null
   unread: number
   pinned: boolean
+  adminAccess: boolean
   avatarKind: BotAvatarKind
   avatarColor: BotAvatarColorId
   avatarEmoji: string
@@ -422,7 +423,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 34
+export const BOTS_SCHEMA_VERSION = 35
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -696,6 +697,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
         : Number(row.idle_compaction_anchor_at),
     unread: Math.max(0, Number(row.unread ?? 0) || 0),
     pinned: Number(row.pinned ?? 0) !== 0,
+    adminAccess: Number(row.admin_access ?? 0) !== 0,
     avatarKind: avatar.avatarKind,
     avatarColor: avatar.avatarColor,
     avatarEmoji: avatar.avatarEmoji,
@@ -1327,6 +1329,7 @@ export interface BotsDb {
       | 'parentBotId'
       | 'groupId'
       | 'pinned'
+      | 'adminAccess'
       | 'mcpServers'
       | 'avatarKind'
       | 'avatarColor'
@@ -1396,6 +1399,7 @@ export interface BotsDb {
   /** Persist only `idle_compaction_anchor_at` without touching UI message timestamps or ordering. */
   setIdleCompactionAnchor(id: string, anchorAt: number | null): boolean
   setBotPinned(id: string, pinned: boolean, now?: number): BotRecord | null
+  setBotAdminAccess(id: string, adminAccess: boolean, now?: number): BotRecord | null
   listGroups(): BotGroup[]
   getGroup(id: string): BotGroup | null
   createGroup(input: { id: string; name?: string; now?: number }): BotGroup
@@ -3939,6 +3943,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 35,
+    description: 'Add explicit admin_access column on bots for user-granted admin privilege',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'admin_access')) {
+        db.exec('ALTER TABLE bots ADD COLUMN admin_access INTEGER NOT NULL DEFAULT 0;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -4227,6 +4240,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   `)
   const stmtSetIdleCompactionAnchor = db.prepare('UPDATE bots SET idle_compaction_anchor_at = ? WHERE id = ?')
   const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
+  const stmtSetBotAdminAccess = db.prepare('UPDATE bots SET admin_access = ? WHERE id = ?')
   const stmtSetBotGroup = db.prepare('UPDATE bots SET group_id = ? WHERE id = ?')
   const stmtSetBotGroupAndUnpin = db.prepare('UPDATE bots SET group_id = ?, pinned = 0 WHERE id = ?')
   const stmtListBotIdsInGroup = db.prepare('SELECT id FROM bots WHERE group_id = ?')
@@ -5727,6 +5741,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const existing = stmtGetBot.get(id)
       if (!existing) return null
       stmtSetBotPinned.run(pinned ? 1 : 0, id)
+      const updated = stmtGetBot.get(id)
+      return updated ? rowToBotRecord(updated) : null
+    },
+    setBotAdminAccess(id, adminAccess, _now) {
+      const existing = stmtGetBot.get(id)
+      if (!existing) return null
+      stmtSetBotAdminAccess.run(adminAccess ? 1 : 0, id)
       const updated = stmtGetBot.get(id)
       return updated ? rowToBotRecord(updated) : null
     },

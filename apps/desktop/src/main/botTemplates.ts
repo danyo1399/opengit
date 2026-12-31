@@ -44,8 +44,26 @@ export interface CreateBotTemplatesServiceOptions {
   now?: () => number
 }
 
+export interface BotTemplatesMutationOptions {
+  /** Skip recording the owner `application`/`User:` activity entry when invoked by an audited admin bot tool. */
+  skipActivityLog?: boolean
+}
+
 export interface BotTemplatesService {
   readonly api: BotTemplatesApi
+  createTemplate(input: SaveBotTemplateInput, opts?: BotTemplatesMutationOptions): Promise<BotTemplateSummary>
+  updateTemplate(id: string, input: SaveBotTemplateInput, opts?: BotTemplatesMutationOptions): Promise<BotTemplateSummary>
+  setAssignToAllBots(id: string, assignToAllBots: boolean, opts?: BotTemplatesMutationOptions): Promise<BotTemplateSummary>
+  deleteTemplate(
+    id: string,
+    deleteOptions?: DeleteBotTemplateOptions,
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<DeleteBotTemplateResult>
+  setBotOverrides(
+    botId: string,
+    overrides: BotTemplateOverrideInput[],
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<BotTemplateAssignmentItem[]>
   /** Return sanitized summaries of templates currently effectively assigned to `botId`. Throws if DB is degraded/unavailable. */
   listEffectiveTemplatesForBotSync(botId: string): BotAssignedBotTemplateSummary[]
   /** Return full active template records currently effectively assigned to `botId`. Throws if DB is degraded/unavailable. */
@@ -295,6 +313,219 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
       .map((tpl) => ({ id: tpl.id, name: tpl.name }))
   }
 
+  async function createTemplateInternal(
+    input: SaveBotTemplateInput,
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<BotTemplateSummary> {
+    const db = requireDb()
+    const startedAt = now()
+    const check = await validateReferencesOnSave(db, input)
+    if (!check.ok) {
+      throw new Error(check.error)
+    }
+    const { template } = db.botTemplates.createTemplate(check.value, { now: startedAt })
+    const summary = buildTemplateSummary(db, template)
+    if (!opts?.skipActivityLog) {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bot Templates: Create template',
+        detail: `Created bot template "${template.name}" (${template.id}, backend: ${template.backend}${template.assignToAllBots ? ', assignToAllBots: true' : ''})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+    publishChanged('created', template.id)
+    if (template.assignToAllBots) {
+      options.onBotAssignmentsChanged?.()
+    }
+    return summary
+  }
+
+  async function updateTemplateInternal(
+    id: string,
+    input: SaveBotTemplateInput,
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<BotTemplateSummary> {
+    const db = requireDb()
+    const startedAt = now()
+    const trimmed = typeof id === 'string' ? id.trim() : ''
+    if (!trimmed) throw new Error('Template ID is required.')
+    const existing = db.botTemplates.getTemplate(trimmed)
+    if (!existing) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+    const check = await validateReferencesOnSave(db, input)
+    if (!check.ok) {
+      throw new Error(check.error)
+    }
+    const result = db.botTemplates.updateTemplate(trimmed, check.value, { now: startedAt })
+    if (!result) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+    const summary = buildTemplateSummary(db, result.template)
+    if (!opts?.skipActivityLog) {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bot Templates: Update template',
+        detail: `Updated bot template "${result.template.name}" (${result.template.id}, rev ${result.template.currentRevision})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+    publishChanged('updated', result.template.id)
+    options.onBotAssignmentsChanged?.()
+    return summary
+  }
+
+  async function setAssignToAllBotsInternal(
+    id: string,
+    assignToAllBots: boolean,
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<BotTemplateSummary> {
+    const db = requireDb()
+    const startedAt = now()
+    const trimmed = typeof id === 'string' ? id.trim() : ''
+    if (!trimmed) throw new Error('Template ID is required.')
+    if (typeof assignToAllBots !== 'boolean') {
+      throw new Error('assignToAllBots must be a boolean.')
+    }
+    const existing = db.botTemplates.getTemplate(trimmed)
+    if (!existing) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+    const updated = db.botTemplates.setAssignToAllBots(trimmed, assignToAllBots, { now: startedAt })
+    if (!updated) throw new Error(`Bot template "${trimmed}" was not found.`)
+
+    const summary = buildTemplateSummary(db, updated)
+    if (!opts?.skipActivityLog) {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: assignToAllBots ? 'Bot Templates: Assign to all bots' : 'Bot Templates: Unassign from all bots',
+        detail: `${assignToAllBots ? 'Enabled' : 'Disabled'} "Assign to all bots" for "${updated.name}" (${updated.id})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+    publishChanged('assign-all-updated', updated.id)
+    options.onBotAssignmentsChanged?.()
+    return summary
+  }
+
+  async function deleteTemplateInternal(
+    id: string,
+    deleteOptions?: DeleteBotTemplateOptions,
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<DeleteBotTemplateResult> {
+    const db = requireDb()
+    const startedAt = now()
+    const trimmed = typeof id === 'string' ? id.trim() : ''
+    if (!trimmed) return { deleted: false }
+    const existing = db.botTemplates.getTemplate(trimmed)
+    if (!existing) return { deleted: false }
+
+    const summary = buildTemplateSummary(db, existing)
+    const hasExplicitIncludes = summary.explicitIncludeCount > 0
+    const blocked = existing.assignToAllBots || hasExplicitIncludes || summary.effectiveBotCount > 0
+    if (blocked && !deleteOptions?.unassignFirst) {
+      const parts: string[] = []
+      if (existing.assignToAllBots) {
+        parts.push('"Assign to all bots" is enabled')
+      }
+      if (summary.effectiveBots.length > 0) {
+        parts.push(
+          `assigned to ${summary.effectiveBots.length} ${summary.effectiveBots.length === 1 ? 'bot' : 'bots'} (${summary.effectiveBots.map((b) => b.name).join(', ')})`,
+        )
+      } else if (hasExplicitIncludes) {
+        parts.push(`has ${summary.explicitIncludeCount} explicit bot assignment(s)`)
+      }
+      return {
+        deleted: false,
+        blocked: true,
+        reason: `Cannot delete bot template "${existing.name}" because ${parts.join(' and ')}. Disable "Assign to all bots" and remove assignments first, or confirm unassign-and-delete.`,
+        assignToAllBots: existing.assignToAllBots,
+        assignedBots: summary.effectiveBots,
+      }
+    }
+
+    const res = db.botTemplates.softDeleteTemplate(trimmed, { now: startedAt })
+    if (!res.deleted) return { deleted: false }
+
+    if (!opts?.skipActivityLog) {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bot Templates: Delete template',
+        detail: `Deleted bot template "${existing.name}" (${existing.id})${deleteOptions?.unassignFirst ? ' after unassigning bots' : ''}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+    publishChanged('deleted', existing.id, summary.effectiveBots.map((b) => b.id))
+    options.onBotAssignmentsChanged?.()
+    return { deleted: true }
+  }
+
+  async function setBotOverridesInternal(
+    botId: string,
+    overrides: BotTemplateOverrideInput[],
+    opts?: BotTemplatesMutationOptions,
+  ): Promise<BotTemplateAssignmentItem[]> {
+    const db = requireDb()
+    const startedAt = now()
+    const trimmedBotId = typeof botId === 'string' ? botId.trim() : ''
+    if (!trimmedBotId) throw new Error('Bot ID is required.')
+    const bot = db.getBot(trimmedBotId)
+    if (!bot) throw new Error(`Bot "${trimmedBotId}" was not found.`)
+    if (!Array.isArray(overrides)) throw new Error('overrides must be an array.')
+
+    const normalized: BotTemplateOverrideInput[] = []
+    const seen = new Set<string>()
+    for (const entry of overrides) {
+      if (!entry || typeof entry !== 'object') {
+        throw new Error('Every override entry must be an object with templateId and mode.')
+      }
+      const tplId = typeof entry.templateId === 'string' ? entry.templateId.trim() : ''
+      if (!tplId) throw new Error('Every override entry must include a non-empty templateId.')
+      if (!isValidBotTemplateAssignmentState(entry.mode)) {
+        throw new Error(`Invalid template assignment mode "${String(entry.mode)}". Expected "inherit", "include", or "exclude".`)
+      }
+      const tpl = db.botTemplates.getTemplate(tplId)
+      if (!tpl) {
+        throw new Error(`Bot template "${tplId}" does not exist.`)
+      }
+      if (!seen.has(tplId)) {
+        seen.add(tplId)
+        normalized.push({ templateId: tplId, mode: entry.mode })
+      }
+    }
+
+    db.botTemplates.setBotOverrides(trimmedBotId, normalized, { now: startedAt })
+    if (!opts?.skipActivityLog) {
+      recordActivity({
+        scope: 'bot',
+        botId: trimmedBotId,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Update bot template assignments',
+        detail: `Updated ${normalized.length} bot template override(s) for ${bot.name}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
+    publishChanged('bot-overrides-updated', undefined, [trimmedBotId])
+    options.onBotAssignmentsChanged?.()
+    return api.listBotAssignments(trimmedBotId)
+  }
+
   const api: BotTemplatesApi = {
     async list(): Promise<BotTemplateSummary[]> {
       const db = requireDb()
@@ -323,140 +554,19 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
     },
 
     async create(input: SaveBotTemplateInput): Promise<BotTemplateSummary> {
-      const db = requireDb()
-      const startedAt = now()
-      const check = await validateReferencesOnSave(db, input)
-      if (!check.ok) {
-        throw new Error(check.error)
-      }
-      const { template } = db.botTemplates.createTemplate(check.value, { now: startedAt })
-      const summary = buildTemplateSummary(db, template)
-      recordActivity({
-        scope: 'application',
-        repoPath: null,
-        at: startedAt,
-        label: 'Bot Templates: Create template',
-        detail: `Created bot template "${template.name}" (${template.id}, backend: ${template.backend}${template.assignToAllBots ? ', assignToAllBots: true' : ''})`,
-        durationMs: Math.max(0, now() - startedAt),
-        ok: true,
-        error: '',
-      })
-      publishChanged('created', template.id)
-      if (template.assignToAllBots) {
-        options.onBotAssignmentsChanged?.()
-      }
-      return summary
+      return createTemplateInternal(input)
     },
 
     async update(id: string, input: SaveBotTemplateInput): Promise<BotTemplateSummary> {
-      const db = requireDb()
-      const startedAt = now()
-      const trimmed = typeof id === 'string' ? id.trim() : ''
-      if (!trimmed) throw new Error('Template ID is required.')
-      const existing = db.botTemplates.getTemplate(trimmed)
-      if (!existing) throw new Error(`Bot template "${trimmed}" was not found.`)
-
-      const check = await validateReferencesOnSave(db, input)
-      if (!check.ok) {
-        throw new Error(check.error)
-      }
-      const result = db.botTemplates.updateTemplate(trimmed, check.value, { now: startedAt })
-      if (!result) throw new Error(`Bot template "${trimmed}" was not found.`)
-
-      const summary = buildTemplateSummary(db, result.template)
-      recordActivity({
-        scope: 'application',
-        repoPath: null,
-        at: startedAt,
-        label: 'Bot Templates: Update template',
-        detail: `Updated bot template "${result.template.name}" (${result.template.id}, rev ${result.template.currentRevision})`,
-        durationMs: Math.max(0, now() - startedAt),
-        ok: true,
-        error: '',
-      })
-      publishChanged('updated', result.template.id)
-      options.onBotAssignmentsChanged?.()
-      return summary
+      return updateTemplateInternal(id, input)
     },
 
     async setAssignToAllBots(id: string, assignToAllBots: boolean): Promise<BotTemplateSummary> {
-      const db = requireDb()
-      const startedAt = now()
-      const trimmed = typeof id === 'string' ? id.trim() : ''
-      if (!trimmed) throw new Error('Template ID is required.')
-      if (typeof assignToAllBots !== 'boolean') {
-        throw new Error('assignToAllBots must be a boolean.')
-      }
-      const existing = db.botTemplates.getTemplate(trimmed)
-      if (!existing) throw new Error(`Bot template "${trimmed}" was not found.`)
-
-      const updated = db.botTemplates.setAssignToAllBots(trimmed, assignToAllBots, { now: startedAt })
-      if (!updated) throw new Error(`Bot template "${trimmed}" was not found.`)
-
-      const summary = buildTemplateSummary(db, updated)
-      recordActivity({
-        scope: 'application',
-        repoPath: null,
-        at: startedAt,
-        label: assignToAllBots ? 'Bot Templates: Assign to all bots' : 'Bot Templates: Unassign from all bots',
-        detail: `${assignToAllBots ? 'Enabled' : 'Disabled'} "Assign to all bots" for "${updated.name}" (${updated.id})`,
-        durationMs: Math.max(0, now() - startedAt),
-        ok: true,
-        error: '',
-      })
-      publishChanged('assign-all-updated', updated.id)
-      options.onBotAssignmentsChanged?.()
-      return summary
+      return setAssignToAllBotsInternal(id, assignToAllBots)
     },
 
     async delete(id: string, deleteOptions?: DeleteBotTemplateOptions): Promise<DeleteBotTemplateResult> {
-      const db = requireDb()
-      const startedAt = now()
-      const trimmed = typeof id === 'string' ? id.trim() : ''
-      if (!trimmed) return { deleted: false }
-      const existing = db.botTemplates.getTemplate(trimmed)
-      if (!existing) return { deleted: false }
-
-      const summary = buildTemplateSummary(db, existing)
-      const hasExplicitIncludes = summary.explicitIncludeCount > 0
-      const blocked = existing.assignToAllBots || hasExplicitIncludes || summary.effectiveBotCount > 0
-      if (blocked && !deleteOptions?.unassignFirst) {
-        const parts: string[] = []
-        if (existing.assignToAllBots) {
-          parts.push('"Assign to all bots" is enabled')
-        }
-        if (summary.effectiveBots.length > 0) {
-          parts.push(
-            `assigned to ${summary.effectiveBots.length} ${summary.effectiveBots.length === 1 ? 'bot' : 'bots'} (${summary.effectiveBots.map((b) => b.name).join(', ')})`,
-          )
-        } else if (hasExplicitIncludes) {
-          parts.push(`has ${summary.explicitIncludeCount} explicit bot assignment(s)`)
-        }
-        return {
-          deleted: false,
-          blocked: true,
-          reason: `Cannot delete bot template "${existing.name}" because ${parts.join(' and ')}. Disable "Assign to all bots" and remove assignments first, or confirm unassign-and-delete.`,
-          assignToAllBots: existing.assignToAllBots,
-          assignedBots: summary.effectiveBots,
-        }
-      }
-
-      const res = db.botTemplates.softDeleteTemplate(trimmed, { now: startedAt })
-      if (!res.deleted) return { deleted: false }
-
-      recordActivity({
-        scope: 'application',
-        repoPath: null,
-        at: startedAt,
-        label: 'Bot Templates: Delete template',
-        detail: `Deleted bot template "${existing.name}" (${existing.id})${deleteOptions?.unassignFirst ? ' after unassigning bots' : ''}`,
-        durationMs: Math.max(0, now() - startedAt),
-        ok: true,
-        error: '',
-      })
-      publishChanged('deleted', existing.id, summary.effectiveBots.map((b) => b.id))
-      options.onBotAssignmentsChanged?.()
-      return { deleted: true }
+      return deleteTemplateInternal(id, deleteOptions)
     },
 
     async listBotAssignments(botId?: string | null): Promise<BotTemplateAssignmentItem[]> {
@@ -500,50 +610,7 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
       botId: string,
       overrides: BotTemplateOverrideInput[],
     ): Promise<BotTemplateAssignmentItem[]> {
-      const db = requireDb()
-      const startedAt = now()
-      const trimmedBotId = typeof botId === 'string' ? botId.trim() : ''
-      if (!trimmedBotId) throw new Error('Bot ID is required.')
-      const bot = db.getBot(trimmedBotId)
-      if (!bot) throw new Error(`Bot "${trimmedBotId}" was not found.`)
-      if (!Array.isArray(overrides)) throw new Error('overrides must be an array.')
-
-      const normalized: BotTemplateOverrideInput[] = []
-      const seen = new Set<string>()
-      for (const entry of overrides) {
-        if (!entry || typeof entry !== 'object') {
-          throw new Error('Every override entry must be an object with templateId and mode.')
-        }
-        const tplId = typeof entry.templateId === 'string' ? entry.templateId.trim() : ''
-        if (!tplId) throw new Error('Every override entry must include a non-empty templateId.')
-        if (!isValidBotTemplateAssignmentState(entry.mode)) {
-          throw new Error(`Invalid template assignment mode "${String(entry.mode)}". Expected "inherit", "include", or "exclude".`)
-        }
-        const tpl = db.botTemplates.getTemplate(tplId)
-        if (!tpl) {
-          throw new Error(`Bot template "${tplId}" does not exist.`)
-        }
-        if (!seen.has(tplId)) {
-          seen.add(tplId)
-          normalized.push({ templateId: tplId, mode: entry.mode })
-        }
-      }
-
-      db.botTemplates.setBotOverrides(trimmedBotId, normalized, { now: startedAt })
-      recordActivity({
-        scope: 'bot',
-        botId: trimmedBotId,
-        repoPath: null,
-        at: startedAt,
-        label: 'User: Update bot template assignments',
-        detail: `Updated ${normalized.length} bot template override(s) for ${bot.name}`,
-        durationMs: Math.max(0, now() - startedAt),
-        ok: true,
-        error: '',
-      })
-      publishChanged('bot-overrides-updated', undefined, [trimmedBotId])
-      options.onBotAssignmentsChanged?.()
-      return api.listBotAssignments(trimmedBotId)
+      return setBotOverridesInternal(botId, overrides)
     },
 
     async getMcpServerImpact(serverName: string): Promise<BotTemplateReferenceInfo[]> {
@@ -571,6 +638,11 @@ export function createBotTemplatesService(options: CreateBotTemplatesServiceOpti
 
   return {
     api,
+    createTemplate: createTemplateInternal,
+    updateTemplate: updateTemplateInternal,
+    setAssignToAllBots: setAssignToAllBotsInternal,
+    deleteTemplate: deleteTemplateInternal,
+    setBotOverrides: setBotOverridesInternal,
     listEffectiveTemplatesForBotSync,
     listEffectiveTemplateRecordsForBot,
     getTemplateRecord: (id, opts) => tryDb()?.botTemplates.getTemplate(id, opts) ?? null,

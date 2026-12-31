@@ -5059,6 +5059,100 @@
   flex-shrink: 0;
 }
 
+/* Admin access badge & edit-dialog high-trust section */
+.og-bots__admin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #d97706) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 38%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.og-bots__admin-badge--header {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.og-bots__admin-badge-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.og-bot-admin-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 32%, var(--border));
+  background: color-mix(in srgb, var(--warning, #d97706) 6%, var(--bg-panel));
+}
+
+.og-bot-admin-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.og-bot-admin-section__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bot-admin-section__icon {
+  width: 14px;
+  height: 14px;
+  color: var(--warning, #d97706);
+  flex-shrink: 0;
+}
+
+.og-bot-admin-section__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.og-bot-admin-section__warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warning, #d97706) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 30%, transparent);
+  color: var(--text-muted);
+}
+
+.og-bot-admin-section__warning-icon {
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  color: var(--warning, #d97706);
+  flex-shrink: 0;
+}
+
+.og-bot-admin-section__warning-text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
 .og-bots__cli-controls {
   display: flex;
   align-items: center;

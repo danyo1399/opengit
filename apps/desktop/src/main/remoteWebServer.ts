@@ -270,6 +270,7 @@ type OptionalRemoteBotsApiMethods =
   | 'deleteMemoryTag'
   | 'assignMemoryTag'
   | 'removeMemoryTag'
+  | 'setAdminAccess'
 
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
@@ -2391,6 +2392,24 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           throw new HttpError(400, 'pinned must be a boolean.')
         }
         const updated = await options.bots.setPinned(botId, body.pinned)
+        sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
+        return
+      }
+
+      // POST /api/bots/:botId/admin-access
+      if (segments.length === 4 && sub === 'admin-access') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || typeof body.adminAccess !== 'boolean') {
+          throw new HttpError(400, 'adminAccess must be a boolean.')
+        }
+        if (!options.bots.setAdminAccess) {
+          throw new HttpError(501, 'Admin access management is unavailable.')
+        }
+        const updated = await options.bots.setAdminAccess(botId, body.adminAccess)
         sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
         return
       }

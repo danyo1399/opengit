@@ -20,7 +20,7 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { AgentChatEvent } from '../shared/agentChat'
+import { isAdminToolName, sanitizeToolArgsForPersistence, type AgentChatEvent } from '../shared/agentChat'
 import { canonicalizeBotToolName } from '../shared/botTeams'
 import type { AgentToolApprovalHook } from './aiBackend'
 import type { BotProfileIdentity, BotToolAuditSink, BotToolRegistry, RegisteredBotTool } from './botToolRegistry'
@@ -60,6 +60,8 @@ export interface RegisterBotMcpSessionOptions {
   resolveActiveToolCallId?: (toolName: string, args?: unknown) => string | undefined
   /** Optional explicit abort signal getter for the currently running CLI turn. */
   getTurnSignal?: () => AbortSignal | undefined
+  /** Live check for whether this bot currently has user-granted Admin access. */
+  isAdminAccess?: () => boolean
 }
 
 export interface BotMcpSessionBinding {
@@ -163,11 +165,14 @@ function sendJson(
 
 function listEligibleMcpTools(session: ActiveMcpSession): Array<Extract<RegisteredBotTool, { kind: 'custom' }>> {
   const excluded = session.excludeTools
+  const adminAllowed = session.isAdminAccess?.() === true
   return session.registry
     .list({ botEligible: true })
     .filter(
       (entry): entry is Extract<RegisteredBotTool, { kind: 'custom' }> =>
-        entry.kind === 'custom' && (!excluded || !excluded.has(entry.name)),
+        entry.kind === 'custom' &&
+        (!excluded || !excluded.has(entry.name)) &&
+        (adminAllowed || (entry.category !== 'admin' && !isAdminToolName(entry.name))),
     )
 }
 
@@ -282,9 +287,13 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
       }
 
       const toolName = canonicalizeBotToolName(rawToolName)
+      const safeArgs = sanitizeToolArgsForPersistence(toolName, args)
       const eligible = listEligibleMcpTools(session)
       const registered = eligible.find((entry) => entry.name === toolName)
       if (!registered) {
+        const isAdminBlocked =
+          (isAdminToolName(toolName) || session.registry.get(toolName)?.category === 'admin') &&
+          session.isAdminAccess?.() !== true
         return {
           jsonrpc: '2.0',
           id,
@@ -292,7 +301,9 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
             content: [
               {
                 type: 'text',
-                text: `Tool "${rawToolName}" is not available for bot "${session.botId}".`,
+                text: isAdminBlocked
+                  ? `Permission denied: tool "${toolName}" requires user-granted Admin access for bot "${session.botId}".`
+                  : `Tool "${rawToolName}" is not available for bot "${session.botId}".`,
               },
             ],
             isError: true,
@@ -301,8 +312,8 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
       }
 
       const resolvedActiveToolCallId =
-        session.resolveActiveToolCallId?.(rawToolName, args) ??
-        (toolName !== rawToolName ? session.resolveActiveToolCallId?.(toolName, args) : undefined)
+        session.resolveActiveToolCallId?.(rawToolName, safeArgs) ??
+        (toolName !== rawToolName ? session.resolveActiveToolCallId?.(toolName, safeArgs) : undefined)
       const toolCallId =
         typeof resolvedActiveToolCallId === 'string' && resolvedActiveToolCallId.trim()
           ? resolvedActiveToolCallId.trim()
@@ -313,7 +324,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           const decision = await session.beforeToolCall({
             toolCallId,
             toolName,
-            input: args,
+            input: safeArgs,
           })
           if (decision?.block) {
             const completedAt = Date.now()
@@ -321,7 +332,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
               botId: session.botId,
               toolCallId,
               toolName,
-              args,
+              args: safeArgs,
               startedAt,
               completedAt,
               durationMs: Math.max(0, completedAt - startedAt),
@@ -361,7 +372,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           botId: session.botId,
           toolCallId,
           toolName,
-          args,
+          args: safeArgs,
           startedAt,
           completedAt,
           durationMs: Math.max(0, completedAt - startedAt),
@@ -395,7 +406,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           botId: session.botId,
           toolCallId,
           toolName,
-          args,
+          args: safeArgs,
           startedAt,
           completedAt,
           durationMs: Math.max(0, completedAt - startedAt),

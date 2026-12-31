@@ -348,6 +348,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'agent-management',
       'cli-agents',
       'mcp',
+      'admin',
     ])
     expect(defaultApprovalForCategory('sandbox')).toBe('none')
     expect(defaultApprovalForCategory('retrieval')).toBe('none')
@@ -963,7 +964,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(34)
+    expect(BOTS_SCHEMA_VERSION).toBe(35)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }

@@ -32,6 +32,7 @@ import {
   LoaderCircle,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -947,6 +948,16 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                           <span className="og-bots__team-role-tag">
                             {p.role === 'leader' ? 'Team leader' : 'Team member'}
                           </span>
+                          {summary?.adminAccess && !isLeft && (
+                            <span
+                              className="og-bots__admin-badge og-bots__team-admin-tag"
+                              data-testid="bot-admin-badge"
+                              title="Admin access granted"
+                            >
+                              <ShieldCheck className="og-bots__admin-badge-icon" aria-hidden />
+                              <span>Admin</span>
+                            </span>
+                          )}
                           {isCliParticipant && !isLeft && (
                             <span className="og-bots__team-cli-tag" title={cliBotHarnessDisplayName(summary?.cliHarnessId)}>
                               <Terminal className="og-bots__team-cli-icon" aria-hidden />

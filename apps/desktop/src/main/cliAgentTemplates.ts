@@ -111,6 +111,8 @@ export interface CliAgentTemplatesService {
   findTemplatesUsingLibrarySkill(skillId: number): CliAgentTemplateReferenceInfo[]
   /** Return live templates referencing a profile MCP server name (for delete/disable/update warnings). */
   findTemplatesUsingMcpServer(serverName: string): CliAgentTemplateReferenceInfo[]
+  /** Toggle profile-wide `assignToAllBots` preserving all other fields and handling watch revocations. */
+  setAssignToAllBots(id: string, assignToAllBots: boolean): Promise<CliAgentTemplateSummary>
 }
 
 function sha256Hex(text: string): string {
@@ -1100,6 +1102,73 @@ export function createCliAgentTemplatesService(
       .map((t) => ({ id: t.id, name: t.name }))
   }
 
+  async function setAssignToAllBots(id: string, assignToAllBots: boolean): Promise<CliAgentTemplateSummary> {
+    const trimmedId = typeof id === 'string' ? id.trim() : ''
+    if (!trimmedId) throw new Error('Template ID is required.')
+    if (typeof assignToAllBots !== 'boolean') {
+      throw new Error('assignToAllBots must be a boolean.')
+    }
+    const db = requireHealthyDb()
+    const bots = options.listBots()
+    const ts = now()
+
+    const { updated, revocations, affectedBotIds } = withTransaction(
+      db,
+      () => {
+        const existingRow = db
+          .prepare('SELECT * FROM cli_agent_templates WHERE id = ? AND deleted_at IS NULL')
+          .get(trimmedId)
+        if (!existingRow) {
+          throw new Error(`CLI Agent Template "${trimmedId}" was not found.`)
+        }
+        const existing = rowToTemplateRecord(existingRow)
+        const beforeEffective = computeEffectiveBotIdSetForTemplate(db, trimmedId, existing.assignToAllBots, bots)
+
+        db.prepare('UPDATE cli_agent_templates SET assign_to_all_bots = ?, updated_at = ? WHERE id = ?').run(
+          assignToAllBots ? 1 : 0,
+          ts,
+          trimmedId,
+        )
+
+        const afterEffective = computeEffectiveBotIdSetForTemplate(db, trimmedId, assignToAllBots, bots)
+        const revoked: TemplateAssignmentRevocation[] = []
+        for (const botId of beforeEffective) {
+          if (!afterEffective.has(botId)) {
+            revoked.push({ botId, templateId: trimmedId })
+          }
+        }
+        const unionBots = [...new Set([...beforeEffective, ...afterEffective])]
+        const row = db.prepare('SELECT * FROM cli_agent_templates WHERE id = ?').get(trimmedId)!
+        return {
+          updated: rowToTemplateRecord(row),
+          revocations: revoked,
+          affectedBotIds: unionBots,
+        }
+      },
+      'IMMEDIATE',
+    )
+
+    if (revocations.length > 0) {
+      try {
+        options.onAssignmentsRevoked?.(revocations)
+      } catch (error) {
+        log.error('failed to process template assignment revocations on setAssignToAllBots', {
+          templateId: trimmedId,
+          error,
+        })
+        throw new Error(
+          `Template "${updated.name}" assignToAllBots was updated, but active watch revocation failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+
+    emitChanged('assign-all-updated', updated.id, affectedBotIds)
+    const avail = await availableAgentIdSet()
+    return buildTemplateSummary(db, updated, bots, avail)
+  }
+
   return {
     api,
     isDegraded: () => Boolean(options.sharedDb.getDegraded()) || !options.sharedDb.getRawDb(),
@@ -1114,5 +1183,6 @@ export function createCliAgentTemplatesService(
     onBotDeleted,
     findTemplatesUsingLibrarySkill,
     findTemplatesUsingMcpServer,
+    setAssignToAllBots,
   }
 }

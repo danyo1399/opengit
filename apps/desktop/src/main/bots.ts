@@ -14,6 +14,7 @@ import {
   applyAgentChatEvent,
   COMPACTION_INTERRUPTED_NOTICE_TEXT,
   hasPendingApproval,
+  isAdminToolName,
   isCompactionStartNotice,
   isRoutineTriggerItem,
   isTerminalCompactionNotice,
@@ -403,6 +404,8 @@ import { createSharedOpengitDb, type SharedOpengitDb } from './db/opengitDb'
 import { logger } from './log'
 import { redact } from './logFile'
 import type { McpService } from './mcp'
+import type { SecretsStore } from './secrets'
+import { ADMIN_BOT_TOOL_NAMES, registerAdminBotTools, type AdminBotToolsDeps } from './botAdminTools'
 import type { EventPublisher } from './events'
 import { createLockService, LockAbortedError, lockKey, type LockService } from './lockService'
 import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
@@ -588,6 +591,8 @@ interface LiveBotSession {
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
   pendingMcpReload: boolean
+  /** Deferred Pi tool-schema refresh queued while a turn or compaction is active (e.g. adminAccess toggled). */
+  pendingAdminToolsReload: boolean
   /** Deferred Pi model sync queued while a turn or compaction is active. */
   pendingModelSync: boolean
   /** Deferred Pi reasoning effort sync queued while a turn or compaction is active. */
@@ -688,11 +693,8 @@ export interface CreateBotsApiOptions {
     getActiveTasksSummary(botId: string): BotActiveTasksSummary
     notifyBotTasksChanged(botId: string, reason: string): void
   } | null
-  /** Optional CLI Agent Templates service accessor for read-only bot summary projection and Skill Library delete impact. */
-  getCliAgentTemplatesService?: () => Pick<
-    CliAgentTemplatesService,
-    'listEffectiveTemplatesForBotSync' | 'findTemplatesUsingLibrarySkill'
-  > | null
+  /** Optional CLI Agent Templates service accessor for read-only bot summary projection, Skill Library delete impact, and admin tools. */
+  getCliAgentTemplatesService?: () => CliAgentTemplatesService | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <
     K extends
@@ -745,6 +747,8 @@ export interface CreateBotsApiOptions {
   platform?: NodeJS.Platform
   /** Optional profile-scoped MCP service wiring bots to configured MCP servers. */
   mcp?: McpService
+  /** Optional profile-scoped managed secrets store (metadata listing & redaction for admin tools). */
+  secrets?: SecretsStore
   /** Optional lifecycle callback fired when a bot is permanently deleted (for watch cleanup, etc.). */
   onBotDeleted?: (botId: string) => void
   /** Optional lifecycle callback fired when a bot session ends (e.g. bot deleted or live session disposed). */
@@ -2129,6 +2133,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       rules,
       skills,
       userContext,
+      adminAccess: record.adminAccess,
     })
   }
 
@@ -2557,6 +2562,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
       pinned: record.pinned && record.parentBotId === null,
+      adminAccess: record.adminAccess,
       avatarKind: hasValidAvatarImage ? 'image' : 'emoji',
       avatarColor: record.avatarColor,
       avatarEmoji: record.avatarEmoji,
@@ -4000,8 +4006,38 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function applyPendingMcpReload(session: LiveBotSession): void {
-    if (closed || session.disposed || deletingBots.has(session.botId) || !session.pendingMcpReload) return
+    if (closed || session.disposed || deletingBots.has(session.botId)) return
+    if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+      if (!session.transcript.busy && !session.compacting && !session.handle.isStreaming) {
+        session.pendingAdminToolsReload = false
+        disposeIdlePiSessionForToolRefresh(session)
+        return
+      }
+    }
+    if (!session.pendingMcpReload) return
     trackBackgroundTask(reloadLiveBotMcp(session), session.botId)
+  }
+
+  function disposeIdlePiSessionForToolRefresh(session: LiveBotSession): boolean {
+    if (closed || session.disposed || isCliSessionHandle(session.handle)) return false
+    if (session.transcript.busy || session.compacting || session.handle.isStreaming) {
+      session.pendingAdminToolsReload = true
+      return false
+    }
+    const botId = session.botId
+    botEventCoalescer.flush(botId)
+    if (session.disposed || session.transcript.busy || session.compacting || session.handle.isStreaming) {
+      session.pendingAdminToolsReload = true
+      return false
+    }
+    clearAllIdleTimers(botId)
+    if (liveSessions.get(botId)) liveSessions.delete(botId)
+    if (resolvedLive.get(botId) === session) resolvedLive.delete(botId)
+    session.runToken++
+    session.disposed = true
+    session.unsubscribe()
+    session.handle.dispose()
+    return true
   }
 
   async function syncLiveBotModelAndReasoning(session: LiveBotSession): Promise<void> {
@@ -8207,6 +8243,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           idleCompactionAnchorAt: null,
           unread: 0,
           pinned: false,
+          adminAccess: false,
           avatarKind: 'emoji',
           avatarColor,
           avatarEmoji,
@@ -10783,10 +10820,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         listBots: listBotsFromTool,
         stopSubBot: stopSubBotFromTool,
       })
+      registerAdminBotTools(registry, adminBotToolsDeps, { replace: true })
       options.registerTools?.(registry, { botId: record.id, homeDir })
     }
 
     const getProfileIdentity = options.getProfileIdentity ?? defaultBotProfileIdentity
+    const adminExcludeTools = latestRecord.adminAccess ? undefined : new Set<string>(ADMIN_BOT_TOOL_NAMES)
     const toolSet = registry.buildSessionToolSet({
       botId: record.id,
       botName: () => session?.botName ?? record.name,
@@ -10795,6 +10834,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit: (event) => {
         if (session && !session.disposed) emit(session, event)
       },
+      ...(adminExcludeTools ? { excludeTools: adminExcludeTools } : {}),
     })
 
     const resolvedMcp =
@@ -10888,6 +10928,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         alwaysAllowedTools: session.alwaysAllowed,
         assignedMcpServers: session.assignedEnabledMcpServers,
         getMcpToolMetadata: (name) => session!.handle.getToolInfo?.(name),
+        adminAccess: Boolean(tryEnsureDb()?.getBot(session.botId)?.adminAccess),
         communicationLimits: {
           depth: session.activeChain?.hops ?? 0,
           maxDepth: communicationGuard.maxHops,
@@ -11158,6 +11199,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         timings: options.cliBotTimings,
         beforeToolCall: beforeToolCallHook,
         beforeSettle: beforeSettleHook,
+        isAdminAccess: () => Boolean(tryEnsureDb()?.getBot(record.id)?.adminAccess),
         onToolExecuted: (exec) => {
           const currentSession = session
           if (!currentSession || currentSession.disposed || closed) return
@@ -11358,6 +11400,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       compactionTerminalOutcome: 'none',
       pendingShellTool: null,
       pendingMcpReload: false,
+      pendingAdminToolsReload: false,
       pendingModelSync: false,
       pendingReasoningSync: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
@@ -12109,6 +12152,59 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
+      broadcastList()
+      return summary
+    },
+
+    async setAdminAccess(botId: string, adminAccess: boolean) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) throw new Error('That bot no longer exists.')
+      if (typeof adminAccess !== 'boolean') {
+        throw new Error('adminAccess must be a boolean.')
+      }
+      const startedAt = now()
+      const changed = existing.adminAccess !== adminAccess
+      const updated = store.setBotAdminAccess(botId, adminAccess, startedAt)
+      if (!updated) throw new Error('That bot no longer exists.')
+
+      if (!adminAccess) {
+        abortInFlightAdminCalls(botId)
+      }
+
+      if (changed) {
+        await syncBotAgentsMd(updated, store)
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: adminAccess ? 'User: Grant admin access' : 'User: Revoke admin access',
+          detail: adminAccess
+            ? `Granted Admin access to ${updated.name} (${updated.id})`
+            : `Revoked Admin access from ${updated.name} (${updated.id})`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+
+        const live = resolvedLive.get(botId)
+        if (live && !live.disposed) {
+          if (isCliSessionHandle(live.handle)) {
+            live.handle.requestConfigRestart()
+          } else {
+            live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
+            if (!live.transcript.busy && !live.compacting && !live.handle.isStreaming) {
+              disposeIdlePiSessionForToolRefresh(live)
+            } else {
+              live.pendingAdminToolsReload = true
+            }
+          }
+        }
+      }
+
       const { models, defaultModel, cliHarnesses } = await currentModels()
       const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
@@ -14540,6 +14636,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
+      const allBots = store.listBots()
+      const scopedBots =
+        query.botIds && query.botIds.length > 0
+          ? allBots.filter((b) => query.botIds!.includes(b.id))
+          : allBots
+      const includeAdminKnownTools = scopedBots.some((b) => b.adminAccess)
+
       const knownMap = new Map<string, KnownBotToolDescriptor>()
       for (const name of SANDBOX_BUILTIN_TOOL_NAMES) {
         knownMap.set(name, {
@@ -14551,6 +14654,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       if (options.toolCatalog) {
         for (const entry of options.toolCatalog.list({ botEligible: true })) {
+          if (!includeAdminKnownTools && (entry.category === 'admin' || isAdminToolName(entry.name))) {
+            continue
+          }
           knownMap.set(entry.name, {
             toolName: entry.name,
             category: entry.category,
@@ -14561,6 +14667,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       for (const live of resolvedLive.values()) {
         for (const entry of live.registry.list({ botEligible: true })) {
+          if (!includeAdminKnownTools && (entry.category === 'admin' || isAdminToolName(entry.name))) {
+            continue
+          }
           if (!knownMap.has(entry.name)) {
             knownMap.set(entry.name, {
               toolName: entry.name,
@@ -14791,6 +14900,92 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       listBots: listBotsFromTool,
       stopSubBot: stopSubBotFromTool,
     })
+  }
+
+  const activeAdminToolCalls = new Map<string, Set<AbortController>>()
+
+  function trackInFlightAdminCall(botId: string, controller: AbortController): () => void {
+    let bucket = activeAdminToolCalls.get(botId)
+    if (!bucket) {
+      bucket = new Set()
+      activeAdminToolCalls.set(botId, bucket)
+    }
+    bucket.add(controller)
+    return () => {
+      const current = activeAdminToolCalls.get(botId)
+      if (!current) return
+      current.delete(controller)
+      if (current.size === 0) activeAdminToolCalls.delete(botId)
+    }
+  }
+
+  function abortInFlightAdminCalls(botId: string): void {
+    const bucket = activeAdminToolCalls.get(botId)
+    if (!bucket) return
+    for (const controller of [...bucket]) {
+      try {
+        controller.abort(new Error('Admin access revoked.'))
+      } catch {
+        // Best-effort abort.
+      }
+    }
+    activeAdminToolCalls.delete(botId)
+  }
+
+  async function setBotMcpServersAdminSafe(botId: string, mcpServers: string[]): Promise<BotSummary> {
+    const store = ensureDb()
+    const existing = store.getBot(botId)
+    if (!existing) throw new Error(`Bot "${botId}" was not found.`)
+    if (existing.backend !== 'pi') {
+      throw new Error(
+        `Bot "${existing.name}" (${existing.id}) uses backend "${existing.backend}". Per-bot MCP server assignments are only supported for Pi-backed bots.`,
+      )
+    }
+    const normalized = normalizeBotMcpServerNames(mcpServers)
+    const updated = store.updateBot(botId, {
+      mcpServers: normalized,
+      updatedAt: now(),
+    })
+    if (!updated) throw new Error(`Bot "${botId}" was not found.`)
+    await reloadMcpForBots({ botIds: [botId] })
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
+    broadcastList()
+    return summary
+  }
+
+  const adminBotToolsDeps: AdminBotToolsDeps = {
+    isAdminBot: (botId) => Boolean(tryEnsureDb()?.getBot(botId)?.adminAccess),
+    trackInFlightAdminCall,
+    getBotTemplatesService: () => botTemplatesService,
+    getCliAgentTemplatesService: () => options.getCliAgentTemplatesService?.() ?? null,
+    getSkillLibraryService: () => skillLibraryService,
+    getMcpService: () => options.mcp ?? null,
+    getSecretsStore: () => options.secrets ?? null,
+    getBotInfo: (botId) => {
+      const rec = tryEnsureDb()?.getBot(botId)
+      if (!rec) return null
+      return {
+        id: rec.id,
+        name: rec.name,
+        backend: rec.backend,
+        parentBotId: rec.parentBotId,
+        mcpServers: [...rec.mcpServers],
+      }
+    },
+    listBotsInfo: () =>
+      (tryEnsureDb()?.listBots() ?? []).map((rec) => ({
+        id: rec.id,
+        name: rec.name,
+        backend: rec.backend,
+        parentBotId: rec.parentBotId,
+        mcpServers: [...rec.mcpServers],
+      })),
+    setBotMcpServers: setBotMcpServersAdminSafe,
+  }
+
+  if (options.toolCatalog) {
+    registerAdminBotTools(options.toolCatalog, adminBotToolsDeps, { replace: true })
   }
 
   const botTemplatesService = createBotTemplatesService({

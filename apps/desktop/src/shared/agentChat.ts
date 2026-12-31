@@ -1363,7 +1363,147 @@ export function formatToolSafetyCapNotice(shownChars: number, totalChars: number
   return `Showing first ${shown} of ${total} characters — truncated at safety limit`
 }
 
-/** Sanitize tool arguments before canonical persistence (e.g. redact `update_bot.avatarImagePath`). */
+const ADMIN_SAFE_SECRET_PLACEHOLDER_RE =
+  /^(?:[A-Za-z][A-Za-z0-9_-]{0,23}\s+)?\$\{secret:[A-Za-z][A-Za-z0-9_]*\}$/
+
+const ADMIN_SENSITIVE_KEY_RE =
+  /^(?:client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|private[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|x-api-key|x-auth-token)$/i
+
+const ADMIN_OAUTH_SECRET_KEY_RE = /(?:secret|token|password|passwd|private[_-]?key|credential|auth)/i
+const ADMIN_OAUTH_SAFE_KEYS: ReadonlySet<string> = new Set([
+  'clientId',
+  'callbackPort',
+  'callbackUrl',
+  'clientName',
+  'clientRegistration',
+  'scopes',
+])
+
+const ADMIN_URL_KEY_RE = /^(?:url|callbackUrl|endpoint|baseUrl)$/i
+
+const INLINE_SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  // PEM private key blocks
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]'],
+  // Authorization headers / Bearer / Basic tokens (excluding ${secret:...} placeholders)
+  [/(\b(?:Authorization\s*:\s*)?(?:Bearer|Basic|Token)\s+)(?!\$\{secret:[A-Za-z][A-Za-z0-9_]*\})([A-Za-z0-9._~+/=-]{8,})/gi, '$1[REDACTED]'],
+  // Common provider secret token prefixes
+  [/\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|ogk_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{20,})\b/g, '[REDACTED]'],
+]
+
+const SENSITIVE_QUERY_PARAM_RE = /(?:token|secret|key|password|passwd|auth|credential|sig|signature)/i
+
+/** True when a tool name belongs to the privileged `admin_*` namespace. */
+export function isAdminToolName(toolName: string): boolean {
+  return typeof toolName === 'string' && toolName.trim().startsWith('admin_')
+}
+
+/**
+ * True when a string in a sensitive MCP field (`env`, `headers`, `oauth.clientSecret`)
+ * contains strictly a valid `${secret:NAME}` placeholder (optionally preceded by a single
+ * auth scheme token like `Bearer ${secret:NAME}`). Rejects `!command` and raw literals.
+ */
+export function isSafeSecretPlaceholderValue(value: string): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.startsWith('!')) return false
+  return ADMIN_SAFE_SECRET_PLACEHOLDER_RE.test(trimmed)
+}
+
+/** Redact embedded URL credentials and sensitive query parameters while preserving `${secret:NAME}` placeholders. */
+export function redactUrlSecrets(raw: string): string {
+  // Always strip embedded userinfo in http(s)://user:pass@host
+  let out = raw.replace(/\b(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
+  try {
+    const parsed = new URL(out)
+    let changed = false
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(k) && !isSafeSecretPlaceholderValue(v)) {
+        parsed.searchParams.set(k, '[REDACTED]')
+        changed = true
+      }
+    }
+    if (changed) {
+      out = parsed.toString()
+    }
+  } catch {
+    // Fallback regex redaction for partial/non-standard URL strings.
+    out = out.replace(
+      /([?&](?:[^=&\s]*(?:token|secret|key|password|passwd|auth|credential)[^=&\s]*)=)(?!\$\{secret:[A-Za-z][A-Za-z0-9_]*\})([^&\s#]+)/gi,
+      '$1[REDACTED]',
+    )
+  }
+  return out
+}
+
+/** Redact obvious raw secret literals and embedded URL credentials in free-form strings. */
+export function redactInlineSecretLiterals(text: string): string {
+  if (!text) return text
+  let out = text.replace(/\b(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
+  for (const [pattern, replacement] of INLINE_SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement)
+  }
+  return out
+}
+
+function redactSensitiveStringMap(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return typeof value === 'string' && isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'string' && isSafeSecretPlaceholderValue(v)) {
+      out[k] = v
+    } else {
+      out[k] = '[REDACTED]'
+    }
+  }
+  return out
+}
+
+function sanitizeAdminArgsValue(value: unknown, contextKey?: string, insideOAuth = false, depth = 0): unknown {
+  if (depth > 16) return '[REDACTED]'
+  if (value === null || value === undefined) return value
+  if (typeof value === 'string') {
+    if (contextKey && ADMIN_URL_KEY_RE.test(contextKey)) {
+      return redactUrlSecrets(value)
+    }
+    if (
+      (insideOAuth && contextKey && !ADMIN_OAUTH_SAFE_KEYS.has(contextKey) && ADMIN_OAUTH_SECRET_KEY_RE.test(contextKey)) ||
+      (contextKey && ADMIN_SENSITIVE_KEY_RE.test(contextKey))
+    ) {
+      return isSafeSecretPlaceholderValue(value) ? value : '[REDACTED]'
+    }
+    return redactInlineSecretLiterals(value)
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAdminArgsValue(item, undefined, insideOAuth, depth + 1))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'env' || k === 'headers') {
+        out[k] = v === undefined || v === null ? v : redactSensitiveStringMap(v)
+        continue
+      }
+      if (k === 'oauth') {
+        out[k] = v === undefined || v === null ? v : sanitizeAdminArgsValue(v, k, true, depth + 1)
+        continue
+      }
+      if (
+        (insideOAuth && !ADMIN_OAUTH_SAFE_KEYS.has(k) && ADMIN_OAUTH_SECRET_KEY_RE.test(k)) ||
+        ADMIN_SENSITIVE_KEY_RE.test(k)
+      ) {
+        out[k] = typeof v === 'string' && isSafeSecretPlaceholderValue(v) ? v : '[REDACTED]'
+        continue
+      }
+      out[k] = sanitizeAdminArgsValue(v, k, insideOAuth, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
+/** Sanitize tool arguments before canonical persistence (e.g. redact `update_bot.avatarImagePath` and raw secrets in `admin_*` tools). */
 export function sanitizeToolArgsForPersistence(toolName: string, args: unknown): unknown {
   if (toolName === 'update_bot' && args && typeof args === 'object' && !Array.isArray(args)) {
     const rec = { ...(args as Record<string, unknown>) }
@@ -1371,6 +1511,9 @@ export function sanitizeToolArgsForPersistence(toolName: string, args: unknown):
       rec.avatarImagePath = '(uploaded image)'
     }
     return rec
+  }
+  if (isAdminToolName(toolName)) {
+    return sanitizeAdminArgsValue(args)
   }
   return args
 }
@@ -1485,7 +1628,8 @@ export function formatBotSearchHistorySummary(args: unknown): string {
 
 /** One line saying what a tool call does, from its arguments, e.g. `bash: git status`. */
 export function toolSummary(tool: string, args: unknown): string {
-  const input = (args ?? {}) as Record<string, unknown>
+  const sanitizedArgs = isAdminToolName(tool) ? sanitizeToolArgsForPersistence(tool, args) : args
+  const input = (sanitizedArgs ?? {}) as Record<string, unknown>
   const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : '')
   const targetBotId = text('botId').trim()
   const withTargetBot = (base: string): string => {
@@ -2053,7 +2197,8 @@ export function toolSummary(tool: string, args: unknown): string {
  * contains the complete call text.
  */
 export function toolInput(tool: string, args: unknown, summary?: string): string | undefined {
-  const input = (args ?? {}) as Record<string, unknown>
+  const sanitizedArgs = isAdminToolName(tool) ? sanitizeToolArgsForPersistence(tool, args) : args
+  const input = (sanitizedArgs ?? {}) as Record<string, unknown>
   const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : '')
   switch (tool) {
     case 'bash':

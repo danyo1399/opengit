@@ -1162,6 +1162,8 @@ export interface BotsApi {
   removeAvatarImage(botId: string): Promise<BotSummary>
   /** Pin or unpin a top-level bot to the top of the Bots list. Rejects sub-bots. */
   setPinned(botId: string, pinned: boolean): Promise<BotSummary>
+  /** Grant or revoke user-only Admin access for a bot or sub-bot (no inheritance). */
+  setAdminAccess(botId: string, adminAccess: boolean): Promise<BotSummary>
   /** Create a custom bot section (appended after existing custom sections; auto-names when `name` is omitted). */
   createGroup(name?: string): Promise<BotGroup>
   /** Rename a custom bot section (case-insensitive uniqueness per profile; rejects built-in sections). */

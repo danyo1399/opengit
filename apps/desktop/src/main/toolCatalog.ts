@@ -10,7 +10,7 @@
  * and execution behavior stay single-source.
  */
 import type { ActivityEntry } from '../shared/activity'
-import { toolSummary, type AgentChatEvent } from '../shared/agentChat'
+import { isAdminToolName, sanitizeToolArgsForPersistence, toolSummary, type AgentChatEvent } from '../shared/agentChat'
 import { canonicalizeBotToolName } from '../shared/botTeams'
 import {
   formatMcpToolLabel,
@@ -42,6 +42,7 @@ export const BOT_TOOL_CATEGORIES = [
   'agent-management',
   'cli-agents',
   'mcp',
+  'admin',
 ] as const
 
 export type BotToolCategory = (typeof BOT_TOOL_CATEGORIES)[number]
@@ -208,6 +209,7 @@ export const DEFAULT_CATEGORY_APPROVAL: Readonly<Record<BotToolCategory, BotTool
   'agent-management': 'none',
   'cli-agents': 'none',
   mcp: 'none',
+  admin: 'none',
 }
 
 export function defaultApprovalForCategory(category: BotToolCategory): BotToolApprovalPolicy {
@@ -227,6 +229,7 @@ export function defaultScopeForCategory(category: BotToolCategory): ToolScope {
     case 'jobs':
     case 'agent-management':
     case 'mcp':
+    case 'admin':
       return 'bot'
   }
 }
@@ -244,6 +247,7 @@ export function isBotToolMutating(tool: Pick<CatalogTool, 'name' | 'category' | 
     case 'agent-management':
     case 'cli-agents':
     case 'mcp':
+    case 'admin':
       return true
     case 'sandbox':
       return SANDBOX_MUTATING_SET.has(tool.name)
@@ -265,6 +269,7 @@ export function isBotToolReadOnlySafe(
     case 'communication':
     case 'routines':
     case 'jobs':
+    case 'admin':
       return !isBotToolMutating(tool)
     case 'sandbox':
       return !isBotToolMutating(tool)
@@ -354,6 +359,14 @@ export interface EvaluateBotToolPolicyOptions {
     input: unknown
   }) => BotToolPolicyBlock | null
   checkAgentManagementPolicy?: (call: {
+    botId: string
+    toolName: string
+    input: unknown
+  }) => BotToolPolicyBlock | null
+  /** Live adminAccess flag for this bot (checked server-side for `admin` category tools). */
+  adminAccess?: boolean
+  /** Optional policy hook for `admin` category tools (overrides default `adminAccess` check when provided). */
+  checkAdminAccess?: (call: {
     botId: string
     toolName: string
     input: unknown
@@ -597,6 +610,29 @@ export function evaluateRegisteredToolPolicy(
     }
   }
 
+  if (entry.category === 'admin' || isAdminToolName(entry.name)) {
+    if (options.checkAdminAccess) {
+      const guardBlock = options.checkAdminAccess({
+        botId: options.botId,
+        toolName: entry.name,
+        input,
+      })
+      if (guardBlock) {
+        return {
+          decision: 'block',
+          category: 'admin',
+          reason: guardBlock.reason,
+        }
+      }
+    } else if (options.adminAccess !== true) {
+      return {
+        decision: 'block',
+        category: 'admin',
+        reason: `Permission denied: tool "${entry.name}" requires user-granted Admin access.`,
+      }
+    }
+  }
+
   const effectiveApproval = entry.approval
   if (effectiveApproval === 'once') {
     return {
@@ -684,6 +720,8 @@ export class ToolCatalog {
       tool.category === 'mcp' ||
       tool.category === 'routines' ||
       tool.category === 'jobs' ||
+      tool.category === 'admin' ||
+      isAdminToolName(name) ||
       isSandboxToolName(name) ||
       isMcpToolName(name)
         ? false
@@ -897,20 +935,23 @@ export class ToolCatalog {
 
   /** Format a concise summary for a tool call using the registered formatter or shared fallback. */
   summarizeTool(toolName: string, args: unknown, mcpMetadata?: McpToolPolicyMetadata): string {
+    const safeArgs = sanitizeToolArgsForPersistence(toolName, args)
     const entry = this.get(toolName)
-    const customSummary = entry?.summarize?.(args)
+    const customSummary = entry?.summarize?.(safeArgs)
     if (customSummary !== undefined) return customSummary
     if (isMcpToolName(toolName)) {
       const label = formatMcpToolLabel(toolName, mcpMetadata)
-      const fallback = toolSummary(toolName, args)
+      const fallback = toolSummary(toolName, safeArgs)
       if (!fallback || fallback === toolName) return label
       const rawArgs =
-        args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : null
+        safeArgs && typeof safeArgs === 'object' && !Array.isArray(safeArgs)
+          ? (safeArgs as Record<string, unknown>)
+          : null
       if (!rawArgs || Object.keys(rawArgs).length === 0) return label
       const detail = fallback.startsWith(`${toolName} `) ? fallback.slice(toolName.length + 1) : fallback
       return detail && detail !== label ? `${label} · ${detail}` : label
     }
-    return toolSummary(toolName, args)
+    return toolSummary(toolName, safeArgs)
   }
 
   /** Evaluate permission category, read-only, communication, and approval policy for one bot tool call. */
@@ -948,6 +989,13 @@ export class ToolCatalog {
         return {
           text: `Tool "${nameOrIdentifier}" is an MCP tool and is not available in workflows in v1.`,
           details: { denied: true, reason: 'mcp-excluded' },
+          isError: true,
+        }
+      }
+      if (isAdminToolName(nameOrIdentifier) || (resolvedEntry && (resolvedEntry.category === 'admin' || isAdminToolName(resolvedEntry.name)))) {
+        return {
+          text: `Tool "${resolvedEntry?.name ?? nameOrIdentifier}" is an admin tool and is not available in workflows.`,
+          details: { denied: true, reason: 'admin-excluded' },
           isError: true,
         }
       }

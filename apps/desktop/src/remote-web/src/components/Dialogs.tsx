@@ -6,7 +6,7 @@
  * - Full-screen Image Preview lightbox with download link
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, ShieldAlert, ShieldCheck, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
@@ -60,6 +60,7 @@ export function BotFormDialog({
   onClose,
   onCreate,
   onUpdate,
+  onSetAdminAccess,
   onUploadAvatarImage,
   onRemoveAvatarImage,
   onCreateImageUploadError,
@@ -75,6 +76,7 @@ export function BotFormDialog({
   onClose: () => void
   onCreate: (data: CreateBotInput) => Promise<RemoteWebBotSummary>
   onUpdate: (botId: string, data: UpdateBotInput) => Promise<RemoteWebBotSummary>
+  onSetAdminAccess?: (botId: string, adminAccess: boolean) => Promise<RemoteWebBotSummary | null>
   onUploadAvatarImage: (botId: string, file: File) => Promise<RemoteWebBotSummary>
   onRemoveAvatarImage: (botId: string) => Promise<RemoteWebBotSummary>
   onCreateImageUploadError?: (botName: string, message: string) => void
@@ -110,6 +112,7 @@ export function BotFormDialog({
   const [cliReasoningEffort, setCliReasoningEffort] = useState(bot?.cliReasoningEffort ?? '')
   const [modelValue, setModelValue] = useState(bot?.model ? modelRefKey(bot.model) : '')
   const [selectedMcp, setSelectedMcp] = useState<string[]>(initialSelectedMcp)
+  const [adminAccess, setAdminAccess] = useState<boolean>(Boolean(bot?.adminAccess))
   const isCli = backend === 'cli-agent'
   const antigravityInfo = cliHarnesses.find((h) => h.id === (bot?.cliHarnessId ?? 'antigravity'))
   const harnessUnavailable = isCli && antigravityInfo && !antigravityInfo.available
@@ -350,6 +353,9 @@ export function BotFormDialog({
           await onUploadAvatarImage(bot.id, pendingImageFile)
         } else if (shouldRemove) {
           await onRemoveAvatarImage(bot.id)
+        }
+        if (onSetAdminAccess && adminAccess !== Boolean(bot.adminAccess)) {
+          await onSetAdminAccess(bot.id, adminAccess)
         }
         onClose()
       }
@@ -848,6 +854,42 @@ export function BotFormDialog({
                 Templates and Edit bot).
               </div>
             </div>
+          )}
+
+          {bot && (
+            <section className="rw-admin-section" data-testid="bot-admin-access-section">
+              <div className="rw-admin-section__head">
+                <span className="rw-admin-section__label">
+                  <ShieldCheck className="rw-icon-xs rw-admin-section__icon" aria-hidden />
+                  <span>Admin access</span>
+                </span>
+              </div>
+              <label className="rw-admin-section__toggle">
+                <input
+                  type="checkbox"
+                  checked={adminAccess}
+                  disabled={saving}
+                  data-testid="bot-admin-access-toggle"
+                  aria-describedby="rw-bot-admin-access-warning"
+                  onChange={(e) => setAdminAccess(e.target.checked)}
+                />
+                <span>Grant Admin access to this {isSubBot ? 'team member' : 'bot'}</span>
+              </label>
+              <div
+                id="rw-bot-admin-access-warning"
+                className="rw-admin-section__warning"
+                role="note"
+                data-testid="bot-admin-access-warning"
+              >
+                <ShieldAlert className="rw-icon-xs rw-admin-section__warning-icon" aria-hidden />
+                <p className="rw-admin-section__warning-text">
+                  <strong>High-trust permission:</strong> Admin bots act on your behalf and can manage profile
+                  configuration — Bot templates, CLI Agent templates, text-only managed Skill Library skills, and
+                  profile MCP servers (including <strong>stdio MCP server commands</strong> that run local programs).
+                  Admin access is never inherited by sub-bots, and only you can grant or revoke it here.
+                </p>
+              </div>
+            </section>
           )}
 
           {error && (

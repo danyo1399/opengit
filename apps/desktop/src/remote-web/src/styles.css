@@ -1449,6 +1449,90 @@ body,
   background: color-mix(in srgb, var(--danger, #e05d5d) 14%, transparent);
 }
 
+/* Admin access badge & edit-dialog high-trust section */
+.rw-admin-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #d97706) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 38%, transparent);
+  white-space: nowrap;
+}
+
+.rw-admin-badge--header {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.rw-admin-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 32%, var(--border));
+  background: color-mix(in srgb, var(--warning, #d97706) 6%, var(--bg-raised));
+}
+
+.rw-admin-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.rw-admin-section__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.rw-admin-section__icon {
+  color: var(--warning, #d97706);
+  flex: none;
+}
+
+.rw-admin-section__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.rw-admin-section__warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warning, #d97706) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 30%, transparent);
+  color: var(--text-muted);
+}
+
+.rw-admin-section__warning-icon {
+  margin-top: 1px;
+  color: var(--warning, #d97706);
+  flex: none;
+}
+
+.rw-admin-section__warning-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .rw-bot-row__time {
   font-size: 11px;
   line-height: 1.2;

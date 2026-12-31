@@ -54,6 +54,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -1151,6 +1152,16 @@ function BotListPanel({
                 <span className="rw-bot-row__name" title={bot.name}>
                   {bot.name}
                 </span>
+                {bot.adminAccess && (
+                  <span
+                    className="rw-admin-badge"
+                    data-testid="bot-admin-badge"
+                    title="Admin access granted — can manage profile templates, text-only managed skills, and MCP servers"
+                  >
+                    <ShieldCheck className="rw-icon-2xs" aria-hidden />
+                    <span>Admin</span>
+                  </span>
+                )}
                 {bot.backend === 'cli-agent' && (
                   <span
                     className={cx(
@@ -2726,6 +2737,16 @@ function BotChatPanel({
         <span className="rw-topbar__title" title={bot.name} data-testid="bot-chat-title">
           {bot.name}
         </span>
+        {bot.adminAccess && (
+          <span
+            className="rw-admin-badge rw-admin-badge--header"
+            data-testid="bot-admin-badge"
+            title="Admin access granted — can manage profile templates, text-only managed skills, and MCP servers"
+          >
+            <ShieldCheck className="rw-icon-2xs" aria-hidden />
+            <span>Admin</span>
+          </span>
+        )}
         <div className="rw-topbar__actions">
           <button
             type="button"
@@ -4307,6 +4328,7 @@ export function App() {
           onClose={() => setBotDialog(null)}
           onCreate={(data) => createBot(data)}
           onUpdate={(botId, data) => updateBot(botId, data)}
+          onSetAdminAccess={(botId, adminAccess) => useRemoteBots.getState().setBotAdminAccess(botId, adminAccess)}
           onUploadAvatarImage={(botId, file) => setBotAvatarImage(botId, file)}
           onRemoveAvatarImage={(botId) => removeBotAvatarImage(botId)}
           onCreateImageUploadError={(botName, message) =>

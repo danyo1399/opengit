@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agents", "#bots", "#mcp", "#migrations", "#security", "#skills", "#tools"]
 created: 2026-12-30
-updated: 2026-12-30
-related: [docs/specs/bots/cli-agent-management.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/bots/skill-library.md, docs/specs/workflows.md, docs/specs/app/remote-web.md, docs/specs/app/sqlite-migrations.md]
+updated: 2027-01-01
+related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/bots/skill-library.md, docs/specs/workflows.md, docs/specs/app/remote-web.md, docs/specs/app/sqlite-migrations.md]
 ---
 
 # Profile-scoped CLI Agent Templates and Per-Bot Launch Allowlists

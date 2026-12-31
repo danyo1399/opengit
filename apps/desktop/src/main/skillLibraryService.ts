@@ -97,23 +97,36 @@ export interface CreateSkillLibraryServiceDeps {
   getBotTemplateSkillImpact?: (skillId: number) => Array<{ id: string; name: string }>
 }
 
+export interface SkillLibraryMutationOptions {
+  /** Skip recording the owner `User:` activity entry when invoked by an audited admin bot tool. */
+  skipActivityLog?: boolean
+}
+
 export interface SkillLibraryService {
   startupInit(): Promise<void>
   listSkillLibrary(options?: SkillLibraryListOptions): Promise<SkillLibraryListResult>
   getLibrarySkillDetail(ref: { source: SharedSkillSourceKind; id: string }): Promise<SkillLibraryDetailResult | null>
   getLibraryAttachment(attachmentId: string): ProfileSkillAttachmentRecord | null
-  saveLibrarySkill(input: SaveLibrarySkillInput): Promise<SaveLibrarySkillResult>
+  saveLibrarySkill(
+    input: SaveLibrarySkillInput,
+    opts?: SkillLibraryMutationOptions,
+  ): Promise<SaveLibrarySkillResult>
   setLibrarySkillIncludeInAllBots(
     ref: { source: SharedSkillSourceKind; id: string },
     includeInAllBots: boolean,
+    opts?: SkillLibraryMutationOptions,
   ): Promise<SetSkillIncludeAllResult>
   getLibrarySkillDeleteImpact(skillId: number): Promise<LibrarySkillDeleteImpact | null>
-  deleteLibrarySkill(skillId: number): Promise<DeleteLibrarySkillResult>
+  deleteLibrarySkill(
+    skillId: number,
+    opts?: SkillLibraryMutationOptions,
+  ): Promise<DeleteLibrarySkillResult>
   listBotSkillInclusions(botId: string): Promise<BotSkillInclusionItem[]>
   setBotSkillInclusion(
     botId: string,
     ref: { source: SharedSkillSourceKind; id: string },
     mode: BotSkillInclusionMode,
+    opts?: SkillLibraryMutationOptions,
   ): Promise<BotSkillInclusionItem[]>
   copyBotSkillToLibrary(
     botId: string,
@@ -743,7 +756,10 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       }
     },
 
-    async saveLibrarySkill(input: SaveLibrarySkillInput): Promise<SaveLibrarySkillResult> {
+    async saveLibrarySkill(
+      input: SaveLibrarySkillInput,
+      mutationOpts?: SkillLibraryMutationOptions,
+    ): Promise<SaveLibrarySkillResult> {
       const store = deps.ensureDb()
       const startedAt = deps.now()
       const isEdit = input.id !== undefined
@@ -848,17 +864,19 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       if (affectedBotNames.length > 0) {
         detailParts.push(`affected bots: ${affectedBotNames.join(', ')}`)
       }
-      deps.recordActivity({
-        scope: 'bot',
-        botId: null,
-        repoPath: null,
-        at: startedAt,
-        label: isEdit ? 'User: Edit library skill' : 'User: Create library skill',
-        detail: detailParts.join('; '),
-        durationMs: Math.max(0, deps.now() - startedAt),
-        ok: true,
-        error: '',
-      })
+      if (!mutationOpts?.skipActivityLog) {
+        deps.recordActivity({
+          scope: 'bot',
+          botId: null,
+          repoPath: null,
+          at: startedAt,
+          label: isEdit ? 'User: Edit library skill' : 'User: Create library skill',
+          detail: detailParts.join('; '),
+          durationMs: Math.max(0, deps.now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
 
       const summary = buildSkillLibrarySummaries(store, { kind: 'managed' }).managed.find(
         (s) => s.id === upsertResult.skill.id,
@@ -870,7 +888,11 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       }
     },
 
-    async setLibrarySkillIncludeInAllBots(ref, includeInAllBots): Promise<SetSkillIncludeAllResult> {
+    async setLibrarySkillIncludeInAllBots(
+      ref,
+      includeInAllBots,
+      mutationOpts?: SkillLibraryMutationOptions,
+    ): Promise<SetSkillIncludeAllResult> {
       if (!isValidSharedSkillSourceKind(ref.source)) {
         throw new Error(`Invalid skill source: ${String(ref.source)}`)
       }
@@ -953,19 +975,21 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         affectedBotIds,
       })
 
-      deps.recordActivity({
-        scope: 'bot',
-        botId: null,
-        repoPath: null,
-        at: startedAt,
-        label: includeInAllBots
-          ? 'User: Enable skill Include in all bots'
-          : 'User: Disable skill Include in all bots',
-        detail: `${includeInAllBots ? 'Enabled' : 'Disabled'} Include in all bots for ${ref.source} skill "${skillName}" (${ref.source}:${ref.id})${affectedBotNames.length > 0 ? `; affected bots: ${affectedBotNames.join(', ')}` : ''}`,
-        durationMs: Math.max(0, deps.now() - startedAt),
-        ok: true,
-        error: '',
-      })
+      if (!mutationOpts?.skipActivityLog) {
+        deps.recordActivity({
+          scope: 'bot',
+          botId: null,
+          repoPath: null,
+          at: startedAt,
+          label: includeInAllBots
+            ? 'User: Enable skill Include in all bots'
+            : 'User: Disable skill Include in all bots',
+          detail: `${includeInAllBots ? 'Enabled' : 'Disabled'} Include in all bots for ${ref.source} skill "${skillName}" (${ref.source}:${ref.id})${affectedBotNames.length > 0 ? `; affected bots: ${affectedBotNames.join(', ')}` : ''}`,
+          durationMs: Math.max(0, deps.now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
 
       return {
         source: ref.source,
@@ -1002,7 +1026,10 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       }
     },
 
-    async deleteLibrarySkill(skillId: number): Promise<DeleteLibrarySkillResult> {
+    async deleteLibrarySkill(
+      skillId: number,
+      mutationOpts?: SkillLibraryMutationOptions,
+    ): Promise<DeleteLibrarySkillResult> {
       const store = deps.ensureDb()
       const startedAt = deps.now()
 
@@ -1040,17 +1067,19 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         affectedBotIds: detachedBotIds,
       })
 
-      deps.recordActivity({
-        scope: 'bot',
-        botId: null,
-        repoPath: null,
-        at: startedAt,
-        label: 'User: Delete library skill',
-        detail: `Deleted library skill "${deleted.skill.name}" (library:${deleted.skill.id}); detached ${detachedBotIds.length} ${detachedBotIds.length === 1 ? 'bot' : 'bots'}${detachedBotNames.length > 0 ? ` (${detachedBotNames.join(', ')})` : ''}; deleted ${deleted.removedAttachments.length} attachments`,
-        durationMs: Math.max(0, deps.now() - startedAt),
-        ok: true,
-        error: '',
-      })
+      if (!mutationOpts?.skipActivityLog) {
+        deps.recordActivity({
+          scope: 'bot',
+          botId: null,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Delete library skill',
+          detail: `Deleted library skill "${deleted.skill.name}" (library:${deleted.skill.id}); detached ${detachedBotIds.length} ${detachedBotIds.length === 1 ? 'bot' : 'bots'}${detachedBotNames.length > 0 ? ` (${detachedBotNames.join(', ')})` : ''}; deleted ${deleted.removedAttachments.length} attachments`,
+          durationMs: Math.max(0, deps.now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
 
       return { deleted: true, detachedBotIds, detachedBotNames }
     },
@@ -1061,7 +1090,12 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       return buildBotSkillInclusionsList(store, botId)
     },
 
-    async setBotSkillInclusion(botId, ref, mode): Promise<BotSkillInclusionItem[]> {
+    async setBotSkillInclusion(
+      botId,
+      ref,
+      mode,
+      mutationOpts?: SkillLibraryMutationOptions,
+    ): Promise<BotSkillInclusionItem[]> {
       if (!isValidSharedSkillSourceKind(ref.source)) {
         throw new Error(`Invalid skill source: ${String(ref.source)}`)
       }
@@ -1121,17 +1155,19 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         affectedBotIds: [botId],
       })
 
-      deps.recordActivity({
-        scope: 'bot',
-        botId,
-        repoPath: null,
-        at: startedAt,
-        label: 'User: Update bot skill inclusion',
-        detail: `Set ${ref.source} skill "${skillName}" (${ref.source}:${ref.id}) inclusion to "${mode}" for ${botName}`,
-        durationMs: Math.max(0, deps.now() - startedAt),
-        ok: true,
-        error: '',
-      })
+      if (!mutationOpts?.skipActivityLog) {
+        deps.recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Update bot skill inclusion',
+          detail: `Set ${ref.source} skill "${skillName}" (${ref.source}:${ref.id}) inclusion to "${mode}" for ${botName}`,
+          durationMs: Math.max(0, deps.now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
 
       return buildBotSkillInclusionsList(store, botId)
     },

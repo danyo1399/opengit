@@ -1946,6 +1946,8 @@ export function formatToolCategoryLabel(category: string): string {
       return 'CLI Agents'
     case 'mcp':
       return 'MCP'
+    case 'admin':
+      return 'Admin'
     case 'unknown':
       return 'Other'
     default:

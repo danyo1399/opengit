@@ -1629,6 +1629,8 @@ export interface CreateCliBotSessionHandleOptions {
   timings?: CliBotTimingOptions
   beforeToolCall?: AgentToolApprovalHook
   beforeSettle?: AgentBeforeSettleHook
+  /** Live check for whether this bot currently has user-granted Admin access. */
+  isAdminAccess?: () => boolean
   onToolExecuted?: (execution: BotMcpBridgeToolCallEvent) => void
   emitToolEvent?: (event: AgentChatEvent) => void
   onConversationId?: (conversationId: string | null) => void
@@ -1663,6 +1665,8 @@ export interface CliBotSessionHandle extends AgentChatSessionHandle {
   isMcpBridgeManagedToolCall(toolCallId: string): boolean
   /** Update CLI model and/or reasoning effort; restarts/resumes cleanly when idle or after the current turn settles. */
   updateCliConfig(next: { model?: string | null; reasoningEffort?: string | null }): void
+  /** Request a clean idle/deferred CLI process restart so MCP `tools/list` refreshes (e.g. on adminAccess toggle). */
+  requestConfigRestart(): void
   /** Attach a UI diagnostic terminal viewer to the existing (or lazily started) persistent PTY. */
   attachTerminal(options?: { cols?: number; rows?: number; attachmentId?: string }): Promise<CliBotTerminalSnapshot>
   /** Detach the UI terminal viewer without killing the persistent CLI process. */
@@ -3688,6 +3692,7 @@ export async function createCliBotSessionHandle(
           options.emitToolEvent?.(event)
         },
         beforeToolCall: options.beforeToolCall,
+        isAdminAccess: options.isAdminAccess,
         onToolExecuted: options.onToolExecuted,
         resolveActiveToolCallId: (toolName, args) => {
           const candidates = turnTools.filter(
@@ -5049,6 +5054,15 @@ export async function createCliBotSessionHandle(
           if (!streaming && !compacting && !manualControlActive && !launchPromise && !restartPromise) {
             void restartProcessCleanly()
           }
+        }
+      }
+    },
+    requestConfigRestart(): void {
+      if (disposed) return
+      if (activePty?.isLive() || launchPromise || restartPromise) {
+        pendingConfigRestart = true
+        if (!streaming && !compacting && !manualControlActive && !launchPromise && !restartPromise) {
+          void restartProcessCleanly()
         }
       }
     },

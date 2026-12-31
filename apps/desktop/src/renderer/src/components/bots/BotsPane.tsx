@@ -51,6 +51,7 @@ import {
   Search,
   Send,
   Settings,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -723,6 +724,16 @@ export function BotListView({
                   <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
                 )}
                 <span className="og-bots__row-name">{bot.name}</span>
+                {bot.adminAccess && (
+                  <span
+                    className="og-bots__admin-badge"
+                    data-testid="bot-admin-badge"
+                    title="Admin access granted — can manage profile templates, text-only managed skills, and MCP servers"
+                  >
+                    <ShieldCheck className="og-bots__admin-badge-icon" aria-hidden />
+                    <span>Admin</span>
+                  </span>
+                )}
                 {bot.backend === 'cli-agent' && (
                   <span
                     className={cx(
@@ -2378,6 +2389,16 @@ function BotChatView({
         <span className="og-bots__title" data-testid="bot-chat-title">
           {bot.name}
         </span>
+        {bot.adminAccess && (
+          <span
+            className="og-bots__admin-badge og-bots__admin-badge--header"
+            data-testid="bot-admin-badge"
+            title="Admin access granted — can manage profile templates, text-only managed skills, and MCP servers"
+          >
+            <ShieldCheck className="og-bots__admin-badge-icon" aria-hidden />
+            <span>Admin</span>
+          </span>
+        )}
         <div className="og-bots__header-actions">
           <IconButton
             icon={EllipsisVertical}
