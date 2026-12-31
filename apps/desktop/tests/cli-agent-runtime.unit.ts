@@ -429,6 +429,7 @@ async function createRuntimeHarness(options?: {
     repoPins,
     savedSessions,
     runtime,
+    templates,
     trustedCalls,
     installPluginCalls,
     stoppedChatCwds,
@@ -649,6 +650,81 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         botCaller,
       ),
     ).rejects.toMatchObject({ code: 'invalid_input' })
+  })
+
+  it('applies owner model and reasoning overrides while preserving omitted and blank launch semantics', async () => {
+    const h = await createRuntimeHarness({
+      settingsPatch: {
+        agents: {
+          configs: {
+            claude: { allowAllTools: false, defaultModel: 'sonnet' },
+          },
+        },
+      },
+    })
+    const owner: CliAgentCaller = { kind: 'owner' }
+    const start = (input: { model?: string; reasoningEffort?: string }) =>
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          agent: 'claude',
+          ...input,
+        },
+        owner,
+      )
+
+    const inherited = await start({})
+    expect(h.terminal.sessions.get(inherited.terminalId)?.startupCommands[0]).toContain("--model 'sonnet'")
+    expect(inherited.config?.model).toBe('sonnet')
+
+    const overridden = await start({ model: 'opus', reasoningEffort: 'high' })
+    const overriddenCommand = h.terminal.sessions.get(overridden.terminalId)?.startupCommands[0] ?? ''
+    expect(overriddenCommand).toContain("--model 'opus'")
+    expect(overriddenCommand).toContain("--effort 'high'")
+    expect(overridden.config?.model).toBe('opus')
+    expect(overridden.config?.reasoningEffort).toBe('high')
+
+    const blank = await start({ model: '', reasoningEffort: '' })
+    const blankCommand = h.terminal.sessions.get(blank.terminalId)?.startupCommands[0] ?? ''
+    expect(blankCommand).not.toContain('--model')
+    expect(blankCommand).not.toContain('--effort')
+    expect(blank.config?.model).toBeNull()
+    expect(blank.config?.reasoningEffort).toBeUndefined()
+
+    const template = (await h.templates.api.list()).find((item) => item.name === 'Claude Runtime Template')!
+    const templated = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        template: template.id,
+        model: 'opus',
+        reasoningEffort: 'high',
+      },
+      owner,
+    )
+    const templatedCommand = h.terminal.sessions.get(templated.terminalId)?.startupCommands[0] ?? ''
+    expect(templatedCommand).toContain("--model 'sonnet'")
+    expect(templatedCommand).not.toContain('--effort')
+    expect(templated.config?.model).toBe('sonnet')
+    expect(templated.config?.reasoningEffort).toBeUndefined()
+
+    const terminalCount = h.terminal.sessions.size
+    await expect(start({ reasoningEffort: 'extreme' })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(start({ model: 'bad\nmodel' })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          agent: 'custom',
+          command: 'my-cli',
+          model: 'not-supported',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(h.terminal.sessions.size).toBe(terminalCount)
   })
 
   it('supports existing checkout mode on main and linked worktree, rejects external paths and silent branch switches, and supports custom commands with {task}', async () => {

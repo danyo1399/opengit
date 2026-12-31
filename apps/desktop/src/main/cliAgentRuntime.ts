@@ -1410,6 +1410,40 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
     const resolvedRepo = await resolveRepoTarget(input.repoPath)
     const agentSelection = await validateAgentSelection(effectiveAgentId, effectiveCustomCommand)
+
+    const rawModel = input.model
+    const rawReasoningEffort = input.reasoningEffort
+    if (rawModel !== undefined && typeof rawModel !== 'string') {
+      throw new CliAgentRuntimeError('invalid_input', 'Model must be a string.')
+    }
+    if (rawReasoningEffort !== undefined && typeof rawReasoningEffort !== 'string') {
+      throw new CliAgentRuntimeError('invalid_input', 'Reasoning effort must be a string.')
+    }
+    const modelOverride = typeof rawModel === 'string' ? rawModel.trim() : ''
+    const reasoningOverride = typeof rawReasoningEffort === 'string' ? rawReasoningEffort.trim() : ''
+    const launchAgent = findAgentById(agentSelection.harnessId)
+    if ((modelOverride || reasoningOverride) && !launchAgent) {
+      throw new CliAgentRuntimeError('invalid_input', 'Model and reasoning options require a known coding agent.')
+    }
+    if (/[\0-\x1f\x7f]/.test(modelOverride)) {
+      throw new CliAgentRuntimeError('invalid_input', 'Model must be a single line without control characters.')
+    }
+    if (reasoningOverride && launchAgent) {
+      const reasoningCaps = launchAgent.templateCapabilities.reasoningEffort
+      if (!reasoningCaps.supported) {
+        throw new CliAgentRuntimeError(
+          'unsupported_capability',
+          `${launchAgent.name} does not support reasoning effort configuration.`,
+        )
+      }
+      if (reasoningCaps.values && !reasoningCaps.values.includes(reasoningOverride)) {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          `Invalid reasoning effort "${reasoningOverride}" for ${launchAgent.name}. Expected one of: ${reasoningCaps.values.join(', ')}.`,
+        )
+      }
+    }
+
     const settings = await deps.app.getSettings()
     const [worktrees, branches] = await Promise.all([
       deps.git.worktrees(resolvedRepo.mainRepoPath).catch(() => [] as Worktree[]),
@@ -1610,8 +1644,10 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const allowAllTools = Boolean(settings.agents?.configs?.[agentSelection.harnessId]?.allowAllTools)
     const model = templatePlan
       ? templatePlan.model
-      : settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
-    const reasoningEffort = templatePlan ? (templatePlan.reasoningEffort ?? undefined) : undefined
+      : input.model !== undefined
+        ? modelOverride || undefined
+        : settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
+    const reasoningEffort = templatePlan ? (templatePlan.reasoningEffort ?? undefined) : reasoningOverride || undefined
     const sessionName =
       validatedSessionName.value ??
       (rawTask ? cleanSessionTitle(rawTask) || undefined : undefined)

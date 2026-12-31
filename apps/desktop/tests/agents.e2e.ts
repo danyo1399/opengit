@@ -1293,6 +1293,86 @@ if (settingsIndex >= 0) {
 setInterval(() => {}, 1000)
 `
 
+describe('agent session launch options', () => {
+  test('offers agent-specific model and reasoning controls and launches with the selected values', { timeout: 90_000 }, async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.mkdir(f.path('home'), { recursive: true })
+      const pathExport = `export PATH="${f.path('bin')}:$PATH"\n`
+      for (const rc of ['.zprofile', '.zshrc', '.bash_profile', '.profile']) {
+        await fs.writeFile(path.join(f.path('home'), rc), pathExport)
+      }
+    })
+    const invocationsFile = fixture.path('pi-invocations.jsonl')
+    const pi = `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('0.1.0\\n')
+  process.exit(0)
+}
+fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(args) + '\\n')
+setInterval(() => {}, 1000)
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'pi'), pi)
+    await fs.chmod(path.join(fixture.path('bin'), 'pi'), 0o755)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await app.page.evaluate(() =>
+      window.opengit.invoke('app.updateSettings', [
+        { agents: { configs: { pi: { allowAllTools: false, defaultModel: 'configured/pi' } } } },
+      ]),
+    )
+    await showAgents(app.page)
+    await app.page.getByTestId('start-agent-session').click()
+    const dialog = app.page.getByRole('dialog')
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('pi')
+
+    const model = dialog.getByLabel('Model', { exact: true })
+    const reasoning = dialog.getByLabel('Reasoning level', { exact: true })
+    await expect.poll(() => model.inputValue()).toBe('configured/pi')
+    await expect.poll(() => reasoning.locator('option').allTextContents()).toEqual([
+      'Agent default',
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+
+    await model.fill('first/model')
+    await reasoning.selectOption('low')
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
+    await expect.poll(() => model.count()).toBe(0)
+    await expect.poll(() => reasoning.count()).toBe(0)
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('pi')
+    await expect.poll(() => model.inputValue()).toBe('configured/pi')
+    await expect.poll(() => reasoning.inputValue()).toBe('')
+
+    await model.fill('openai/gpt-4o')
+    await reasoning.selectOption('high')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const readInvocations = async () =>
+      fs
+        .readFile(invocationsFile, 'utf8')
+        .then((text) => text.trim().split('\\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
+        .catch(() => [] as string[][])
+    await waitFor(readInvocations, (calls) => calls.length === 1, 'pi to receive the launch arguments')
+    const args = (await readInvocations())[0]
+    expect(args).toContain('--model')
+    expect(args[args.indexOf('--model') + 1]).toBe('openai/gpt-4o')
+    expect(args).toContain('--thinking')
+    expect(args[args.indexOf('--thinking') + 1]).toBe('high')
+  })
+})
+
 describe('agent session persistence across restarts', () => {
   test('remembers the session id, shows paused sessions on restart, lazily resumes on click, and clears on close or dismiss', { timeout: 90_000 }, async () => {
     const fixture = await createFixture(async (f) => {

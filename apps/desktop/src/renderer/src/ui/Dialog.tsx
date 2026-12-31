@@ -14,11 +14,15 @@ function Field({
   value,
   error,
   onChange,
+  values,
+  setValue,
 }: {
   field: FieldDef
   value: FieldValue
   error?: string
   onChange: (name: string, value: FieldValue) => void
+  values: FieldValues
+  setValue: (name: string, value: FieldValue) => void
 }) {
   switch (field.type) {
     case 'text':
@@ -29,6 +33,7 @@ function Field({
           label={field.label}
           placeholder={field.placeholder}
           hint={field.hint}
+          className={field.className}
           mono={field.mono}
           autoFocus={field.autoFocus}
           value={String(value)}
@@ -68,25 +73,33 @@ function Field({
       return (
         <Checkbox label={field.label} hint={field.hint} checked={Boolean(value)} onChange={(checked) => onChange(field.name, checked)} />
       )
-    case 'select':
+    case 'select': {
+      const options = typeof field.options === 'function' ? field.options(values) : field.options
+      const update = (next: string) => {
+        onChange(field.name, next)
+        field.onChange?.(next, setValue)
+      }
       return field.filterable ? (
         <FilterableSelect
           label={field.label}
+          className={field.className}
           filterPlaceholder={field.filterPlaceholder}
           value={String(value)}
-          options={field.options}
-          onChange={(next) => onChange(field.name, next)}
+          options={options}
+          onChange={update}
           data-testid={`dialog-field-${field.name}`}
         />
       ) : (
         <Select
           label={field.label}
+          className={field.className}
           value={String(value)}
-          options={field.options}
-          onChange={(event) => onChange(field.name, event.target.value)}
+          options={options}
+          onChange={(event) => update(event.target.value)}
           data-testid={`dialog-field-${field.name}`}
         />
       )
+    }
     case 'radio':
       return (
         <RadioGroup
@@ -214,7 +227,14 @@ function DialogForm({ dialog, titleId }: { dialog: OpenDialog; titleId: string }
             ?.filter((field) => !('shown' in field) || !field.shown || field.shown(values))
             .map((field) => (
               <Fragment key={field.name}>
-                <Field field={field} value={values[field.name] ?? ''} error={errors[field.name]} onChange={setValue} />
+                <Field
+                  field={field}
+                  value={values[field.name] ?? ''}
+                  error={errors[field.name]}
+                  onChange={setValue}
+                  values={values}
+                  setValue={setValue}
+                />
                 {'after' in field ? field.after : null}
               </Fragment>
             ))}

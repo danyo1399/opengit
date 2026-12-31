@@ -853,6 +853,10 @@ export interface StartCliAgentInput {
   template?: string
   /** Custom command when `agent === 'custom'` (`{task}` placeholder supported; owner-only). */
   command?: string
+  /** Per-launch model override. An explicitly blank value requests the agent default; omission inherits Preferences. Owner-only. */
+  model?: string
+  /** Per-launch reasoning/thinking effort; blank or omitted uses the harness default. Owner-only. */
+  reasoningEffort?: string
   /** Initial prompt/task (may be empty for interactive start). */
   task?: string
   /** Optional display name for the session. */

@@ -2299,6 +2299,26 @@ body.og-resizing-row * {
   gap: 10px;
 }
 
+/* Keep the launch options compact enough for the prompt composer to grow. */
+.og-dialog__body:has(.og-session-field--model) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.og-dialog__body:has(.og-session-field--model):has(.og-session-field--reasoning) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.og-dialog__body:has(.og-session-field--model) > * {
+  grid-column: 1 / -1;
+}
+
+.og-dialog__body:has(.og-session-field--model) > .og-field.og-session-field--agent,
+.og-dialog__body:has(.og-session-field--model) > .og-field.og-session-field--model,
+.og-dialog__body:has(.og-session-field--model) > .og-field.og-session-field--reasoning {
+  grid-column: auto;
+}
+
 .og-session-row {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);

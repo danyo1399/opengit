@@ -12,6 +12,7 @@ import {
   buildResumeSessionCommand,
   buildSessionCommand,
   cleanSessionTitle,
+  findAgentById,
   inlineAttachmentMode,
   normalizeSessionName,
   sessionNameError,
@@ -60,6 +61,10 @@ export interface Session {
   agent: string
   /** The command for a custom agent; `{task}` stands for the task. */
   command: string
+  /** Explicit per-launch model value; blank requests the agent default, while omission inherits Preferences. */
+  model?: string
+  /** Explicit per-launch reasoning/thinking effort. */
+  reasoningEffort?: string
   /** Commands run one after another before the agent, e.g. `pnpm install`; one per line. */
   setup: string
   /** Files or images staged for the agent at startup. */
@@ -83,6 +88,7 @@ export function sessionCommand(
     trustPaths?: readonly string[]
     antigravitySettingsFile?: string
     model?: string
+    reasoningEffort?: string
   },
 ): string {
   return buildSessionCommand(session, settings, options)
@@ -220,6 +226,8 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string): P
       ...(session.agent === CUSTOM_AGENT ? { command: session.command.trim() } : {}),
       task: session.task.trim(),
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
+      ...(session.model !== undefined ? { model: session.model } : {}),
+      ...(session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
       worktreePath: cwd,
       newWorktree: false,
       ...(session.attachments?.length ? { attachments: [...session.attachments] } : {}),
@@ -273,6 +281,8 @@ async function launch(store: StoreApi<RepoState>, session: Session, branch: stri
       ...(session.agent === CUSTOM_AGENT ? { command: session.command.trim() } : {}),
       task: session.task.trim(),
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
+      ...(session.model !== undefined ? { model: session.model } : {}),
+      ...(session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
       newWorktree: true,
       ...(base ? { baseBranch: base } : {}),
       newBranch: branch,
@@ -411,6 +421,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
     customBranch: string
     agent: string
     command: string
+    model: string
+    reasoningEffort: string
     meta: AgentSessionMeta
   }>({
     title: options.title ?? 'Start an Agent Session',
@@ -431,6 +443,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         name: 'agent',
         type: 'select',
         label: 'Coding agent',
+        className: 'og-session-field--agent',
         value: chosen,
         options: [
           ...agents.map((agent) => ({
@@ -444,6 +457,35 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
           })),
           { value: CUSTOM_AGENT, label: 'Another command…' },
         ],
+        onChange: (agent, setValue) => {
+          setValue('model', agent === CUSTOM_AGENT ? '' : (defaultModelFor(agent) ?? ''))
+          setValue('reasoningEffort', '')
+        },
+      },
+      {
+        name: 'model',
+        type: 'text',
+        label: 'Model',
+        className: 'og-session-field--model',
+        value: chosen === CUSTOM_AGENT ? '' : (defaultModelFor(chosen) ?? ''),
+        placeholder: 'Leave blank for agent default',
+        mono: true,
+        shown: (values) => Boolean(findAgentById(String(values.agent))),
+      },
+      {
+        name: 'reasoningEffort',
+        type: 'select',
+        label: 'Reasoning level',
+        className: 'og-session-field--reasoning',
+        value: '',
+        options: (values) => {
+          const effort = findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort
+          return [
+            { value: '', label: 'Agent default' },
+            ...(effort?.supported ? (effort.values ?? []).map((value) => ({ value, label: value })) : []),
+          ]
+        },
+        shown: (values) => Boolean(findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort.supported),
       },
       {
         name: 'command',
@@ -472,6 +514,22 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
     validate: (values) => {
       if (values.agent === CUSTOM_AGENT && !String(values.command).trim()) {
         return 'Enter the command that starts the agent.'
+      }
+      const agentDef = findAgentById(String(values.agent))
+      const modelValue = String(values.model ?? '').trim()
+      const reasoningValue = String(values.reasoningEffort ?? '').trim()
+      if (!agentDef && (modelValue || reasoningValue)) {
+        return 'Model and reasoning options require a known coding agent.'
+      }
+      if (/[\0-\x1f\x7f]/.test(modelValue)) {
+        return 'Model must be a single line without control characters.'
+      }
+      const reasoningCaps = agentDef?.templateCapabilities.reasoningEffort
+      if (reasoningValue && !reasoningCaps?.supported) {
+        return `${agentDef?.name ?? 'This agent'} does not support reasoning level configuration.`
+      }
+      if (reasoningValue && reasoningCaps?.values && !reasoningCaps.values.includes(reasoningValue)) {
+        return `Invalid reasoning level "${reasoningValue}" for ${agentDef?.name}. Expected one of: ${reasoningCaps.values.join(', ')}.`
       }
       const nameError = sessionNameError(draftRef.current.sessionName)
       if (nameError) return nameError
@@ -510,7 +568,18 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       }
       if (manualSessionName) meta = { ...meta, sessionName: manualSessionName }
       if (customBranch) meta = { ...meta, branchName: customBranch }
-      return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, meta }
+      return {
+        promptText: trimmedPrompt,
+        attachments,
+        branch,
+        newWorktree,
+        customBranch,
+        agent,
+        command,
+        model: String(values.model ?? '').trim(),
+        reasoningEffort: String(values.reasoningEffort ?? '').trim(),
+        meta,
+      }
     },
   })
 
@@ -557,6 +626,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         ...(submitted.meta.sessionName ? { sessionName: submitted.meta.sessionName } : {}),
         agent: submitted.agent,
         command: submitted.command,
+        model: submitted.model,
+        reasoningEffort: submitted.reasoningEffort,
         setup: setupCommandsFor(repoPath),
         attachments: staged.attachments,
         promptFile: staged.promptFile,
@@ -584,6 +655,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       ...(submitted.meta.sessionName ? { sessionName: submitted.meta.sessionName } : {}),
       agent: submitted.agent,
       command: submitted.command,
+      model: submitted.model,
+      reasoningEffort: submitted.reasoningEffort,
       setup: '',
       attachments: staged.attachments,
       promptFile: staged.promptFile,

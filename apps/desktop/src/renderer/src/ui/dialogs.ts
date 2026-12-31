@@ -3,6 +3,14 @@ import type { LucideIcon } from 'lucide-react'
 
 export type FieldValue = string | boolean
 
+export interface FieldOption {
+  value: string
+  label: string
+  disabled?: boolean
+}
+
+export type FieldOptions = FieldOption[] | ((values: FieldValues) => FieldOption[])
+
 export type FieldDef =
   | {
       name: string
@@ -11,6 +19,7 @@ export type FieldDef =
       value?: string
       placeholder?: string
       hint?: string
+      className?: string
       /** Render in the monospace font. */
       mono?: boolean
       autoFocus?: boolean
@@ -49,9 +58,14 @@ export type FieldDef =
       type: 'select'
       label?: string
       value?: string
-      options: { value: string; label: string; disabled?: boolean }[]
+      className?: string
+      options: FieldOptions
       filterable?: boolean
       filterPlaceholder?: string
+      /** Render only while the form's values satisfy this condition. */
+      shown?: (values: FieldValues) => boolean
+      /** Update dependent fields after this select changes. */
+      onChange?: (value: string, setValue: (name: string, value: FieldValue) => void) => void
     }
   | {
       name: string
@@ -133,8 +147,10 @@ export function initialValues(fields: FieldDef[] | undefined): FieldValues {
   for (const field of fields ?? []) {
     if (field.value !== undefined) values[field.name] = field.value
     else if (field.type === 'checkbox') values[field.name] = false
-    else if (field.type === 'select') values[field.name] = field.options.find((option) => !option.disabled)?.value ?? field.options[0]?.value ?? ''
-    else values[field.name] = ''
+    else if (field.type === 'select') {
+      const options = typeof field.options === 'function' ? field.options(values) : field.options
+      values[field.name] = options.find((option) => !option.disabled)?.value ?? options[0]?.value ?? ''
+    } else values[field.name] = ''
   }
   return values
 }
