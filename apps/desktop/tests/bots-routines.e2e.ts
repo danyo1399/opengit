@@ -620,4 +620,147 @@ describe('Bots scheduled routines E2E (issue #139)', () => {
     expect(caughtUpPrompt).toContain('Current time:')
     expect(caughtUpPrompt).toContain('Next scheduled run: none (one-off)')
   })
+
+  test('creates a manual (on-demand) routine, hides toggle and next run in Desktop UI, runs repeatedly on demand without retry, and rejects enable/pause', async () => {
+    let callSeq = 0
+    let manualRunCount = 0
+    const manualPrompts: string[] = []
+    let failCompleteResult = ''
+
+    const ai = await startMultiTurnAi((req) => {
+      if (req.lastUser.includes('Create a manual routine')) {
+        if (!req.lastToolResult) {
+          return {
+            type: 'tool_call',
+            id: `tc-${++callSeq}`,
+            name: 'create_routine',
+            args: {
+              name: 'Release checklist',
+              instructions: 'Run pre-release verification steps.\nEnsure build artifacts and changelog are ready.',
+              schedule: { kind: 'manual' },
+            },
+          }
+        }
+        return 'Created manual routine Release checklist.'
+      }
+
+      const ids = extractRoutineAndRunIds(req.lastUser)
+      if (ids && req.lastUser.includes('Release checklist')) {
+        if (!req.lastToolResult) {
+          manualRunCount += 1
+          manualPrompts.push(req.lastUser)
+          if (manualRunCount === 1) {
+            return {
+              type: 'tool_call',
+              id: `tc-${++callSeq}`,
+              name: 'complete_routine',
+              args: {
+                routineId: ids.routineId,
+                runId: ids.runId,
+                outcome: 'failed',
+                error: 'Staging check failed',
+                summary: 'First manual attempt hit staging timeout.',
+                retryable: true,
+              },
+            }
+          }
+          return {
+            type: 'tool_call',
+            id: `tc-${++callSeq}`,
+            name: 'complete_routine',
+            args: {
+              routineId: ids.routineId,
+              runId: ids.runId,
+              outcome: 'success',
+              summary: 'Release checklist passed.',
+            },
+          }
+        }
+        if (manualRunCount === 1 && !failCompleteResult) {
+          failCompleteResult = req.lastToolResult
+        }
+        return manualRunCount === 1 ? 'First run failed.' : 'Second run succeeded.'
+      }
+      return 'OK'
+    })
+    cleanups.push(() => ai.close())
+
+    app = await launchApp()
+    await configureAi(app.page, ai.url, 'stand-in', 'openai', AI_KEY)
+    const { botId, botsPage } = await createAndOpenBot(app, 'Manual Ops Bot')
+
+    // Create a manual routine via the bot tool
+    await botsPage.getByTestId('bot-input').fill('Create a manual routine')
+    await botsPage.getByTestId('bot-send').click()
+    await expect
+      .poll(async () => (await botsPage.getByTestId('bot-message-assistant').allInnerTexts()).join('\n'), {
+        timeout: 20_000,
+      })
+      .toContain('Created manual routine Release checklist.')
+
+    // Open Routines sub-view
+    await botsPage.getByTestId('bot-routines-toggle').click()
+    await botsPage.getByTestId('bot-routines-view').waitFor()
+
+    const manualRow = botsPage.locator('[data-testid="bot-routine-row"]', { hasText: 'Release checklist' })
+    await manualRow.waitFor()
+    expect(await manualRow.getByTestId('bot-routine-status').innerText()).toBe('Active')
+    expect(await manualRow.getByTestId('bot-routine-schedule').innerText()).toContain('Manual (run on demand)')
+    // Toggle switch and Next run are omitted for manual routines
+    expect(await manualRow.getByTestId('bot-routine-toggle').count()).toBe(0)
+    expect(await manualRow.getByTestId('bot-routine-next-run').count()).toBe(0)
+    // Run now, instructions expand, and Delete remain visible
+    expect(await manualRow.getByTestId('bot-routine-run-now').isVisible()).toBe(true)
+    expect(await manualRow.getByTestId('bot-routine-expand').isVisible()).toBe(true)
+    expect(await manualRow.getByTestId('bot-routine-delete').isVisible()).toBe(true)
+
+    const routineId = (await manualRow.getAttribute('data-routine-id')) ?? ''
+    expect(routineId).toMatch(/^rtn-/)
+
+    // setRoutineEnabled rejects manual routines without mutating state
+    const toggleErr = await app.page.evaluate(
+      async ({ bId, rId }) => {
+        const res = (await window.opengit.invoke('bots.setRoutineEnabled', [bId, rId, false])) as {
+          ok: boolean
+          error?: { message: string }
+        }
+        return res
+      },
+      { bId: botId, rId: routineId },
+    )
+    expect(toggleErr.ok).toBe(false)
+    expect(toggleErr.error?.message).toMatch(/manual/i)
+
+    // Run now #1 -> fails with retryable: true, stays Active, records error/summary, no retry
+    await manualRow.getByTestId('bot-routine-run-now').click()
+    await expect
+      .poll(() => manualRow.getByTestId('bot-routine-last-error').innerText(), { timeout: 20_000 })
+      .toContain('Staging check failed')
+    expect(await manualRow.getByTestId('bot-routine-status').innerText()).toBe('Active')
+    expect(await manualRow.getByTestId('bot-routine-last-summary').innerText()).toContain(
+      'First manual attempt hit staging timeout.',
+    )
+    expect(failCompleteResult).not.toMatch(/Retries follow fixed backoff/i)
+    expect(manualPrompts[0]).toContain('Schedule: Manual (run on demand)')
+    expect(manualPrompts[0]).toContain('Next scheduled run: none (manual)')
+    expect(manualPrompts[0]).toContain('(attempt 1 of 1)')
+    expect(manualPrompts[0]).not.toContain('Note:')
+
+    // Run now #2 -> succeeds, stays Active
+    await manualRow.getByTestId('bot-routine-run-now').click()
+    await expect
+      .poll(() => manualRow.getByTestId('bot-routine-last-summary').innerText(), { timeout: 20_000 })
+      .toContain('Release checklist passed.')
+    expect(await manualRow.getByTestId('bot-routine-status').innerText()).toBe('Active')
+
+    // Reveal routine trigger card in chat and verify None (manual) metadata
+    await botsPage.getByTestId('bot-routines-back').click()
+    await botsPage.getByTestId('bot-toggle-traces').click()
+    const triggerCard = botsPage.locator(`[data-testid="bot-routine-trigger"][data-routine-id="${routineId}"]`).first()
+    await triggerCard.waitFor()
+    const triggerDetails = triggerCard.locator('details')
+    await triggerDetails.locator('summary').click()
+    expect(await triggerDetails.getByTestId('bot-routine-trigger-next-run').innerText()).toBe('None (manual)')
+    expect(await triggerDetails.getByTestId('bot-routine-trigger-cron').count()).toBe(0)
+  })
 })

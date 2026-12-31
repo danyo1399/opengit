@@ -1978,7 +1978,9 @@ export function toolSummary(tool: string, args: unknown): string {
           ? `once @ ${sched.at.trim()}`
           : sched?.kind === 'cron' && typeof sched.expression === 'string'
             ? `cron ${sched.expression.trim()}`
-            : ''
+            : sched?.kind === 'manual'
+              ? 'manual'
+              : ''
       return withTargetBot([name, schedDesc].filter(Boolean).join(' · '))
     }
     case 'list_routines':
@@ -1996,6 +1998,7 @@ export function toolSummary(tool: string, args: unknown): string {
       const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
       if (sched?.kind === 'once' && typeof sched.at === 'string') parts.push(`once @ ${sched.at.trim()}`)
       else if (sched?.kind === 'cron' && typeof sched.expression === 'string') parts.push(`cron ${sched.expression.trim()}`)
+      else if (sched?.kind === 'manual') parts.push('manual')
       return withTargetBot(parts.join(' · '))
     }
     case 'set_routine_enabled': {
@@ -2365,6 +2368,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
       if (sched?.kind === 'once' && typeof sched.at === 'string') lines.push(`Schedule: once @ ${sched.at.trim()}`)
       else if (sched?.kind === 'cron' && typeof sched.expression === 'string') lines.push(`Schedule: cron ${sched.expression.trim()}`)
+      else if (sched?.kind === 'manual') lines.push('Schedule: manual')
       const instructions = text('instructions').trim()
       if (instructions) lines.push('', instructions)
       const full = lines.join('\n').trim()

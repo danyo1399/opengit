@@ -200,8 +200,8 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
 
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(33)
-    expect(db.getSchemaVersion()).toBe(33)
+    expect(BOTS_SCHEMA_VERSION).toBe(34)
+    expect(db.getSchemaVersion()).toBe(34)
     expect(db.getBot('bot-aaaaaaaaaa')?.name).toBe('Legacy Bot')
 
     const verify = openSqliteConnection(dbPath)

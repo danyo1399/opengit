@@ -422,7 +422,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 33
+export const BOTS_SCHEMA_VERSION = 34
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -492,7 +492,12 @@ function rowToWaitTaskRecord(row: Record<string, unknown>): BotWaitTaskRecord {
 }
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
-  const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
+  const scheduleKind: RoutineScheduleKind =
+    row.schedule_kind === 'cron'
+      ? 'cron'
+      : row.schedule_kind === 'manual'
+        ? 'manual'
+        : 'once'
   const rawLastStatus = typeof row.last_run_status === 'string' ? row.last_run_status : null
   const lastRunStatus: RoutineRunStatus | null =
     rawLastStatus === 'running' ||
@@ -3793,6 +3798,147 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 34,
+    description: 'Rebuild bot_routines CHECK constraint to allow manual (on-demand) schedule_kind',
+    up({ db }) {
+      // Rebuild bot_routines with CHECK (schedule_kind IN ('once', 'cron', 'manual')).
+      // bot_routine_runs has REFERENCES bot_routines(id) ON DELETE CASCADE, so under
+      // PRAGMA foreign_keys = ON we preserve bot_routine_runs in a staging table and drop
+      // the child table before dropping bot_routines, preventing CASCADE deletion and
+      // avoiding SQLite ALTER TABLE reference-rewriting quirks.
+      db.exec(`
+        CREATE TABLE bot_routines_v34 (
+          id                TEXT PRIMARY KEY,
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          name              TEXT NOT NULL,
+          instructions      TEXT NOT NULL,
+          schedule_kind     TEXT NOT NULL CHECK (schedule_kind IN ('once', 'cron', 'manual')),
+          run_at            INTEGER,
+          cron_expression   TEXT,
+          enabled           INTEGER NOT NULL DEFAULT 1,
+          next_run_at       INTEGER,
+          completed_at      INTEGER,
+          failed_at         INTEGER,
+          last_run_at       INTEGER,
+          last_run_status   TEXT,
+          last_run_error    TEXT,
+          last_run_summary  TEXT,
+          schedule_revision INTEGER NOT NULL DEFAULT 0,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL
+        );
+
+        CREATE TABLE bot_routine_runs_v34_backup (
+          id            TEXT PRIMARY KEY,
+          routine_id    TEXT NOT NULL,
+          scheduled_for INTEGER NOT NULL,
+          attempt       INTEGER NOT NULL DEFAULT 1,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          status        TEXT NOT NULL,
+          trigger_kind  TEXT NOT NULL,
+          retryable     INTEGER,
+          summary       TEXT,
+          error         TEXT,
+          started_at    INTEGER NOT NULL,
+          finished_at   INTEGER,
+          trace_id      TEXT,
+          lineage_json  TEXT
+        );
+      `)
+
+      const hasRoutines = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_routines'")
+        .get()
+      if (hasRoutines) {
+        db.exec(`
+          INSERT INTO bot_routines_v34 (
+            id, bot_id, name, instructions, schedule_kind, run_at, cron_expression,
+            enabled, next_run_at, completed_at, failed_at,
+            last_run_at, last_run_status, last_run_error, last_run_summary,
+            schedule_revision, created_at, updated_at
+          )
+          SELECT
+            id, bot_id, name, instructions, schedule_kind, run_at, cron_expression,
+            enabled, next_run_at, completed_at, failed_at,
+            last_run_at, last_run_status, last_run_error, last_run_summary,
+            schedule_revision, created_at, updated_at
+          FROM bot_routines;
+        `)
+      }
+
+      const hasRoutineRuns = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_routine_runs'")
+        .get()
+      if (hasRoutineRuns) {
+        const traceIdExpr = hasColumn(db, 'bot_routine_runs', 'trace_id') ? 'trace_id' : 'NULL'
+        const lineageExpr = hasColumn(db, 'bot_routine_runs', 'lineage_json') ? 'lineage_json' : 'NULL'
+        db.exec(`
+          INSERT INTO bot_routine_runs_v34_backup (
+            id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+            retryable, summary, error, started_at, finished_at, trace_id, lineage_json
+          )
+          SELECT
+            id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+            retryable, summary, error, started_at, finished_at, ${traceIdExpr}, ${lineageExpr}
+          FROM bot_routine_runs;
+
+          DROP TABLE bot_routine_runs;
+        `)
+      }
+
+      if (hasRoutines) {
+        db.exec('DROP TABLE bot_routines;')
+      }
+
+      db.exec(`
+        ALTER TABLE bot_routines_v34 RENAME TO bot_routines;
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routines_bot_enabled_next
+          ON bot_routines(bot_id, enabled, next_run_at);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routines_bot_updated
+          ON bot_routines(bot_id, updated_at);
+
+        CREATE TABLE bot_routine_runs (
+          id            TEXT PRIMARY KEY,
+          routine_id    TEXT NOT NULL REFERENCES bot_routines(id) ON DELETE CASCADE,
+          scheduled_for INTEGER NOT NULL,
+          attempt       INTEGER NOT NULL DEFAULT 1,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          status        TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'cancelled', 'skipped')),
+          trigger_kind  TEXT NOT NULL,
+          retryable     INTEGER,
+          summary       TEXT,
+          error         TEXT,
+          started_at    INTEGER NOT NULL,
+          finished_at   INTEGER,
+          trace_id      TEXT,
+          lineage_json  TEXT,
+          UNIQUE (routine_id, scheduled_for, attempt)
+        );
+
+        INSERT INTO bot_routine_runs (
+          id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+          retryable, summary, error, started_at, finished_at, trace_id, lineage_json
+        )
+        SELECT
+          id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+          retryable, summary, error, started_at, finished_at, trace_id, lineage_json
+        FROM bot_routine_runs_v34_backup;
+
+        DROP TABLE bot_routine_runs_v34_backup;
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routine_runs_routine_started
+          ON bot_routine_runs(routine_id, started_at DESC);
+      `)
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
+      if (fkViolations.length > 0) {
+        throw new Error(`Migration v34 foreign_key_check failed with ${fkViolations.length} violation(s).`)
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -4114,7 +4260,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   )
   const stmtListAllRoutines = db.prepare('SELECT * FROM bot_routines ORDER BY updated_at DESC')
   const stmtListEnabledRoutines = db.prepare(
-    'SELECT * FROM bot_routines WHERE enabled = 1 AND completed_at IS NULL AND failed_at IS NULL ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC',
+    "SELECT * FROM bot_routines WHERE enabled = 1 AND completed_at IS NULL AND failed_at IS NULL AND schedule_kind != 'manual' ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC",
   )
   const stmtCountRoutinesForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_routines WHERE bot_id = ?')
   const stmtUpdateRoutine = db.prepare(`

@@ -232,8 +232,8 @@ describe('bots.sqlite migration v22 -> v23', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
 
-    expect(BOTS_SCHEMA_VERSION).toBe(33)
-    expect(db.getSchemaVersion()).toBe(33)
+    expect(BOTS_SCHEMA_VERSION).toBe(34)
+    expect(db.getSchemaVersion()).toBe(34)
     expect(db.getBot('bot-a')?.name).toBe('Alpha')
 
     const checkRaw = openSqliteConnection(dbPath)

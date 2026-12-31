@@ -324,7 +324,7 @@ describe('Shared Bot Templates validators & selector resolution (TR-2)', () => {
     expect(tooManyRules.ok).toBe(false)
     if (!tooManyRules.ok) expect(tooManyRules.fieldErrors.rules).toMatch(/500/)
 
-    // Routine cap & rejection of once schedules
+    // Routine cap & rejection of once and manual schedules
     const onceRoutine = validateBotTemplateInput({
       name: 'Once Routine',
       backend: 'pi',
@@ -340,6 +340,25 @@ describe('Shared Bot Templates validators & selector resolution (TR-2)', () => {
     })
     expect(onceRoutine.ok).toBe(false)
     if (!onceRoutine.ok) expect(onceRoutine.fieldErrors.routines).toMatch(/once/i)
+
+    const manualRoutine = validateBotTemplateInput({
+      name: 'Manual Routine',
+      backend: 'pi',
+      model: { provider: 'standin', id: 'stand-in' },
+      routines: [
+        {
+          name: 'On demand',
+          instructions: 'Run manually',
+          schedule: { kind: 'manual' } as unknown as { kind: 'cron'; expression: string },
+          enabled: true,
+        },
+      ],
+    })
+    expect(manualRoutine.ok).toBe(false)
+    if (!manualRoutine.ok) {
+      expect(manualRoutine.fieldErrors.routines).toMatch(/manual/i)
+      expect(manualRoutine.fieldErrors.routines).toMatch(/cron/i)
+    }
 
     const tooManyRoutines = validateBotTemplateInput({
       name: 'Many Routines',
@@ -461,10 +480,10 @@ describe('bots.sqlite forward-only migration v31 -> v32 (TR-1)', () => {
     raw.close()
 
     // Open with v32 migrator
-    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(BOTS_SCHEMA_VERSION).toBe(34)
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(33)
+    expect(db.getSchemaVersion()).toBe(34)
 
     // Verify legacy bot preserved with null instructions & null provenance
     const legacy = db.getBot('legacy-v31')

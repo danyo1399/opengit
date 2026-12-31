@@ -25,6 +25,7 @@ import {
   parseOneOffSchedule,
   previewCronOccurrences,
   validateCronExpression,
+  validateRoutineSchedule,
 } from '../src/main/routineSchedule'
 import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import type { AgentChatEvent, AgentTranscript, AgentTranscriptItem, MessageOrigin } from '../src/shared/agentChat'
@@ -42,11 +43,14 @@ import {
   sanitizeTranscriptForWeb,
 } from '../src/shared/remoteWeb'
 import {
+  deriveRoutineStatus,
   formatCronScheduleHuman,
   formatRoutineSchedule,
   MAX_ROUTINES_PER_BOT,
   ROUTINE_MAX_ATTEMPTS,
   ROUTINE_RETRY_BACKOFF_MS,
+  sortBotRoutines,
+  type BotRoutine,
   type BotRoutineFailureNotification,
   type BotRoutinesChangedPayload,
   type RoutineScheduleKind,
@@ -151,7 +155,7 @@ describe('bots.sqlite v20 migration & schema constraints', () => {
     // Reopen through openBotsDb -> upgrades to v20
     const db = openBotsDb(dbPath)
     try {
-      expect(BOTS_SCHEMA_VERSION).toBe(33)
+      expect(BOTS_SCHEMA_VERSION).toBe(34)
       expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
       expect(db.getBot('bot-1111111111')?.name).toBe('Migrated')
 
@@ -1568,5 +1572,575 @@ describe('Transcript projection, Remote Web sanitization & notifications', () =>
       failed: false,
       origin: routineOrigin,
     })
+  })
+})
+
+describe('Manual (on-demand) routines (issue #230)', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true })
+    }
+  })
+
+  it('migrates v33 database to v34 preserving existing routines, bot_routine_runs (with trace/lineage), indexes, FK cascades, and allowing manual schedule_kind', () => {
+    const dir = makeTempDir()
+    tempDirs.push(dir)
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    // 1. Seed a real v33 database with once/cron routines + runs carrying trace_id & lineage_json
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'bots',
+      filePath: dbPath,
+      migrations: BOTS_MIGRATIONS.filter((m) => m.version <= 33),
+      maxKnownVersion: 33,
+    })
+    raw.exec(`
+      INSERT INTO bots (id, name, created_at, updated_at, about, settings, greeted, unread, pinned, avatar_kind, avatar_color, avatar_emoji)
+      VALUES ('bot-v33', 'Legacy Ops', 1000, 1000, 'Ops', '{}', 1, 0, 0, 'emoji', 'blue', '🤖');
+
+      INSERT INTO bot_routines (
+        id, bot_id, name, instructions, schedule_kind, run_at, cron_expression,
+        enabled, next_run_at, completed_at, failed_at,
+        last_run_at, last_run_status, last_run_error, last_run_summary,
+        schedule_revision, created_at, updated_at
+      ) VALUES
+        ('rtn-cron-v33', 'bot-v33', 'Daily check', 'Check CI', 'cron', NULL, '0 9 * * *', 1, 5000, NULL, NULL, 4000, 'succeeded', NULL, 'Green', 2, 1000, 4000),
+        ('rtn-once-v33', 'bot-v33', 'One shot', 'Ping', 'once', 9000, NULL, 1, 9000, NULL, NULL, NULL, NULL, NULL, NULL, 1, 1000, 1000);
+
+      INSERT INTO bot_routine_runs (
+        id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+        retryable, summary, error, started_at, finished_at, trace_id, lineage_json
+      ) VALUES (
+        'run-v33-1', 'rtn-cron-v33', 4000, 1, 3, 'succeeded', 'scheduled',
+        NULL, 'Green', NULL, 4000, 4500, 'trace-v33', '{"traceId":"trace-v33","parentTurnId":null,"causeKind":"routine","triggerKind":"routine","delegationDepth":0}'
+      );
+    `)
+    // Confirm v33 rejected 'manual' before migration
+    expect(() =>
+      raw.exec(`
+        INSERT INTO bot_routines (id, bot_id, name, instructions, schedule_kind, created_at, updated_at)
+        VALUES ('rtn-manual-pre', 'bot-v33', 'Pre', 'Do', 'manual', 1000, 1000);
+      `),
+    ).toThrow()
+    raw.close()
+
+    // 2. Open with latest openBotsDb -> upgrades v33 -> v34 cleanly
+    const db = openBotsDb(dbPath)
+    try {
+      expect(db.getSchemaVersion()).toBe(34)
+
+      const cronRow = db.getRoutine('rtn-cron-v33')
+      expect(cronRow).toMatchObject({
+        id: 'rtn-cron-v33',
+        scheduleKind: 'cron',
+        cronExpression: '0 9 * * *',
+        lastRunSummary: 'Green',
+        scheduleRevision: 2,
+      })
+      const onceRow = db.getRoutine('rtn-once-v33')
+      expect(onceRow).toMatchObject({
+        id: 'rtn-once-v33',
+        scheduleKind: 'once',
+        runAt: 9000,
+      })
+
+      // Existing bot_routine_runs survived intact (no ON DELETE CASCADE data loss!)
+      const existingRun = db.getRoutineRun('run-v33-1')
+      expect(existingRun).toMatchObject({
+        id: 'run-v33-1',
+        routineId: 'rtn-cron-v33',
+        status: 'succeeded',
+        summary: 'Green',
+        traceId: 'trace-v33',
+      })
+      expect(existingRun?.lineage?.traceId).toBe('trace-v33')
+
+      // Manual routine row can now be inserted and mapped back as 'manual' (not coerced to 'once')
+      const manualRow = db.createRoutine({
+        id: 'rtn-manual-v34',
+        botId: 'bot-v33',
+        name: 'Release checklist',
+        instructions: 'Run pre-release checks.',
+        scheduleKind: 'manual',
+        runAt: null,
+        cronExpression: null,
+        enabled: true,
+        nextRunAt: null,
+        createdAt: 6000,
+        updatedAt: 6000,
+      })
+      expect(manualRow.scheduleKind).toBe('manual')
+      expect(manualRow.runAt).toBeNull()
+      expect(manualRow.cronExpression).toBeNull()
+      expect(manualRow.nextRunAt).toBeNull()
+      expect(manualRow.enabled).toBe(true)
+
+      // Active scheduled query excludes manual routines
+      const enabledScheduled = db.listEnabledRoutines()
+      expect(enabledScheduled.map((r) => r.id).sort()).toEqual(['rtn-cron-v33', 'rtn-once-v33'])
+
+      // FK cascade still works after table rebuild
+      db.createRoutineRun({
+        id: 'run-manual-1',
+        routineId: 'rtn-manual-v34',
+        scheduledFor: 6000,
+        attempt: 1,
+        maxAttempts: 1,
+        status: 'succeeded',
+        triggerKind: 'manual',
+        startedAt: 6000,
+        finishedAt: 6100,
+      })
+      db.deleteRoutine('rtn-manual-v34')
+      expect(db.getRoutineRun('run-manual-1')).toBeNull()
+    } finally {
+      db.close()
+    }
+
+    // 3. Verify indexes and CHECK constraints on the migrated DB
+    const check = openSqliteConnection(dbPath)
+    configureSqliteConnection(check)
+    try {
+      const idxNames = (
+        check.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(idxNames).toContain('idx_bot_routines_bot_enabled_next')
+      expect(idxNames).toContain('idx_bot_routines_bot_updated')
+      expect(idxNames).toContain('idx_bot_routine_runs_routine_started')
+      expect(check.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+      expect(() =>
+        check.exec(`
+          INSERT INTO bot_routines (id, bot_id, name, instructions, schedule_kind, created_at, updated_at)
+          VALUES ('rtn-bad-kind', 'bot-v33', 'Bad', 'Do', 'weekly', 1000, 1000);
+        `),
+      ).toThrow()
+    } finally {
+      check.close()
+    }
+
+    // 4. Fresh DB schema also allows 'manual'
+    const freshPath = path.join(dir, 'fresh.sqlite')
+    const freshDb = openBotsDb(freshPath)
+    try {
+      seedBot(freshDb, 'bot-fresh', 'Fresh')
+      const m = freshDb.createRoutine({
+        id: 'rtn-fresh-manual',
+        botId: 'bot-fresh',
+        name: 'Deploy check',
+        instructions: 'Verify staging.',
+        scheduleKind: 'manual',
+        runAt: null,
+        cronExpression: null,
+        enabled: true,
+        nextRunAt: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      })
+      expect(m.scheduleKind).toBe('manual')
+    } finally {
+      freshDb.close()
+    }
+  })
+
+  it('validates manual schedule, formats labels, derives active/running status, and preserves sortBotRoutines ordering', () => {
+    const nowMs = Date.UTC(2026, 11, 26, 10, 0, 0)
+    const validated = validateRoutineSchedule({ kind: 'manual' }, 'Europe/London', nowMs)
+    expect(validated).toEqual({
+      ok: true,
+      scheduleKind: 'manual',
+      runAt: null,
+      cronExpression: null,
+      nextRunAt: null,
+      previewRuns: [],
+      humanSchedule: 'Manual (run on demand)',
+    })
+
+    expect(
+      formatRoutineSchedule({ scheduleKind: 'manual', runAt: null, cronExpression: null }, 'Europe/London'),
+    ).toBe('Manual (run on demand)')
+
+    // Tool summary and full tool input formatting for manual schedule
+    expect(toolSummary('create_routine', { name: 'On-demand audit', schedule: { kind: 'manual' } })).toBe(
+      'On-demand audit · manual',
+    )
+    expect(
+      toolSummary('update_routine', { routineId: 'rtn-1', schedule: { kind: 'manual' } }),
+    ).toBe('rtn-1 · manual')
+    expect(
+      toolInput('create_routine', {
+        name: 'On-demand audit',
+        instructions: 'Audit deps.',
+        schedule: { kind: 'manual' },
+      }),
+    ).toContain('Schedule: manual')
+
+    // deriveRoutineStatus: manual is only 'running' (when activeRun running) or 'active' otherwise
+    expect(
+      deriveRoutineStatus(
+        { scheduleKind: 'manual', enabled: false, completedAt: 123, failedAt: 456 },
+        { activeRun: null, pendingRetryAttempt: 2 },
+      ),
+    ).toBe('active')
+    expect(
+      deriveRoutineStatus(
+        { scheduleKind: 'manual', enabled: true, completedAt: null, failedAt: null },
+        {
+          activeRun: {
+            id: 'run-1',
+            routineId: 'rtn-1',
+            scheduledFor: nowMs,
+            attempt: 1,
+            maxAttempts: 1,
+            status: 'running',
+            triggerKind: 'manual',
+            retryable: null,
+            summary: null,
+            error: null,
+            startedAt: nowMs,
+            finishedAt: null,
+          },
+          pendingRetryAttempt: null,
+        },
+      ),
+    ).toBe('running')
+
+    // sortBotRoutines: dated active/running/retrying -> running manual -> active manual (updatedAt desc, name asc) -> paused/failed/completed
+    const makeRow = (overrides: Partial<BotRoutine>): BotRoutine => ({
+      id: 'rtn-x',
+      botId: 'bot-1',
+      name: 'Default',
+      instructions: 'Do work',
+      scheduleKind: 'cron',
+      runAt: null,
+      cronExpression: '0 9 * * *',
+      enabled: true,
+      nextRunAt: null,
+      completedAt: null,
+      failedAt: null,
+      lastRunAt: null,
+      lastRunStatus: null,
+      lastRunError: null,
+      lastRunSummary: null,
+      scheduleRevision: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      status: 'active',
+      humanSchedule: 'Every day at 09:00 (UTC)',
+      timezone: 'UTC',
+      activeRun: null,
+      pendingRetryAttempt: null,
+      maxAttempts: 3,
+      ...overrides,
+    })
+
+    const sorted = sortBotRoutines([
+      makeRow({ id: 'paused', name: 'Paused', enabled: false, status: 'paused', nextRunAt: null, updatedAt: 9000 }),
+      makeRow({ id: 'completed', name: 'Completed', scheduleKind: 'once', enabled: false, completedAt: 8000, status: 'completed', updatedAt: 8000 }),
+      makeRow({ id: 'failed', name: 'Failed', scheduleKind: 'once', enabled: false, failedAt: 7000, status: 'failed', updatedAt: 7000 }),
+      makeRow({ id: 'manual-b', name: 'Beta manual', scheduleKind: 'manual', cronExpression: null, status: 'active', nextRunAt: null, updatedAt: 3000, maxAttempts: 1 }),
+      makeRow({ id: 'manual-a', name: 'Alpha manual', scheduleKind: 'manual', cronExpression: null, status: 'active', nextRunAt: null, updatedAt: 3000, maxAttempts: 1 }),
+      makeRow({ id: 'manual-newer', name: 'Newer manual', scheduleKind: 'manual', cronExpression: null, status: 'active', nextRunAt: null, updatedAt: 5000, maxAttempts: 1 }),
+      makeRow({ id: 'manual-running', name: 'Running manual', scheduleKind: 'manual', cronExpression: null, status: 'running', nextRunAt: null, updatedAt: 2000, maxAttempts: 1 }),
+      makeRow({ id: 'dated-retrying', name: 'Retrying cron', status: 'retrying', nextRunAt: nowMs + 60_000, pendingRetryAttempt: 2 }),
+      makeRow({ id: 'dated-active', name: 'Active cron', status: 'active', nextRunAt: nowMs + 30_000 }),
+    ])
+    expect(sorted.map((r) => r.id)).toEqual([
+      'dated-active',
+      'dated-retrying',
+      'manual-running',
+      'manual-newer',
+      'manual-a',
+      'manual-b',
+      'paused',
+      'failed',
+      'completed',
+    ])
+  })
+
+  it('creates, runs repeatedly without retry, formats prompts/summaries, rejects set_routine_enabled, isolates scheduler, and supports bidirectional schedule conversions', async () => {
+    const dir = makeTempDir()
+    tempDirs.push(dir)
+    const clock = createFakeClock(Date.UTC(2026, 11, 26, 10, 0, 0))
+    const sharedDb = openOpengitDb(path.join(dir, 'opengit.sqlite'))
+    const botsDb = openBotsDb(path.join(dir, 'bots.sqlite'))
+    seedBot(botsDb, 'bot-ops', 'Ops')
+    const eventBus = createEventBus()
+    const jobs = createJobsService({
+      db: sharedDb.rawDb,
+      now: clock.now,
+      timers: clock.timers,
+      manual: true,
+      retryPolicy: { jitterRatio: 0 },
+    })
+
+    const delivered: RoutineTriggerDispatchInput[] = []
+    const queuedPrompts = new Map<string, Array<{ runId: string; triggerKind: RoutineTriggerDispatchInput['triggerKind'] }>>()
+    const failureAlerts: BotRoutineFailureNotification[] = []
+    const broadcasts: BotRoutinesChangedPayload[] = []
+    eventBus.subscribe('bot.routines', (payload) => {
+      broadcasts.push(payload)
+    })
+
+    const service = createRoutineService({
+      getDb: () => botsDb,
+      jobs,
+      bots: {
+        deliverRoutineTrigger: async (input) => {
+          delivered.push(input)
+          return { status: 'dispatched' }
+        },
+        hasQueuedRoutinePrompt: (botId, routineId) => (queuedPrompts.get(`${botId}:${routineId}`)?.length ?? 0) > 0,
+        cancelQueuedRoutinePrompts: (botId, routineId, opts) => {
+          const key = `${botId}:${routineId}`
+          const list = queuedPrompts.get(key) ?? []
+          const kept: typeof list = []
+          const cancelledRunIds: string[] = []
+          for (const item of list) {
+            if (opts?.excludeManual && item.triggerKind === 'manual') {
+              kept.push(item)
+            } else {
+              cancelledRunIds.push(item.runId)
+            }
+          }
+          queuedPrompts.set(key, kept)
+          return cancelledRunIds
+        },
+        getBotName: () => 'Ops',
+      },
+      getTimezone: () => 'Europe/London',
+      eventBus,
+      now: clock.now,
+      onFailureNotification: (n) => failureAlerts.push(n),
+    })
+
+    const registry = new BotToolRegistry()
+    service.registerTools(registry)
+    const botCtx = { botId: 'bot-ops', profileIdentity: defaultBotProfileIdentity(), emit: () => undefined }
+    const runTool = (name: string, args: Record<string, unknown>) =>
+      registry.executeCatalogTool(name, args, botCtx)
+
+    try {
+      // 1. Create manual routine via create_routine tool
+      const createRes = await runTool('create_routine', {
+        name: 'Release preflight',
+        instructions: 'Verify changelog, tag, and smoke checks.',
+        schedule: { kind: 'manual' },
+      })
+      expect(createRes.isError).toBeFalsy()
+      expect(createRes.text).toContain('Schedule: Manual (run on demand)')
+      expect(createRes.text).toContain('Next run: none (manual)')
+      const manualId = (createRes.details as { routine: BotRoutine }).routine.id
+      const created = service.getRoutine('bot-ops', manualId)!
+      expect(created).toMatchObject({
+        scheduleKind: 'manual',
+        runAt: null,
+        cronExpression: null,
+        nextRunAt: null,
+        enabled: true,
+        status: 'active',
+        humanSchedule: 'Manual (run on demand)',
+        maxAttempts: 1,
+      })
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+      expect(resolveEffectiveRoutineNextRunAt(created, { timezone: 'Europe/London', nowMs: clock.now() })).toBeNull()
+
+      // 2. get_routine and list_routines format manual routine accurately
+      const listRes = await runTool('list_routines', {})
+      expect(listRes.text).toContain('Schedule: Manual (run on demand)')
+      expect(listRes.text).toContain('Next run: none (manual)')
+      const getRes = await runTool('get_routine', { routineId: manualId })
+      expect(getRes.text).toContain('Schedule: Manual (run on demand)')
+      expect(getRes.text).toContain('Next run: none (manual)')
+      expect(getRes.text).not.toContain('Cron:')
+
+      // 3. set_routine_enabled / setRoutineEnabled rejects manual routines without mutation
+      const disableToolRes = await runTool('set_routine_enabled', { routineId: manualId, enabled: false })
+      expect(disableToolRes.isError).toBe(true)
+      expect(disableToolRes.text).toMatch(/manual/i)
+      expect(() => service.setRoutineEnabled('bot-ops', manualId, true)).toThrow(/manual/i)
+      expect(botsDb.getRoutine(manualId)?.enabled).toBe(true)
+
+      // 4. Run manual routine #1: fails with retryable: true -> NO retry scheduled or advertised, routine stays active!
+      const run1Res = await runTool('run_routine_now', { routineId: manualId })
+      expect(run1Res.isError).toBeFalsy()
+      const trigger1 = delivered.at(-1)!
+      expect(trigger1.attempt).toBe(1)
+      expect(trigger1.maxAttempts).toBe(1)
+      expect(trigger1.triggerKind).toBe('manual')
+      expect(trigger1.text).toContain('Run: ' + trigger1.runId + ' (attempt 1 of 1)')
+      expect(trigger1.text).toContain('Schedule: Manual (run on demand)')
+      expect(trigger1.text).toContain('Next scheduled run: none (manual)')
+      expect(trigger1.text).toContain('Trigger: manual run requested (on-demand routine; single attempt, no automatic retry).')
+      expect(trigger1.text).not.toContain('does not shift the regular schedule')
+      expect(trigger1.text).not.toContain('Note:')
+      expect(trigger1.origin.nextScheduledFor).toBeNull()
+      expect(trigger1.origin.scheduleLabel).toBe('Manual (run on demand)')
+
+      // While running, status is 'running'
+      expect(service.getRoutine('bot-ops', manualId)?.status).toBe('running')
+
+      const failCompleteRes = await runTool('complete_routine', {
+        routineId: manualId,
+        runId: trigger1.runId,
+        outcome: 'failed',
+        error: 'Staging server unreachable',
+        summary: 'Checked changelog; staging check failed',
+        retryable: true,
+      })
+      expect(failCompleteRes.isError).toBeFalsy()
+      expect(failCompleteRes.text).not.toMatch(/Retries follow fixed backoff/i)
+      expect(failCompleteRes.text).toMatch(/No automatic retry/i)
+
+      service.onRoutineTurnSettled(trigger1.runId, { aborted: false, manualAbort: false })
+      const afterFail = service.getRoutine('bot-ops', manualId)!
+      expect(afterFail.status).toBe('active')
+      expect(afterFail.enabled).toBe(true)
+      expect(afterFail.failedAt).toBeNull()
+      expect(afterFail.completedAt).toBeNull()
+      expect(afterFail.nextRunAt).toBeNull()
+      expect(afterFail.lastRunStatus).toBe('failed')
+      expect(afterFail.lastRunError).toBe('Staging server unreachable')
+      expect(afterFail.lastRunSummary).toBe('Checked changelog; staging check failed')
+      expect(botsDb.getRoutineRun(trigger1.runId)?.retryable).toBe(false)
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+      expect(failureAlerts).toEqual([])
+
+      // 5. Run manual routine #2: succeeds -> stays active and runnable again
+      clock.advanceBy(5_000)
+      const run2 = await service.runRoutineNow('bot-ops', manualId, 'user')
+      expect(run2.run.attempt).toBe(1)
+      expect(run2.run.maxAttempts).toBe(1)
+      const okCompleteRes = await runTool('complete_routine', {
+        routineId: manualId,
+        runId: run2.run.id,
+        outcome: 'success',
+        summary: 'All preflight checks green',
+      })
+      expect(okCompleteRes.isError).toBeFalsy()
+      service.onRoutineTurnSettled(run2.run.id, { aborted: false, manualAbort: false })
+      const afterOk = service.getRoutine('bot-ops', manualId)!
+      expect(afterOk.status).toBe('active')
+      expect(afterOk.completedAt).toBeNull()
+      expect(afterOk.lastRunStatus).toBe('succeeded')
+      expect(afterOk.lastRunSummary).toBe('All preflight checks green')
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+
+      // 6. Scheduler isolation: reconcileOnStartup, onTimezoneChanged, scheduleBootstrappedRoutines never schedule manual routines
+      service.reconcileOnStartup()
+      service.onTimezoneChanged('America/New_York')
+      service.scheduleBootstrappedRoutines('bot-ops', [botsDb.getRoutine(manualId)!])
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+      expect(service.getRoutine('bot-ops', manualId)?.nextRunAt).toBeNull()
+
+      // 7. Convert manual -> cron via update_routine: validates, enables, increments revision, schedules fire job
+      const toCronRes = await runTool('update_routine', {
+        routineId: manualId,
+        schedule: { kind: 'cron', expression: '0 9 * * *' },
+      })
+      expect(toCronRes.isError).toBeFalsy()
+      const asCron = service.getRoutine('bot-ops', manualId)!
+      expect(asCron.scheduleKind).toBe('cron')
+      expect(asCron.cronExpression).toBe('0 9 * * *')
+      expect(asCron.enabled).toBe(true)
+      expect(asCron.nextRunAt).not.toBeNull()
+      expect(asCron.scheduleRevision).toBe(1)
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).not.toBeNull()
+
+      // 8. Pause the cron routine, then convert paused cron -> manual: forces enabled = true, cancels fire job,
+      //    cancels queued non-manual runs while preserving active dispatched runs and queued manual Run now runs!
+      service.setRoutineEnabled('bot-ops', manualId, false, 'user')
+      expect(service.getRoutine('bot-ops', manualId)?.status).toBe('paused')
+
+      // Simulate: 1 active dispatched run, 1 queued scheduled run, 1 queued manual Run now run
+      const activeRun = botsDb.createRoutineRun({
+        id: 'run-active-dispatched',
+        routineId: manualId,
+        scheduledFor: clock.now() + 100,
+        attempt: 1,
+        maxAttempts: 3,
+        status: 'running',
+        triggerKind: 'scheduled',
+        startedAt: clock.now() + 100,
+      })
+      const queuedSchedRun = botsDb.createRoutineRun({
+        id: 'run-queued-scheduled',
+        routineId: manualId,
+        scheduledFor: clock.now() + 200,
+        attempt: 1,
+        maxAttempts: 3,
+        status: 'running',
+        triggerKind: 'scheduled',
+        startedAt: clock.now() + 200,
+      })
+      const queuedManualRun = botsDb.createRoutineRun({
+        id: 'run-queued-manual',
+        routineId: manualId,
+        scheduledFor: clock.now() + 300,
+        attempt: 1,
+        maxAttempts: 1,
+        status: 'running',
+        triggerKind: 'manual',
+        startedAt: clock.now() + 300,
+      })
+      queuedPrompts.set(`bot-ops:${manualId}`, [
+        { runId: queuedSchedRun.id, triggerKind: 'scheduled' },
+        { runId: queuedManualRun.id, triggerKind: 'manual' },
+      ])
+
+      const toManualRes = await runTool('update_routine', {
+        routineId: manualId,
+        schedule: { kind: 'manual' },
+      })
+      expect(toManualRes.isError).toBeFalsy()
+      expect(toManualRes.text).toContain('Schedule: Manual (run on demand)')
+      expect(toManualRes.text).toContain('Next run: none (manual)')
+
+      const backToManual = service.getRoutine('bot-ops', manualId)!
+      expect(backToManual.scheduleKind).toBe('manual')
+      expect(backToManual.enabled).toBe(true)
+      expect(backToManual.runAt).toBeNull()
+      expect(backToManual.cronExpression).toBeNull()
+      expect(backToManual.nextRunAt).toBeNull()
+      expect(backToManual.completedAt).toBeNull()
+      expect(backToManual.failedAt).toBeNull()
+      expect(backToManual.scheduleRevision).toBe(2)
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+
+      // Queued scheduled run was cancelled without retry; active dispatched & queued manual runs untouched!
+      expect(botsDb.getRoutineRun(queuedSchedRun.id)?.status).toBe('cancelled')
+      expect(botsDb.getRoutineRun(queuedSchedRun.id)?.retryable).toBe(false)
+      expect(botsDb.getRoutineRun(activeRun.id)?.status).toBe('running')
+      expect(botsDb.getRoutineRun(queuedManualRun.id)?.status).toBe('running')
+      expect(queuedPrompts.get(`bot-ops:${manualId}`)).toEqual([
+        { runId: queuedManualRun.id, triggerKind: 'manual' },
+      ])
+
+      // Active run settles cleanly without scheduling any cron/retry fire job
+      service.onRoutineTurnSettled(activeRun.id, { aborted: false, manualAbort: false })
+      expect(botsDb.getRoutineRun(activeRun.id)?.status).toBe('failed') // completion_not_reported
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).toBeNull()
+      expect(service.getRoutine('bot-ops', manualId)?.nextRunAt).toBeNull()
+
+      // 9. Convert manual -> once: validates future instant, enables, increments revision, schedules fire job
+      const futureAt = new Date(clock.now() + 3600_000).toISOString()
+      const { routine: asOnce } = service.updateRoutine(
+        'bot-ops',
+        manualId,
+        { schedule: { kind: 'once', at: futureAt } },
+        'user',
+      )
+      expect(asOnce.scheduleKind).toBe('once')
+      expect(asOnce.enabled).toBe(true)
+      expect(asOnce.nextRunAt).toBe(Date.parse(futureAt))
+      expect(asOnce.scheduleRevision).toBe(3)
+      expect(jobs.getScheduled(routineSchedulerKey(manualId))).not.toBeNull()
+    } finally {
+      jobs.shutdown()
+      botsDb.close()
+      sharedDb.close()
+    }
   })
 })

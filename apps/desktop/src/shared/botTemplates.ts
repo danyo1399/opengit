@@ -715,6 +715,10 @@ export function validateBotTemplateInput(
           fieldErrors.routines = `Routine "${nameRes.value}": one-off ("once") routines are not supported in bot templates in v1; use a recurring 5-field "cron" schedule instead.`
           break
         }
+        if (sched.kind === 'manual') {
+          fieldErrors.routines = `Routine "${nameRes.value}": manual ("manual") routines are not supported in bot templates; use a recurring 5-field "cron" schedule instead.`
+          break
+        }
         if (sched.kind !== 'cron') {
           fieldErrors.routines = `Routine "${nameRes.value}": unsupported schedule kind "${String(sched.kind)}". Bot templates support recurring "cron" schedules only.`
           break

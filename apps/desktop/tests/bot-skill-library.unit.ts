@@ -235,12 +235,12 @@ describe('Schema migration v26 -> v27 and FTS5 integrity (TR-1, TR-9, TR-10)', (
     })
     rawPreBackup.close()
     expect(migRes.from).toBe(26)
-    expect(migRes.to).toBe(33)
+    expect(migRes.to).toBe(34)
     expect(listBackupSnapshots(backupDir, 'bots').length).toBeGreaterThanOrEqual(1)
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(BOTS_SCHEMA_VERSION).toBe(34)
 
     expect(db.getBot('bot-legacy-v26')?.name).toBe('Legacy Bot')
     const migratedKnowledge = db.listKnowledge('bot-legacy-v26')
@@ -251,7 +251,7 @@ describe('Schema migration v26 -> v27 and FTS5 integrity (TR-1, TR-9, TR-10)', (
     const raw = openSqliteConnection(dbPath)
     closeables.push(() => raw.close())
     expect(() => verifyBotsFtsIntegrity(raw)).not.toThrow()
-    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(33)
+    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
 
     // Verify v26 metric row survived with default skill_source = 'local'.
     const v26Metric = raw

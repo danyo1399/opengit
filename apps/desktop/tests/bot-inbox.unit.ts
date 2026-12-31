@@ -1164,6 +1164,159 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     }
   })
 
+  it('cancels queued non-manual routine prompts on conversion to manual while preserving queued manual Run now prompts, and skips stale non-manual triggers at dispatch time', async () => {
+    const dir = await makeTempDir()
+    let currentNow = Date.UTC(2026, 11, 26, 10, 0, 0)
+    const holdBusy1 = deferred<void>()
+    const busy1Started = deferred<void>()
+    const holdBusy2 = deferred<void>()
+    const busy2Started = deferred<void>()
+    let routineSvcRef: ReturnType<typeof createRoutineService> | null = null
+
+    const fake = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes('Hold busy conversion #1')) {
+          busy1Started.resolve()
+          await holdBusy1.promise
+          emit({ type: 'text', delta: 'Busy #1 done' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (message.includes('Hold busy guard #2')) {
+          busy2Started.resolve()
+          await holdBusy2.promise
+          emit({ type: 'text', delta: 'Busy #2 done' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        const runMatch = /Run:\s+(\S+)/.exec(message)
+        const rtnMatch = /\(id:\s+([^)]+)\)/.exec(message)
+        if (runMatch && rtnMatch) {
+          routineSvcRef?.completeRoutine(bot.id, {
+            routineId: rtnMatch[1]!,
+            runId: runMatch[1]!,
+            outcome: 'success',
+            summary: 'Manual run completed',
+          })
+        }
+        emit({ type: 'text', delta: 'Done' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb.open()
+    const queues = createQueuesService({ sharedDb, now: () => currentNow, recordDeadLetterErrors: false })
+    const jobs = createJobsService({ sharedDb, now: () => currentNow, manual: true })
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      queues,
+      now: () => currentNow,
+      getRoutineService: () => routineSvcRef,
+      emitEvent: () => undefined,
+    })
+    const routines = createRoutineService({
+      getDb: () => bots.getDb(),
+      jobs,
+      bots: {
+        deliverRoutineTrigger: (input) => bots.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId, opts) => bots.cancelQueuedRoutinePrompts(bId, rId, opts),
+        getBotName: (bId) => bots.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => 'UTC',
+      now: () => currentNow,
+    })
+    routineSvcRef = routines
+    queues.start()
+    jobs.start()
+    cleanups.push(() => {
+      jobs.shutdown()
+      queues.shutdown()
+      bots.shutdown()
+      sharedDb.close()
+    })
+
+    const bot = await bots.api.create({ name: 'Conversion Bot', about: 'Tests manual conversion guards' })
+    const { routine: r1 } = routines.createRoutine(bot.id, {
+      name: 'Hourly audit',
+      instructions: 'Audit logs.',
+      schedule: { kind: 'cron', expression: '0 * * * *' },
+    })
+
+    // 1. Hold bot busy, queue BOTH a scheduled fire AND a manual Run now for r1
+    await bots.api.prompt(bot.id, 'Hold busy conversion #1')
+    await busy1Started.promise
+
+    currentNow = Date.UTC(2026, 11, 26, 11, 0, 0)
+    jobs.pump()
+    await jobs.waitForIdle()
+    const { run: manualRun } = await routines.runRoutineNow(bot.id, r1.id, 'user')
+
+    const scheduledRun = routines.listRoutineRuns(bot.id, r1.id, 10).find((r) => r.triggerKind === 'scheduled')!
+    expect(scheduledRun).toBeDefined()
+    expect(scheduledRun.status).toBe('running')
+    expect(manualRun.status).toBe('running')
+
+    // 2. Convert r1 -> manual while bot is still busy:
+    //    scheduled queued prompt is cancelled + run finalized as cancelled; manual Run now prompt stays queued!
+    routines.updateRoutine(bot.id, r1.id, { schedule: { kind: 'manual' } }, 'user')
+
+    const afterConvertSched = bots.getDb()!.getRoutineRun(scheduledRun.id)
+    expect(afterConvertSched?.status).toBe('cancelled')
+    expect(afterConvertSched?.retryable).toBe(false)
+    expect(bots.getDb()!.getRoutineRun(manualRun.id)?.status).toBe('running')
+
+    // Release busy #1 -> ONLY the manual Run now executes (scheduled prompt never reaches the model)
+    holdBusy1.resolve()
+    await vi.waitFor(() => {
+      expect(bots.getDb()!.getRoutineRun(manualRun.id)?.status).toBe('succeeded')
+    })
+    expect(fake.prompts.some((p) => p.message.includes(scheduledRun.id))).toBe(false)
+    expect(fake.prompts.some((p) => p.message.includes(manualRun.id))).toBe(true)
+
+    // 3. Defense-in-depth dispatch-time guard:
+    //    Queue a scheduled trigger on r2, then directly mutate DB to scheduleKind='manual' + incremented scheduleRevision
+    //    (simulating a race where cancelQueuedRoutinePrompts didn't catch the item before dispatch).
+    const { routine: r2 } = routines.createRoutine(bot.id, {
+      name: 'Guarded routine',
+      instructions: 'Should not fire after manual conversion.',
+      schedule: { kind: 'cron', expression: '0 * * * *' },
+    })
+
+    await bots.api.prompt(bot.id, 'Hold busy guard #2')
+    await busy2Started.promise
+
+    currentNow = Date.UTC(2026, 11, 26, 12, 0, 0)
+    jobs.pump()
+    await jobs.waitForIdle()
+    const staleSchedRun = routines.listRoutineRuns(bot.id, r2.id, 10).find((r) => r.triggerKind === 'scheduled')!
+    expect(staleSchedRun.status).toBe('running')
+
+    // Directly flip r2 to manual in SQLite (bypassing cancelQueuedRoutinePrompts) so the queued item reaches dispatch!
+    bots.getDb()!.updateRoutine(r2.id, {
+      scheduleKind: 'manual',
+      cronExpression: null,
+      runAt: null,
+      nextRunAt: null,
+      enabled: true,
+      scheduleRevision: r2.scheduleRevision + 1,
+      updatedAt: currentNow,
+    })
+
+    holdBusy2.resolve()
+    await vi.waitFor(() => {
+      expect(bots.getDb()!.getRoutineRun(staleSchedRun.id)?.status).toBe('cancelled')
+    })
+    expect(bots.getDb()!.getRoutineRun(staleSchedRun.id)?.retryable).toBe(false)
+    expect(fake.prompts.some((p) => p.message.includes(staleSchedRun.id))).toBe(false)
+  })
+
   it('blocks manual compaction and proactive idle compaction while durable inbox items are pending, drains inbox after compaction finishes, and purges inbox + unlinked attachments on bot deletion', async () => {
     const dir = await makeTempDir()
     const compactCalls: string[] = []

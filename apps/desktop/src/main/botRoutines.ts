@@ -99,13 +99,22 @@ export interface RoutineTurnSettlement {
   turnError?: string | null
 }
 
+export interface CancelQueuedRoutinePromptsOptions {
+  /** When true, only cancel non-manual triggers (scheduled, catch-up, retry), preserving queued manual Run now prompts. */
+  excludeManual?: boolean
+}
+
 export interface RoutineBotBridge {
   deliverRoutineTrigger(input: RoutineTriggerDispatchInput): Promise<RoutineTriggerDispatchResult>
   hasQueuedRoutinePrompt(botId: string, routineId: string): boolean
   /** True when `runId` still has an undispatched durable trigger queued in `bot.inbox`. */
   hasPendingRoutineRun?(runId: string): boolean
-  /** Cancel any still-queued durable inbox triggers for a deleted routine. */
-  cancelQueuedRoutinePrompts?(botId: string, routineId: string): void
+  /** Cancel any still-queued durable inbox triggers for a routine; returns cancelled run IDs when available. */
+  cancelQueuedRoutinePrompts?(
+    botId: string,
+    routineId: string,
+    options?: CancelQueuedRoutinePromptsOptions,
+  ): string[] | void
   getBotName?(botId: string): string | null
   /** Optional snapshot of active turn lineage when a bot manually invokes `run_routine_now`. */
   getActiveTurnLineage?(botId: string): BotTurnLineage | null
@@ -152,6 +161,7 @@ export interface RoutineService {
   onTimezoneChanged(nextTimezone?: string): void
   onBotDeleted(botId: string): void
   onRoutineTurnSettled(runId: string, settlement: RoutineTurnSettlement): void
+  cancelQueuedRoutineRun(runId: string, reason?: string): void
   refreshRoutineTriggerForDispatch(input: {
     routineId: string
     runId: string
@@ -187,7 +197,14 @@ export interface RoutineService {
   completeRoutine(
     botId: string,
     input: CompleteRoutineInput,
-  ): { ok: true; idempotent: boolean; outcome: 'success' | 'failed'; runId: string; routineId: string }
+  ): {
+    ok: true
+    idempotent: boolean
+    outcome: 'success' | 'failed'
+    runId: string
+    routineId: string
+    autoRetryEligible: boolean
+  }
 }
 
 function capDetail(value: unknown): string | null {
@@ -220,6 +237,9 @@ export function resolveEffectiveRoutineNextRunAt(
     nowMs: number
   },
 ): number | null {
+  if (record.scheduleKind === 'manual') {
+    return null
+  }
   if (!isRoutineRunnable(record)) {
     return null
   }
@@ -318,15 +338,17 @@ export function buildRoutineTriggerPayload(
         : ''
 
   const nextScheduledLine =
-    nextScheduledFor !== null
-      ? routine.scheduleKind === 'once'
-        ? `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (one-off, provisional)`
-        : `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (provisional)`
-      : !routine.enabled
-        ? 'Next scheduled run: none (paused)'
-        : routine.scheduleKind === 'once'
-          ? 'Next scheduled run: none (one-off)'
-          : 'Next scheduled run: none'
+    routine.scheduleKind === 'manual'
+      ? 'Next scheduled run: none (manual)'
+      : nextScheduledFor !== null
+        ? routine.scheduleKind === 'once'
+          ? `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (one-off, provisional)`
+          : `Next scheduled run: ${formatLocalDateTimeWithZone(nextScheduledFor, timezone)} (provisional)`
+        : !routine.enabled
+          ? 'Next scheduled run: none (paused)'
+          : routine.scheduleKind === 'once'
+            ? 'Next scheduled run: none (one-off)'
+            : 'Next scheduled run: none'
 
   const lines: string[] = [
     `Routine: ${routine.name} (id: ${routine.id})`,
@@ -342,7 +364,11 @@ export function buildRoutineTriggerPayload(
   lines.push(`Scheduled for: ${scheduledLocal}${scheduledSuffix}`, nextScheduledLine)
 
   if (run.triggerKind === 'manual') {
-    lines.push('Trigger: manual run requested (does not shift the regular schedule or auto-retry).')
+    lines.push(
+      routine.scheduleKind === 'manual'
+        ? 'Trigger: manual run requested (on-demand routine; single attempt, no automatic retry).'
+        : 'Trigger: manual run requested (does not shift the regular schedule or auto-retry).',
+    )
   }
 
   if (run.attempt > 1) {
@@ -372,7 +398,9 @@ export function buildRoutineTriggerPayload(
   }
 
   lines.push(
-    `When you finish (after scheduling any next run if needed), call \`complete_routine\` with \`routineId: "${routine.id}"\`, \`runId: "${run.id}"\`, and \`outcome: "success"\` or \`"failed"\` (plus optional \`summary\`, \`error\`, and \`retryable\`).`,
+    routine.scheduleKind === 'manual'
+      ? `When you finish, call \`complete_routine\` with \`routineId: "${routine.id}"\`, \`runId: "${run.id}"\`, and \`outcome: "success"\` or \`"failed"\` (plus optional \`summary\` and \`error\`).`
+      : `When you finish (after scheduling any next run if needed), call \`complete_routine\` with \`routineId: "${routine.id}"\`, \`runId: "${run.id}"\`, and \`outcome: "success"\` or \`"failed"\` (plus optional \`summary\`, \`error\`, and \`retryable\`).`,
   )
 
   const origin: Extract<MessageOrigin, { kind: 'system' }> = {
@@ -439,7 +467,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
 
   const toBotRoutineDto = (db: BotsDb, record: BotRoutineRecord, timezone: string): BotRoutine => {
     const activeRun = db.getActiveRoutineRun(record.id)
-    const pendingRetry = getPendingRetryJobPayload(record.id)
+    const pendingRetry = record.scheduleKind === 'manual' ? null : getPendingRetryJobPayload(record.id)
     const pendingRetryAttempt = pendingRetry && typeof pendingRetry.attempt === 'number' ? pendingRetry.attempt : null
     const status = deriveRoutineStatus(record, { activeRun, pendingRetryAttempt })
     const effectiveNextRunAt = resolveEffectiveRoutineNextRunAt(record, {
@@ -456,7 +484,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       timezone,
       activeRun,
       pendingRetryAttempt,
-      maxAttempts: ROUTINE_MAX_ATTEMPTS,
+      maxAttempts: record.scheduleKind === 'manual' ? 1 : ROUTINE_MAX_ATTEMPTS,
     }
   }
 
@@ -611,7 +639,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       routineId: routine.id,
       scheduledFor: params.scheduledFor,
       attempt: params.attempt,
-      maxAttempts: params.triggerKind === 'manual' ? 1 : ROUTINE_MAX_ATTEMPTS,
+      maxAttempts: params.triggerKind === 'manual' || routine.scheduleKind === 'manual' ? 1 : ROUTINE_MAX_ATTEMPTS,
       status: 'running',
       triggerKind: params.triggerKind,
       retryable: null,
@@ -714,6 +742,50 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
   }
 
+  const cancelQueuedRoutineRunInternal = (
+    db: BotsDb,
+    runId: string,
+    reason: string,
+    finishedAt: number,
+  ): string | null => {
+    inFlightRuns.delete(runId)
+    const run = db.getRoutineRun(runId)
+    if (!run || run.status !== 'running') return null
+
+    db.updateRoutineRun(runId, {
+      status: 'cancelled',
+      retryable: false,
+      error: reason,
+      finishedAt,
+    })
+
+    const routine = db.getRoutine(run.routineId)
+    if (!routine) return null
+
+    if (!db.getActiveRoutineRun(routine.id) && routine.lastRunStatus === 'running') {
+      db.updateRoutine(routine.id, {
+        lastRunAt: run.startedAt,
+        lastRunStatus: 'cancelled',
+        lastRunError: reason,
+        updatedAt: finishedAt,
+      })
+    }
+    db.pruneRoutineRuns(routine.id, { now: finishedAt })
+    return routine.botId
+  }
+
+  const cancelQueuedRoutineRun = (runId: string, reason = 'Cancelled before dispatch'): void => {
+    const db = options.getDb()
+    if (!db) {
+      inFlightRuns.delete(runId)
+      return
+    }
+    const botId = cancelQueuedRoutineRunInternal(db, runId, reason, now())
+    if (botId) {
+      broadcastBotRoutines(db, botId, currentTimezone())
+    }
+  }
+
   const finalizeRunInternal = (runId: string, settlement: RoutineTurnSettlement): void => {
     const db = options.getDb()
     const inFlight = inFlightRuns.get(runId)
@@ -727,6 +799,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const timezone = currentTimezone()
     const reported = inFlight?.reported ?? null
     const scheduleRevisionAtStart = inFlight?.scheduleRevisionAtStart
+    const routineAtSettle = db.getRoutine(run.routineId)
+    const isManualNonRetryable = run.triggerKind === 'manual' || routineAtSettle?.scheduleKind === 'manual'
 
     let finalStatus: 'succeeded' | 'failed' | 'cancelled'
     let finalSummary: string | null = reported?.summary ?? run.summary ?? null
@@ -745,21 +819,21 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       } else {
         finalStatus = 'failed'
         finalError = reported.error ?? 'Routine reported failure'
-        finalRetryable = reported.retryable !== false
+        finalRetryable = isManualNonRetryable ? false : reported.retryable !== false
       }
     } else if (settlement.turnError) {
       finalStatus = 'failed'
       const cleanErr = capDetail(settlement.turnError) ?? 'Unknown model error'
       finalError = cleanErr.startsWith('model_error:') ? cleanErr : `model_error: ${cleanErr}`
-      finalRetryable = true
+      finalRetryable = !isManualNonRetryable
     } else if (settlement.aborted) {
       finalStatus = 'failed'
       finalError = 'aborted'
-      finalRetryable = true
+      finalRetryable = !isManualNonRetryable
     } else {
       finalStatus = 'failed'
       finalError = 'completion_not_reported'
-      finalRetryable = true
+      finalRetryable = !isManualNonRetryable
     }
 
     const updatedRun =
@@ -771,7 +845,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
         finishedAt,
       }) ?? run
 
-    const routine = db.getRoutine(run.routineId)
+    const routine = routineAtSettle
     if (!routine) {
       if (inFlight?.botId) broadcastBotRoutines(db, inFlight.botId, timezone)
       return
@@ -790,8 +864,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const botChangedScheduleDuringTurn =
       scheduleRevisionAtStart !== undefined && refreshed.scheduleRevision !== scheduleRevisionAtStart
 
-    if (run.triggerKind === 'manual') {
-      // Manual run: does not shift scheduled occurrence or trigger automatic retries.
+    if (run.triggerKind === 'manual' || refreshed.scheduleKind === 'manual') {
+      // Manual run or manual (on-demand) routine: no schedule shift, auto-finish, or automatic retry.
       broadcastBotRoutines(db, refreshed.botId, timezone)
       return
     }
@@ -933,6 +1007,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
         if (!db.getBot(routine.botId)) {
           return { skipped: true, reason: 'bot-deleted' }
         }
+        if (routine.scheduleKind === 'manual') {
+          return { skipped: true, reason: 'routine-manual' }
+        }
         if (!isRoutineRunnable(routine)) {
           return { skipped: true, reason: 'routine-disabled' }
         }
@@ -1044,7 +1121,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       })
       db.pruneRoutineRuns(routine.id, { now: nowMs })
 
-      if (run.triggerKind === 'manual') continue
+      if (run.triggerKind === 'manual' || routine.scheduleKind === 'manual') continue
 
       if (isRoutineRunnable(routine) && run.attempt < run.maxAttempts) {
         const delayMs =
@@ -1100,6 +1177,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     // 2. Schedule all enabled routines and catch up overdue ones once.
     const enabledRoutines = db.listEnabledRoutines()
     for (const routine of enabledRoutines) {
+      if (routine.scheduleKind === 'manual') continue
       if (retryScheduledRoutines.has(routine.id)) continue
       if (!db.getBot(routine.botId)) continue
       affectedBots.add(routine.botId)
@@ -1191,6 +1269,10 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     for (const routine of allRoutines) {
       botIds.add(routine.botId)
       if (!isRoutineRunnable(routine)) continue
+      if (routine.scheduleKind === 'manual') {
+        // Manual (on-demand) routines have no schedule to recompute.
+        continue
+      }
       if (routine.scheduleKind === 'once') {
         // One-off routines keep their absolute UTC instant unchanged; display updates via broadcast.
         continue
@@ -1318,12 +1400,14 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       updatedAt: nowMs,
     })
 
-    upsertFireJob(created, {
-      runAt: scheduleRes.nextRunAt,
-      scheduledFor: scheduleRes.nextRunAt,
-      attempt: 1,
-      triggerKind: 'scheduled',
-    })
+    if (scheduleRes.scheduleKind !== 'manual' && scheduleRes.nextRunAt !== null) {
+      upsertFireJob(created, {
+        runAt: scheduleRes.nextRunAt,
+        scheduledFor: scheduleRes.nextRunAt,
+        attempt: 1,
+        triggerKind: 'scheduled',
+      })
+    }
 
     if (actor === 'user') {
       recordUserRoutineActivity(botId, 'Routine created', `${created.name} · ${scheduleRes.humanSchedule}`)
@@ -1372,6 +1456,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     let scheduleKind = existing.scheduleKind
     let runAt = existing.runAt
     let cronExpression = existing.cronExpression
+    let enabled = existing.enabled
     let nextRunAt = existing.nextRunAt
     let completedAt = existing.completedAt
     let failedAt = existing.failedAt
@@ -1388,17 +1473,27 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       cronExpression = scheduleRes.cronExpression
       previewRuns = scheduleRes.previewRuns
       scheduleRevision = existing.scheduleRevision + 1
-      // Updating with a valid future schedule clears auto-finished state while respecting explicit user disable.
       completedAt = null
       failedAt = null
-      nextRunAt = existing.enabled ? scheduleRes.nextRunAt : null
+      if (scheduleRes.scheduleKind === 'manual') {
+        // Converting to manual clears schedule state and forces enabled = true (always runnable).
+        enabled = true
+        nextRunAt = null
+      } else if (existing.scheduleKind === 'manual') {
+        // Converting manual -> once/cron enables and schedules the routine.
+        enabled = true
+        nextRunAt = scheduleRes.nextRunAt
+      } else {
+        // Updating a scheduled routine with a valid future schedule clears auto-finished state while respecting explicit user disable.
+        nextRunAt = existing.enabled ? scheduleRes.nextRunAt : null
+      }
     } else if (existing.scheduleKind === 'cron' && existing.cronExpression) {
       try {
         previewRuns = previewCronOccurrences(existing.cronExpression, timezone, nowMs, 3)
       } catch {
         previewRuns = []
       }
-    } else if (existing.runAt !== null) {
+    } else if (existing.scheduleKind === 'once' && existing.runAt !== null) {
       previewRuns = [existing.runAt]
     }
 
@@ -1408,6 +1503,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       scheduleKind,
       runAt,
       cronExpression,
+      enabled,
       nextRunAt,
       completedAt,
       failedAt,
@@ -1419,7 +1515,16 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
 
     if (scheduleChanged) {
-      if (isRoutineRunnable(updated) && updated.nextRunAt !== null) {
+      if (updated.scheduleKind === 'manual') {
+        cancelFireJob(updated.id)
+        const cancelledRunIds =
+          options.bots.cancelQueuedRoutinePrompts?.(botId, routineId, { excludeManual: true }) ?? []
+        if (Array.isArray(cancelledRunIds)) {
+          for (const cancelledRunId of cancelledRunIds) {
+            cancelQueuedRoutineRunInternal(db, cancelledRunId, 'Cancelled: routine converted to manual', nowMs)
+          }
+        }
+      } else if (isRoutineRunnable(updated) && updated.nextRunAt !== null) {
         upsertFireJob(updated, {
           runAt: updated.nextRunAt,
           scheduledFor: updated.nextRunAt,
@@ -1431,7 +1536,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       }
     }
 
-    const dto = toBotRoutineDto(db, updated, timezone)
+    const latestRecord = db.getRoutine(updated.id) ?? updated
+    const dto = toBotRoutineDto(db, latestRecord, timezone)
     if (actor === 'user') {
       recordUserRoutineActivity(botId, 'Routine updated', `${dto.name} · ${dto.humanSchedule}`)
     }
@@ -1452,6 +1558,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
     if (typeof enabled !== 'boolean') {
       throw new Error('"enabled" must be a boolean.')
+    }
+    if (existing.scheduleKind === 'manual') {
+      throw new Error(
+        `Manual routine "${existing.name}" has no schedule and cannot be enabled or paused; it is always runnable on demand via Run now.`,
+      )
     }
 
     const nowMs = now()
@@ -1597,7 +1708,14 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
   const completeRoutine = (
     botId: string,
     input: CompleteRoutineInput,
-  ): { ok: true; idempotent: boolean; outcome: 'success' | 'failed'; runId: string; routineId: string } => {
+  ): {
+    ok: true
+    idempotent: boolean
+    outcome: 'success' | 'failed'
+    runId: string
+    routineId: string
+    autoRetryEligible: boolean
+  } => {
     const db = requireDb()
     const routineId = typeof input?.routineId === 'string' ? input.routineId.trim() : ''
     const runId = typeof input?.runId === 'string' ? input.runId.trim() : ''
@@ -1621,6 +1739,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     if (run.status !== 'running') {
       throw new Error(`Run "${runId}" is already finalized with status "${run.status}".`)
     }
+
+    const isManualRun = routine.scheduleKind === 'manual' || run.triggerKind === 'manual'
+    const autoRetryEligible = !isManualRun
 
     let state = inFlightRuns.get(runId)
     if (!state) {
@@ -1649,12 +1770,13 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
         outcome,
         runId,
         routineId,
+        autoRetryEligible,
       }
     }
 
     const summary = capDetail(input.summary)
     const error = outcome === 'failed' ? capDetail(input.error) ?? 'Routine reported failure' : null
-    const retryable = outcome === 'failed' ? input.retryable !== false : null
+    const retryable = outcome === 'failed' ? (isManualRun ? false : input.retryable !== false) : null
 
     state.reported = {
       outcome,
@@ -1676,6 +1798,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       outcome,
       runId,
       routineId,
+      autoRetryEligible,
     }
   }
 
@@ -1724,6 +1847,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
   })
 
   const formatRoutineNextRunText = (routine: BotRoutine, timezone: string): string => {
+    if (routine.scheduleKind === 'manual') return 'none (manual)'
     if (routine.nextRunAt === null) return 'none'
     const formatted = formatLocalDateTimeWithZone(routine.nextRunAt, timezone)
     return routine.activeRun !== null ? `${formatted} (provisional)` : formatted
@@ -1732,7 +1856,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
   const formatRoutineSummaryBlock = (routine: BotRoutine, timezone: string): string => {
     const lines = [
       `- ${routine.name} (id: ${routine.id})`,
-      `  Status: ${routine.status}${routine.enabled ? '' : ' (disabled)'}`,
+      `  Status: ${routine.status}${routine.scheduleKind !== 'manual' && !routine.enabled ? ' (disabled)' : ''}`,
       `  Schedule: ${routine.humanSchedule}`,
     ]
     if (routine.scheduleKind === 'cron' && routine.cronExpression) {
@@ -1770,7 +1894,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Create a scheduled routine owned by this bot (or an owned direct team member when botId is passed by its team leader). Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }) or recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone.',
+        'Create a routine owned by this bot (or an owned direct team member when botId is passed by its team leader). Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }), recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone, or manual on-demand routines ({ kind: "manual" }) triggered only via Run now / run_routine_now.',
       parameters: {
         type: 'object',
         properties: {
@@ -1786,9 +1910,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           schedule: {
             type: 'object',
             description:
-              'Schedule object: { kind: "once", at: "YYYY-MM-DDTHH:mm" | ISO with offset } or { kind: "cron", expression: "<5-field cron>" }.',
+              'Schedule object: { kind: "once", at: "YYYY-MM-DDTHH:mm" | ISO with offset }, { kind: "cron", expression: "<5-field cron>" }, or { kind: "manual" } (on-demand, no schedule).',
             properties: {
-              kind: { type: 'string', enum: ['once', 'cron'] },
+              kind: { type: 'string', enum: ['once', 'cron', 'manual'] },
               at: { type: 'string', description: 'For kind="once": local YYYY-MM-DDTHH:mm[:ss] in profile timezone or ISO with offset.' },
               expression: { type: 'string', description: 'For kind="cron": standard 5-field cron expression in profile timezone.' },
             },
@@ -1819,7 +1943,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             `Created routine "${routine.name}" (id: ${routine.id})${targetSuffix}.`,
             `Schedule: ${routine.humanSchedule}`,
             `Timezone: ${tz}`,
-            `Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}`,
+            `Next run: ${formatRoutineNextRunText(routine, tz)}`,
           ]
           if (routine.scheduleKind === 'cron' && previewRuns.length > 1) {
             lines.push(
@@ -1961,7 +2085,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Update a routine’s name, instructions, and/or schedule for this bot (or an owned direct sub-bot via optional botId). Updating a completed or failed one-off routine with a future schedule re-arms it unless explicitly paused by the user.',
+        'Update a routine’s name, instructions, and/or schedule for this bot (or an owned direct sub-bot via optional botId). Supports converting between scheduled ({ kind: "once" | "cron" }) and manual on-demand ({ kind: "manual" }) routines. Updating a completed or failed one-off routine with a future schedule re-arms it unless explicitly paused by the user.',
       parameters: {
         type: 'object',
         properties: {
@@ -1971,9 +2095,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           instructions: { type: 'string', description: 'Updated routine instructions (1–20,000 chars).' },
           schedule: {
             type: 'object',
-            description: 'Updated schedule ({ kind: "once", at } or { kind: "cron", expression }).',
+            description: 'Updated schedule ({ kind: "once", at }, { kind: "cron", expression }, or { kind: "manual" }).',
             properties: {
-              kind: { type: 'string', enum: ['once', 'cron'] },
+              kind: { type: 'string', enum: ['once', 'cron', 'manual'] },
               at: { type: 'string' },
               expression: { type: 'string' },
             },
@@ -2002,7 +2126,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             `Updated routine "${routine.name}" (id: ${routine.id})${targetSuffix}.`,
             `Status: ${routine.status}`,
             `Schedule: ${routine.humanSchedule}`,
-            `Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}`,
+            `Next run: ${formatRoutineNextRunText(routine, tz)}`,
           ]
           if (routine.scheduleKind === 'cron' && previewRuns.length > 1) {
             lines.push(
@@ -2030,7 +2154,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Pause or resume one routine belonging to this bot (or an owned direct sub-bot via optional botId). Disabling cancels pending future fires and retries without aborting an active turn.',
+        'Pause or resume one scheduled routine belonging to this bot (or an owned direct sub-bot via optional botId). Disabling cancels pending future fires and retries without aborting an active turn. Manual (on-demand) routines are always runnable and cannot be paused or disabled.',
       parameters: {
         type: 'object',
         properties: {
@@ -2197,9 +2321,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           })
           const retryHint =
             res.outcome === 'failed'
-              ? args.retryable === false
-                ? ' Retries disabled (retryable: false).'
-                : ` Retries follow fixed backoff (${ROUTINE_RETRY_BACKOFF_MS.map(formatRetryBackoffLabel).join(', ')}) up to ${ROUTINE_MAX_ATTEMPTS} total attempts if enabled.`
+              ? !res.autoRetryEligible
+                ? ' No automatic retry for manual runs.'
+                : args.retryable === false
+                  ? ' Retries disabled (retryable: false).'
+                  : ` Retries follow fixed backoff (${ROUTINE_RETRY_BACKOFF_MS.map(formatRetryBackoffLabel).join(', ')}) up to ${ROUTINE_MAX_ATTEMPTS} total attempts if enabled.`
               : ''
           return {
             text: res.idempotent
@@ -2227,7 +2353,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const scheduledIds: string[] = []
     try {
       for (const routine of routines) {
-        if (!routine.enabled || routine.nextRunAt === null) continue
+        if (routine.scheduleKind === 'manual' || !routine.enabled || routine.nextRunAt === null) continue
         upsertFireJob(routine, {
           runAt: routine.nextRunAt,
           scheduledFor: routine.nextRunAt,
@@ -2264,6 +2390,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     onTimezoneChanged,
     onBotDeleted,
     onRoutineTurnSettled: finalizeRunInternal,
+    cancelQueuedRoutineRun,
     refreshRoutineTriggerForDispatch,
     listRoutines,
     getRoutine,

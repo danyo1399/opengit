@@ -307,9 +307,12 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
           origin.nextScheduledFor !== undefined
             ? origin.nextScheduledFor !== null
               ? `${origin.timezone ? formatLocalDateTimeWithZone(origin.nextScheduledFor, origin.timezone) : formatBotMessageTime(origin.nextScheduledFor)} (provisional)`
-              : origin.cronExpression || item.text?.includes('Next scheduled run: none (paused)')
-                ? 'None (paused)'
-                : 'None (one-off)'
+              : origin.scheduleLabel === 'Manual (run on demand)' ||
+                  item.text?.includes('Next scheduled run: none (manual)')
+                ? 'None (manual)'
+                : origin.cronExpression || item.text?.includes('Next scheduled run: none (paused)')
+                  ? 'None (paused)'
+                  : 'None (one-off)'
             : null
         return (
           <div

@@ -326,7 +326,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(33)
+    expect(BOTS_SCHEMA_VERSION).toBe(34)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -1275,6 +1275,36 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(tRoutineV2.preview).not.toContain('Note:')
     expect(tRoutineV2.preview).not.toContain('provisional')
     expect(tRoutineV2.wrappers).toContain('origin')
+
+    // Manual (on-demand) routine prompt format without Note: block parses instructions cleanly
+    const routineManualMsgs = msg([
+      {
+        role: 'user',
+        content: [
+          'Routine: Release preflight (id: r-manual)',
+          'Run: run-m1 (attempt 1 of 1)',
+          'Current time: 27 Dec 2026, 10:00 (Europe/London)',
+          'Schedule: Manual (run on demand)',
+          'Scheduled for: 27 Dec 2026, 10:00 (Europe/London) [manual run]',
+          'Next scheduled run: none (manual)',
+          'Trigger: manual run requested (on-demand routine; single attempt, no automatic retry).',
+          '',
+          'Instructions:',
+          'Run release smoke checks.',
+          '',
+          'When you finish, call `complete_routine` with `routineId: "r-manual"`, `runId: "run-m1"`, and `outcome: "success"` or `"failed"` (plus optional `summary` and `error`).',
+        ].join('\n'),
+      },
+    ])
+    const tRoutineManual = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: routineManualMsgs,
+    })
+    expect(tRoutineManual.kind).toBe('system')
+    expect(tRoutineManual.originKind).toBe('routine')
+    expect(tRoutineManual.originLabel).toBe('Routine: Release preflight')
+    expect(tRoutineManual.preview).toBe('Routine: Release preflight — Run release smoke checks.')
+    expect(tRoutineManual.preview).not.toContain('complete_routine')
 
     const bgJobMsgs = msg([
       { role: 'user', content: '[System message (Background job):]\n\nBuild finished with exit code 0.' },

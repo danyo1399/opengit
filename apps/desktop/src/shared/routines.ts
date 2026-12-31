@@ -12,11 +12,14 @@ export const ROUTINE_RETRY_BACKOFF_MS: readonly number[] = [60_000, 300_000]
 export const ROUTINE_RUN_RETENTION_MAX_PER_ROUTINE = 100
 export const ROUTINE_RUN_RETENTION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
-export type RoutineScheduleKind = 'once' | 'cron'
+export const MANUAL_ROUTINE_SCHEDULE_LABEL = 'Manual (run on demand)'
+
+export type RoutineScheduleKind = 'once' | 'cron' | 'manual'
 
 export type RoutineSchedule =
   | { kind: 'once'; at: string }
   | { kind: 'cron'; expression: string }
+  | { kind: 'manual' }
 
 export type RoutineRunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped'
 
@@ -269,11 +272,15 @@ export function formatCronScheduleHuman(expression: string, timezone?: string): 
  * Examples:
  * - `Once on 31 Dec 2026, 14:00 (Europe/London)`
  * - `Every day at 09:00 (Europe/London)`
+ * - `Manual (run on demand)`
  */
 export function formatRoutineSchedule(
   schedule: { scheduleKind: RoutineScheduleKind; runAt: number | null; cronExpression: string | null },
   timezone: string,
 ): string {
+  if (schedule.scheduleKind === 'manual') {
+    return MANUAL_ROUTINE_SCHEDULE_LABEL
+  }
   const tz = safeRoutineTimezone(timezone)
   if (schedule.scheduleKind === 'once') {
     if (typeof schedule.runAt === 'number' && Number.isFinite(schedule.runAt)) {
@@ -289,11 +296,16 @@ export function formatRoutineSchedule(
 
 /** Derive the display status for a routine row given its active run / retry state. */
 export function deriveRoutineStatus(
-  record: Pick<BotRoutineRecord, 'enabled' | 'completedAt' | 'failedAt'>,
+  record: Pick<BotRoutineRecord, 'enabled' | 'completedAt' | 'failedAt'> & {
+    scheduleKind?: RoutineScheduleKind
+  },
   options?: { activeRun?: BotRoutineRun | null; pendingRetryAttempt?: number | null },
 ): RoutineStatus {
   if (options?.activeRun && options.activeRun.status === 'running') {
     return 'running'
+  }
+  if (record.scheduleKind === 'manual') {
+    return 'active'
   }
   if (!record.enabled) {
     if (record.completedAt !== null) return 'completed'

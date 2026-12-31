@@ -68,6 +68,32 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
         pendingRetryAttempt: null,
         maxAttempts: 3,
       },
+      {
+        id: 'rtn-manual',
+        botId: 'ops',
+        name: 'Release preflight',
+        instructions: 'Run pre-release checks on demand.\nVerify changelog and build outputs.',
+        scheduleKind: 'manual',
+        runAt: null,
+        cronExpression: null,
+        enabled: true,
+        nextRunAt: null,
+        completedAt: null,
+        failedAt: null,
+        lastRunAt: Date.UTC(2026, 11, 26, 11, 0, 0),
+        lastRunStatus: 'failed',
+        lastRunError: 'Smoke check timed out',
+        lastRunSummary: 'Changelog verified before timeout.',
+        scheduleRevision: 0,
+        createdAt: Date.UTC(2026, 11, 22, 9, 0, 0),
+        updatedAt: Date.UTC(2026, 11, 26, 11, 0, 0),
+        status: 'active',
+        humanSchedule: 'Manual (run on demand)',
+        timezone,
+        activeRun: null,
+        pendingRetryAttempt: null,
+        maxAttempts: 1,
+      },
     ]
 
     const makeBotSummary = (): BotSummary => ({
@@ -144,6 +170,28 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
             triggerKind: 'scheduled',
           },
           at: Date.UTC(2026, 11, 26, 9, 0, 10),
+        },
+        {
+          kind: 'user',
+          id: '10b',
+          text: 'Routine: Release preflight (id: rtn-manual)\nRun: run-m1 (attempt 1 of 1)\nCurrent time: 26 Dec 2026, 11:00 (Europe/London)\nSchedule: Manual (run on demand)\nScheduled for: 26 Dec 2026, 11:00 (Europe/London) [manual run]\nNext scheduled run: none (manual)\nTrigger: manual run requested (on-demand routine; single attempt, no automatic retry).\n\nInstructions:\nRun pre-release checks on demand.',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            label: 'Routine: Release preflight',
+            routineId: 'rtn-manual',
+            routineName: 'Release preflight',
+            runId: 'run-m1',
+            attempt: 1,
+            maxAttempts: 1,
+            scheduleLabel: 'Manual (run on demand)',
+            scheduledFor: Date.UTC(2026, 11, 26, 11, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 11, 0, 0),
+            nextScheduledFor: null,
+            timezone: 'Europe/London',
+            triggerKind: 'manual',
+          },
+          at: Date.UTC(2026, 11, 26, 11, 0, 0),
         },
         {
           kind: 'assistant',
@@ -366,20 +414,20 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     )
     expect(await page.getByTestId('bot-routine-trigger').count()).toBe(0)
 
-    // 2. Overflow menu shows hiddenCount (2) and toggling reveals collapsed expandable <details> blocks
+    // 2. Overflow menu shows hiddenCount (3) and toggling reveals collapsed expandable <details> blocks
     await page.getByTestId('bot-menu').click()
     await expect.poll(() => page.getByTestId('bot-toggle-traces').innerText()).toContain(
-      'Show thinking & tool calls (2)',
+      'Show thinking & tool calls (3)',
     )
     await page.getByTestId('bot-toggle-traces').click()
     await expect
       .poll(() => page.getByTestId('bot-transcript-list').getAttribute('data-total-count'))
-      .toBe('3')
+      .toBe('4')
     await page.locator('.rw-transcript').evaluate((el) => {
       el.scrollTop = 0
       el.dispatchEvent(new Event('scroll'))
     })
-    await expect.poll(() => page.getByTestId('bot-routine-trigger').count()).toBe(2)
+    await expect.poll(() => page.getByTestId('bot-routine-trigger').count()).toBe(3)
 
     // Legacy routine trigger without new metadata renders cleanly without the new rows
     const legacyDetails = page.locator('[data-testid="bot-routine-trigger"][data-routine-id="rtn-legacy"] details')
@@ -389,6 +437,14 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     expect(await legacyDetails.getByTestId('bot-routine-trigger-current-time').count()).toBe(0)
     expect(await legacyDetails.getByTestId('bot-routine-trigger-cron').count()).toBe(0)
     expect(await legacyDetails.getByTestId('bot-routine-trigger-next-run').count()).toBe(0)
+
+    // Manual routine trigger renders Manual (run on demand) and None (manual) without Cron
+    const manualDetails = page.locator('[data-testid="bot-routine-trigger"][data-routine-id="rtn-manual"] details')
+    expect(await manualDetails.getAttribute('open')).toBeNull()
+    await manualDetails.locator('summary').click()
+    await expect.poll(() => manualDetails.getAttribute('open')).toBe('')
+    expect(await manualDetails.getByTestId('bot-routine-trigger-cron').count()).toBe(0)
+    expect(await manualDetails.getByTestId('bot-routine-trigger-next-run').innerText()).toBe('None (manual)')
 
     // New cron routine trigger renders Current time, Cron, and provisional Next scheduled run in routine timezone
     const details = page.locator('[data-testid="bot-routine-trigger"][data-routine-id="rtn-daily"] details')
@@ -412,18 +468,35 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     await page.getByTestId('bot-menu-routines').click()
     await page.getByTestId('bot-routines-view').waitFor()
     await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('Europe/London')
-    const row = page.getByTestId('bot-routine-row').first()
+    const row = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Morning brief' })
     await expect.poll(() => row.getByTestId('bot-routine-name').innerText()).toBe('Morning brief')
     await expect.poll(() => row.getByTestId('bot-routine-schedule').innerText()).toContain(
       'Every day at 09:00 (Europe/London)',
     )
 
-    // 4. Toggle switch disables and persists across reload
+    // Manual routine row: active despite last failed run, shows Manual (run on demand), omits toggle and Next run, keeps Run now / expand / Delete
+    const manualRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Release preflight' })
+    await expect.poll(() => manualRow.getByTestId('bot-routine-status').innerText()).toBe('Active')
+    expect(await manualRow.getByTestId('bot-routine-schedule').innerText()).toContain('Manual (run on demand)')
+    expect(await manualRow.getByTestId('bot-routine-toggle').count()).toBe(0)
+    expect(await manualRow.getByTestId('bot-routine-next-run').count()).toBe(0)
+    expect(await manualRow.getByTestId('bot-routine-last-error').innerText()).toContain('Smoke check timed out')
+    expect(await manualRow.getByTestId('bot-routine-run-now').isVisible()).toBe(true)
+    expect(await manualRow.getByTestId('bot-routine-delete').isVisible()).toBe(true)
+
+    // Ordering before pause: dated active cron first, then manual active routine
+    expect(await page.getByTestId('bot-routine-name').allInnerTexts()).toEqual(['Morning brief', 'Release preflight'])
+
+    // 4. Toggle switch disables cron routine -> manual active routine now sorts ahead of paused cron routine!
     const toggle = row.getByTestId('bot-routine-toggle')
     expect(await toggle.getAttribute('aria-checked')).toBe('true')
     await toggle.click()
     await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('false')
     await expect.poll(() => row.getByTestId('bot-routine-status').innerText()).toBe('Paused')
+    await expect.poll(() => page.getByTestId('bot-routine-name').allInnerTexts()).toEqual([
+      'Release preflight',
+      'Morning brief',
+    ])
 
     const sseReady = page.waitForResponse((res) => res.url().includes('/api/events') && res.status() === 200)
     await page.reload()
@@ -433,7 +506,12 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
     await page.getByTestId('bot-menu-routines').click()
     await expect
-      .poll(() => page.getByTestId('bot-routine-row').first().getByTestId('bot-routine-toggle').getAttribute('aria-checked'))
+      .poll(() =>
+        page
+          .locator('[data-testid="bot-routine-row"]', { hasText: 'Morning brief' })
+          .getByTestId('bot-routine-toggle')
+          .getAttribute('aria-checked'),
+      )
       .toBe('false')
     // Ensure EventSource onopen has settled before emitting SSE event
     await page.waitForTimeout(100)
@@ -494,7 +572,7 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     routines.push(pushedRoutine, pushedActiveOnce)
     eventBus.publish('bot.routines', { botId: 'ops', routines: [...routines], timezone })
 
-    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(3)
+    await expect.poll(() => page.getByTestId('bot-routine-row').count()).toBe(4)
     await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('America/New_York')
     const sseCronRow = page.locator('[data-testid="bot-routine-row"]', { hasText: 'Live SSE routine' })
     await expect.poll(() => sseCronRow.isVisible()).toBe(true)

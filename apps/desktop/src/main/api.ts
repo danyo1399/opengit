@@ -729,7 +729,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       deliverRoutineTrigger: (input) => bots.deliverRoutineTrigger(input),
       hasQueuedRoutinePrompt: (botId, routineId) => bots.hasQueuedRoutinePrompt(botId, routineId),
       hasPendingRoutineRun: (runId) => bots.hasPendingRoutineRun(runId),
-      cancelQueuedRoutinePrompts: (botId, routineId) => bots.cancelQueuedRoutinePrompts(botId, routineId),
+      cancelQueuedRoutinePrompts: (botId, routineId, opts) =>
+        bots.cancelQueuedRoutinePrompts(botId, routineId, opts),
       getBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
       getActiveTurnLineage: (botId) => bots.getActiveTurnLineage(botId),
     },

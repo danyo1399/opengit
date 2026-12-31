@@ -1,5 +1,6 @@
 import { CronExpressionParser } from 'cron-parser'
 import {
+  MANUAL_ROUTINE_SCHEDULE_LABEL,
   formatCronScheduleHuman,
   formatLocalDateTimeWithZone,
   safeRoutineTimezone,
@@ -377,6 +378,15 @@ export type RoutineScheduleValidationResult =
       previewRuns: number[]
       humanSchedule: string
     }
+  | {
+      ok: true
+      scheduleKind: 'manual'
+      runAt: null
+      cronExpression: null
+      nextRunAt: null
+      previewRuns: []
+      humanSchedule: string
+    }
   | { ok: false; error: string }
 
 export function validateRoutineSchedule(
@@ -388,10 +398,22 @@ export function validateRoutineSchedule(
   if (!schedule || typeof schedule !== 'object') {
     return {
       ok: false,
-      error: 'Schedule must be an object: { kind: "once", at: "..." } or { kind: "cron", expression: "..." }.',
+      error:
+        'Schedule must be an object: { kind: "once", at: "..." }, { kind: "cron", expression: "..." }, or { kind: "manual" }.',
     }
   }
   const obj = schedule as Partial<RoutineSchedule> & Record<string, unknown>
+  if (obj.kind === 'manual') {
+    return {
+      ok: true,
+      scheduleKind: 'manual',
+      runAt: null,
+      cronExpression: null,
+      nextRunAt: null,
+      previewRuns: [],
+      humanSchedule: MANUAL_ROUTINE_SCHEDULE_LABEL,
+    }
+  }
   if (obj.kind === 'once') {
     const parsed = parseOneOffSchedule(obj.at, tz, nowMs)
     if (!parsed.ok) return parsed
@@ -420,6 +442,6 @@ export function validateRoutineSchedule(
   }
   return {
     ok: false,
-    error: `Unsupported schedule kind "${String(obj.kind)}". Use "once" or "cron".`,
+    error: `Unsupported schedule kind "${String(obj.kind)}". Use "once", "cron", or "manual".`,
   }
 }

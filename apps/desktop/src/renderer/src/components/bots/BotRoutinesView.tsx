@@ -67,6 +67,7 @@ function RoutineRow({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
+  const isManual = routine.scheduleKind === 'manual'
   const autoFinished = isRoutineAutoFinished(routine)
   const isSwitchOn = routine.enabled && !autoFinished
   const switchDisabled = toggling || deleting || autoFinished
@@ -144,25 +145,27 @@ function RoutineRow({
           </span>
         </div>
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={isSwitchOn}
-          aria-label={`Toggle routine ${routine.name}`}
-          className={cx('og-bots__routine-switch', isSwitchOn && 'og-bots__routine-switch--on')}
-          disabled={switchDisabled}
-          onClick={() => void handleToggle()}
-          data-testid="bot-routine-toggle"
-          title={
-            autoFinished
-              ? `One-off routine ${routine.status}; ask the bot to reschedule it`
-              : isSwitchOn
-                ? 'Pause routine'
-                : 'Enable routine'
-          }
-        >
-          <span className="og-bots__routine-switch-thumb" aria-hidden />
-        </button>
+        {!isManual && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={isSwitchOn}
+            aria-label={`Toggle routine ${routine.name}`}
+            className={cx('og-bots__routine-switch', isSwitchOn && 'og-bots__routine-switch--on')}
+            disabled={switchDisabled}
+            onClick={() => void handleToggle()}
+            data-testid="bot-routine-toggle"
+            title={
+              autoFinished
+                ? `One-off routine ${routine.status}; ask the bot to reschedule it`
+                : isSwitchOn
+                  ? 'Pause routine'
+                  : 'Enable routine'
+            }
+          >
+            <span className="og-bots__routine-switch-thumb" aria-hidden />
+          </button>
+        )}
       </div>
 
       <div className="og-bots__routine-schedule" data-testid="bot-routine-schedule">
@@ -171,12 +174,14 @@ function RoutineRow({
       </div>
 
       <div className="og-bots__routine-meta">
-        <span data-testid="bot-routine-next-run">
-          <strong>Next:</strong>{' '}
-          {routine.nextRunAt !== null
-            ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
-            : 'Not scheduled'}
-        </span>
+        {!isManual && (
+          <span data-testid="bot-routine-next-run">
+            <strong>Next:</strong>{' '}
+            {routine.nextRunAt !== null
+              ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+              : 'Not scheduled'}
+          </span>
+        )}
         <span data-testid="bot-routine-last-run">
           <strong>Last:</strong>{' '}
           {routine.lastRunAt !== null

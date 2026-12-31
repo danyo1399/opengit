@@ -64,6 +64,7 @@ function RemoteRoutineRow({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
+  const isManual = routine.scheduleKind === 'manual'
   const autoFinished = isRoutineAutoFinished(routine)
   const isSwitchOn = routine.enabled && !autoFinished
   const switchDisabled = toggling || deleting || autoFinished
@@ -141,18 +142,20 @@ function RemoteRoutineRow({
           </span>
         </div>
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={isSwitchOn}
-          aria-label={`Toggle routine ${routine.name}`}
-          className={cx('rw-routine-switch', isSwitchOn && 'rw-routine-switch--on')}
-          disabled={switchDisabled}
-          onClick={() => void handleToggle()}
-          data-testid="bot-routine-toggle"
-        >
-          <span className="rw-routine-switch__thumb" aria-hidden />
-        </button>
+        {!isManual && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={isSwitchOn}
+            aria-label={`Toggle routine ${routine.name}`}
+            className={cx('rw-routine-switch', isSwitchOn && 'rw-routine-switch--on')}
+            disabled={switchDisabled}
+            onClick={() => void handleToggle()}
+            data-testid="bot-routine-toggle"
+          >
+            <span className="rw-routine-switch__thumb" aria-hidden />
+          </button>
+        )}
       </div>
 
       <div className="rw-routine-item__schedule" data-testid="bot-routine-schedule">
@@ -161,12 +164,14 @@ function RemoteRoutineRow({
       </div>
 
       <div className="rw-routine-item__meta">
-        <span data-testid="bot-routine-next-run">
-          <strong>Next:</strong>{' '}
-          {routine.nextRunAt !== null
-            ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
-            : 'Not scheduled'}
-        </span>
+        {!isManual && (
+          <span data-testid="bot-routine-next-run">
+            <strong>Next:</strong>{' '}
+            {routine.nextRunAt !== null
+              ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+              : 'Not scheduled'}
+          </span>
+        )}
         <span data-testid="bot-routine-last-run">
           <strong>Last:</strong>{' '}
           {routine.lastRunAt !== null

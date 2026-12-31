@@ -495,6 +495,40 @@ describe('Shared BotTranscriptItem & readOnly mode (Issue #179)', () => {
     expect(pausedCronHtml).toContain('None (paused)')
     expect(pausedCronHtml).not.toContain('style=')
 
+    // Manual (on-demand) routine trigger renders Manual (run on demand) and None (manual) without Cron.
+    const manualRoutineHtml = renderToStaticMarkup(
+      createElement(BotTranscriptItem, {
+        ...baseProps,
+        readOnly: true,
+        item: {
+          kind: 'user',
+          id: '15e',
+          text: 'Routine: Release checklist (id: rt-manual)\nRun: run-manual (attempt 1 of 1)\nSchedule: Manual (run on demand)\nNext scheduled run: none (manual)',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            routineId: 'rt-manual',
+            routineName: 'Release checklist',
+            runId: 'run-manual',
+            attempt: 1,
+            maxAttempts: 1,
+            scheduleLabel: 'Manual (run on demand)',
+            scheduledFor: Date.UTC(2026, 11, 26, 15, 0, 0),
+            triggeredAt: Date.UTC(2026, 11, 26, 15, 0, 0),
+            nextScheduledFor: null,
+            timezone: 'UTC',
+            triggerKind: 'manual',
+          },
+          at: Date.UTC(2026, 11, 26, 15, 0, 0),
+        },
+      }),
+    )
+    expect(manualRoutineHtml).toContain('Manual (run on demand)')
+    expect(manualRoutineHtml).not.toContain('data-testid="bot-routine-trigger-cron"')
+    expect(manualRoutineHtml).toContain('None (manual)')
+    expect(manualRoutineHtml).not.toContain('None (one-off)')
+    expect(manualRoutineHtml).not.toContain('style=')
+
     const noticeHtml = renderToStaticMarkup(
       createElement(BotTranscriptItem, {
         ...baseProps,

@@ -294,6 +294,7 @@ import {
   type DeliverBackgroundWakeOutcome,
 } from './botBackgroundJobs'
 import type {
+  CancelQueuedRoutinePromptsOptions,
   RoutineService,
   RoutineTriggerDispatchInput,
   RoutineTriggerDispatchResult,
@@ -896,7 +897,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   /** Check whether `runId` still has an undispatched trigger queued in the durable `bot.inbox`. */
   hasPendingRoutineRun: (runId: string) => boolean
   /** Cancel any still-queued durable `bot.inbox` triggers belonging to a deleted routine. */
-  cancelQueuedRoutinePrompts: (botId: string, routineId: string) => void
+  cancelQueuedRoutinePrompts: (
+    botId: string,
+    routineId: string,
+    options?: CancelQueuedRoutinePromptsOptions,
+  ) => string[]
   /** Access the underlying `BotsDb` handle (initializing it lazily if needed, returning `null` in degraded mode). */
   getDb: () => BotsDb | null
   /** Whether `bots.sqlite` is currently in degraded mode. */
@@ -4521,14 +4526,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { dispatched: false }
     }
 
-    // Routine guard: skip if the routine or run was deleted or already finalized.
-    if (item.kind === 'routine' && item.routine?.runId) {
-      const run = store.getRoutineRun(item.routine.runId)
-      const routine = store.getRoutine(item.routine.routineId)
-      if (!run || !routine || run.status !== 'running') {
-        ackClaim()
-        return { dispatched: false }
+    // Routine guard: skip if the routine or run was deleted, finalized, or converted to manual
+    // (defense-in-depth for stale queued scheduled/catch-up/retry triggers).
+    const initialRoutineCheck = checkRoutineInboxItemForDispatch(item, store)
+    if (initialRoutineCheck.skip) {
+      if (initialRoutineCheck.finalizeRunId) {
+        finalizeSkippedRoutineRun(initialRoutineCheck.finalizeRunId, initialRoutineCheck.reason)
       }
+      ackClaim()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+      broadcastList()
+      return { dispatched: false }
     }
 
     const existingLive = resolvedLive.get(botId)
@@ -4682,6 +4690,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (prepared.item.waitTaskId) {
       const waitTask = tryEnsureDb()?.getWaitTask(prepared.item.waitTaskId)
       if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+        ackClaim()
+        cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
+        broadcastList()
+        return { dispatched: false }
+      }
+    }
+    const postPrepareStore = tryEnsureDb()
+    if (postPrepareStore) {
+      const postPrepareRoutineCheck = checkRoutineInboxItemForDispatch(prepared.item, postPrepareStore)
+      if (postPrepareRoutineCheck.skip) {
+        if (postPrepareRoutineCheck.finalizeRunId) {
+          finalizeSkippedRoutineRun(postPrepareRoutineCheck.finalizeRunId, postPrepareRoutineCheck.reason)
+        }
         ackClaim()
         cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
         broadcastList()
@@ -7703,8 +7724,54 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return false
   }
 
-  function cancelQueuedRoutinePrompts(botId: string, routineId: string): void {
-    if (closed) return
+  function checkRoutineInboxItemForDispatch(
+    item: BotInboxItem,
+    store: BotsDb,
+  ): { skip: false } | { skip: true; reason: string; finalizeRunId?: string } {
+    if (item.kind !== 'routine' || !item.routine?.runId) {
+      return { skip: false }
+    }
+    const run = store.getRoutineRun(item.routine.runId)
+    const routine = store.getRoutine(item.routine.routineId)
+    if (!run || !routine || run.status !== 'running') {
+      return { skip: true, reason: 'missing-or-finalized' }
+    }
+    const triggerKind = item.routine.triggerKind ?? run.triggerKind
+    if (triggerKind !== 'manual' && routine.scheduleKind === 'manual') {
+      const revisionChanged =
+        item.routine.scheduleRevisionAtStart !== undefined &&
+        routine.scheduleRevision !== item.routine.scheduleRevisionAtStart
+      return {
+        skip: true,
+        finalizeRunId: run.id,
+        reason: revisionChanged ? 'Skipped: routine converted to manual' : 'Skipped: manual routine',
+      }
+    }
+    return { skip: false }
+  }
+
+  function finalizeSkippedRoutineRun(runId: string, reason: string): void {
+    const routineService = options.getRoutineService?.()
+    if (routineService && typeof routineService.cancelQueuedRoutineRun === 'function') {
+      routineService.cancelQueuedRoutineRun(runId, reason)
+      return
+    }
+    const store = tryEnsureDb()
+    if (!store) return
+    store.updateRoutineRun(runId, {
+      status: 'cancelled',
+      retryable: false,
+      error: reason,
+      finishedAt: now(),
+    })
+  }
+
+  function cancelQueuedRoutinePrompts(
+    botId: string,
+    routineId: string,
+    cancelOptions?: CancelQueuedRoutinePromptsOptions,
+  ): string[] {
+    if (closed) return []
     let queued: QueueMessage<BotInboxItem>[]
     try {
       queued = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
@@ -7713,8 +7780,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         limit: 200,
       })
     } catch {
-      return
+      return []
     }
+    const excludeManual = Boolean(cancelOptions?.excludeManual)
+    const cancelledRunIds: string[] = []
     let removedAny = false
     for (const msg of queued) {
       if (!isBotInboxItem(msg.payload)) continue
@@ -7724,9 +7793,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           msg.payload.origin.source === 'routine' &&
           msg.payload.origin.routineId === routineId)
       if (!matches) continue
+      const triggerKind =
+        msg.payload.routine?.triggerKind ??
+        (msg.payload.origin?.kind === 'system' && msg.payload.origin.source === 'routine'
+          ? msg.payload.origin.triggerKind
+          : undefined)
+      if (excludeManual && triggerKind === 'manual') continue
+      const runId =
+        msg.payload.routine?.runId ??
+        (msg.payload.origin?.kind === 'system' && msg.payload.origin.source === 'routine'
+          ? msg.payload.origin.runId
+          : undefined)
       try {
         if (inboxQueues.cancel(BOT_INBOX_QUEUE_NAME, msg.id)) {
           removedAny = true
+          if (runId) cancelledRunIds.push(runId)
           cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(msg.payload))
           emitQueuedEventForBot(botId, { type: 'queued_removed', id: msg.id })
         }
@@ -7738,6 +7819,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (getDurableQueuedCount(botId) === 0) blockedBots.delete(botId)
       broadcastList()
     }
+    return cancelledRunIds
   }
 
   async function deliverRoutineTrigger(input: RoutineTriggerDispatchInput): Promise<RoutineTriggerDispatchResult> {
@@ -10273,13 +10355,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     emit(session, event, { settledOrigin })
                     return
                   }
-                  if (nextClaimed.payload.kind === 'routine' && nextClaimed.payload.routine?.runId) {
-                    const run = store.getRoutineRun(nextClaimed.payload.routine.runId)
-                    if (!run || run.status !== 'running' || !store.getRoutine(nextClaimed.payload.routine.routineId)) {
-                      inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
-                      emit(session, event, { settledOrigin })
-                      return
+                  const nextRoutineCheck = checkRoutineInboxItemForDispatch(nextClaimed.payload, store)
+                  if (nextRoutineCheck.skip) {
+                    if (nextRoutineCheck.finalizeRunId) {
+                      finalizeSkippedRoutineRun(nextRoutineCheck.finalizeRunId, nextRoutineCheck.reason)
                     }
+                    inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                    cleanupUnlinkedAttachments(
+                      session.botId,
+                      newlyCreatedAttachmentIdsOfItem(nextClaimed.payload),
+                      nextClaimed.id,
+                    )
+                    emit(session, event, { settledOrigin })
+                    broadcastList()
+                    return
                   }
                   if (nextClaimed.payload.waitTaskId) {
                     const waitTask = tryEnsureDb()?.getWaitTask(nextClaimed.payload.waitTaskId)
@@ -10318,6 +10407,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   if (prepared.item.waitTaskId) {
                     const waitTask = tryEnsureDb()?.getWaitTask(prepared.item.waitTaskId)
                     if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+                      try {
+                        inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                      } catch {
+                        // Ignore during shutdown.
+                      }
+                      cleanupUnlinkedAttachments(
+                        session.botId,
+                        prepared.newlyCreatedAttachmentIds,
+                        nextClaimed.id,
+                      )
+                      emit(session, event, { settledOrigin })
+                      broadcastList()
+                      return
+                    }
+                  }
+                  const postPrepareStore = tryEnsureDb()
+                  if (postPrepareStore) {
+                    const postPrepareRoutineCheck = checkRoutineInboxItemForDispatch(prepared.item, postPrepareStore)
+                    if (postPrepareRoutineCheck.skip) {
+                      if (postPrepareRoutineCheck.finalizeRunId) {
+                        finalizeSkippedRoutineRun(postPrepareRoutineCheck.finalizeRunId, postPrepareRoutineCheck.reason)
+                      }
                       try {
                         inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
                       } catch {
@@ -12510,6 +12621,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const claimedBy = claimed.claimedBy
       let reservedMessageId: number | undefined
       const payload = normalizeBotInboxItem(claimed.payload) ?? claimed.payload
+
+      const steerStore = tryEnsureDb()
+      if (steerStore) {
+        const steerRoutineCheck = checkRoutineInboxItemForDispatch(payload, steerStore)
+        if (steerRoutineCheck.skip) {
+          if (steerRoutineCheck.finalizeRunId) {
+            finalizeSkippedRoutineRun(steerRoutineCheck.finalizeRunId, steerRoutineCheck.reason)
+          }
+          try {
+            inboxQueues.ack(claimed.id, { claimedBy })
+          } catch {
+            // Ignore during shutdown.
+          }
+          cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(payload), claimed.id)
+          emitQueuedEventForBot(botId, { type: 'queued_removed', id: claimed.id })
+          broadcastList()
+          return
+        }
+      }
 
       if (payload.origin?.kind === 'bot') {
         const store = ensureDb()
