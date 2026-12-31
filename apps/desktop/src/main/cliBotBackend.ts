@@ -50,6 +50,9 @@ import {
 import { normalizeAntigravityNativeToolCall } from '../shared/antigravityTools'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
+  OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
+  OPENGIT_CLI_BOT_MCP_SERVER_KEY,
+  OPENGIT_CLI_BOT_PLUGIN_NAME,
   cliBotHarnessDisplayName,
   type BotCliHarnessId,
   type BotCliHarnessInfo,
@@ -91,13 +94,14 @@ import { findExecutable } from './tooling'
 
 const log = logger('cli-bot-backend')
 
-/** Workspace plugin directory name staged inside `<botHome>/.agents/plugins/`. */
-export const OPENGIT_CLI_BOT_PLUGIN_NAME = 'opengit-bot'
-/** MCP server key inside `<botHome>/.agents/plugins/opengit-bot/mcp_config.json`. */
-export const OPENGIT_CLI_BOT_MCP_SERVER_KEY = 'tools'
-/** Antigravity's namespaced server name for plugin `opengit-bot` + server `tools`. */
+export {
+  OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
+  OPENGIT_CLI_BOT_MCP_SERVER_KEY,
+  OPENGIT_CLI_BOT_PLUGIN_NAME,
+}
+/** Antigravity's namespaced server names for plugin `opengit-bot` + server `tools`. */
 const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
-  `${OPENGIT_CLI_BOT_PLUGIN_NAME}_${OPENGIT_CLI_BOT_MCP_SERVER_KEY}`,
+  OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
   OPENGIT_CLI_BOT_MCP_SERVER_KEY,
   OPENGIT_CLI_BOT_PLUGIN_NAME,
   'opengit-bot-tools',

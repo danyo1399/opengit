@@ -311,6 +311,14 @@ export type BotBackendKind = (typeof BOT_BACKEND_KINDS)[number]
 export const SUPPORTED_CLI_BOT_HARNESSES = ['antigravity'] as const
 export type BotCliHarnessId = (typeof SUPPORTED_CLI_BOT_HARNESSES)[number]
 
+/** Workspace plugin directory name staged inside `<botHome>/.agents/plugins/`. */
+export const OPENGIT_CLI_BOT_PLUGIN_NAME = 'opengit-bot'
+/** MCP server key inside `<botHome>/.agents/plugins/opengit-bot/mcp_config.json`. */
+export const OPENGIT_CLI_BOT_MCP_SERVER_KEY = 'tools'
+/** Antigravity's namespaced MCP server name for plugin `opengit-bot` + server `tools`. */
+export const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME =
+  `${OPENGIT_CLI_BOT_PLUGIN_NAME}_${OPENGIT_CLI_BOT_MCP_SERVER_KEY}` as const
+
 /** Supported Antigravity CLI `--effort` values. */
 export const ANTIGRAVITY_CLI_REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export type AntigravityCliReasoningEffort = (typeof ANTIGRAVITY_CLI_REASONING_EFFORTS)[number]
@@ -3259,7 +3267,7 @@ export interface BotAgentsMdData {
   section?: string | null
   maxSubBotDepth?: number
   backend?: BotBackendKind
-  cliHarnessId?: BotCliHarnessId | null
+  cliHarnessId?: BotCliHarnessId | (string & {}) | null
   cliModel?: string | null
   cliReasoningEffort?: string | null
   model?: AiModelRef | null
@@ -3279,6 +3287,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const parentId = bot.parentBotId?.trim() || ''
   const section = normalizeSectionNameForAgentsMd(bot.section)
   const isCliBot = bot.backend === 'cli-agent'
+  const cliHarnessId = bot.cliHarnessId?.trim() || null
   const lines = ['---', `id: ${formatYamlScalar(bot.id)}`, `name: ${formatYamlScalar(bot.name.trim())}`, `created: ${created}`]
   if (parentId) {
     lines.push(`parent: ${formatYamlScalar(parentId)}`)
@@ -3288,8 +3297,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   }
   if (isCliBot) {
     lines.push(`backend: ${formatYamlScalar('cli-agent')}`)
-    if (bot.cliHarnessId) {
-      lines.push(`harness: ${formatYamlScalar(bot.cliHarnessId)}`)
+    if (cliHarnessId) {
+      lines.push(`harness: ${formatYamlScalar(cliHarnessId)}`)
     }
     if (bot.cliModel?.trim()) {
       lines.push(`cliModel: ${formatYamlScalar(bot.cliModel.trim())}`)
@@ -3405,14 +3414,20 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     )
   }
   sections.push(subBotLines.join('\n'))
-  sections.push(
-    [
-      '## OpenGit tools',
-      '',
-      '- Tools: repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), tasks (`list_tasks`/`get_task`/`cancel_task`), CLI agents (`watch_cli_agent` over polling).',
-      '- CLI agents: call `list_cli_agent_templates`, then `start_cli_agent` with an assigned `template` ID (preferred) or unique name; raw harness/custom-command and per-call overrides are prohibited.',
-    ].join('\n'),
-  )
+  const openGitToolsLines = [
+    '## OpenGit tools',
+    '',
+    ...(isCliBot
+      ? [
+          cliHarnessId === 'antigravity'
+            ? `- All OpenGit bot tools are exposed via the local \`${OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME}\` MCP server (invoke via \`call_mcp_tool\` when lazy-loaded).`
+            : '- All OpenGit bot tools are exposed via your local OpenGit MCP server (invoke via MCP when lazy-loaded).',
+        ]
+      : []),
+    '- Tools: repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), tasks (`list_tasks`/`get_task`/`cancel_task`), CLI agents (`watch_cli_agent` over polling).',
+    '- CLI agents: call `list_cli_agent_templates`, then `start_cli_agent` with an assigned `template` ID (preferred) or unique name; raw harness/custom-command and per-call overrides are prohibited.',
+  ]
+  sections.push(openGitToolsLines.join('\n'))
   sections.push(
     [
       '## Scheduled routines',

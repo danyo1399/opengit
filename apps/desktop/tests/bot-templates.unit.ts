@@ -423,7 +423,7 @@ describe('Shared Bot Templates validators & selector resolution (TR-2)', () => {
     if (!dup.ok) expect(dup.code).toBe('template_ambiguous')
   })
 
-  it('renders ## Instructions after ## About and keeps AGENTS.md static guidance <= 275 words across all variants', () => {
+  it('renders ## Instructions after ## About and keeps AGENTS.md static guidance within word caps (Pi <= 275, CLI <= 295)', () => {
     const variants = [
       { backend: 'pi' as const, parentBotId: null },
       { backend: 'pi' as const, parentBotId: 'owner-bot', parentBotName: 'Lead' },
@@ -452,7 +452,7 @@ describe('Shared Bot Templates validators & selector resolution (TR-2)', () => {
         .slice(guidanceStart)
         .replace(/You are a team member[\s\S]*?(?=\n\n## OpenGit tools)/, '')
       const words = cleaned.trim().split(/\s+/).filter(Boolean)
-      expect(words.length).toBeLessThanOrEqual(275)
+      expect(words.length).toBeLessThanOrEqual(v.backend === 'cli-agent' ? 295 : 275)
     }
   })
 })

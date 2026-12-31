@@ -29,6 +29,9 @@ import {
   redactCliBotLaunchCommand,
 } from '../src/shared/agents'
 import {
+  OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
+  OPENGIT_CLI_BOT_MCP_SERVER_KEY,
+  OPENGIT_CLI_BOT_PLUGIN_NAME,
   renderBotAgentsMd,
   validateBotBackendCreateConfig,
   validateCliBotModel,
@@ -43,6 +46,9 @@ import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import {
+  OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME as BACKEND_ANTIGRAVITY_MCP_SERVER_NAME,
+  OPENGIT_CLI_BOT_MCP_SERVER_KEY as BACKEND_CLI_BOT_MCP_SERVER_KEY,
+  OPENGIT_CLI_BOT_PLUGIN_NAME as BACKEND_CLI_BOT_PLUGIN_NAME,
   POSIX_BOT_HOOK_RELAY_SCRIPT,
   WIN_BOT_HOOK_RELAY_SCRIPT,
   canonicalizeToolInputForCorrelation,
@@ -556,7 +562,16 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       })
     })
 
-    it('renders CLI-backed AGENTS.md with backend metadata, rules/skills, and no Pi chat-history.jsonl instructions', () => {
+    it('shares OpenGit CLI MCP server constants between shared/bots and main/cliBotBackend', () => {
+      expect(OPENGIT_CLI_BOT_PLUGIN_NAME).toBe('opengit-bot')
+      expect(OPENGIT_CLI_BOT_MCP_SERVER_KEY).toBe('tools')
+      expect(OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME).toBe('opengit-bot_tools')
+      expect(BACKEND_CLI_BOT_PLUGIN_NAME).toBe(OPENGIT_CLI_BOT_PLUGIN_NAME)
+      expect(BACKEND_CLI_BOT_MCP_SERVER_KEY).toBe(OPENGIT_CLI_BOT_MCP_SERVER_KEY)
+      expect(BACKEND_ANTIGRAVITY_MCP_SERVER_NAME).toBe(OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME)
+    })
+
+    it('renders CLI-backed AGENTS.md with backend metadata, MCP tool guidance, rules/skills, and no Pi chat-history.jsonl instructions', () => {
       const md = renderBotAgentsMd({
         id: 'bot-cli-1',
         name: 'Video Bot',
@@ -582,6 +597,70 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(md).toContain('video-check')
       expect(md).not.toContain('chat-history.jsonl')
       expect(md).toContain('bot_search_history')
+
+      const openGitToolsSection = md.slice(md.indexOf('## OpenGit tools'), md.indexOf('## Scheduled routines'))
+      expect(openGitToolsSection).toContain(`\`${OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME}\``)
+      expect(openGitToolsSection).toContain('`call_mcp_tool`')
+      expect(openGitToolsSection).toMatch(/lazy-loaded/i)
+
+      const staticGuidance = md.slice(md.indexOf('## Conversation history and rules'), md.indexOf('## Rules'))
+      const staticWords = staticGuidance.trim().split(/\s+/).filter(Boolean)
+      expect(staticWords.length).toBeLessThanOrEqual(295)
+    })
+
+    it('renders generic local MCP server guidance for CLI-backed bots with omitted, null, or non-Antigravity cliHarnessId', () => {
+      for (const harness of [undefined, null, 'future-harness'] as const) {
+        const md = renderBotAgentsMd({
+          id: 'bot-cli-generic',
+          name: 'Generic CLI Bot',
+          about: 'Runs on another CLI harness.',
+          createdAt: 1_766_000_000_000,
+          backend: 'cli-agent',
+          ...(harness !== undefined ? { cliHarnessId: harness } : {}),
+        })
+        const openGitToolsSection = md.slice(md.indexOf('## OpenGit tools'), md.indexOf('## Scheduled routines'))
+        expect(openGitToolsSection).toMatch(/local OpenGit MCP server/i)
+        expect(openGitToolsSection).toMatch(/lazy-loaded/i)
+        expect(md).not.toContain(OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME)
+        expect(md).not.toContain('call_mcp_tool')
+
+        const guidanceStart = md.indexOf('## Conversation history and rules')
+        const guidanceWords = md.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+        expect(guidanceWords.length).toBeLessThanOrEqual(295)
+      }
+    })
+
+    it('leaves Pi-backed AGENTS.md unchanged without CLI MCP server guidance and within 275 static guidance words', () => {
+      const piExplicit = renderBotAgentsMd({
+        id: 'bot-pi-1',
+        name: 'Pi Bot',
+        about: 'Built-in Pi assistant.',
+        createdAt: 1_766_000_000_000,
+        backend: 'pi',
+      })
+      const piDefault = renderBotAgentsMd({
+        id: 'bot-pi-1',
+        name: 'Pi Bot',
+        about: 'Built-in Pi assistant.',
+        createdAt: 1_766_000_000_000,
+      })
+      expect(piExplicit).toBe(piDefault)
+      expect(piExplicit).toContain('chat-history.jsonl')
+      expect(piExplicit).not.toContain(OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME)
+      expect(piExplicit).not.toContain('call_mcp_tool')
+      expect(piExplicit).not.toContain('local OpenGit MCP server')
+      expect(piExplicit).toContain(
+        [
+          '## OpenGit tools',
+          '',
+          '- Tools: repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), tasks (`list_tasks`/`get_task`/`cancel_task`), CLI agents (`watch_cli_agent` over polling).',
+          '- CLI agents: call `list_cli_agent_templates`, then `start_cli_agent` with an assigned `template` ID (preferred) or unique name; raw harness/custom-command and per-call overrides are prohibited.',
+        ].join('\n'),
+      )
+
+      const guidanceStart = piExplicit.indexOf('## Conversation history and rules')
+      const guidanceWords = piExplicit.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+      expect(guidanceWords.length).toBeLessThanOrEqual(275)
     })
   })
 
