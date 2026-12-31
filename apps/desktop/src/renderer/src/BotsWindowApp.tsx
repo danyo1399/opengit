@@ -137,6 +137,7 @@ export default function BotsWindowApp() {
   useAppEvent('bots:conversation-cleared', (payload) => useBots.getState().observeConversationCleared(payload))
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
   useAppEvent('bots:team', (payload) => useBots.getState().observeTeamEvent(payload))
+  useAppEvent('bots:team-cards', (payload) => useBots.getState().observeTeamCardsEvent(payload))
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
   useAppEvent('bots:skill-library', (payload) => useBots.getState().observeSkillLibraryChanged(payload))

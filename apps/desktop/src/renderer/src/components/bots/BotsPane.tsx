@@ -37,6 +37,7 @@ import {
   FolderPlus,
   GripVertical,
   Hourglass,
+  Kanban,
   ListTodo,
   LoaderCircle,
   MessagesSquare,
@@ -140,6 +141,7 @@ import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
+import { BotBoardsView } from './BotBoardsView'
 import { BotMembersView } from './BotMembersView'
 import { BotTeamView } from './BotTeamView'
 import { BotKnowledgeView } from './BotKnowledgeView'
@@ -534,6 +536,11 @@ export function BotListView({
               label: 'Open team',
               icon: <MessagesSquare />,
               onSelect: () => void openBot(bot.id, { subView: 'team' }),
+            },
+            {
+              label: 'Boards',
+              icon: <Kanban />,
+              onSelect: () => void openBot(bot.id, { subView: 'boards' }),
             },
             {
               label: 'Members',
@@ -1493,7 +1500,7 @@ function BotChatView({
     const requested = consumePendingSubView()
     const initialView =
       requested &&
-      ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null) &&
+      ((requested !== 'team' && requested !== 'boards' && requested !== 'members') || bot.parentBotId === null) &&
       (requested !== 'terminal' || bot.backend === 'cli-agent')
         ? requested
         : 'chat'
@@ -1539,7 +1546,7 @@ function BotChatView({
     const requested = consumePendingSubView()
     if (
       requested &&
-      ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null) &&
+      ((requested !== 'team' && requested !== 'boards' && requested !== 'members') || bot.parentBotId === null) &&
       (requested !== 'terminal' || bot.backend === 'cli-agent')
     ) {
       switchSubView(requested)
@@ -2205,6 +2212,12 @@ function BotChatView({
               onSelect: () => switchSubView((prev) => (prev === 'team' ? 'chat' : 'team')),
             },
             {
+              label: 'Boards',
+              icon: <Kanban />,
+              checked: activeSubView === 'boards',
+              onSelect: () => switchSubView((prev) => (prev === 'boards' ? 'chat' : 'boards')),
+            },
+            {
               label: teamMemberCount > 0 ? `Members (${teamMemberCount})` : 'Members',
               icon: <Users />,
               checked: activeSubView === 'members',
@@ -2470,6 +2483,18 @@ function BotChatView({
               />
             )}
           </span>
+        )}
+        {isRootBot && (
+          <IconButton
+            icon={Kanban}
+            label="Boards"
+            tip="View team boards"
+            size="sm"
+            active={activeSubView === 'boards'}
+            aria-pressed={activeSubView === 'boards'}
+            onClick={() => switchSubView((prev) => (prev === 'boards' ? 'chat' : 'boards'))}
+            data-testid="bot-boards-toggle"
+          />
         )}
         {isRootBot && (
           <IconButton
@@ -2741,6 +2766,8 @@ function BotChatView({
         />
       ) : activeSubView === 'team' && isRootBot ? (
         <BotTeamView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'boards' && isRootBot ? (
+        <BotBoardsView bot={bot} onBack={() => switchSubView('chat')} />
       ) : activeSubView === 'members' && isRootBot ? (
         <BotMembersView bot={bot} onBack={() => switchSubView('team')} />
       ) : activeSubView === 'attachments' ? (

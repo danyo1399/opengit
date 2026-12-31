@@ -43,6 +43,7 @@ import {
   parseDirectBotMessageReplyTo,
   type BotAttachmentKind,
   type BotAttachmentRecord,
+  type BotTeamCardsLiveEventPayload,
   type BotBuiltinGroupCollapseState,
   type BotTeamDetail,
   type BotTeamEvent,
@@ -534,6 +535,7 @@ export interface RemoteWebSseEventMap {
   'bots:event': { botId: string; event: AgentChatEvent }
   'bots:conversation-cleared': BotConversationClearedEvent
   'bots:team': BotTeamLiveEventPayload
+  'bots:team-cards': BotTeamCardsLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }
   'bots:skill-library': SkillLibraryChangedEvent
@@ -741,6 +743,20 @@ export function sanitizeBotTeamLiveEventForWeb(
   return {
     ...rest,
     event: sanitizeBotTeamEventForWeb(event),
+  }
+}
+
+/** Return minimal sanitized `bot.teamCards` / `bots:team-cards` SSE invalidation payload. */
+export function sanitizeBotTeamCardsLiveEventForWeb(
+  payload: BotTeamCardsLiveEventPayload,
+): BotTeamCardsLiveEventPayload {
+  return {
+    teamId: payload.teamId,
+    seq: payload.seq,
+    type: payload.type,
+    boardId: payload.boardId ?? null,
+    cardId: payload.cardId ?? null,
+    at: payload.at,
   }
 }
 

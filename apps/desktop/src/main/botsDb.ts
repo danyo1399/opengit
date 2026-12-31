@@ -162,6 +162,7 @@ import {
 } from '../shared/botTemplates'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
 import { createBotTemplatesDb, type BotTemplatesDb } from './botTemplatesDb'
+import { createBotTeamCardsDb, type BotTeamCardsDb } from './botTeamCardsDb'
 import { createSkillLibraryDb, type SkillLibraryDb } from './skillLibraryDb'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
 import {
@@ -426,7 +427,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 37
+export const BOTS_SCHEMA_VERSION = 38
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -1321,6 +1322,7 @@ export interface BotsDb {
   readonly metrics: BotMetricsStore
   readonly skillLibrary: SkillLibraryDb
   readonly botTemplates: BotTemplatesDb
+  readonly teamCards: BotTeamCardsDb
   getJournalMode(): string
   getSchemaVersion(): number
   listBots(): BotRecord[]
@@ -4032,6 +4034,126 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 38,
+    description:
+      'Add event-sourced Team Cards tables (bot_team_card_events and rebuildable board/column/card/assignee/comment projections)',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_team_card_events (
+          team_id             TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          seq                 INTEGER NOT NULL,
+          type                TEXT NOT NULL,
+          actor_kind          TEXT NOT NULL CHECK (actor_kind IN ('bot', 'user')),
+          actor_bot_id        TEXT,
+          actor_name_at_event TEXT NOT NULL,
+          board_id            TEXT,
+          column_id           TEXT,
+          card_id             TEXT,
+          payload             TEXT NOT NULL,
+          at                  INTEGER NOT NULL,
+          PRIMARY KEY (team_id, seq)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_events_team_board_seq
+          ON bot_team_card_events(team_id, board_id, seq);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_events_team_card_seq
+          ON bot_team_card_events(team_id, card_id, seq);
+
+        CREATE TABLE IF NOT EXISTS bot_team_boards (
+          id          TEXT PRIMARY KEY,
+          team_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          name        TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          color       TEXT,
+          archived    INTEGER NOT NULL DEFAULT 0,
+          version     INTEGER NOT NULL DEFAULT 1,
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL,
+          archived_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_boards_team_archived_updated
+          ON bot_team_boards(team_id, archived, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_team_board_columns (
+          id          TEXT PRIMARY KEY,
+          team_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id    TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          name        TEXT NOT NULL,
+          rank        INTEGER NOT NULL,
+          color       TEXT,
+          archived    INTEGER NOT NULL DEFAULT 0,
+          version     INTEGER NOT NULL DEFAULT 1,
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL,
+          archived_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_board_columns_board_archived_rank
+          ON bot_team_board_columns(board_id, archived, rank ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_board_columns_team
+          ON bot_team_board_columns(team_id, board_id);
+
+        CREATE TABLE IF NOT EXISTS bot_team_cards (
+          id          TEXT PRIMARY KEY,
+          team_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id    TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          column_id   TEXT NOT NULL REFERENCES bot_team_board_columns(id) ON DELETE CASCADE,
+          rank        INTEGER NOT NULL,
+          title       TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          labels_json TEXT NOT NULL DEFAULT '[]',
+          archived    INTEGER NOT NULL DEFAULT 0,
+          version     INTEGER NOT NULL DEFAULT 1,
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL,
+          archived_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_cards_column_archived_rank
+          ON bot_team_cards(column_id, archived, rank ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_cards_board_archived_updated
+          ON bot_team_cards(board_id, archived, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_cards_team_archived_updated
+          ON bot_team_cards(team_id, archived, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_assignees (
+          team_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          card_id        TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          bot_id         TEXT NOT NULL,
+          name_at_assign TEXT NOT NULL,
+          assigned_at    INTEGER NOT NULL,
+          PRIMARY KEY (card_id, bot_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_assignees_team_bot
+          ON bot_team_card_assignees(team_id, bot_id);
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_comments (
+          id                   TEXT PRIMARY KEY,
+          team_id              TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id             TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          card_id              TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          author_kind          TEXT NOT NULL CHECK (author_kind IN ('bot', 'user')),
+          author_bot_id        TEXT,
+          author_name_at_event TEXT NOT NULL,
+          body                 TEXT NOT NULL,
+          created_at           INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_comments_card_created
+          ON bot_team_card_comments(card_id, created_at ASC, id ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_comments_team
+          ON bot_team_card_comments(team_id, card_id);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -4105,6 +4227,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const metrics = createBotMetricsStore(db)
   const skillLibrary = createSkillLibraryDb(db)
   const botTemplates = createBotTemplatesDb(db)
+  const teamCards = createBotTeamCardsDb(db)
 
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
@@ -5509,6 +5632,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     metrics,
     skillLibrary,
     botTemplates,
+    teamCards,
     getJournalMode() {
       const row = db.prepare('PRAGMA journal_mode').get()
       return String(row?.journal_mode ?? '').toLowerCase()

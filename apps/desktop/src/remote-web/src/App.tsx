@@ -42,6 +42,7 @@ import {
   FileText,
   GripVertical,
   Hourglass,
+  Kanban,
   KeyRound,
   ListTodo,
   LoaderCircle,
@@ -120,6 +121,7 @@ import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotOverflowSheet } from './components/BotOverflowSheet'
 import { BotRowActionMenu } from './components/BotRowActionMenu'
 import { MembersSubView } from './components/MembersSubView'
+import { BoardsSubView } from './components/BoardsSubView'
 import { TeamSubView } from './components/TeamSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
@@ -1664,6 +1666,7 @@ function BotListPanel({
           degraded={Boolean(degraded)}
           onOpenChat={(targetId) => void openBot(targetId, { origin: 'list' })}
           onOpenTeam={(targetId) => void openBot(targetId, { subView: 'team' })}
+          onOpenBoards={(targetId) => void openBot(targetId, { subView: 'boards' })}
           onOpenMembers={(targetId) => void openBot(targetId, { subView: 'members' })}
           onMarkRead={(targetId) => void markRead(targetId)}
           onTogglePin={(target) => void setBotPinned(target.id, !target.pinned)}
@@ -1963,7 +1966,7 @@ function BotChatPanel({
     jumpSeqRef.current++
     const requested = consumePendingSubView()
     const initialView =
-      requested && ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null)
+      requested && ((requested !== 'team' && requested !== 'boards' && requested !== 'members') || bot.parentBotId === null)
         ? requested
         : 'chat'
     activeSubViewRef.current = initialView
@@ -1991,7 +1994,7 @@ function BotChatPanel({
   useEffect(() => {
     if (!pendingSubView) return
     const requested = consumePendingSubView()
-    if (requested && ((requested !== 'team' && requested !== 'members') || bot.parentBotId === null)) {
+    if (requested && ((requested !== 'team' && requested !== 'boards' && requested !== 'members') || bot.parentBotId === null)) {
       if (requested !== 'chat') {
         setPinsOpen(false)
         setSearchOpen(false)
@@ -2788,6 +2791,19 @@ function BotChatPanel({
             {isRootBot && (
               <button
                 type="button"
+                className={cx('rw-icon-btn', activeSubView === 'boards' && 'rw-icon-btn--active')}
+                aria-label="Boards"
+                title="Boards"
+                aria-pressed={activeSubView === 'boards'}
+                data-testid="bot-boards-toggle"
+                onClick={() => switchSubView(activeSubView === 'boards' ? 'chat' : 'boards')}
+              >
+                <Kanban className="rw-icon" aria-hidden />
+              </button>
+            )}
+            {isRootBot && (
+              <button
+                type="button"
                 className={cx('rw-icon-btn', activeSubView === 'members' && 'rw-icon-btn--active')}
                 aria-label={
                   teamMemberCount > 0
@@ -3059,6 +3075,11 @@ function BotChatPanel({
 
       {activeSubView === 'team' && isRootBot ? (
         <TeamSubView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+        />
+      ) : activeSubView === 'boards' && isRootBot ? (
+        <BoardsSubView
           bot={bot}
           onBack={() => switchSubView('chat')}
         />

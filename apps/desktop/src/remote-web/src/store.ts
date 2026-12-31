@@ -27,6 +27,7 @@ import {
   sortBotSummariesForList,
   transcriptHasMessageId,
   type BotBuiltinGroupCollapseState,
+  type BotTeamCardsLiveEventPayload,
   type BotTeamDetail,
   type BotTeamEventFilter,
   type BotTeamLiveEventPayload,
@@ -237,6 +238,8 @@ export interface RemoteBotsStore {
   teamErrorById: Record<string, string | null>
   teamQueryById: Record<string, { filter: BotTeamEventFilter; query: string }>
   teamLastViewedSeqById: Record<string, number>
+  teamCardsRevisionByTeam: Record<string, number>
+  teamCardsLastEventByTeam: Record<string, BotTeamCardsLiveEventPayload>
 
   toasts: RemoteToast[]
 
@@ -480,6 +483,8 @@ const INITIAL_DATA_STATE = {
   teamErrorById: {} as Record<string, string | null>,
   teamQueryById: {} as Record<string, { filter: BotTeamEventFilter; query: string }>,
   teamLastViewedSeqById: {} as Record<string, number>,
+  teamCardsRevisionByTeam: {} as Record<string, number>,
+  teamCardsLastEventByTeam: {} as Record<string, BotTeamCardsLiveEventPayload>,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0, activeTasks: 0 }
@@ -1222,6 +1227,20 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             const activeQuery = get().teamQueryById[teamId]
             void get().loadTeam(teamId, activeQuery)
           }
+          return
+        }
+        if (name === 'bots:team-cards') {
+          const ev = payload as BotTeamCardsLiveEventPayload
+          set((state) => ({
+            teamCardsRevisionByTeam: {
+              ...state.teamCardsRevisionByTeam,
+              [ev.teamId]: (state.teamCardsRevisionByTeam[ev.teamId] ?? 0) + 1,
+            },
+            teamCardsLastEventByTeam: {
+              ...state.teamCardsLastEventByTeam,
+              [ev.teamId]: ev,
+            },
+          }))
           return
         }
         if (name === 'bots:event') {
@@ -2457,6 +2476,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const teamErrorById = { ...state.teamErrorById }
         const teamQueryById = { ...state.teamQueryById }
         const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
+        const teamCardsRevisionByTeam = { ...state.teamCardsRevisionByTeam }
+        const teamCardsLastEventByTeam = { ...state.teamCardsLastEventByTeam }
         let expandedParentIds = state.expandedParentIds
         let expandedCloned = false
         for (const id of deletedIds) {
@@ -2516,6 +2537,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           delete teamErrorById[id]
           delete teamQueryById[id]
           delete teamLastViewedSeqById[id]
+          delete teamCardsRevisionByTeam[id]
+          delete teamCardsLastEventByTeam[id]
         }
         return {
           bots: state.bots.filter((bot) => !deletedSet.has(bot.id)),
@@ -2565,6 +2588,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           teamErrorById,
           teamQueryById,
           teamLastViewedSeqById,
+          teamCardsRevisionByTeam,
+          teamCardsLastEventByTeam,
           ...(expandedCloned ? { expandedParentIds } : {}),
           activeBotId:
             state.activeBotId && deletedSet.has(state.activeBotId)

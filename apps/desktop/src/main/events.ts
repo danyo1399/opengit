@@ -1536,6 +1536,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'bot.cliTerminalData': 'bots:cli-terminal-data',
   'bot.cliTerminalState': 'bots:cli-terminal-state',
   'bot.team': 'bots:team',
+  'bot.teamCards': 'bots:team-cards',
   'bot.list': 'bots:list',
   'bot.attachments': 'bots:attachments',
   'bot.knowledge': 'bots:knowledge',

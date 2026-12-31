@@ -9,6 +9,7 @@ import {
   BotMessageSquare,
   CheckCheck,
   FolderInput,
+  Kanban,
   MessagesSquare,
   Pencil,
   Pin,
@@ -25,6 +26,7 @@ export interface BotRowActionMenuProps {
   degraded: boolean
   onOpenChat: (botId: string) => void
   onOpenTeam: (botId: string) => void
+  onOpenBoards?: (botId: string) => void
   onOpenMembers: (botId: string) => void
   onMarkRead: (botId: string) => void
   onTogglePin: (bot: RemoteWebBotSummary) => void
@@ -40,6 +42,7 @@ export function BotRowActionMenu({
   degraded,
   onOpenChat,
   onOpenTeam,
+  onOpenBoards,
   onOpenMembers,
   onMarkRead,
   onTogglePin,
@@ -130,6 +133,22 @@ export function BotRowActionMenu({
               <span className="rw-menu-item__label">
                 Team{teamMemberCount > 0 ? ` (${teamMemberCount})` : ''}
               </span>
+            </button>
+          )}
+
+          {!isSubBot && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rw-menu-item"
+              data-testid="bot-context-boards"
+              onClick={() => {
+                onClose({ restoreFocus: false })
+                onOpenBoards?.(bot.id)
+              }}
+            >
+              <Kanban className="rw-icon" aria-hidden />
+              <span className="rw-menu-item__label">Boards</span>
             </button>
           )}
 

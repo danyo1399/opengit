@@ -14,6 +14,7 @@ import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSumma
 import type {
   BotAttachmentRecord,
   BotBuiltinGroupCollapseState,
+  BotTeamCardsLiveEventPayload,
   BotTeamLiveEventPayload,
   BotCliHarnessInfo,
   BotConversationClearedEvent,
@@ -1295,6 +1296,8 @@ export interface AppEvents {
   'bots:cli-terminal-state': CliBotTerminalStateEvent
   /** A top-level bot team appended a new immutable activity event. */
   'bots:team': BotTeamLiveEventPayload
+  /** A top-level bot team appended a new immutable Team Cards event. */
+  'bots:team-cards': BotTeamCardsLiveEventPayload
   /** A bot's durable attachment store changed (added, extracted, or deleted). */
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
   /** A bot's saved knowledge entries (rules, skills, or memories) or memory tags changed. */

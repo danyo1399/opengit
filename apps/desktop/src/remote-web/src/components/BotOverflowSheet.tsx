@@ -19,6 +19,7 @@ import {
   Eye,
   EyeOff,
   FolderInput,
+  Kanban,
   ListTodo,
   LogOut,
   MessagesSquare,
@@ -226,6 +227,29 @@ export function BotOverflowSheet({
                     </span>
                   </span>
                   <span className="rw-overflow-tile__label">Team</span>
+                </button>
+              )}
+
+              {isRootBot && (
+                <button
+                  type="button"
+                  className={cx(
+                    'rw-overflow-tile',
+                    activeSubView === 'boards' && 'rw-overflow-tile--active',
+                  )}
+                  aria-current={activeSubView === 'boards' ? 'page' : undefined}
+                  aria-label="Boards"
+                  data-testid="bot-menu-boards"
+                  data-active={activeSubView === 'boards' ? 'true' : 'false'}
+                  onClick={() => {
+                    onClose({ restoreFocus: false })
+                    onSelectSubView(activeSubView === 'boards' ? 'chat' : 'boards')
+                  }}
+                >
+                  <span className="rw-overflow-tile__top">
+                    <Kanban className="rw-icon" aria-hidden />
+                  </span>
+                  <span className="rw-overflow-tile__label">Boards</span>
                 </button>
               )}
 

@@ -123,6 +123,7 @@ export interface EventMap {
   'bot.cliTerminalData': AppEvents['bots:cli-terminal-data']
   'bot.cliTerminalState': AppEvents['bots:cli-terminal-state']
   'bot.team': AppEvents['bots:team']
+  'bot.teamCards': AppEvents['bots:team-cards']
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']

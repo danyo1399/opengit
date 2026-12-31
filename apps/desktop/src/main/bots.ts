@@ -326,6 +326,8 @@ import {
   type SearchTeamToolResult,
   type TeamDeliveryRecord,
 } from './botCommunication'
+import { createBotTeamCardsService } from './botTeamCards'
+import { registerTeamCardBotTools } from './botTeamCardTools'
 import {
   canBotRespondToDirectSender,
   canCreateSubBot,
@@ -724,6 +726,8 @@ export interface CreateBotsApiOptions {
   emitTasksEvent?: (payload: AppEvents['bots:tasks']) => void
   /** Optional broadcaster override for `bots:skill-library` events in unit tests outside Electron. */
   emitSkillLibraryEvent?: (payload: AppEvents['bots:skill-library']) => void
+  /** Optional broadcaster override for `bots:team-cards` events in unit tests outside Electron. */
+  emitTeamCardsEvent?: (payload: AppEvents['bots:team-cards']) => void
   /** Optional override for the default `~/.agents/skills` external skill source folder (used in tests). */
   defaultExternalSkillsDir?: string | null
   /** Optional toggle for external skill source filesystem watching (defaults to true). */
@@ -996,6 +1000,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:cli-terminal-data'
       | 'bots:cli-terminal-state'
       | 'bots:team'
+      | 'bots:team-cards'
       | 'bots:list'
       | 'bots:attachments'
       | 'bots:knowledge'
@@ -1018,6 +1023,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.cliTerminalState', payload as AppEvents['bots:cli-terminal-state'])
       } else if (event === 'bots:team') {
         options.eventBus.publish('bot.team', payload as AppEvents['bots:team'])
+      } else if (event === 'bots:team-cards') {
+        options.eventBus.publish('bot.teamCards', payload as AppEvents['bots:team-cards'])
       } else if (event === 'bots:list') {
         options.eventBus.publish('bot.list', payload as AppEvents['bots:list'])
       } else if (event === 'bots:attachments') {
@@ -1040,6 +1047,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } else if (options.emitEvent) {
         options.emitEvent(event as never, payload as never)
       } else if (!options.eventBus) {
+        broadcast(event, payload)
+      }
+      return
+    }
+    if (event === 'bots:team-cards') {
+      if (options.emitTeamCardsEvent) {
+        options.emitTeamCardsEvent(payload as AppEvents['bots:team-cards'])
+      } else if (!options.eventBus && !options.emitEvent) {
         broadcast(event, payload)
       }
       return
@@ -1076,6 +1091,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:cli-terminal-data'
       | 'bots:cli-terminal-state'
       | 'bots:team'
+      | 'bots:team-cards'
       | 'bots:list'
       | 'bots:attachments'
       | 'bots:knowledge'
@@ -2146,6 +2162,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       throw new Error(degradedErrorMessage(degradedState!))
     }
     return store
+  }
+
+  const teamCardsService = createBotTeamCardsService({
+    getDb: () => (closed ? null : tryEnsureDb()),
+    now,
+    onEvent: (payload) => {
+      try {
+        emitAppEvent('bots:team-cards', payload)
+      } catch (error) {
+        log.debug('failed to emit bots:team-cards event', {
+          teamId: payload.teamId,
+          seq: payload.seq,
+          error,
+        })
+      }
+    },
+  })
+
+  function userCardsCaller(teamId: string) {
+    return { kind: 'user' as const, teamId, userName: userContext.name || 'You' }
   }
 
   function botsRootDir(): string {
@@ -11225,6 +11261,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         searchTeam: searchTeamForTool,
         notifyUser: deliverUserNotification,
       })
+      registerTeamCardBotTools(registry, { teamCards: teamCardsService })
       registerSubBotTools(registry, {
         maxDepth: maxSubBotDepth,
         listBotTemplates: listBotTemplatesFromTool,
@@ -14755,6 +14792,58 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     },
 
+    async listTeamBoards(teamId, queryOptions) {
+      return teamCardsService.listBoards(userCardsCaller(teamId), queryOptions)
+    },
+    async getTeamBoard(teamId, boardId, queryOptions) {
+      return teamCardsService.getBoard(userCardsCaller(teamId), boardId, queryOptions)
+    },
+    async listTeamCards(teamId, queryOptions) {
+      return teamCardsService.listCards(userCardsCaller(teamId), queryOptions)
+    },
+    async getTeamCard(teamId, cardId) {
+      return teamCardsService.getCard(userCardsCaller(teamId), cardId)
+    },
+    async getTeamCardHistory(teamId, cardId, queryOptions) {
+      return teamCardsService.getCardHistory(userCardsCaller(teamId), cardId, queryOptions)
+    },
+    async createTeamBoard(teamId, input) {
+      return teamCardsService.createBoard(userCardsCaller(teamId), input)
+    },
+    async updateTeamBoard(teamId, boardId, input) {
+      return teamCardsService.updateBoard(userCardsCaller(teamId), boardId, input)
+    },
+    async setTeamBoardArchived(teamId, boardId, input) {
+      return teamCardsService.setBoardArchived(userCardsCaller(teamId), boardId, input)
+    },
+    async createTeamColumn(teamId, boardId, input) {
+      return teamCardsService.createColumn(userCardsCaller(teamId), boardId, input)
+    },
+    async updateTeamColumn(teamId, columnId, input) {
+      return teamCardsService.updateColumn(userCardsCaller(teamId), columnId, input)
+    },
+    async moveTeamColumn(teamId, columnId, input) {
+      return teamCardsService.moveColumn(userCardsCaller(teamId), columnId, input)
+    },
+    async setTeamColumnArchived(teamId, columnId, input) {
+      return teamCardsService.setColumnArchived(userCardsCaller(teamId), columnId, input)
+    },
+    async createTeamCard(teamId, input) {
+      return teamCardsService.createCard(userCardsCaller(teamId), input)
+    },
+    async updateTeamCard(teamId, cardId, input) {
+      return teamCardsService.updateCard(userCardsCaller(teamId), cardId, input)
+    },
+    async moveTeamCard(teamId, cardId, input) {
+      return teamCardsService.moveCard(userCardsCaller(teamId), cardId, input)
+    },
+    async setTeamCardArchived(teamId, cardId, input) {
+      return teamCardsService.setCardArchived(userCardsCaller(teamId), cardId, input)
+    },
+    async addTeamCardComment(teamId, cardId, input) {
+      return teamCardsService.addComment(userCardsCaller(teamId), cardId, input)
+    },
+
     async getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null> {
       const store = tryEnsureDb()
       if (!store) return null
@@ -15384,6 +15473,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       searchTeam: searchTeamForTool,
       notifyUser: deliverUserNotification,
     })
+    registerTeamCardBotTools(sharedCatalog, { teamCards: teamCardsService })
     registerSubBotTools(sharedCatalog, {
       maxDepth: maxSubBotDepth,
       listBotTemplates: listBotTemplatesFromTool,

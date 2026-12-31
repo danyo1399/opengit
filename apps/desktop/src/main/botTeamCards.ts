@@ -1,0 +1,1195 @@
+/**
+ * Shared Team Cards / Boards domain service backing:
+ * - all 17 Pi & CLI MCP bot tools (`botTeamCardTools.ts`),
+ * - Desktop IPC (`BotsApi` in `bots.ts`), and
+ * - Remote Web REST endpoints (`remoteWebServer.ts`).
+ *
+ * Enforces flat-team scoping, leader-vs-member authorization, non-spoofable
+ * actor attribution, input validation & bounds, active-member assignee
+ * resolution (with deleted-member snapshot preservation), degraded-DB guards,
+ * and minimal sanitized `bots:team-cards` live invalidation broadcasts.
+ */
+import {
+  BOT_BOARD_DESCRIPTION_MAX_BYTES,
+  BOT_BOARD_NAME_MAX_CHARS,
+  BOT_CARD_COMMENT_MAX_BYTES,
+  BOT_CARD_DESCRIPTION_MAX_BYTES,
+  BOT_CARD_MAX_ASSIGNEES,
+  BOT_CARD_TITLE_MAX_CHARS,
+  BOT_COLUMN_NAME_MAX_CHARS,
+  BotTeamCardError,
+  formatTeamCardEventSummary,
+  projectTeamCardActor,
+  projectTeamCardAssignee,
+  validateCardLabels,
+  validateMarkdownBoundedText,
+  validateOptionalColorToken,
+  validateSingleLineBoundedText,
+  type AddTeamCardCommentInput,
+  type BotCardColorToken,
+  type BotTeamBoardColumnRecord,
+  type BotTeamBoardColumnView,
+  type BotTeamBoardDetail,
+  type BotTeamBoardRecord,
+  type BotTeamBoardSummary,
+  type BotTeamCardActor,
+  type BotTeamCardAssigneeRecord,
+  type BotTeamCardCommentView,
+  type BotTeamCardDetail,
+  type BotTeamCardEvent,
+  type BotTeamCardHistoryItem,
+  type BotTeamCardHistoryPage,
+  type BotTeamCardSummary,
+  type BotTeamCardsListPage,
+  type BotTeamCardsLiveEventPayload,
+  type BotTeamBoardsListResult,
+  type CreateTeamBoardInput,
+  type CreateTeamCardInput,
+  type CreateTeamColumnInput,
+  type GetTeamBoardOptions,
+  type GetTeamCardHistoryOptions,
+  type ListTeamBoardsOptions,
+  type ListTeamCardsOptions,
+  type MoveTeamCardInput,
+  type MoveTeamColumnInput,
+  type SetTeamBoardArchivedInput,
+  type SetTeamCardArchivedInput,
+  type SetTeamColumnArchivedInput,
+  type StoredCardAssigneeSnapshot,
+  type UpdateTeamBoardInput,
+  type UpdateTeamCardInput,
+  type UpdateTeamColumnInput,
+} from '../shared/botCards'
+import {
+  matchBotCandidatesByRef,
+  parseBotTargetInput,
+} from '../shared/botHandles'
+import { listTeamMembers, resolveBotTeamId } from '../shared/botTeams'
+import type { BotRecord, BotsDb } from './botsDb'
+
+export type BotTeamCardsCaller =
+  | { kind: 'bot'; callerBotId: string }
+  | { kind: 'user'; teamId: string; userName?: string }
+
+export interface BotTeamCardsServiceOptions {
+  /** Return active `BotsDb` handle, or `null` when unavailable/degraded. */
+  getDb: () => BotsDb | null
+  /** Optional clock override for deterministic tests. */
+  now?: () => number
+  /** Optional live-event callback emitted after committed mutations. */
+  onEvent?: (payload: BotTeamCardsLiveEventPayload) => void
+}
+
+export interface BotTeamCardsService {
+  listBoards(caller: BotTeamCardsCaller, options?: ListTeamBoardsOptions): BotTeamBoardsListResult
+  getBoard(caller: BotTeamCardsCaller, boardId: string, options?: GetTeamBoardOptions): BotTeamBoardDetail
+  listCards(caller: BotTeamCardsCaller, options?: ListTeamCardsOptions): BotTeamCardsListPage
+  getCard(caller: BotTeamCardsCaller, cardId: string): BotTeamCardDetail
+  getCardHistory(
+    caller: BotTeamCardsCaller,
+    cardId: string,
+    options?: GetTeamCardHistoryOptions,
+  ): BotTeamCardHistoryPage
+
+  createBoard(caller: BotTeamCardsCaller, input: CreateTeamBoardInput): BotTeamBoardDetail
+  updateBoard(caller: BotTeamCardsCaller, boardId: string, input: UpdateTeamBoardInput): BotTeamBoardSummary
+  setBoardArchived(
+    caller: BotTeamCardsCaller,
+    boardId: string,
+    input: SetTeamBoardArchivedInput,
+  ): BotTeamBoardSummary
+
+  createColumn(
+    caller: BotTeamCardsCaller,
+    boardId: string,
+    input: CreateTeamColumnInput,
+  ): BotTeamBoardColumnView
+  updateColumn(
+    caller: BotTeamCardsCaller,
+    columnId: string,
+    input: UpdateTeamColumnInput,
+  ): BotTeamBoardColumnView
+  moveColumn(
+    caller: BotTeamCardsCaller,
+    columnId: string,
+    input: MoveTeamColumnInput,
+  ): BotTeamBoardDetail
+  setColumnArchived(
+    caller: BotTeamCardsCaller,
+    columnId: string,
+    input: SetTeamColumnArchivedInput,
+  ): BotTeamBoardColumnView
+
+  createCard(caller: BotTeamCardsCaller, input: CreateTeamCardInput): BotTeamCardDetail
+  updateCard(caller: BotTeamCardsCaller, cardId: string, input: UpdateTeamCardInput): BotTeamCardDetail
+  moveCard(caller: BotTeamCardsCaller, cardId: string, input: MoveTeamCardInput): BotTeamCardDetail
+  setCardArchived(
+    caller: BotTeamCardsCaller,
+    cardId: string,
+    input: SetTeamCardArchivedInput,
+  ): BotTeamCardDetail
+  addComment(
+    caller: BotTeamCardsCaller,
+    cardId: string,
+    input: AddTeamCardCommentInput,
+  ): { comment: BotTeamCardCommentView; card: BotTeamCardDetail }
+}
+
+interface ResolvedTeamContext {
+  db: BotsDb
+  teamId: string
+  actor: BotTeamCardActor
+  isLeaderOrUser: boolean
+  teamMembers: BotRecord[]
+  currentNameById: Map<string, string>
+}
+
+export function createBotTeamCardsService(
+  options: BotTeamCardsServiceOptions,
+): BotTeamCardsService {
+  const now = options.now ?? (() => Date.now())
+
+  function requireDbForWrite(): BotsDb {
+    const db = options.getDb()
+    if (!db) {
+      throw new BotTeamCardError(
+        'degraded',
+        'Bots database is unavailable (degraded mode, writes disabled).',
+      )
+    }
+    return db
+  }
+
+  function requireDbForRead(): BotsDb {
+    const db = options.getDb()
+    if (!db) {
+      throw new BotTeamCardError(
+        'degraded',
+        'Bots database is unavailable (degraded mode).',
+      )
+    }
+    return db
+  }
+
+  function resolveContext(
+    caller: BotTeamCardsCaller,
+    mode: 'read' | 'write',
+    requireLeaderForBot = false,
+  ): ResolvedTeamContext {
+    const db = mode === 'write' ? requireDbForWrite() : requireDbForRead()
+    const allBots = db.listBots()
+
+    if (caller.kind === 'user') {
+      const teamId = caller.teamId.trim()
+      const leader = allBots.find((b) => b.id === teamId)
+      if (!leader) {
+        throw new BotTeamCardError('not_found', `Team "${teamId}" was not found.`)
+      }
+      if (leader.parentBotId !== null) {
+        throw new BotTeamCardError(
+          'forbidden',
+          'Team Boards are scoped to the team leader bot (sub-bots share their leader’s boards).',
+        )
+      }
+      const teamMembers = listTeamMembers(leader.id, allBots)
+      const currentNameById = new Map<string, string>(
+        teamMembers.map((m) => [m.id, m.name]),
+      )
+      return {
+        db,
+        teamId: leader.id,
+        actor: {
+          actorKind: 'user',
+          actorBotId: null,
+          actorNameAtEvent: caller.userName?.trim() || 'You',
+        },
+        isLeaderOrUser: true,
+        teamMembers,
+        currentNameById,
+      }
+    }
+
+    const callerBot = allBots.find((b) => b.id === caller.callerBotId)
+    if (!callerBot) {
+      throw new BotTeamCardError('not_found', 'Calling bot was not found.')
+    }
+    const teamId = resolveBotTeamId(callerBot.id, allBots)
+    if (!teamId) {
+      throw new BotTeamCardError('not_found', 'Calling bot does not belong to an active team.')
+    }
+    const isLeader = callerBot.parentBotId === null
+    if (requireLeaderForBot && !isLeader) {
+      throw new BotTeamCardError(
+        'forbidden',
+        'Only the team leader may create, edit, reorder, archive, or restore boards and columns. Team members may read boards and manage cards and comments.',
+      )
+    }
+
+    const teamMembers = listTeamMembers(teamId, allBots)
+    const currentNameById = new Map<string, string>(
+      teamMembers.map((m) => [m.id, m.name]),
+    )
+    return {
+      db,
+      teamId,
+      actor: {
+        actorKind: 'bot',
+        actorBotId: callerBot.id,
+        actorNameAtEvent: callerBot.name?.trim() || callerBot.id,
+      },
+      isLeaderOrUser: isLeader,
+      teamMembers,
+      currentNameById,
+    }
+  }
+
+  function emitLiveEvent(ev: BotTeamCardEvent): void {
+    options.onEvent?.({
+      teamId: ev.teamId,
+      seq: ev.seq,
+      type: ev.type,
+      boardId: ev.boardId,
+      cardId: ev.cardId,
+      at: ev.at,
+    })
+  }
+
+  function toBoardSummary(
+    board: BotTeamBoardRecord,
+    counts: { columnCount: number; activeColumnCount: number; cardCount: number; activeCardCount: number },
+  ): BotTeamBoardSummary {
+    return {
+      ...board,
+      ...counts,
+    }
+  }
+
+  function toCardSummary(
+    card: {
+      id: string
+      teamId: string
+      boardId: string
+      columnId: string
+      rank: number
+      title: string
+      description: string
+      labels: string[]
+      archived: boolean
+      version: number
+      createdAt: number
+      updatedAt: number
+      archivedAt: number | null
+    },
+    assignees: BotTeamCardAssigneeRecord[],
+    commentCount: number,
+    currentNameById: ReadonlyMap<string, string>,
+  ): BotTeamCardSummary {
+    return {
+      id: card.id,
+      teamId: card.teamId,
+      boardId: card.boardId,
+      columnId: card.columnId,
+      rank: card.rank,
+      title: card.title,
+      hasDescription: card.description.trim().length > 0,
+      labels: [...card.labels],
+      assignees: assignees.map((a) =>
+        projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameById),
+      ),
+      commentCount,
+      archived: card.archived,
+      version: card.version,
+      createdAt: card.createdAt,
+      updatedAt: card.updatedAt,
+      archivedAt: card.archivedAt,
+    }
+  }
+
+  function buildBoardDetail(
+    ctx: ResolvedTeamContext,
+    boardId: string,
+    includeArchived = false,
+  ): BotTeamBoardDetail {
+    const withCounts = ctx.db.teamCards.getBoardWithCounts(ctx.teamId, boardId)
+    if (!withCounts) {
+      throw new BotTeamCardError('not_found', `Board "${boardId}" was not found.`)
+    }
+    const allCols = ctx.db.teamCards.listColumnsForBoard(ctx.teamId, boardId, {
+      includeArchived: true,
+    })
+    const allCards = ctx.db.teamCards.listCardsForBoard(ctx.teamId, boardId, {
+      includeArchived: true,
+    })
+
+    const activeCardsByCol = new Map<string, BotTeamCardSummary[]>()
+    const allCardCountByCol = new Map<string, number>()
+    const archivedCards: BotTeamCardSummary[] = []
+
+    for (const row of allCards) {
+      allCardCountByCol.set(
+        row.card.columnId,
+        (allCardCountByCol.get(row.card.columnId) ?? 0) + 1,
+      )
+      const summary = toCardSummary(
+        row.card,
+        row.assignees,
+        row.commentCount,
+        ctx.currentNameById,
+      )
+      if (row.card.archived) {
+        archivedCards.push(summary)
+      } else {
+        const list = activeCardsByCol.get(row.card.columnId)
+        if (list) list.push(summary)
+        else activeCardsByCol.set(row.card.columnId, [summary])
+      }
+    }
+
+    const toColumnView = (col: BotTeamBoardColumnRecord): BotTeamBoardColumnView => {
+      const colCards = activeCardsByCol.get(col.id) ?? []
+      return {
+        ...col,
+        cardCount: allCardCountByCol.get(col.id) ?? 0,
+        activeCardCount: colCards.length,
+        cards: colCards,
+      }
+    }
+
+    const activeColumns = allCols.filter((c) => !c.archived).map(toColumnView)
+    const archivedColumns = includeArchived
+      ? allCols.filter((c) => c.archived).map(toColumnView)
+      : []
+
+    return {
+      board: toBoardSummary(withCounts.board, withCounts),
+      columns: activeColumns,
+      archivedColumns,
+      archivedCards: includeArchived ? archivedCards : [],
+      latestSeq: ctx.db.teamCards.getLatestSeq(ctx.teamId),
+    }
+  }
+
+  function buildCardDetail(ctx: ResolvedTeamContext, cardId: string): BotTeamCardDetail {
+    const card = ctx.db.teamCards.getCard(ctx.teamId, cardId)
+    if (!card) {
+      throw new BotTeamCardError('not_found', `Card "${cardId}" was not found.`)
+    }
+    const col = ctx.db.teamCards.getColumn(ctx.teamId, card.columnId)
+    const assignees = ctx.db.teamCards.getCardAssignees(ctx.teamId, card.id)
+    const comments = ctx.db.teamCards.listCardComments(ctx.teamId, card.id)
+    return {
+      id: card.id,
+      teamId: card.teamId,
+      boardId: card.boardId,
+      columnId: card.columnId,
+      columnName: col?.name ?? card.columnId,
+      columnArchived: col?.archived ?? false,
+      rank: card.rank,
+      title: card.title,
+      description: card.description,
+      labels: [...card.labels],
+      assignees: assignees.map((a) =>
+        projectTeamCardAssignee(a.botId, a.nameAtAssign, ctx.currentNameById),
+      ),
+      comments: comments.map((c) => ({
+        id: c.id,
+        teamId: c.teamId,
+        boardId: c.boardId,
+        cardId: c.cardId,
+        author: projectTeamCardActor(
+          {
+            actorKind: c.authorKind,
+            actorBotId: c.authorBotId,
+            actorNameAtEvent: c.authorNameAtEvent,
+          },
+          ctx.currentNameById,
+        ),
+        body: c.body,
+        createdAt: c.createdAt,
+      })),
+      commentCount: comments.length,
+      archived: card.archived,
+      version: card.version,
+      createdAt: card.createdAt,
+      updatedAt: card.updatedAt,
+      archivedAt: card.archivedAt,
+    }
+  }
+
+  function resolveActiveTeamMemberRef(
+    rawRef: unknown,
+    teamMembers: readonly BotRecord[],
+  ): BotRecord {
+    const parsed = parseBotTargetInput(rawRef)
+    if (!parsed.ok) {
+      throw new BotTeamCardError('invalid_input', `Invalid assignee reference: ${parsed.reason}`)
+    }
+    const matched = matchBotCandidatesByRef(parsed.value, teamMembers, {
+      allowDisplayName: true,
+    })
+    if (matched.status === 'matched') {
+      return matched.bot
+    }
+    if (matched.status === 'ambiguous') {
+      const choices = matched.matches.map((m) => `"${m.name}" (@${m.id})`).join(', ')
+      throw new BotTeamCardError(
+        'invalid_input',
+        `Assignee "${parsed.value.raw}" is ambiguous among team members: ${choices}. Specify the canonical botId.`,
+      )
+    }
+    throw new BotTeamCardError(
+      'invalid_input',
+      `Assignee "${parsed.value.raw}" is not an active member of this team.`,
+    )
+  }
+
+  function resolveAssigneeListForCreate(
+    rawRefs: unknown,
+    teamMembers: readonly BotRecord[],
+  ): StoredCardAssigneeSnapshot[] {
+    if (rawRefs === undefined || rawRefs === null) return []
+    if (!Array.isArray(rawRefs)) {
+      throw new BotTeamCardError('invalid_input', 'assigneeBotIds must be an array of team member IDs or @handles.')
+    }
+    const out: StoredCardAssigneeSnapshot[] = []
+    const seen = new Set<string>()
+    for (const ref of rawRefs) {
+      const member = resolveActiveTeamMemberRef(ref, teamMembers)
+      if (seen.has(member.id)) continue
+      seen.add(member.id)
+      out.push({ botId: member.id, nameAtAssign: member.name?.trim() || member.id })
+      if (out.length > BOT_CARD_MAX_ASSIGNEES) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          `A card may have at most ${BOT_CARD_MAX_ASSIGNEES} assignees.`,
+        )
+      }
+    }
+    return out
+  }
+
+  function resolveAssigneeFilterBotId(
+    rawRef: string | undefined,
+    teamMembers: readonly BotRecord[],
+  ): string | undefined {
+    if (!rawRef || !rawRef.trim()) return undefined
+    const parsed = parseBotTargetInput(rawRef)
+    if (!parsed.ok) {
+      throw new BotTeamCardError('invalid_input', `Invalid assignee filter: ${parsed.reason}`)
+    }
+    const matched = matchBotCandidatesByRef(parsed.value, teamMembers, {
+      allowDisplayName: true,
+    })
+    if (matched.status === 'matched') {
+      return matched.bot.id
+    }
+    // Allow filtering by canonical botId of a previously assigned deleted member.
+    return parsed.value.stripped
+  }
+
+  function validateExpectedVersionParam(value: unknown, fieldName = 'expectedVersion'): number | undefined {
+    if (value === undefined || value === null) return undefined
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new BotTeamCardError('invalid_input', `${fieldName} must be a positive integer.`)
+    }
+    return value
+  }
+
+  return {
+    listBoards(caller, opts) {
+      const db = options.getDb()
+      if (!db) {
+        const teamId = caller.kind === 'user' ? caller.teamId : ''
+        return { teamId, boards: [], latestSeq: 0, degraded: true }
+      }
+      const ctx = resolveContext(caller, 'read')
+      const rows = ctx.db.teamCards.listBoards(ctx.teamId, {
+        includeArchived: Boolean(opts?.includeArchived),
+      })
+      return {
+        teamId: ctx.teamId,
+        boards: rows.map((r) => toBoardSummary(r.board, r)),
+        latestSeq: ctx.db.teamCards.getLatestSeq(ctx.teamId),
+      }
+    },
+
+    getBoard(caller, boardId, opts) {
+      const ctx = resolveContext(caller, 'read')
+      const trimmed = typeof boardId === 'string' ? boardId.trim() : ''
+      if (!trimmed) {
+        throw new BotTeamCardError('invalid_input', 'boardId is required.')
+      }
+      return buildBoardDetail(ctx, trimmed, Boolean(opts?.includeArchived))
+    },
+
+    listCards(caller, opts) {
+      const ctx = resolveContext(caller, 'read')
+      if (opts?.boardId) {
+        const board = ctx.db.teamCards.getBoard(ctx.teamId, opts.boardId.trim())
+        if (!board) {
+          throw new BotTeamCardError('not_found', `Board "${opts.boardId}" was not found.`)
+        }
+      }
+      if (opts?.columnId) {
+        const col = ctx.db.teamCards.getColumn(ctx.teamId, opts.columnId.trim())
+        if (!col) {
+          throw new BotTeamCardError('not_found', `Column "${opts.columnId}" was not found.`)
+        }
+      }
+      const assigneeBotId = resolveAssigneeFilterBotId(opts?.assigneeBotId, ctx.teamMembers)
+      const archived =
+        opts?.archived === 'archived' || opts?.archived === 'all' ? opts.archived : 'active'
+
+      const page = ctx.db.teamCards.listCards(ctx.teamId, {
+        boardId: opts?.boardId?.trim() || undefined,
+        columnId: opts?.columnId?.trim() || undefined,
+        assigneeBotId,
+        label: opts?.label?.trim() || undefined,
+        archived,
+        query: opts?.query?.trim() || undefined,
+        limit: opts?.limit,
+        offset: opts?.offset,
+      })
+
+      return {
+        teamId: ctx.teamId,
+        cards: page.rows.map((r) =>
+          toCardSummary(r.card, r.assignees, r.commentCount, ctx.currentNameById),
+        ),
+        total: page.total,
+        hasMore: page.hasMore,
+        offset: page.offset,
+        limit: page.limit,
+      }
+    },
+
+    getCard(caller, cardId) {
+      const ctx = resolveContext(caller, 'read')
+      const trimmed = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmed) {
+        throw new BotTeamCardError('invalid_input', 'cardId is required.')
+      }
+      return buildCardDetail(ctx, trimmed)
+    },
+
+    getCardHistory(caller, cardId, opts) {
+      const ctx = resolveContext(caller, 'read')
+      const trimmed = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmed) {
+        throw new BotTeamCardError('invalid_input', 'cardId is required.')
+      }
+      const card = ctx.db.teamCards.getCard(ctx.teamId, trimmed)
+      if (!card) {
+        throw new BotTeamCardError('not_found', `Card "${trimmed}" was not found.`)
+      }
+      const cols = ctx.db.teamCards.listColumnsForBoard(ctx.teamId, card.boardId, {
+        includeArchived: true,
+      })
+      const columnNameById = new Map<string, string>(cols.map((c) => [c.id, c.name]))
+      const page = ctx.db.teamCards.listCardHistory(ctx.teamId, card.id, opts)
+
+      const events: BotTeamCardHistoryItem[] = page.events.map((ev) => ({
+        teamId: ev.teamId,
+        seq: ev.seq,
+        type: ev.type,
+        actor: projectTeamCardActor(
+          {
+            actorKind: ev.actorKind,
+            actorBotId: ev.actorBotId,
+            actorNameAtEvent: ev.actorNameAtEvent,
+          },
+          ctx.currentNameById,
+        ),
+        boardId: ev.boardId,
+        columnId: ev.columnId,
+        cardId: ev.cardId,
+        payload: ev.payload,
+        summary: formatTeamCardEventSummary(ev, {
+          columnNameById,
+          currentNameById: ctx.currentNameById,
+        }),
+        at: ev.at,
+      }))
+
+      return {
+        teamId: ctx.teamId,
+        cardId: card.id,
+        events,
+        hasMore: page.hasMore,
+        nextBeforeSeq: page.nextBeforeSeq,
+        totalEvents: page.totalEvents,
+      }
+    },
+
+    createBoard(caller, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const nameCheck = validateSingleLineBoundedText(
+        input?.name,
+        'Board name',
+        BOT_BOARD_NAME_MAX_CHARS,
+      )
+      if (!nameCheck.ok) throw new BotTeamCardError('invalid_input', nameCheck.error)
+      const descCheck = validateMarkdownBoundedText(
+        input?.description,
+        'Board description',
+        BOT_BOARD_DESCRIPTION_MAX_BYTES,
+      )
+      if (!descCheck.ok) throw new BotTeamCardError('invalid_input', descCheck.error)
+      const colorCheck = validateOptionalColorToken(input?.color, 'Board color')
+      if (!colorCheck.ok) throw new BotTeamCardError('invalid_input', colorCheck.error)
+
+      const result = ctx.db.teamCards.createBoard({
+        teamId: ctx.teamId,
+        actor: ctx.actor,
+        name: nameCheck.value,
+        description: descCheck.value,
+        color: colorCheck.value,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return buildBoardDetail(ctx, result.data.board.id, false)
+    },
+
+    updateBoard(caller, boardId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedId = typeof boardId === 'string' ? boardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'boardId is required.')
+
+      let name: string | undefined
+      if (input?.name !== undefined) {
+        const check = validateSingleLineBoundedText(
+          input.name,
+          'Board name',
+          BOT_BOARD_NAME_MAX_CHARS,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        name = check.value
+      }
+      let description: string | undefined
+      if (input?.description !== undefined) {
+        const check = validateMarkdownBoundedText(
+          input.description,
+          'Board description',
+          BOT_BOARD_DESCRIPTION_MAX_BYTES,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        description = check.value
+      }
+      let color: BotCardColorToken | null | undefined
+      if (input?.color !== undefined) {
+        const check = validateOptionalColorToken(input.color, 'Board color')
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        color = check.value
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.updateBoard({
+        teamId: ctx.teamId,
+        boardId: trimmedId,
+        actor: ctx.actor,
+        name,
+        description,
+        color,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      const refreshed = ctx.db.teamCards.getBoardWithCounts(ctx.teamId, trimmedId)
+      if (!refreshed) {
+        throw new BotTeamCardError('not_found', `Board "${trimmedId}" was not found.`)
+      }
+      return toBoardSummary(refreshed.board, refreshed)
+    },
+
+    setBoardArchived(caller, boardId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedId = typeof boardId === 'string' ? boardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'boardId is required.')
+      if (typeof input?.archived !== 'boolean') {
+        throw new BotTeamCardError('invalid_input', 'archived must be a boolean.')
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.setBoardArchived({
+        teamId: ctx.teamId,
+        boardId: trimmedId,
+        actor: ctx.actor,
+        archived: input.archived,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      const refreshed = ctx.db.teamCards.getBoardWithCounts(ctx.teamId, trimmedId)
+      if (!refreshed) {
+        throw new BotTeamCardError('not_found', `Board "${trimmedId}" was not found.`)
+      }
+      return toBoardSummary(refreshed.board, refreshed)
+    },
+
+    createColumn(caller, boardId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedBoardId = typeof boardId === 'string' ? boardId.trim() : ''
+      if (!trimmedBoardId) throw new BotTeamCardError('invalid_input', 'boardId is required.')
+      const nameCheck = validateSingleLineBoundedText(
+        input?.name,
+        'Column name',
+        BOT_COLUMN_NAME_MAX_CHARS,
+      )
+      if (!nameCheck.ok) throw new BotTeamCardError('invalid_input', nameCheck.error)
+      const colorCheck = validateOptionalColorToken(input?.color, 'Column color')
+      if (!colorCheck.ok) throw new BotTeamCardError('invalid_input', colorCheck.error)
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.createColumn({
+        teamId: ctx.teamId,
+        boardId: trimmedBoardId,
+        actor: ctx.actor,
+        name: nameCheck.value,
+        color: colorCheck.value,
+        anchor: {
+          beforeId: input?.beforeId,
+          afterId: input?.afterId,
+          position: input?.position,
+        },
+        expectedVersion,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return {
+        ...result.data.column,
+        cardCount: 0,
+        activeCardCount: 0,
+        cards: [],
+      }
+    },
+
+    updateColumn(caller, columnId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedColId = typeof columnId === 'string' ? columnId.trim() : ''
+      if (!trimmedColId) throw new BotTeamCardError('invalid_input', 'columnId is required.')
+
+      let name: string | undefined
+      if (input?.name !== undefined) {
+        const check = validateSingleLineBoundedText(
+          input.name,
+          'Column name',
+          BOT_COLUMN_NAME_MAX_CHARS,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        name = check.value
+      }
+      let color: BotCardColorToken | null | undefined
+      if (input?.color !== undefined) {
+        const check = validateOptionalColorToken(input.color, 'Column color')
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        color = check.value
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.updateColumn({
+        teamId: ctx.teamId,
+        columnId: trimmedColId,
+        actor: ctx.actor,
+        name,
+        color,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      const col = 'unchanged' in result ? result.column : result.data.column
+      const detail = buildBoardDetail(ctx, col.boardId, true)
+      const found =
+        detail.columns.find((c) => c.id === col.id) ??
+        detail.archivedColumns.find((c) => c.id === col.id)
+      return (
+        found ?? {
+          ...col,
+          cardCount: 0,
+          activeCardCount: 0,
+          cards: [],
+        }
+      )
+    },
+
+    moveColumn(caller, columnId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedColId = typeof columnId === 'string' ? columnId.trim() : ''
+      if (!trimmedColId) throw new BotTeamCardError('invalid_input', 'columnId is required.')
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const expectedColumnVersion = validateExpectedVersionParam(
+        input?.expectedColumnVersion,
+        'expectedColumnVersion',
+      )
+
+      const result = ctx.db.teamCards.moveColumn({
+        teamId: ctx.teamId,
+        columnId: trimmedColId,
+        actor: ctx.actor,
+        anchor: {
+          beforeId: input?.beforeId,
+          afterId: input?.afterId,
+          position: input?.position,
+        },
+        expectedVersion,
+        expectedColumnVersion,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return buildBoardDetail(ctx, result.data.board.id, false)
+    },
+
+    setColumnArchived(caller, columnId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedColId = typeof columnId === 'string' ? columnId.trim() : ''
+      if (!trimmedColId) throw new BotTeamCardError('invalid_input', 'columnId is required.')
+      if (typeof input?.archived !== 'boolean') {
+        throw new BotTeamCardError('invalid_input', 'archived must be a boolean.')
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.setColumnArchived({
+        teamId: ctx.teamId,
+        columnId: trimmedColId,
+        actor: ctx.actor,
+        archived: input.archived,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      const col = 'unchanged' in result ? result.column : result.data.column
+      const detail = buildBoardDetail(ctx, col.boardId, true)
+      const found =
+        detail.columns.find((c) => c.id === col.id) ??
+        detail.archivedColumns.find((c) => c.id === col.id)
+      return (
+        found ?? {
+          ...col,
+          cardCount: 0,
+          activeCardCount: 0,
+          cards: [],
+        }
+      )
+    },
+
+    createCard(caller, input) {
+      const ctx = resolveContext(caller, 'write', false)
+      const boardId = typeof input?.boardId === 'string' ? input.boardId.trim() : ''
+      const columnId = typeof input?.columnId === 'string' ? input.columnId.trim() : ''
+      if (!boardId) throw new BotTeamCardError('invalid_input', 'boardId is required.')
+      if (!columnId) throw new BotTeamCardError('invalid_input', 'columnId is required.')
+
+      const titleCheck = validateSingleLineBoundedText(
+        input?.title,
+        'Card title',
+        BOT_CARD_TITLE_MAX_CHARS,
+      )
+      if (!titleCheck.ok) throw new BotTeamCardError('invalid_input', titleCheck.error)
+      const descCheck = validateMarkdownBoundedText(
+        input?.description,
+        'Card description',
+        BOT_CARD_DESCRIPTION_MAX_BYTES,
+      )
+      if (!descCheck.ok) throw new BotTeamCardError('invalid_input', descCheck.error)
+      const labelsCheck = validateCardLabels(input?.labels)
+      if (!labelsCheck.ok) throw new BotTeamCardError('invalid_input', labelsCheck.error)
+      const assignees = resolveAssigneeListForCreate(input?.assigneeBotIds, ctx.teamMembers)
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.createCard({
+        teamId: ctx.teamId,
+        boardId,
+        columnId,
+        actor: ctx.actor,
+        title: titleCheck.value,
+        description: descCheck.value,
+        labels: labelsCheck.value,
+        assignees,
+        anchor: {
+          beforeId: input?.beforeId,
+          afterId: input?.afterId,
+          position: input?.position,
+        },
+        expectedVersion,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return buildCardDetail(ctx, result.data.card.id)
+    },
+
+    updateCard(caller, cardId, input) {
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+
+      const existingCard = ctx.db.teamCards.getCard(ctx.teamId, trimmedId)
+      if (!existingCard) {
+        throw new BotTeamCardError('not_found', `Card "${trimmedId}" was not found.`)
+      }
+
+      let title: string | undefined
+      if (input?.title !== undefined) {
+        const check = validateSingleLineBoundedText(
+          input.title,
+          'Card title',
+          BOT_CARD_TITLE_MAX_CHARS,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        title = check.value
+      }
+      let description: string | undefined
+      if (input?.description !== undefined) {
+        const check = validateMarkdownBoundedText(
+          input.description,
+          'Card description',
+          BOT_CARD_DESCRIPTION_MAX_BYTES,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        description = check.value
+      }
+      let labels: string[] | undefined
+      if (input?.labels !== undefined) {
+        const check = validateCardLabels(input.labels)
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        labels = check.value
+      }
+
+      if (
+        input?.assigneeBotIds !== undefined &&
+        (input?.addAssigneeBotIds !== undefined || input?.removeAssigneeBotIds !== undefined)
+      ) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          'Provide either assigneeBotIds (replace) or addAssigneeBotIds/removeAssigneeBotIds (delta), not both.',
+        )
+      }
+
+      let nextAssignees: StoredCardAssigneeSnapshot[] | undefined
+      if (
+        input?.assigneeBotIds !== undefined ||
+        input?.addAssigneeBotIds !== undefined ||
+        input?.removeAssigneeBotIds !== undefined
+      ) {
+        const currentAssignees = ctx.db.teamCards.getCardAssignees(ctx.teamId, existingCard.id)
+        const currentById = new Map<string, BotTeamCardAssigneeRecord>(
+          currentAssignees.map((a) => [a.botId, a]),
+        )
+
+        if (input?.assigneeBotIds !== undefined) {
+          if (!Array.isArray(input.assigneeBotIds)) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              'assigneeBotIds must be an array of team member IDs or @handles.',
+            )
+          }
+          const resolved: StoredCardAssigneeSnapshot[] = []
+          const seen = new Set<string>()
+          for (const rawRef of input.assigneeBotIds) {
+            const parsed = parseBotTargetInput(rawRef)
+            if (!parsed.ok) {
+              throw new BotTeamCardError('invalid_input', `Invalid assignee reference: ${parsed.reason}`)
+            }
+            // Allow keeping an already-assigned deleted member by its canonical botId.
+            const existingDeletedOrLive = currentById.get(parsed.value.stripped)
+            if (existingDeletedOrLive && !ctx.currentNameById.has(existingDeletedOrLive.botId)) {
+              if (!seen.has(existingDeletedOrLive.botId)) {
+                seen.add(existingDeletedOrLive.botId)
+                resolved.push({
+                  botId: existingDeletedOrLive.botId,
+                  nameAtAssign: existingDeletedOrLive.nameAtAssign,
+                })
+              }
+              continue
+            }
+            const member = resolveActiveTeamMemberRef(rawRef, ctx.teamMembers)
+            if (seen.has(member.id)) continue
+            seen.add(member.id)
+            resolved.push({
+              botId: member.id,
+              nameAtAssign: member.name?.trim() || member.id,
+            })
+          }
+          if (resolved.length > BOT_CARD_MAX_ASSIGNEES) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              `A card may have at most ${BOT_CARD_MAX_ASSIGNEES} assignees.`,
+            )
+          }
+          nextAssignees = resolved
+        } else {
+          const map = new Map<string, StoredCardAssigneeSnapshot>(
+            currentAssignees.map((a) => [a.botId, { botId: a.botId, nameAtAssign: a.nameAtAssign }]),
+          )
+          if (input?.removeAssigneeBotIds !== undefined) {
+            if (!Array.isArray(input.removeAssigneeBotIds)) {
+              throw new BotTeamCardError(
+                'invalid_input',
+                'removeAssigneeBotIds must be an array of bot IDs or @handles.',
+              )
+            }
+            for (const rawRef of input.removeAssigneeBotIds) {
+              const parsed = parseBotTargetInput(rawRef)
+              if (!parsed.ok) {
+                throw new BotTeamCardError(
+                  'invalid_input',
+                  `Invalid removeAssigneeBotIds entry: ${parsed.reason}`,
+                )
+              }
+              if (map.has(parsed.value.stripped)) {
+                map.delete(parsed.value.stripped)
+                continue
+              }
+              const matched = matchBotCandidatesByRef(parsed.value, ctx.teamMembers, {
+                allowDisplayName: true,
+              })
+              if (matched.status === 'matched') {
+                map.delete(matched.bot.id)
+              }
+            }
+          }
+          if (input?.addAssigneeBotIds !== undefined) {
+            if (!Array.isArray(input.addAssigneeBotIds)) {
+              throw new BotTeamCardError(
+                'invalid_input',
+                'addAssigneeBotIds must be an array of team member IDs or @handles.',
+              )
+            }
+            for (const rawRef of input.addAssigneeBotIds) {
+              const member = resolveActiveTeamMemberRef(rawRef, ctx.teamMembers)
+              if (!map.has(member.id)) {
+                map.set(member.id, {
+                  botId: member.id,
+                  nameAtAssign: member.name?.trim() || member.id,
+                })
+              }
+            }
+          }
+          if (map.size > BOT_CARD_MAX_ASSIGNEES) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              `A card may have at most ${BOT_CARD_MAX_ASSIGNEES} assignees.`,
+            )
+          }
+          nextAssignees = [...map.values()]
+        }
+      }
+
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const result = ctx.db.teamCards.updateCard({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        actor: ctx.actor,
+        title,
+        description,
+        labels,
+        nextAssignees,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      return buildCardDetail(ctx, trimmedId)
+    },
+
+    moveCard(caller, cardId, input) {
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      const targetColumnId = typeof input?.columnId === 'string' ? input.columnId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+      if (!targetColumnId) throw new BotTeamCardError('invalid_input', 'columnId is required.')
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const expectedColumnVersion = validateExpectedVersionParam(
+        input?.expectedColumnVersion,
+        'expectedColumnVersion',
+      )
+
+      const result = ctx.db.teamCards.moveCard({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        targetColumnId,
+        actor: ctx.actor,
+        anchor: {
+          beforeId: input?.beforeId,
+          afterId: input?.afterId,
+          position: input?.position,
+        },
+        expectedVersion,
+        expectedColumnVersion,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return buildCardDetail(ctx, result.data.card.id)
+    },
+
+    setCardArchived(caller, cardId, input) {
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+      if (typeof input?.archived !== 'boolean') {
+        throw new BotTeamCardError('invalid_input', 'archived must be a boolean.')
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const targetColumnId =
+        typeof input?.columnId === 'string' && input.columnId.trim()
+          ? input.columnId.trim()
+          : undefined
+
+      const result = ctx.db.teamCards.setCardArchived({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        actor: ctx.actor,
+        archived: input.archived,
+        targetColumnId,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+      }
+      return buildCardDetail(ctx, trimmedId)
+    },
+
+    addComment(caller, cardId, input) {
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+      const bodyCheck = validateMarkdownBoundedText(
+        input?.body,
+        'Comment body',
+        BOT_CARD_COMMENT_MAX_BYTES,
+        { required: true },
+      )
+      if (!bodyCheck.ok) throw new BotTeamCardError('invalid_input', bodyCheck.error)
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.addComment({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        actor: ctx.actor,
+        body: bodyCheck.value,
+        expectedVersion,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      const detail = buildCardDetail(ctx, result.data.card.id)
+      const comment = detail.comments.find((c) => c.id === result.data.comment.id) ?? {
+        id: result.data.comment.id,
+        teamId: result.data.comment.teamId,
+        boardId: result.data.comment.boardId,
+        cardId: result.data.comment.cardId,
+        author: projectTeamCardActor(ctx.actor, ctx.currentNameById),
+        body: result.data.comment.body,
+        createdAt: result.data.comment.createdAt,
+      }
+      return { comment, card: detail }
+    },
+  }
+}

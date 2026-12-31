@@ -28,6 +28,7 @@ import {
   transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
+  type BotTeamCardsLiveEventPayload,
   type BotTeamDetail,
   type BotTeamEventFilter,
   type BotTeamLiveEventPayload,
@@ -155,6 +156,10 @@ export interface BotStoreState {
   teamQueryById: Record<string, { filter: BotTeamEventFilter; query: string }>
   /** Highest team `seq` seen by the user in Desktop UI (for activity indicator dots). */
   teamLastViewedSeqById: Record<string, number>
+  /** Monotonic invalidation revision counter per team for live Team Cards sync. */
+  teamCardsRevisionByTeam: Record<string, number>
+  /** Last observed Team Cards live event per team. */
+  teamCardsLastEventByTeam: Record<string, BotTeamCardsLiveEventPayload>
   /** Timestamp of the most recent destructive New conversation clear per bot (for transient UI reset/empty state). */
   conversationClearedAtByBot: Record<string, number>
   /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team/Members buttons or CLI terminal). */
@@ -191,6 +196,7 @@ export interface BotStoreState {
   ) => Promise<BotTeamDetail | null>
   markTeamViewed: (teamId: string, seq?: number) => void
   observeTeamEvent: (payload: BotTeamLiveEventPayload) => void
+  observeTeamCardsEvent: (payload: BotTeamCardsLiveEventPayload) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
   loadLatestMessages: (botId: string, options?: { silent?: boolean }) => Promise<boolean>
@@ -355,6 +361,8 @@ const INITIAL_STATE = {
   teamErrorById: {} as Record<string, string | null>,
   teamQueryById: {} as Record<string, { filter: BotTeamEventFilter; query: string }>,
   teamLastViewedSeqById: {} as Record<string, number>,
+  teamCardsRevisionByTeam: {} as Record<string, number>,
+  teamCardsLastEventByTeam: {} as Record<string, BotTeamCardsLiveEventPayload>,
   conversationClearedAtByBot: {} as Record<string, number>,
   pendingSubView: null as BotSubView | null,
   expandedParentIds: {} as Record<string, true>,
@@ -969,6 +977,19 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const activeQuery = get().teamQueryById[teamId]
         void get().loadTeam(teamId, activeQuery)
       }
+    },
+
+    observeTeamCardsEvent: (payload) => {
+      set((state) => ({
+        teamCardsRevisionByTeam: {
+          ...state.teamCardsRevisionByTeam,
+          [payload.teamId]: (state.teamCardsRevisionByTeam[payload.teamId] ?? 0) + 1,
+        },
+        teamCardsLastEventByTeam: {
+          ...state.teamCardsLastEventByTeam,
+          [payload.teamId]: payload,
+        },
+      }))
     },
 
     loadOlderMessages: async (botId) => {
@@ -1795,6 +1816,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const teamErrorById = { ...state.teamErrorById }
         const teamQueryById = { ...state.teamQueryById }
         const teamLastViewedSeqById = { ...state.teamLastViewedSeqById }
+        const teamCardsRevisionByTeam = { ...state.teamCardsRevisionByTeam }
+        const teamCardsLastEventByTeam = { ...state.teamCardsLastEventByTeam }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
         let expandedParentIds = state.expandedParentIds
         let expandedCloned = false
@@ -1813,6 +1836,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           delete teamErrorById[id]
           delete teamQueryById[id]
           delete teamLastViewedSeqById[id]
+          delete teamCardsRevisionByTeam[id]
+          delete teamCardsLastEventByTeam[id]
           delete conversationClearedAtByBot[id]
           delete transcripts[id]
           delete transcriptPagination[id]
@@ -1895,6 +1920,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           teamErrorById,
           teamQueryById,
           teamLastViewedSeqById,
+          teamCardsRevisionByTeam,
+          teamCardsLastEventByTeam,
           conversationClearedAtByBot,
           ...(expandedCloned ? { expandedParentIds } : {}),
           activeBotId:

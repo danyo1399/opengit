@@ -26,6 +26,7 @@ import { validateBotInstructions } from '../shared/botTemplates'
 import {
   BOT_ATTACHMENTS_DIR_NAME,
   BOT_AVATAR_MAX_BYTES,
+  BotTeamCardError,
   classifyAttachmentKind,
   inferMimeTypeFromName,
   isBuiltinBotGroupId,
@@ -68,6 +69,7 @@ import {
   normalizeRemoteWebPort,
   sanitizeAttachmentForWeb,
   sanitizeBotTeamDetailForWeb,
+  sanitizeBotTeamCardsLiveEventForWeb,
   sanitizeBotTeamLiveEventForWeb,
   sanitizeBotSkillInclusionForRemoteWeb,
   sanitizeBotSummaryForWeb,
@@ -273,6 +275,23 @@ type OptionalRemoteBotsApiMethods =
   | 'assignMemoryTag'
   | 'removeMemoryTag'
   | 'setAdminAccess'
+  | 'listTeamBoards'
+  | 'getTeamBoard'
+  | 'listTeamCards'
+  | 'getTeamCard'
+  | 'getTeamCardHistory'
+  | 'createTeamBoard'
+  | 'updateTeamBoard'
+  | 'setTeamBoardArchived'
+  | 'createTeamColumn'
+  | 'updateTeamColumn'
+  | 'moveTeamColumn'
+  | 'setTeamColumnArchived'
+  | 'createTeamCard'
+  | 'updateTeamCard'
+  | 'moveTeamCard'
+  | 'setTeamCardArchived'
+  | 'addTeamCardComment'
 
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
@@ -501,6 +520,25 @@ function formatBindError(port: number, error: unknown): string {
 }
 
 function statusCodeForBotError(error: unknown): number {
+  if (error instanceof BotTeamCardError) {
+    switch (error.code) {
+      case 'degraded':
+        return 503
+      case 'not_found':
+        return 404
+      case 'forbidden':
+        return 403
+      case 'version_conflict':
+      case 'column_not_empty':
+      case 'last_active_column':
+      case 'column_archived':
+      case 'board_archived':
+      case 'limit_exceeded':
+        return 409
+      case 'invalid_input':
+        return 400
+    }
+  }
   if (error instanceof TeamNameConflictError) {
     return error.code === 'empty_slug' || error.code === 'reserved_slug' ? 400 : 409
   }
@@ -805,6 +843,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       }),
       options.eventBus.subscribe('bot.team', (payload) => {
         broadcastSse('bots:team', sanitizeBotTeamLiveEventForWeb(payload))
+      }),
+      options.eventBus.subscribe('bot.teamCards', (payload) => {
+        broadcastSse('bots:team-cards', sanitizeBotTeamCardsLiveEventForWeb(payload))
       }),
       options.eventBus.subscribe('bot.attachments', (payload) => {
         broadcastSse('bots:attachments', {
@@ -2277,6 +2318,295 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         })
         sendJson(res, 200, sanitizeBotTeamDetailForWeb(detail), responseHeaders)
         return
+      }
+
+      // Team Cards — Boards: /api/bots/:botId/boards...
+      if (sub === 'boards') {
+        if (segments.length === 4) {
+          if (method === 'GET') {
+            if (!options.bots.listTeamBoards) throw new HttpError(501, 'Team boards are not available.')
+            const includeArchived = searchParams.get('includeArchived') === '1' || searchParams.get('includeArchived') === 'true'
+            const result = await options.bots.listTeamBoards(botId, { includeArchived })
+            sendJson(res, 200, result, responseHeaders)
+            return
+          }
+          if (method === 'POST') {
+            if (!options.bots.createTeamBoard) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const created = await options.bots.createTeamBoard(botId, {
+              name: typeof body?.name === 'string' ? body.name : '',
+              ...(typeof body?.description === 'string' ? { description: body.description } : {}),
+              ...(body?.color !== undefined ? { color: body.color as never } : {}),
+            })
+            sendJson(res, 201, created, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
+          return
+        }
+
+        const boardId = segments[4]
+        if (!boardId) throw new HttpError(400, 'boardId is required.')
+
+        if (segments.length === 5) {
+          if (method === 'GET') {
+            if (!options.bots.getTeamBoard) throw new HttpError(501, 'Team boards are not available.')
+            const includeArchived = searchParams.get('includeArchived') === '1' || searchParams.get('includeArchived') === 'true'
+            const detail = await options.bots.getTeamBoard(botId, boardId, { includeArchived })
+            sendJson(res, 200, detail, responseHeaders)
+            return
+          }
+          if (method === 'PATCH') {
+            if (!options.bots.updateTeamBoard) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const updated = await options.bots.updateTeamBoard(botId, boardId, {
+              ...(body?.name !== undefined ? { name: body.name as string } : {}),
+              ...(body?.description !== undefined ? { description: body.description as string } : {}),
+              ...(body?.color !== undefined ? { color: body.color as never } : {}),
+              ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            })
+            sendJson(res, 200, updated, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, PATCH' })
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'archive') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.setTeamBoardArchived) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const updated = await options.bots.setTeamBoardArchived(botId, boardId, {
+            archived: body?.archived as boolean,
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 200, updated, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'columns') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.createTeamColumn) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const created = await options.bots.createTeamColumn(botId, boardId, {
+            name: typeof body?.name === 'string' ? body.name : '',
+            ...(body?.color !== undefined ? { color: body.color as never } : {}),
+            ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
+            ...(body?.afterId !== undefined ? { afterId: body.afterId as string | null } : {}),
+            ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 201, created, responseHeaders)
+          return
+        }
+
+        throw new HttpError(404, 'Not found.')
+      }
+
+      // Team Cards — Columns: /api/bots/:botId/columns/:columnId...
+      if (sub === 'columns') {
+        const columnId = segments[4]
+        if (!columnId) throw new HttpError(400, 'columnId is required.')
+
+        if (segments.length === 5) {
+          if (method !== 'PATCH') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH' })
+            return
+          }
+          if (!options.bots.updateTeamColumn) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const updated = await options.bots.updateTeamColumn(botId, columnId, {
+            ...(body?.name !== undefined ? { name: body.name as string } : {}),
+            ...(body?.color !== undefined ? { color: body.color as never } : {}),
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 200, updated, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'move') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.moveTeamColumn) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const updated = await options.bots.moveTeamColumn(botId, columnId, {
+            ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
+            ...(body?.afterId !== undefined ? { afterId: body.afterId as string | null } : {}),
+            ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            ...(body?.expectedColumnVersion !== undefined ? { expectedColumnVersion: body.expectedColumnVersion as number } : {}),
+          })
+          sendJson(res, 200, updated, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'archive') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.setTeamColumnArchived) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const updated = await options.bots.setTeamColumnArchived(botId, columnId, {
+            archived: body?.archived as boolean,
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 200, updated, responseHeaders)
+          return
+        }
+
+        throw new HttpError(404, 'Not found.')
+      }
+
+      // Team Cards — Cards & Comments & History: /api/bots/:botId/cards...
+      if (sub === 'cards') {
+        if (segments.length === 4) {
+          if (method === 'GET') {
+            if (!options.bots.listTeamCards) throw new HttpError(501, 'Team boards are not available.')
+            const rawArchived = searchParams.get('archived')
+            const archived =
+              rawArchived === 'archived' || rawArchived === 'all' ? rawArchived : 'active'
+            const rawLimit = searchParams.get('limit')
+            const rawOffset = searchParams.get('offset')
+            const page = await options.bots.listTeamCards(botId, {
+              ...(searchParams.get('boardId') ? { boardId: searchParams.get('boardId')! } : {}),
+              ...(searchParams.get('columnId') ? { columnId: searchParams.get('columnId')! } : {}),
+              ...(searchParams.get('assigneeBotId') ? { assigneeBotId: searchParams.get('assigneeBotId')! } : {}),
+              ...(searchParams.get('label') ? { label: searchParams.get('label')! } : {}),
+              archived,
+              ...(searchParams.get('query') ? { query: searchParams.get('query')! } : {}),
+              ...(rawLimit && /^\d+$/.test(rawLimit) ? { limit: Number(rawLimit) } : {}),
+              ...(rawOffset && /^\d+$/.test(rawOffset) ? { offset: Number(rawOffset) } : {}),
+            })
+            sendJson(res, 200, page, responseHeaders)
+            return
+          }
+          if (method === 'POST') {
+            if (!options.bots.createTeamCard) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const created = await options.bots.createTeamCard(botId, {
+              boardId: typeof body?.boardId === 'string' ? body.boardId : '',
+              columnId: typeof body?.columnId === 'string' ? body.columnId : '',
+              title: typeof body?.title === 'string' ? body.title : '',
+              ...(body?.description !== undefined ? { description: body.description as string } : {}),
+              ...(body?.labels !== undefined ? { labels: body.labels as string[] } : {}),
+              ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
+              ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
+              ...(body?.afterId !== undefined ? { afterId: body.afterId as string | null } : {}),
+              ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
+              ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            })
+            sendJson(res, 201, created, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
+          return
+        }
+
+        const cardId = segments[4]
+        if (!cardId) throw new HttpError(400, 'cardId is required.')
+
+        if (segments.length === 5) {
+          if (method === 'GET') {
+            if (!options.bots.getTeamCard) throw new HttpError(501, 'Team boards are not available.')
+            const detail = await options.bots.getTeamCard(botId, cardId)
+            sendJson(res, 200, detail, responseHeaders)
+            return
+          }
+          if (method === 'PATCH') {
+            if (!options.bots.updateTeamCard) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const updated = await options.bots.updateTeamCard(botId, cardId, {
+              ...(body?.title !== undefined ? { title: body.title as string } : {}),
+              ...(body?.description !== undefined ? { description: body.description as string } : {}),
+              ...(body?.labels !== undefined ? { labels: body.labels as string[] } : {}),
+              ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
+              ...(body?.addAssigneeBotIds !== undefined ? { addAssigneeBotIds: body.addAssigneeBotIds as string[] } : {}),
+              ...(body?.removeAssigneeBotIds !== undefined ? { removeAssigneeBotIds: body.removeAssigneeBotIds as string[] } : {}),
+              ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            })
+            sendJson(res, 200, updated, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, PATCH' })
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'move') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.moveTeamCard) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const moved = await options.bots.moveTeamCard(botId, cardId, {
+            columnId: typeof body?.columnId === 'string' ? body.columnId : '',
+            ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
+            ...(body?.afterId !== undefined ? { afterId: body.afterId as string | null } : {}),
+            ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            ...(body?.expectedColumnVersion !== undefined ? { expectedColumnVersion: body.expectedColumnVersion as number } : {}),
+          })
+          sendJson(res, 200, moved, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'archive') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.setTeamCardArchived) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const updated = await options.bots.setTeamCardArchived(botId, cardId, {
+            archived: body?.archived as boolean,
+            ...(body?.columnId !== undefined ? { columnId: body.columnId as string } : {}),
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 200, updated, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'comments') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.addTeamCardComment) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const added = await options.bots.addTeamCardComment(botId, cardId, {
+            body: typeof body?.body === 'string' ? body.body : '',
+            ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+          })
+          sendJson(res, 201, added, responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'history') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          if (!options.bots.getTeamCardHistory) throw new HttpError(501, 'Team boards are not available.')
+          const rawBeforeSeq = searchParams.get('beforeSeq')
+          const rawLimit = searchParams.get('limit')
+          const page = await options.bots.getTeamCardHistory(botId, cardId, {
+            ...(rawBeforeSeq && /^\d+$/.test(rawBeforeSeq) ? { beforeSeq: Number(rawBeforeSeq) } : {}),
+            ...(rawLimit && /^\d+$/.test(rawLimit) ? { limit: Number(rawLimit) } : {}),
+          })
+          sendJson(res, 200, page, responseHeaders)
+          return
+        }
+
+        throw new HttpError(404, 'Not found.')
       }
 
       // Avatar image: GET/HEAD/POST/DELETE /api/bots/:botId/avatar

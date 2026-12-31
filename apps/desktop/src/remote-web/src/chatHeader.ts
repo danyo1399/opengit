@@ -14,6 +14,7 @@ export const REMOTE_CHAT_NARROW_CONTAINER_MAX_PX = 560
 export type RemoteBotSubView =
   | 'chat'
   | 'team'
+  | 'boards'
   | 'members'
   | 'attachments'
   | 'knowledge'

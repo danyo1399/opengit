@@ -1,0 +1,1847 @@
+/**
+ * Desktop Trello-style Team Boards / Cards sub-view for a top-level bot (team leader).
+ *
+ * Features:
+ * - Board selector, Create/Edit/Archive/Restore boards with fixed semantic palette tokens.
+ * - Horizontal ordered columns: create, edit, reorder (accessible Move left/right), archive/restore.
+ * - Ordered cards: drag-and-drop moves paired with accessible keyboard/button Move-up,
+ *   Move-down, and Move-to-column controls.
+ * - Card Detail dialog: GFM Markdown description, assignees (active team members + deleted-member
+ *   `(deleted)` snapshot fallback), semantic-styled labels, comments, and paginated chronological
+ *   Activity/History timeline.
+ * - Search, assignee/label filters, Show archived toggle, live `bots:team-cards` auto-refresh,
+ *   and zero inline styles (strict `style-src 'self'` CSP).
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import {
+  AlignLeft,
+  Archive,
+  ArchiveRestore,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Kanban,
+  LoaderCircle,
+  MessageSquare,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Tag,
+  User,
+  X,
+} from 'lucide-react'
+import {
+  BOT_CARD_COLORS,
+  formatBotMessageTime,
+  getBotCardLabelColorToken,
+  type BotCardColorToken,
+  type BotSummary,
+  type BotTeamBoardColumnView,
+  type BotTeamBoardDetail,
+  type BotTeamBoardSummary,
+  type BotTeamCardDetail,
+  type BotTeamCardHistoryPage,
+  type BotTeamCardSummary,
+  type ProjectedTeamCardAssignee,
+} from '@shared/bots'
+import { api, errorMessage } from '@renderer/api/client'
+import { useBots } from '@renderer/state/botStore'
+import { toast } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { cx } from '@renderer/util/cx'
+import { joinPath } from '@renderer/util/paths'
+
+function ColorTokenPicker({
+  value,
+  onChange,
+  label,
+}: {
+  value: BotCardColorToken | null
+  onChange: (next: BotCardColorToken | null) => void
+  label: string
+}) {
+  return (
+    <div className="og-cards-palette" role="radiogroup" aria-label={label}>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={value === null}
+        className={cx(
+          'og-cards-swatch og-cards-swatch--none',
+          value === null && 'og-cards-swatch--active',
+        )}
+        onClick={() => onChange(null)}
+        title="Default color"
+        data-testid="cards-color-none"
+      >
+        None
+      </button>
+      {BOT_CARD_COLORS.map((c) => (
+        <button
+          key={c.id}
+          type="button"
+          role="radio"
+          aria-checked={value === c.id}
+          aria-label={c.label}
+          title={c.label}
+          className={cx(
+            'og-cards-swatch',
+            `og-cards-swatch--${c.id}`,
+            value === c.id && 'og-cards-swatch--active',
+          )}
+          data-color-token={c.id}
+          data-testid={`cards-color-${c.id}`}
+          onClick={() => onChange(c.id)}
+        />
+      ))}
+    </div>
+  )
+}
+
+function AssigneePill({ assignee }: { assignee: ProjectedTeamCardAssignee }) {
+  const label = assignee.deleted ? `${assignee.displayName} (deleted)` : assignee.mention
+  return (
+    <span
+      className={cx('og-cards-assignee-pill', assignee.deleted && 'og-cards-assignee-pill--deleted')}
+      data-bot-id={assignee.botId}
+      data-deleted={assignee.deleted ? 'true' : 'false'}
+      title={assignee.deleted ? `${assignee.displayName} (deleted)` : `${assignee.displayName} (${assignee.mention})`}
+    >
+      <User className="og-cards-icon-xs" aria-hidden />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => void }) {
+  const allBots = useBots((state) => state.bots)
+  const degraded = useBots((state) => Boolean(state.degraded))
+  const cardsRevision = useBots((state) => state.teamCardsRevisionByTeam[bot.id] ?? 0)
+
+  const teamMembers = useMemo(
+    () =>
+      allBots
+        .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
+        .sort((a, b) => (a.id === bot.id ? -1 : b.id === bot.id ? 1 : a.name.localeCompare(b.name))),
+    [allBots, bot.id],
+  )
+
+  const [boards, setBoards] = useState<BotTeamBoardSummary[]>([])
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null)
+  const [boardDetail, setBoardDetail] = useState<BotTeamBoardDetail | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [showArchived, setShowArchived] = useState(false)
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState('')
+  const [assigneeFilter, setAssigneeFilter] = useState<string>('')
+  const [labelFilter, setLabelFilter] = useState<string>('')
+
+  // Board dialog state
+  const [boardDialogMode, setBoardDialogMode] = useState<'create' | 'edit' | null>(null)
+  const [boardNameInput, setBoardNameInput] = useState('')
+  const [boardDescInput, setBoardDescInput] = useState('')
+  const [boardColorInput, setBoardColorInput] = useState<BotCardColorToken | null>(null)
+  const [boardSaving, setBoardSaving] = useState(false)
+
+  // Column dialog state
+  const [colDialog, setColDialog] = useState<
+    | { mode: 'create' }
+    | { mode: 'edit'; column: BotTeamBoardColumnView }
+    | null
+  >(null)
+  const [colNameInput, setColNameInput] = useState('')
+  const [colColorInput, setColColorInput] = useState<BotCardColorToken | null>(null)
+  const [colSaving, setColSaving] = useState(false)
+
+  // Quick-add card per column
+  const [addingCardColId, setAddingCardColId] = useState<string | null>(null)
+  const [newCardTitle, setNewCardTitle] = useState('')
+  const [creatingCard, setCreatingCard] = useState(false)
+
+  // Drag-and-drop state
+  const [draggingCardId, setDraggingCardId] = useState<string | null>(null)
+  const [dropColumnId, setDropColumnId] = useState<string | null>(null)
+
+  // Card detail modal state
+  const [openCardId, setOpenCardId] = useState<string | null>(null)
+  const [cardDetail, setCardDetail] = useState<BotTeamCardDetail | null>(null)
+  const [cardLoading, setCardLoading] = useState(false)
+  const [cardEditing, setCardEditing] = useState(false)
+  const [cardTitleDraft, setCardTitleDraft] = useState('')
+  const [cardDescDraft, setCardDescDraft] = useState('')
+  const [cardLabelsDraft, setCardLabelsDraft] = useState('')
+  const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
+  const [cardSaving, setCardSaving] = useState(false)
+  const [restoreTargetColId, setRestoreTargetColId] = useState<string>('')
+
+  // Comments & History inside Card Detail
+  const [cardTab, setCardTab] = useState<'comments' | 'history'>('comments')
+  const [commentDraft, setCommentDraft] = useState('')
+  const [commentSaving, setCommentSaving] = useState(false)
+  const [cardHistory, setCardHistory] = useState<BotTeamCardHistoryPage | null>(null)
+  const [historyLoading, setHistoryLoading] = useState(false)
+
+  const selectedBoardIdRef = useRef(selectedBoardId)
+  selectedBoardIdRef.current = selectedBoardId
+
+  const loadBoardsAndSelected = useCallback(
+    async (opts?: { preferredBoardId?: string | null; silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true)
+      setError(null)
+      try {
+        const res = await api.bots.listTeamBoards(bot.id, { includeArchived: showArchived })
+        setBoards(res.boards)
+        if (res.degraded) {
+          setBoardDetail(null)
+          setError('Bots database is in degraded mode; team boards are temporarily unavailable.')
+          return
+        }
+        const preferred =
+          opts?.preferredBoardId !== undefined ? opts.preferredBoardId : selectedBoardIdRef.current
+        const nextBoardId =
+          (preferred && res.boards.some((b) => b.id === preferred) ? preferred : null) ??
+          res.boards[0]?.id ??
+          null
+        setSelectedBoardId(nextBoardId)
+        if (nextBoardId) {
+          const detail = await api.bots.getTeamBoard(bot.id, nextBoardId, {
+            includeArchived: showArchived,
+          })
+          setBoardDetail(detail)
+        } else {
+          setBoardDetail(null)
+        }
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setLoading(false)
+      }
+    },
+    [bot.id, showArchived],
+  )
+
+  const loadCardDetailAndHistory = useCallback(
+    async (cardId: string) => {
+      setCardLoading(true)
+      try {
+        const detail = await api.bots.getTeamCard(bot.id, cardId)
+        setCardDetail(detail)
+        setCardTitleDraft(detail.title)
+        setCardDescDraft(detail.description)
+        setCardLabelsDraft(detail.labels.join(', '))
+        setCardAssigneesDraft(detail.assignees.map((a) => a.botId))
+        const hist = await api.bots.getTeamCardHistory(bot.id, cardId, { limit: 50 })
+        setCardHistory(hist)
+      } catch (err) {
+        toast('error', errorMessage(err))
+        setOpenCardId(null)
+        setCardDetail(null)
+      } finally {
+        setCardLoading(false)
+      }
+    },
+    [bot.id],
+  )
+
+  // Reset local selection when switching team leader bot
+  useEffect(() => {
+    setSelectedBoardId(null)
+    setBoardDetail(null)
+    setOpenCardId(null)
+    setCardDetail(null)
+    setCardHistory(null)
+    setSearchQuery('')
+    setAssigneeFilter('')
+    setLabelFilter('')
+  }, [bot.id])
+
+  useEffect(() => {
+    void loadBoardsAndSelected()
+  }, [loadBoardsAndSelected])
+
+  // Live refresh on `bots:team-cards` events
+  useEffect(() => {
+    if (cardsRevision === 0) return
+    void loadBoardsAndSelected({ silent: true })
+    if (openCardId) {
+      void loadCardDetailAndHistory(openCardId)
+    }
+  }, [cardsRevision, loadBoardsAndSelected, openCardId, loadCardDetailAndHistory])
+
+  // Escape closes dialogs
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (openCardId) {
+        e.stopPropagation()
+        setOpenCardId(null)
+        setCardDetail(null)
+        setCardEditing(false)
+      } else if (colDialog) {
+        e.stopPropagation()
+        setColDialog(null)
+      } else if (boardDialogMode) {
+        e.stopPropagation()
+        setBoardDialogMode(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openCardId, colDialog, boardDialogMode])
+
+  const allLabelsOnBoard = useMemo(() => {
+    const set = new Set<string>()
+    if (boardDetail) {
+      for (const col of boardDetail.columns) {
+        for (const card of col.cards) {
+          for (const lbl of card.labels) set.add(lbl)
+        }
+      }
+      for (const card of boardDetail.archivedCards) {
+        for (const lbl of card.labels) set.add(lbl)
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [boardDetail])
+
+  const cardMatchesFilters = useCallback(
+    (card: BotTeamCardSummary): boolean => {
+      const q = searchQuery.trim().toLowerCase()
+      if (q) {
+        const hitTitle = card.title.toLowerCase().includes(q)
+        const hitLabel = card.labels.some((l) => l.toLowerCase().includes(q))
+        const hitAssignee = card.assignees.some(
+          (a) =>
+            a.displayName.toLowerCase().includes(q) ||
+            a.mention.toLowerCase().includes(q),
+        )
+        if (!hitTitle && !hitLabel && !hitAssignee) return false
+      }
+      if (assigneeFilter) {
+        if (!card.assignees.some((a) => a.botId === assigneeFilter)) return false
+      }
+      if (labelFilter) {
+        const target = labelFilter.toLowerCase()
+        if (!card.labels.some((l) => l.toLowerCase() === target)) return false
+      }
+      return true
+    },
+    [searchQuery, assigneeFilter, labelFilter],
+  )
+
+  const handleSelectBoard = async (boardId: string) => {
+    setSelectedBoardId(boardId)
+    setLoading(true)
+    try {
+      const detail = await api.bots.getTeamBoard(bot.id, boardId, {
+        includeArchived: showArchived,
+      })
+      setBoardDetail(detail)
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const openCreateBoardDialog = () => {
+    setBoardNameInput('')
+    setBoardDescInput('')
+    setBoardColorInput(null)
+    setBoardDialogMode('create')
+  }
+
+  const openEditBoardDialog = () => {
+    if (!boardDetail) return
+    setBoardNameInput(boardDetail.board.name)
+    setBoardDescInput(boardDetail.board.description)
+    setBoardColorInput(boardDetail.board.color)
+    setBoardDialogMode('edit')
+  }
+
+  const handleSubmitBoardDialog = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (boardSaving) return
+    const trimmed = boardNameInput.trim()
+    if (!trimmed) {
+      toast('error', 'Enter a board name.')
+      return
+    }
+    setBoardSaving(true)
+    try {
+      if (boardDialogMode === 'create') {
+        const created = await api.bots.createTeamBoard(bot.id, {
+          name: trimmed,
+          description: boardDescInput,
+          color: boardColorInput,
+        })
+        setBoardDialogMode(null)
+        setBoardDetail(created)
+        setSelectedBoardId(created.board.id)
+        await loadBoardsAndSelected({ preferredBoardId: created.board.id, silent: true })
+      } else if (boardDialogMode === 'edit' && boardDetail) {
+        await api.bots.updateTeamBoard(bot.id, boardDetail.board.id, {
+          name: trimmed,
+          description: boardDescInput,
+          color: boardColorInput,
+          expectedVersion: boardDetail.board.version,
+        })
+        setBoardDialogMode(null)
+        await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+      }
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setBoardSaving(false)
+    }
+  }
+
+  const handleToggleBoardArchived = async () => {
+    if (!boardDetail) return
+    try {
+      await api.bots.setTeamBoardArchived(bot.id, boardDetail.board.id, {
+        archived: !boardDetail.board.archived,
+        expectedVersion: boardDetail.board.version,
+      })
+      await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.archived ? boardDetail.board.id : null,
+        silent: true,
+      })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    }
+  }
+
+  const openCreateColumnDialog = () => {
+    setColNameInput('')
+    setColColorInput(null)
+    setColDialog({ mode: 'create' })
+  }
+
+  const openEditColumnDialog = (column: BotTeamBoardColumnView) => {
+    setColNameInput(column.name)
+    setColColorInput(column.color)
+    setColDialog({ mode: 'edit', column })
+  }
+
+  const handleSubmitColumnDialog = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!boardDetail || !colDialog || colSaving) return
+    const trimmed = colNameInput.trim()
+    if (!trimmed) {
+      toast('error', 'Enter a column name.')
+      return
+    }
+    setColSaving(true)
+    try {
+      if (colDialog.mode === 'create') {
+        await api.bots.createTeamColumn(bot.id, boardDetail.board.id, {
+          name: trimmed,
+          color: colColorInput,
+          expectedVersion: boardDetail.board.version,
+        })
+      } else {
+        await api.bots.updateTeamColumn(bot.id, colDialog.column.id, {
+          name: trimmed,
+          color: colColorInput,
+          expectedVersion: colDialog.column.version,
+        })
+      }
+      setColDialog(null)
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setColSaving(false)
+    }
+  }
+
+  const handleMoveColumn = async (column: BotTeamBoardColumnView, direction: 'left' | 'right') => {
+    if (!boardDetail) return
+    const cols = boardDetail.columns
+    const idx = cols.findIndex((c) => c.id === column.id)
+    if (idx < 0) return
+    const targetIdx = direction === 'left' ? idx - 1 : idx + 1
+    if (targetIdx < 0 || targetIdx >= cols.length) return
+    const sibling = cols[targetIdx]
+    try {
+      const updated = await api.bots.moveTeamColumn(bot.id, column.id, {
+        ...(direction === 'left' ? { beforeId: sibling.id } : { afterId: sibling.id }),
+        expectedVersion: boardDetail.board.version,
+        expectedColumnVersion: column.version,
+      })
+      setBoardDetail(updated)
+    } catch (err) {
+      toast('error', errorMessage(err))
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    }
+  }
+
+  const handleSetColumnArchived = async (column: BotTeamBoardColumnView, archived: boolean) => {
+    if (!boardDetail) return
+    try {
+      await api.bots.setTeamColumnArchived(bot.id, column.id, {
+        archived,
+        expectedVersion: column.version,
+      })
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    }
+  }
+
+  const handleCreateCard = async (column: BotTeamBoardColumnView) => {
+    if (!boardDetail || creatingCard) return
+    const trimmed = newCardTitle.trim()
+    if (!trimmed) return
+    setCreatingCard(true)
+    try {
+      await api.bots.createTeamCard(bot.id, {
+        boardId: boardDetail.board.id,
+        columnId: column.id,
+        title: trimmed,
+        expectedVersion: column.version,
+      })
+      setNewCardTitle('')
+      setAddingCardColId(null)
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setCreatingCard(false)
+    }
+  }
+
+  const handleMoveCard = async (
+    card: BotTeamCardSummary | BotTeamCardDetail,
+    targetColumnId: string,
+    anchor?: { beforeId?: string; afterId?: string; position?: 'start' | 'end' },
+  ) => {
+    if (!boardDetail) return
+    const targetCol = boardDetail.columns.find((c) => c.id === targetColumnId)
+    try {
+      const moved = await api.bots.moveTeamCard(bot.id, card.id, {
+        columnId: targetColumnId,
+        ...anchor,
+        expectedVersion: card.version,
+        ...(targetCol ? { expectedColumnVersion: targetCol.version } : {}),
+      })
+      if (openCardId === card.id) {
+        setCardDetail(moved)
+        const hist = await api.bots.getTeamCardHistory(bot.id, card.id, { limit: 50 })
+        setCardHistory(hist)
+      }
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    }
+  }
+
+  const handleMoveCardVertical = async (
+    column: BotTeamBoardColumnView,
+    card: BotTeamCardSummary,
+    direction: 'up' | 'down',
+  ) => {
+    const idx = column.cards.findIndex((c) => c.id === card.id)
+    if (idx < 0) return
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1
+    if (targetIdx < 0 || targetIdx >= column.cards.length) return
+    const sibling = column.cards[targetIdx]
+    await handleMoveCard(
+      card,
+      column.id,
+      direction === 'up' ? { beforeId: sibling.id } : { afterId: sibling.id },
+    )
+  }
+
+  const handleCardDragStart = (e: DragEvent, cardId: string) => {
+    setDraggingCardId(cardId)
+    e.dataTransfer.setData('text/plain', cardId)
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
+  const handleCardDragEnd = () => {
+    setDraggingCardId(null)
+    setDropColumnId(null)
+  }
+
+  const handleColumnDrop = async (e: DragEvent, targetCol: BotTeamBoardColumnView, beforeCardId?: string) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const cardId = draggingCardId || e.dataTransfer.getData('text/plain')
+    setDraggingCardId(null)
+    setDropColumnId(null)
+    if (!cardId || !boardDetail) return
+    if (beforeCardId === cardId) return
+    let sourceCard: BotTeamCardSummary | undefined
+    for (const col of boardDetail.columns) {
+      const found = col.cards.find((c) => c.id === cardId)
+      if (found) {
+        sourceCard = found
+        break
+      }
+    }
+    if (!sourceCard) return
+    if (beforeCardId) {
+      await handleMoveCard(sourceCard, targetCol.id, { beforeId: beforeCardId })
+    } else {
+      await handleMoveCard(sourceCard, targetCol.id, { position: 'end' })
+    }
+  }
+
+  const openCardModal = (cardId: string) => {
+    setOpenCardId(cardId)
+    setCardEditing(false)
+    setCardTab('comments')
+    setCommentDraft('')
+    setRestoreTargetColId(boardDetail?.columns[0]?.id ?? '')
+    void loadCardDetailAndHistory(cardId)
+  }
+
+  const handleSaveCardEdits = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!cardDetail || cardSaving) return
+    const trimmedTitle = cardTitleDraft.trim()
+    if (!trimmedTitle) {
+      toast('error', 'Card title cannot be empty.')
+      return
+    }
+    const labels = cardLabelsDraft
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    setCardSaving(true)
+    try {
+      const updated = await api.bots.updateTeamCard(bot.id, cardDetail.id, {
+        title: trimmedTitle,
+        description: cardDescDraft,
+        labels,
+        assigneeBotIds: cardAssigneesDraft,
+        expectedVersion: cardDetail.version,
+      })
+      setCardDetail(updated)
+      setCardEditing(false)
+      const hist = await api.bots.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
+      setCardHistory(hist)
+      await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setCardSaving(false)
+    }
+  }
+
+  const handleArchiveOrRestoreCard = async (
+    card: BotTeamCardDetail | BotTeamCardSummary,
+    archived: boolean,
+    columnIdOverride?: string,
+  ) => {
+    try {
+      const updated = await api.bots.setTeamCardArchived(bot.id, card.id, {
+        archived,
+        ...(columnIdOverride ? { columnId: columnIdOverride } : {}),
+        expectedVersion: card.version,
+      })
+      if (openCardId === card.id) {
+        setCardDetail(updated)
+        const hist = await api.bots.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
+        setCardHistory(hist)
+      }
+      await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    }
+  }
+
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!cardDetail || commentSaving) return
+    const body = commentDraft.trim()
+    if (!body) return
+    setCommentSaving(true)
+    try {
+      const res = await api.bots.addTeamCardComment(bot.id, cardDetail.id, {
+        body,
+      })
+      setCardDetail(res.card)
+      setCommentDraft('')
+      const hist = await api.bots.getTeamCardHistory(bot.id, res.card.id, { limit: 50 })
+      setCardHistory(hist)
+      await loadBoardsAndSelected({ preferredBoardId: res.card.boardId, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setCommentSaving(false)
+    }
+  }
+
+  const handleLoadOlderHistory = async () => {
+    if (!cardDetail || !cardHistory || !cardHistory.hasMore || !cardHistory.nextBeforeSeq || historyLoading) {
+      return
+    }
+    setHistoryLoading(true)
+    try {
+      const older = await api.bots.getTeamCardHistory(bot.id, cardDetail.id, {
+        beforeSeq: cardHistory.nextBeforeSeq,
+        limit: 50,
+      })
+      setCardHistory({
+        ...older,
+        events: [...older.events, ...cardHistory.events],
+      })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  const toggleDraftAssignee = (memberBotId: string) => {
+    setCardAssigneesDraft((prev) =>
+      prev.includes(memberBotId) ? prev.filter((id) => id !== memberBotId) : [...prev, memberBotId],
+    )
+  }
+
+  return (
+    <div className="og-cards-view" data-testid="bot-boards-view">
+      {/* Header / Toolbar */}
+      <div className="og-cards-toolbar">
+        <div className="og-cards-toolbar__left">
+          <IconButton
+            icon={ArrowLeft}
+            label="Back to chat"
+            tip="Back to chat"
+            size="sm"
+            onClick={onBack}
+            data-testid="boards-back-btn"
+          />
+          <Kanban className="og-cards-icon-sm" aria-hidden />
+          <span className="og-cards-toolbar__heading">Boards</span>
+          {boards.length > 0 && (
+            <select
+              className="og-cards-select"
+              aria-label="Select board"
+              data-testid="boards-selector"
+              value={selectedBoardId ?? ''}
+              onChange={(e) => void handleSelectBoard(e.target.value)}
+            >
+              {boards.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                  {b.archived ? ' [Archived]' : ''}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div className="og-cards-toolbar__right">
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={degraded}
+            onClick={openCreateBoardDialog}
+            data-testid="boards-create-btn"
+          >
+            <Plus className="og-cards-icon-xs" aria-hidden />
+            <span>New board</span>
+          </Button>
+          {boardDetail && (
+            <>
+              <IconButton
+                icon={Pencil}
+                label="Edit board"
+                tip="Edit board"
+                size="sm"
+                disabled={degraded}
+                onClick={openEditBoardDialog}
+                data-testid="boards-edit-btn"
+              />
+              <IconButton
+                icon={boardDetail.board.archived ? ArchiveRestore : Archive}
+                label={boardDetail.board.archived ? 'Restore board' : 'Archive board'}
+                tip={boardDetail.board.archived ? 'Restore board' : 'Archive board'}
+                size="sm"
+                disabled={degraded}
+                onClick={() => void handleToggleBoardArchived()}
+                data-testid="boards-archive-toggle-btn"
+              />
+            </>
+          )}
+          <IconButton
+            icon={RefreshCw}
+            label="Refresh boards"
+            tip="Refresh boards"
+            size="sm"
+            onClick={() => void loadBoardsAndSelected()}
+            data-testid="boards-refresh-btn"
+          />
+        </div>
+      </div>
+
+      {/* Filter bar */}
+      <div className="og-cards-filters">
+        <div className="og-cards-search-wrap">
+          <Search className="og-cards-icon-xs" aria-hidden />
+          <input
+            type="search"
+            className="og-cards-search"
+            placeholder="Filter cards by title, label, or assignee…"
+            aria-label="Filter cards"
+            data-testid="boards-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="og-cards-clear-btn"
+              aria-label="Clear filter"
+              onClick={() => setSearchQuery('')}
+            >
+              <X className="og-cards-icon-xs" aria-hidden />
+            </button>
+          )}
+        </div>
+
+        <select
+          className="og-cards-select og-cards-select--sm"
+          aria-label="Filter by assignee"
+          data-testid="boards-assignee-filter"
+          value={assigneeFilter}
+          onChange={(e) => setAssigneeFilter(e.target.value)}
+        >
+          <option value="">All assignees</option>
+          {teamMembers.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          className="og-cards-select og-cards-select--sm"
+          aria-label="Filter by label"
+          data-testid="boards-label-filter"
+          value={labelFilter}
+          onChange={(e) => setLabelFilter(e.target.value)}
+        >
+          <option value="">All labels</option>
+          {allLabelsOnBoard.map((lbl) => (
+            <option key={lbl} value={lbl}>
+              {lbl}
+            </option>
+          ))}
+        </select>
+
+        <label className="og-cards-archived-toggle">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+            data-testid="boards-show-archived-toggle"
+          />
+          <span>Show archived</span>
+        </label>
+      </div>
+
+      {/* Board description / archived banner */}
+      {boardDetail && (
+        <div
+          className={cx(
+            'og-cards-board-banner',
+            boardDetail.board.color && `og-cards-accent--${boardDetail.board.color}`,
+          )}
+          data-testid="boards-active-banner"
+          data-board-color={boardDetail.board.color ?? ''}
+        >
+          <div className="og-cards-board-banner__meta">
+            <strong className="og-cards-board-banner__title">{boardDetail.board.name}</strong>
+            {boardDetail.board.archived && (
+              <span className="og-cards-badge og-cards-badge--archived">Archived</span>
+            )}
+            {boardDetail.board.description && (
+              <span className="og-cards-board-banner__desc">{boardDetail.board.description}</span>
+            )}
+          </div>
+          {boardDetail.board.archived && (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={degraded}
+              onClick={() => void handleToggleBoardArchived()}
+            >
+              Restore board
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Body */}
+      {loading && !boardDetail ? (
+        <div className="og-cards-empty">
+          <LoaderCircle className="og-cards-spin" aria-hidden />
+          <span>Loading team boards…</span>
+        </div>
+      ) : error && !boardDetail ? (
+        <div className="og-cards-empty" role="alert">
+          <span>{error}</span>
+        </div>
+      ) : !boardDetail ? (
+        <div className="og-cards-empty og-cards-empty--stack" data-testid="boards-empty-state">
+          <Kanban className="og-cards-empty__icon" aria-hidden />
+          <h3 className="og-cards-empty__title">No team boards yet</h3>
+          <p className="og-cards-empty__desc">
+            Create a board with default To do, Doing, and Done columns so your team bots and you can
+            track work together.
+          </p>
+          <Button
+            variant="primary"
+            disabled={degraded}
+            onClick={openCreateBoardDialog}
+            data-testid="boards-empty-create-btn"
+          >
+            Create board
+          </Button>
+        </div>
+      ) : (
+        <div className="og-cards-canvas" data-testid="boards-canvas">
+          <div className="og-cards-columns">
+            {boardDetail.columns.map((col, colIdx) => {
+              const visibleCards = col.cards.filter(cardMatchesFilters)
+              return (
+                <section
+                  key={col.id}
+                  className={cx(
+                    'og-cards-column',
+                    col.color && `og-cards-accent--${col.color}`,
+                    dropColumnId === col.id && 'og-cards-column--drop-target',
+                  )}
+                  aria-label={`Column ${col.name}`}
+                  data-testid="boards-column"
+                  data-column-id={col.id}
+                  data-column-color={col.color ?? ''}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    if (dropColumnId !== col.id) setDropColumnId(col.id)
+                  }}
+                  onDragLeave={() => {
+                    if (dropColumnId === col.id) setDropColumnId(null)
+                  }}
+                  onDrop={(e) => void handleColumnDrop(e, col)}
+                >
+                  <header className="og-cards-column__head">
+                    <div className="og-cards-column__title-row">
+                      <h3 className="og-cards-column__title" title={col.name}>
+                        {col.name}
+                      </h3>
+                      <span className="og-cards-column__count">{visibleCards.length}</span>
+                    </div>
+                    <div className="og-cards-column__actions">
+                      <IconButton
+                        icon={ChevronLeft}
+                        label={`Move column ${col.name} left`}
+                        tip="Move column left"
+                        size="sm"
+                        disabled={degraded || boardDetail.board.archived || colIdx === 0}
+                        onClick={() => void handleMoveColumn(col, 'left')}
+                        data-testid="column-move-left-btn"
+                      />
+                      <IconButton
+                        icon={ChevronRight}
+                        label={`Move column ${col.name} right`}
+                        tip="Move column right"
+                        size="sm"
+                        disabled={
+                          degraded ||
+                          boardDetail.board.archived ||
+                          colIdx === boardDetail.columns.length - 1
+                        }
+                        onClick={() => void handleMoveColumn(col, 'right')}
+                        data-testid="column-move-right-btn"
+                      />
+                      <IconButton
+                        icon={Pencil}
+                        label={`Edit column ${col.name}`}
+                        tip="Edit column"
+                        size="sm"
+                        disabled={degraded}
+                        onClick={() => openEditColumnDialog(col)}
+                        data-testid="column-edit-btn"
+                      />
+                      <IconButton
+                        icon={Archive}
+                        label={`Archive column ${col.name}`}
+                        tip="Archive column"
+                        size="sm"
+                        disabled={degraded}
+                        onClick={() => void handleSetColumnArchived(col, true)}
+                        data-testid="column-archive-btn"
+                      />
+                    </div>
+                  </header>
+
+                  <div className="og-cards-column__list">
+                    {visibleCards.map((card, cardIdx) => {
+                      const prevCol = colIdx > 0 ? boardDetail.columns[colIdx - 1] : null
+                      const nextCol =
+                        colIdx < boardDetail.columns.length - 1
+                          ? boardDetail.columns[colIdx + 1]
+                          : null
+                      return (
+                        <article
+                          key={card.id}
+                          className={cx(
+                            'og-cards-card',
+                            draggingCardId === card.id && 'og-cards-card--dragging',
+                          )}
+                          draggable={!degraded && !boardDetail.board.archived}
+                          onDragStart={(e) => handleCardDragStart(e, card.id)}
+                          onDragEnd={handleCardDragEnd}
+                          onDragOver={(e) => {
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = 'move'
+                          }}
+                          onDrop={(e) => void handleColumnDrop(e, col, card.id)}
+                          data-testid="boards-card"
+                          data-card-id={card.id}
+                        >
+                          <button
+                            type="button"
+                            className="og-cards-card__body"
+                            onClick={() => openCardModal(card.id)}
+                            data-testid="boards-card-open-btn"
+                          >
+                            {card.labels.length > 0 && (
+                              <div className="og-cards-labels">
+                                {card.labels.map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className={cx(
+                                      'og-cards-label',
+                                      `og-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                    )}
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="og-cards-card__title">{card.title}</div>
+                            <div className="og-cards-card__meta">
+                              {card.hasDescription && (
+                                <span className="og-cards-meta-item" title="Has description">
+                                  <AlignLeft className="og-cards-icon-xs" aria-hidden />
+                                </span>
+                              )}
+                              {card.commentCount > 0 && (
+                                <span
+                                  className="og-cards-meta-item"
+                                  title={`${card.commentCount} comments`}
+                                >
+                                  <MessageSquare className="og-cards-icon-xs" aria-hidden />
+                                  <span>{card.commentCount}</span>
+                                </span>
+                              )}
+                              {card.assignees.map((a) => (
+                                <AssigneePill key={a.botId} assignee={a} />
+                              ))}
+                            </div>
+                          </button>
+
+                          {/* Accessible keyboard/button move controls */}
+                          {!boardDetail.board.archived && (
+                            <div
+                              className="og-cards-card__controls"
+                              aria-label={`Move ${card.title}`}
+                            >
+                              <button
+                                type="button"
+                                className="og-cards-move-btn"
+                                aria-label={`Move ${card.title} up`}
+                                title="Move up"
+                                disabled={degraded || cardIdx === 0}
+                                onClick={() => void handleMoveCardVertical(col, card, 'up')}
+                                data-testid="card-move-up-btn"
+                              >
+                                <ArrowUp className="og-cards-icon-xs" aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className="og-cards-move-btn"
+                                aria-label={`Move ${card.title} down`}
+                                title="Move down"
+                                disabled={degraded || cardIdx === visibleCards.length - 1}
+                                onClick={() => void handleMoveCardVertical(col, card, 'down')}
+                                data-testid="card-move-down-btn"
+                              >
+                                <ArrowDown className="og-cards-icon-xs" aria-hidden />
+                              </button>
+                              {prevCol && (
+                                <button
+                                  type="button"
+                                  className="og-cards-move-btn"
+                                  aria-label={`Move ${card.title} to ${prevCol.name}`}
+                                  title={`Move to ${prevCol.name}`}
+                                  disabled={degraded}
+                                  onClick={() =>
+                                    void handleMoveCard(card, prevCol.id, { position: 'end' })
+                                  }
+                                  data-testid="card-move-prev-col-btn"
+                                >
+                                  <ArrowLeft className="og-cards-icon-xs" aria-hidden />
+                                </button>
+                              )}
+                              {nextCol && (
+                                <button
+                                  type="button"
+                                  className="og-cards-move-btn"
+                                  aria-label={`Move ${card.title} to ${nextCol.name}`}
+                                  title={`Move to ${nextCol.name}`}
+                                  disabled={degraded}
+                                  onClick={() =>
+                                    void handleMoveCard(card, nextCol.id, { position: 'end' })
+                                  }
+                                  data-testid="card-move-next-col-btn"
+                                >
+                                  <ArrowRight className="og-cards-icon-xs" aria-hidden />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      )
+                    })}
+                  </div>
+
+                  {/* Quick-add card footer */}
+                  {!boardDetail.board.archived && (
+                    <div className="og-cards-column__foot">
+                      {addingCardColId === col.id ? (
+                        <form
+                          className="og-cards-add-card-form"
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            void handleCreateCard(col)
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="og-cards-input"
+                            placeholder="Card title…"
+                            aria-label="New card title"
+                            autoFocus
+                            value={newCardTitle}
+                            onChange={(e) => setNewCardTitle(e.target.value)}
+                            data-testid="column-new-card-input"
+                          />
+                          <div className="og-cards-add-card-actions">
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              type="submit"
+                              disabled={creatingCard || !newCardTitle.trim()}
+                              data-testid="column-new-card-submit"
+                            >
+                              Add
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              type="button"
+                              onClick={() => {
+                                setAddingCardColId(null)
+                                setNewCardTitle('')
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          className="og-cards-add-card-trigger"
+                          disabled={degraded}
+                          onClick={() => {
+                            setAddingCardColId(col.id)
+                            setNewCardTitle('')
+                          }}
+                          data-testid="column-add-card-btn"
+                        >
+                          <Plus className="og-cards-icon-xs" aria-hidden />
+                          <span>Add card</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+
+            {/* Add column button */}
+            {!boardDetail.board.archived && (
+              <div className="og-cards-add-column">
+                <Button
+                  size="sm"
+                  variant="default"
+                  disabled={degraded}
+                  onClick={openCreateColumnDialog}
+                  data-testid="boards-add-column-btn"
+                >
+                  <Plus className="og-cards-icon-xs" aria-hidden />
+                  <span>Add column</span>
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* Archived drawer when Show archived is active */}
+          {showArchived &&
+            (boardDetail.archivedColumns.length > 0 || boardDetail.archivedCards.length > 0) && (
+              <section className="og-cards-archived-panel" data-testid="boards-archived-section">
+                {boardDetail.archivedColumns.length > 0 && (
+                  <div className="og-cards-archived-group">
+                    <h4>Archived columns ({boardDetail.archivedColumns.length})</h4>
+                    <ul className="og-cards-archived-list">
+                      {boardDetail.archivedColumns.map((col) => (
+                        <li key={col.id} className="og-cards-archived-row">
+                          <span>{col.name}</span>
+                          <Button
+                            size="sm"
+                            variant="default"
+                            disabled={degraded}
+                            onClick={() => void handleSetColumnArchived(col, false)}
+                            data-testid="archived-column-restore-btn"
+                          >
+                            Restore
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {boardDetail.archivedCards.length > 0 && (
+                  <div className="og-cards-archived-group">
+                    <h4>Archived cards ({boardDetail.archivedCards.length})</h4>
+                    <ul className="og-cards-archived-list">
+                      {boardDetail.archivedCards.filter(cardMatchesFilters).map((card) => (
+                        <li key={card.id} className="og-cards-archived-row">
+                          <button
+                            type="button"
+                            className="og-cards-link-btn"
+                            onClick={() => openCardModal(card.id)}
+                          >
+                            {card.title}
+                          </button>
+                          <Button
+                            size="sm"
+                            variant="default"
+                            disabled={degraded}
+                            onClick={() =>
+                              void handleArchiveOrRestoreCard(
+                                card,
+                                false,
+                                boardDetail.columns.some((c) => c.id === card.columnId)
+                                  ? undefined
+                                  : boardDetail.columns[0]?.id,
+                              )
+                            }
+                            data-testid="archived-card-restore-btn"
+                          >
+                            Restore
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+            )}
+        </div>
+      )}
+
+      {/* Create / Edit Board dialog */}
+      {boardDialogMode && (
+        <div
+          className="og-cards-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={boardDialogMode === 'create' ? 'Create board' : 'Edit board'}
+          data-testid="board-dialog"
+          onClick={() => setBoardDialogMode(null)}
+        >
+          <form
+            className="og-cards-modal og-cards-modal--sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleSubmitBoardDialog(e)}
+          >
+            <div className="og-cards-modal__head">
+              <h3>{boardDialogMode === 'create' ? 'New team board' : 'Edit board'}</h3>
+              <IconButton
+                icon={X}
+                label="Close"
+                size="sm"
+                onClick={() => setBoardDialogMode(null)}
+              />
+            </div>
+            <div className="og-cards-modal__body">
+              <label className="og-cards-field">
+                <span>Name</span>
+                <input
+                  type="text"
+                  className="og-cards-input"
+                  value={boardNameInput}
+                  onChange={(e) => setBoardNameInput(e.target.value)}
+                  placeholder="e.g. Sprint Roadmap"
+                  autoFocus
+                  required
+                  data-testid="board-name-input"
+                />
+              </label>
+              <label className="og-cards-field">
+                <span>Description (optional)</span>
+                <textarea
+                  className="og-textarea og-cards-textarea"
+                  value={boardDescInput}
+                  onChange={(e) => setBoardDescInput(e.target.value)}
+                  placeholder="Board purpose or workflow notes…"
+                  data-testid="board-description-input"
+                />
+              </label>
+              <div className="og-cards-field">
+                <span>Color accent</span>
+                <ColorTokenPicker
+                  value={boardColorInput}
+                  onChange={setBoardColorInput}
+                  label="Board color"
+                />
+              </div>
+            </div>
+            <div className="og-cards-modal__foot">
+              <Button type="button" variant="ghost" onClick={() => setBoardDialogMode(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={boardSaving || !boardNameInput.trim()}
+                data-testid="board-dialog-submit"
+              >
+                {boardDialogMode === 'create' ? 'Create board' : 'Save changes'}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Create / Edit Column dialog */}
+      {colDialog && (
+        <div
+          className="og-cards-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={colDialog.mode === 'create' ? 'Add column' : 'Edit column'}
+          data-testid="column-dialog"
+          onClick={() => setColDialog(null)}
+        >
+          <form
+            className="og-cards-modal og-cards-modal--sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleSubmitColumnDialog(e)}
+          >
+            <div className="og-cards-modal__head">
+              <h3>{colDialog.mode === 'create' ? 'Add column' : 'Edit column'}</h3>
+              <IconButton icon={X} label="Close" size="sm" onClick={() => setColDialog(null)} />
+            </div>
+            <div className="og-cards-modal__body">
+              <label className="og-cards-field">
+                <span>Column name</span>
+                <input
+                  type="text"
+                  className="og-cards-input"
+                  value={colNameInput}
+                  onChange={(e) => setColNameInput(e.target.value)}
+                  placeholder="e.g. In Review"
+                  autoFocus
+                  required
+                  data-testid="column-name-input"
+                />
+              </label>
+              <div className="og-cards-field">
+                <span>Color accent</span>
+                <ColorTokenPicker
+                  value={colColorInput}
+                  onChange={setColColorInput}
+                  label="Column color"
+                />
+              </div>
+            </div>
+            <div className="og-cards-modal__foot">
+              <Button type="button" variant="ghost" onClick={() => setColDialog(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={colSaving || !colNameInput.trim()}
+                data-testid="column-dialog-submit"
+              >
+                {colDialog.mode === 'create' ? 'Add column' : 'Save'}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Card Detail dialog */}
+      {openCardId && (
+        <div
+          className="og-cards-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={cardDetail?.title ?? 'Card details'}
+          data-testid="card-detail-dialog"
+          onClick={() => {
+            setOpenCardId(null)
+            setCardDetail(null)
+            setCardEditing(false)
+          }}
+        >
+          <div
+            className="og-cards-modal og-cards-modal--lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="og-cards-modal__head">
+              <div className="og-cards-modal__head-title">
+                <h3>{cardDetail ? cardDetail.title : 'Loading card…'}</h3>
+                {cardDetail && (
+                  <span className="og-cards-badge">
+                    {cardDetail.columnName} · v{cardDetail.version}
+                  </span>
+                )}
+                {cardDetail?.archived && (
+                  <span className="og-cards-badge og-cards-badge--archived">Archived</span>
+                )}
+              </div>
+              <div className="og-cards-modal__head-actions">
+                {cardDetail && !cardEditing && (
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={degraded}
+                    onClick={() => setCardEditing(true)}
+                    data-testid="card-detail-edit-btn"
+                  >
+                    <Pencil className="og-cards-icon-xs" aria-hidden />
+                    <span>Edit</span>
+                  </Button>
+                )}
+                <IconButton
+                  icon={X}
+                  label="Close card dialog"
+                  size="sm"
+                  onClick={() => {
+                    setOpenCardId(null)
+                    setCardDetail(null)
+                    setCardEditing(false)
+                  }}
+                  data-testid="card-detail-close-btn"
+                />
+              </div>
+            </div>
+
+            {cardLoading && !cardDetail ? (
+              <div className="og-cards-empty">
+                <LoaderCircle className="og-cards-spin" aria-hidden />
+                <span>Loading card…</span>
+              </div>
+            ) : cardDetail ? (
+              <div className="og-cards-modal__body og-cards-detail-body">
+                {cardEditing ? (
+                  <form
+                    className="og-cards-edit-form"
+                    onSubmit={(e) => void handleSaveCardEdits(e)}
+                  >
+                    <label className="og-cards-field">
+                      <span>Title</span>
+                      <input
+                        type="text"
+                        className="og-cards-input"
+                        value={cardTitleDraft}
+                        onChange={(e) => setCardTitleDraft(e.target.value)}
+                        required
+                        data-testid="card-edit-title-input"
+                      />
+                    </label>
+                    <label className="og-cards-field">
+                      <span>Description (Markdown)</span>
+                      <textarea
+                        className="og-textarea og-cards-textarea"
+                        value={cardDescDraft}
+                        onChange={(e) => setCardDescDraft(e.target.value)}
+                        placeholder="Add details using Markdown…"
+                        data-testid="card-edit-description-input"
+                      />
+                    </label>
+                    <label className="og-cards-field">
+                      <span>Labels (comma-separated)</span>
+                      <input
+                        type="text"
+                        className="og-cards-input"
+                        value={cardLabelsDraft}
+                        onChange={(e) => setCardLabelsDraft(e.target.value)}
+                        placeholder="e.g. bug, urgent, frontend"
+                        data-testid="card-edit-labels-input"
+                      />
+                    </label>
+                    <div className="og-cards-field">
+                      <span>Assignees</span>
+                      <div className="og-cards-assignee-picker">
+                        {teamMembers.map((m) => {
+                          const checked = cardAssigneesDraft.includes(m.id)
+                          return (
+                            <label key={m.id} className="og-cards-assignee-option">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleDraftAssignee(m.id)}
+                                data-testid={`card-assignee-checkbox-${m.id}`}
+                              />
+                              <span>{m.name}</span>
+                            </label>
+                          )
+                        })}
+                        {cardDetail.assignees
+                          .filter((a) => a.deleted && cardAssigneesDraft.includes(a.botId))
+                          .map((a) => (
+                            <label key={a.botId} className="og-cards-assignee-option og-cards-assignee-option--deleted">
+                              <input
+                                type="checkbox"
+                                checked
+                                onChange={() => toggleDraftAssignee(a.botId)}
+                              />
+                              <span>{a.displayName} (deleted)</span>
+                            </label>
+                          ))}
+                      </div>
+                    </div>
+                    <div className="og-cards-edit-actions">
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="primary"
+                        disabled={cardSaving}
+                        data-testid="card-edit-save-btn"
+                      >
+                        Save changes
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setCardEditing(false)
+                          setCardTitleDraft(cardDetail.title)
+                          setCardDescDraft(cardDetail.description)
+                          setCardLabelsDraft(cardDetail.labels.join(', '))
+                          setCardAssigneesDraft(cardDetail.assignees.map((a) => a.botId))
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="og-cards-detail-overview">
+                    {/* Accessible Move-to-column & Archive/Restore controls */}
+                    <div className="og-cards-detail-bar">
+                      {!cardDetail.archived && boardDetail && (
+                        <label className="og-cards-move-select-label">
+                          <span>Column:</span>
+                          <select
+                            className="og-cards-select og-cards-select--sm"
+                            aria-label="Move card to column"
+                            data-testid="card-detail-column-select"
+                            disabled={degraded || boardDetail.board.archived}
+                            value={cardDetail.columnId}
+                            onChange={(e) =>
+                              void handleMoveCard(cardDetail, e.target.value, { position: 'end' })
+                            }
+                          >
+                            {boardDetail.columns.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+
+                      {cardDetail.archived ? (
+                        <div className="og-cards-restore-controls">
+                          {cardDetail.columnArchived && boardDetail && boardDetail.columns.length > 0 && (
+                            <select
+                              className="og-cards-select og-cards-select--sm"
+                              aria-label="Target column for restore"
+                              value={restoreTargetColId || boardDetail.columns[0].id}
+                              onChange={(e) => setRestoreTargetColId(e.target.value)}
+                              data-testid="card-restore-column-select"
+                            >
+                              {boardDetail.columns.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  Restore to {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="default"
+                            disabled={degraded}
+                            onClick={() =>
+                              void handleArchiveOrRestoreCard(
+                                cardDetail,
+                                false,
+                                cardDetail.columnArchived
+                                  ? restoreTargetColId || boardDetail?.columns[0]?.id
+                                  : undefined,
+                              )
+                            }
+                            data-testid="card-detail-restore-btn"
+                          >
+                            <ArchiveRestore className="og-cards-icon-xs" aria-hidden />
+                            <span>Restore card</span>
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="default"
+                          disabled={degraded}
+                          onClick={() => void handleArchiveOrRestoreCard(cardDetail, true)}
+                          data-testid="card-detail-archive-btn"
+                        >
+                          <Archive className="og-cards-icon-xs" aria-hidden />
+                          <span>Archive card</span>
+                        </Button>
+                      )}
+                    </div>
+
+                    {/* Labels & Assignees */}
+                    <div className="og-cards-detail-chips">
+                      {cardDetail.labels.length > 0 && (
+                        <div className="og-cards-labels">
+                          <Tag className="og-cards-icon-xs" aria-hidden />
+                          {cardDetail.labels.map((lbl) => (
+                            <span
+                              key={lbl}
+                              className={cx(
+                                'og-cards-label',
+                                `og-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                              )}
+                            >
+                              {lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {cardDetail.assignees.length > 0 && (
+                        <div className="og-cards-assignees" data-testid="card-detail-assignees">
+                          {cardDetail.assignees.map((a) => (
+                            <AssigneePill key={a.botId} assignee={a} />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Description */}
+                    <div className="og-cards-detail-desc" data-testid="card-detail-description">
+                      {cardDetail.description.trim() ? (
+                        <MarkdownView
+                          source={cardDetail.description}
+                          path=""
+                          repoPath={bot.homeDir}
+                          onOpenFile={(rel) =>
+                            void api.app.openPath(joinPath(bot.homeDir, rel)).catch((cause) => {
+                              toast('error', 'Could not open file', errorMessage(cause))
+                            })
+                          }
+                          copyCodeBlocks
+                        />
+                      ) : (
+                        <p className="og-cards-muted">No description yet.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Comments / Activity tabs */}
+                <div className="og-cards-detail-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === 'comments'}
+                    className={cx('og-cards-tab', cardTab === 'comments' && 'og-cards-tab--active')}
+                    onClick={() => setCardTab('comments')}
+                    data-testid="card-tab-comments"
+                  >
+                    <MessageSquare className="og-cards-icon-xs" aria-hidden />
+                    <span>Comments ({cardDetail.comments.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === 'history'}
+                    className={cx('og-cards-tab', cardTab === 'history' && 'og-cards-tab--active')}
+                    onClick={() => setCardTab('history')}
+                    data-testid="card-tab-history"
+                  >
+                    <Clock className="og-cards-icon-xs" aria-hidden />
+                    <span>Activity ({cardHistory?.totalEvents ?? 0})</span>
+                  </button>
+                </div>
+
+                {cardTab === 'comments' ? (
+                  <div className="og-cards-comments" data-testid="card-comments-panel">
+                    {cardDetail.comments.length === 0 ? (
+                      <p className="og-cards-muted">No comments yet.</p>
+                    ) : (
+                      <ul className="og-cards-comments-list">
+                        {cardDetail.comments.map((c) => {
+                          const authorLabel =
+                            c.author.kind === 'user'
+                              ? c.author.displayName
+                              : c.author.deleted
+                                ? `${c.author.displayName} (deleted)`
+                                : `${c.author.mention ?? c.author.displayName}`
+                          return (
+                            <li key={c.id} className="og-cards-comment" data-testid="card-comment-item">
+                              <div className="og-cards-comment__head">
+                                <span
+                                  className={cx(
+                                    'og-cards-comment__author',
+                                    c.author.deleted && 'og-cards-comment__author--deleted',
+                                  )}
+                                >
+                                  {authorLabel}
+                                </span>
+                                <span className="og-cards-comment__time">
+                                  {formatBotMessageTime(c.createdAt)}
+                                </span>
+                              </div>
+                              <div className="og-cards-comment__body">
+                                <MarkdownView
+                                  source={c.body}
+                                  path=""
+                                  repoPath={bot.homeDir}
+                                  onOpenFile={(rel) =>
+                                    void api.app.openPath(joinPath(bot.homeDir, rel)).catch((cause) => {
+                                      toast('error', 'Could not open file', errorMessage(cause))
+                                    })
+                                  }
+                                  copyCodeBlocks
+                                />
+                              </div>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+
+                    <form
+                      className="og-cards-comment-form"
+                      onSubmit={(e) => void handleAddComment(e)}
+                    >
+                      <textarea
+                        className="og-textarea og-cards-textarea og-cards-textarea--comment"
+                        placeholder="Write a comment (Markdown supported)…"
+                        aria-label="Add comment"
+                        disabled={degraded}
+                        value={commentDraft}
+                        onChange={(e) => setCommentDraft(e.target.value)}
+                        data-testid="card-comment-input"
+                      />
+                      <div className="og-cards-comment-form__foot">
+                        <Button
+                          type="submit"
+                          size="sm"
+                          variant="primary"
+                          disabled={degraded || commentSaving || !commentDraft.trim()}
+                          data-testid="card-comment-submit"
+                        >
+                          Add comment
+                        </Button>
+                      </div>
+                    </form>
+                  </div>
+                ) : (
+                  <div className="og-cards-history" data-testid="card-history-panel">
+                    {cardHistory?.hasMore && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={historyLoading}
+                        onClick={() => void handleLoadOlderHistory()}
+                        data-testid="card-history-load-older"
+                      >
+                        Load older events
+                      </Button>
+                    )}
+                    {!cardHistory || cardHistory.events.length === 0 ? (
+                      <p className="og-cards-muted">No recorded activity.</p>
+                    ) : (
+                      <ul className="og-cards-history-list">
+                        {cardHistory.events.map((ev) => {
+                          const actorLabel =
+                            ev.actor.kind === 'user'
+                              ? ev.actor.displayName
+                              : ev.actor.deleted
+                                ? `${ev.actor.displayName} (deleted)`
+                                : `${ev.actor.mention ?? ev.actor.displayName}`
+                          return (
+                            <li
+                              key={ev.seq}
+                              className="og-cards-history-item"
+                              data-testid="card-history-item"
+                              data-event-type={ev.type}
+                            >
+                              <span className="og-cards-history-seq">#{ev.seq}</span>
+                              <span
+                                className={cx(
+                                  'og-cards-history-actor',
+                                  ev.actor.deleted && 'og-cards-history-actor--deleted',
+                                )}
+                              >
+                                {actorLabel}
+                              </span>
+                              <span className="og-cards-history-summary">{ev.summary}</span>
+                              <span className="og-cards-history-time">
+                                {formatBotMessageTime(ev.at)}
+                              </span>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

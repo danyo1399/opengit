@@ -1,0 +1,1520 @@
+/**
+ * Team-scoped Trello-style Cards / Boards app: shared types, semantic palette
+ * tokens (strict-CSP, zero inline styles), validation & size bounds, relative
+ * ordering rank allocator, actor/assignee attribution projection, and pure
+ * deterministic `replayTeamCardEvents` state reducer.
+ *
+ * Pure module free of Node, Electron, and DOM APIs so it can be shared between
+ * main-process services, Desktop renderer, Remote Web, and unit tests.
+ */
+import { resolveTeamMemberAttribution, type ProjectedTeamMemberIdentity } from './botTeams'
+
+/** All 17 canonical Team Cards bot tool names (verb-first). */
+export const BOT_TEAM_CARD_TOOL_NAMES = [
+  // Discovery / read (all team members)
+  'list_team_boards',
+  'get_team_board',
+  'list_team_cards',
+  'get_team_card',
+  'get_team_card_history',
+  // Board & column management (team leader only for bot callers; owner UI allowed)
+  'create_team_board',
+  'update_team_board',
+  'set_team_board_archived',
+  'create_team_column',
+  'update_team_column',
+  'move_team_column',
+  'set_team_column_archived',
+  // Card operations (all team members)
+  'create_team_card',
+  'update_team_card',
+  'move_team_card',
+  'set_team_card_archived',
+  'add_team_card_comment',
+] as const
+
+export type BotTeamCardToolName = (typeof BOT_TEAM_CARD_TOOL_NAMES)[number]
+
+/** Fixed semantic color palette tokens (mapped to CSS classes; never arbitrary hex). */
+export const BOT_CARD_COLORS = [
+  { id: 'slate', label: 'Slate' },
+  { id: 'blue', label: 'Blue' },
+  { id: 'teal', label: 'Teal' },
+  { id: 'green', label: 'Green' },
+  { id: 'amber', label: 'Amber' },
+  { id: 'orange', label: 'Orange' },
+  { id: 'red', label: 'Red' },
+  { id: 'pink', label: 'Pink' },
+  { id: 'purple', label: 'Purple' },
+  { id: 'indigo', label: 'Indigo' },
+] as const
+
+export type BotCardColorToken = (typeof BOT_CARD_COLORS)[number]['id']
+
+export const BOT_CARD_COLOR_TOKENS: readonly BotCardColorToken[] = BOT_CARD_COLORS.map((c) => c.id)
+
+const BOT_CARD_COLOR_SET: ReadonlySet<string> = new Set(BOT_CARD_COLOR_TOKENS)
+
+export function isValidBotCardColorToken(value: unknown): value is BotCardColorToken {
+  return typeof value === 'string' && BOT_CARD_COLOR_SET.has(value)
+}
+
+/** Deterministic semantic palette token for any card label string (zero inline styles). */
+export function getBotCardLabelColorToken(label: string): BotCardColorToken {
+  const normalized = label.trim().toLowerCase()
+  let hash = 0
+  for (let i = 0; i < normalized.length; i++) {
+    hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0
+  }
+  return BOT_CARD_COLOR_TOKENS[hash % BOT_CARD_COLOR_TOKENS.length]
+}
+
+/** Default editable columns created automatically for every new board. */
+export const BOT_BOARD_DEFAULT_COLUMN_NAMES = ['To do', 'Doing', 'Done'] as const
+
+/** Bounds and cardinality invariants. */
+export const BOT_TEAM_MAX_BOARDS = 50
+export const BOT_BOARD_MAX_COLUMNS = 30
+export const BOT_BOARD_NAME_MAX_CHARS = 200
+export const BOT_BOARD_DESCRIPTION_MAX_BYTES = 4 * 1024
+export const BOT_COLUMN_NAME_MAX_CHARS = 120
+export const BOT_CARD_TITLE_MAX_CHARS = 200
+export const BOT_CARD_DESCRIPTION_MAX_BYTES = 32 * 1024
+export const BOT_CARD_MAX_LABELS = 20
+export const BOT_CARD_LABEL_MAX_CHARS = 40
+export const BOT_CARD_MAX_ASSIGNEES = 20
+export const BOT_CARD_COMMENT_MAX_BYTES = 16 * 1024
+export const BOT_CARD_LIST_DEFAULT_LIMIT = 50
+export const BOT_CARD_LIST_MAX_LIMIT = 100
+export const BOT_CARD_HISTORY_DEFAULT_LIMIT = 50
+export const BOT_CARD_HISTORY_MAX_LIMIT = 100
+
+/** Default rank gap between adjacent ordered columns or cards. */
+export const BOT_CARD_RANK_STEP = 1024
+
+// eslint-disable-next-line no-control-regex
+const DISALLOWED_CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength
+  }
+  // Pure fallback if TextEncoder is ever unavailable.
+  let bytes = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4
+      i += 1
+    } else bytes += 3
+  }
+  return bytes
+}
+
+export type BotCardValidationResult<T> = { ok: true; value: T } | { ok: false; error: string }
+
+export function validateSingleLineBoundedText(
+  raw: unknown,
+  label: string,
+  maxChars: number,
+): BotCardValidationResult<string> {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: `${label} must be a non-empty string.` }
+  }
+  if (DISALLOWED_CONTROL_CHARS_RE.test(raw)) {
+    return { ok: false, error: `${label} cannot contain control characters.` }
+  }
+  const normalized = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!normalized) {
+    return { ok: false, error: `${label} cannot be empty.` }
+  }
+  if (normalized.length > maxChars) {
+    return {
+      ok: false,
+      error: `${label} is too long (${normalized.length} chars; maximum is ${maxChars}).`,
+    }
+  }
+  return { ok: true, value: normalized }
+}
+
+export function validateMarkdownBoundedText(
+  raw: unknown,
+  label: string,
+  maxBytes: number,
+  options?: { required?: boolean },
+): BotCardValidationResult<string> {
+  if (raw === undefined || raw === null) {
+    if (options?.required) {
+      return { ok: false, error: `${label} is required.` }
+    }
+    return { ok: true, value: '' }
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: `${label} must be a string.` }
+  }
+  if (DISALLOWED_CONTROL_CHARS_RE.test(raw)) {
+    return { ok: false, error: `${label} cannot contain control characters.` }
+  }
+  const normalized = raw.replace(/\r\n?/g, '\n')
+  const trimmed = options?.required ? normalized.trim() : normalized
+  if (options?.required && !trimmed) {
+    return { ok: false, error: `${label} cannot be empty.` }
+  }
+  const byteLen = utf8ByteLength(trimmed)
+  if (byteLen > maxBytes) {
+    return {
+      ok: false,
+      error: `${label} exceeds maximum size (${byteLen} bytes; maximum is ${maxBytes} bytes).`,
+    }
+  }
+  return { ok: true, value: trimmed }
+}
+
+export function validateOptionalColorToken(
+  raw: unknown,
+  fieldLabel = 'Color',
+): BotCardValidationResult<BotCardColorToken | null> {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: null }
+  }
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: `${fieldLabel} must be one of: ${BOT_CARD_COLOR_TOKENS.join(', ')}.`,
+    }
+  }
+  const lowered = raw.trim().toLowerCase()
+  if (!lowered) return { ok: true, value: null }
+  if (!isValidBotCardColorToken(lowered)) {
+    return {
+      ok: false,
+      error: `Invalid ${fieldLabel.toLowerCase()} "${raw.trim()}". Allowed palette tokens: ${BOT_CARD_COLOR_TOKENS.join(', ')}.`,
+    }
+  }
+  return { ok: true, value: lowered }
+}
+
+export function validateCardLabels(raw: unknown): BotCardValidationResult<string[]> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: [] }
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'Labels must be an array of strings.' }
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const check = validateSingleLineBoundedText(item, 'Label', BOT_CARD_LABEL_MAX_CHARS)
+    if (!check.ok) return check
+    const key = check.value.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(check.value)
+    if (out.length > BOT_CARD_MAX_LABELS) {
+      return {
+        ok: false,
+        error: `A card may have at most ${BOT_CARD_MAX_LABELS} labels.`,
+      }
+    }
+  }
+  return { ok: true, value: out }
+}
+
+export function clampTeamCardsListLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return BOT_CARD_LIST_DEFAULT_LIMIT
+  }
+  const rounded = Math.floor(limit)
+  if (rounded < 1) return 1
+  if (rounded > BOT_CARD_LIST_MAX_LIMIT) return BOT_CARD_LIST_MAX_LIMIT
+  return rounded
+}
+
+export function clampTeamCardsHistoryLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return BOT_CARD_HISTORY_DEFAULT_LIMIT
+  }
+  const rounded = Math.floor(limit)
+  if (rounded < 1) return 1
+  if (rounded > BOT_CARD_HISTORY_MAX_LIMIT) return BOT_CARD_HISTORY_MAX_LIMIT
+  return rounded
+}
+
+/** Immutable append-only event types persisted in `bot_team_card_events`. */
+export const BOT_TEAM_CARD_EVENT_TYPES = [
+  'board.created',
+  'board.updated',
+  'board.archived',
+  'board.restored',
+  'column.created',
+  'column.updated',
+  'column.moved',
+  'column.archived',
+  'column.restored',
+  'card.created',
+  'card.updated',
+  'card.moved',
+  'card.archived',
+  'card.restored',
+  'comment.added',
+] as const
+
+export type BotTeamCardEventType = (typeof BOT_TEAM_CARD_EVENT_TYPES)[number]
+
+const BOT_TEAM_CARD_EVENT_TYPE_SET: ReadonlySet<string> = new Set(BOT_TEAM_CARD_EVENT_TYPES)
+
+export function isValidBotTeamCardEventType(value: unknown): value is BotTeamCardEventType {
+  return typeof value === 'string' && BOT_TEAM_CARD_EVENT_TYPE_SET.has(value)
+}
+
+export type BotTeamCardActorKind = 'bot' | 'user'
+
+export interface BotTeamCardActor {
+  actorKind: BotTeamCardActorKind
+  actorBotId: string | null
+  actorNameAtEvent: string
+}
+
+/** Projected actor/assignee identity combining canonical ID, snapshot, and live `@<slug>` display. */
+export interface ProjectedTeamCardActor {
+  kind: BotTeamCardActorKind
+  botId: string | null
+  displayName: string
+  slug: string | null
+  mention: string | null
+  deleted: boolean
+}
+
+export interface ProjectedTeamCardAssignee {
+  botId: string
+  nameAtAssign: string
+  displayName: string
+  slug: string | null
+  mention: string
+  deleted: boolean
+}
+
+export function projectTeamCardActor(
+  actor: BotTeamCardActor,
+  currentNameById: ReadonlyMap<string, string>,
+): ProjectedTeamCardActor {
+  if (actor.actorKind === 'user' || !actor.actorBotId) {
+    return {
+      kind: 'user',
+      botId: null,
+      displayName: actor.actorNameAtEvent?.trim() || 'You',
+      slug: null,
+      mention: null,
+      deleted: false,
+    }
+  }
+  const attr: ProjectedTeamMemberIdentity = resolveTeamMemberAttribution(
+    actor.actorBotId,
+    actor.actorNameAtEvent,
+    currentNameById,
+  )
+  return {
+    kind: 'bot',
+    botId: actor.actorBotId,
+    displayName: attr.displayName,
+    slug: attr.slug,
+    mention: attr.mention,
+    deleted: attr.deleted,
+  }
+}
+
+export function projectTeamCardAssignee(
+  botId: string,
+  nameAtAssign: string,
+  currentNameById: ReadonlyMap<string, string>,
+): ProjectedTeamCardAssignee {
+  const attr = resolveTeamMemberAttribution(botId, nameAtAssign, currentNameById)
+  return {
+    botId,
+    nameAtAssign,
+    displayName: attr.displayName,
+    slug: attr.slug,
+    mention: attr.mention,
+    deleted: attr.deleted,
+  }
+}
+
+/** Relative ordering anchor accepted by column and card move/create mutations. */
+export interface BotCardMoveAnchor {
+  beforeId?: string | null
+  afterId?: string | null
+  position?: 'start' | 'end' | null
+}
+
+/** Stored field change diff inside event payloads. */
+export interface BotCardFieldDiff<T> {
+  old: T
+  new: T
+}
+
+export interface StoredCardAssigneeSnapshot {
+  botId: string
+  nameAtAssign: string
+}
+
+export interface InitialBoardColumnSpec {
+  id: string
+  name: string
+  rank: number
+  color: BotCardColorToken | null
+}
+
+export interface BoardCreatedPayload {
+  name: string
+  description: string
+  color: BotCardColorToken | null
+  columns: InitialBoardColumnSpec[]
+}
+
+export interface BoardUpdatedPayload {
+  changes: {
+    name?: BotCardFieldDiff<string>
+    description?: BotCardFieldDiff<string>
+    color?: BotCardFieldDiff<BotCardColorToken | null>
+  }
+}
+
+export interface BoardArchivedPayload {
+  name: string
+}
+
+export interface BoardRestoredPayload {
+  name: string
+}
+
+export interface ColumnCreatedPayload {
+  name: string
+  color: BotCardColorToken | null
+  rank: number
+  anchor?: BotCardMoveAnchor
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface ColumnUpdatedPayload {
+  changes: {
+    name?: BotCardFieldDiff<string>
+    color?: BotCardFieldDiff<BotCardColorToken | null>
+  }
+}
+
+export interface ColumnMovedPayload {
+  fromRank: number
+  toRank: number
+  anchor: BotCardMoveAnchor
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface ColumnArchivedPayload {
+  name: string
+}
+
+export interface ColumnRestoredPayload {
+  name: string
+  rank: number
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface CardCreatedPayload {
+  title: string
+  description: string
+  labels: string[]
+  assignees: StoredCardAssigneeSnapshot[]
+  rank: number
+  anchor?: BotCardMoveAnchor
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface CardUpdatedPayload {
+  changes: {
+    title?: BotCardFieldDiff<string>
+    description?: BotCardFieldDiff<string>
+    labels?: {
+      added: string[]
+      removed: string[]
+      old: string[]
+      new: string[]
+    }
+    assignees?: {
+      added: StoredCardAssigneeSnapshot[]
+      removed: StoredCardAssigneeSnapshot[]
+    }
+  }
+}
+
+export interface CardMovedPayload {
+  fromColumnId: string
+  toColumnId: string
+  fromRank: number
+  toRank: number
+  anchor: BotCardMoveAnchor
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface CardArchivedPayload {
+  title: string
+  columnId: string
+}
+
+export interface CardRestoredPayload {
+  title: string
+  fromColumnId: string
+  toColumnId: string
+  rank: number
+  rebalancedRanks?: Record<string, number>
+}
+
+export interface CommentAddedPayload {
+  commentId: string
+  body: string
+}
+
+export interface BotTeamCardPayloadMap {
+  'board.created': BoardCreatedPayload
+  'board.updated': BoardUpdatedPayload
+  'board.archived': BoardArchivedPayload
+  'board.restored': BoardRestoredPayload
+  'column.created': ColumnCreatedPayload
+  'column.updated': ColumnUpdatedPayload
+  'column.moved': ColumnMovedPayload
+  'column.archived': ColumnArchivedPayload
+  'column.restored': ColumnRestoredPayload
+  'card.created': CardCreatedPayload
+  'card.updated': CardUpdatedPayload
+  'card.moved': CardMovedPayload
+  'card.archived': CardArchivedPayload
+  'card.restored': CardRestoredPayload
+  'comment.added': CommentAddedPayload
+}
+
+export type BotTeamCardEventPayload = BotTeamCardPayloadMap[BotTeamCardEventType]
+
+export type BotTeamCardEvent<T extends BotTeamCardEventType = BotTeamCardEventType> = {
+  [K in T]: {
+    teamId: string
+    seq: number
+    type: K
+    actorKind: BotTeamCardActorKind
+    actorBotId: string | null
+    actorNameAtEvent: string
+    boardId: string | null
+    columnId: string | null
+    cardId: string | null
+    payload: BotTeamCardPayloadMap[K]
+    at: number
+  }
+}[T]
+
+/** Minimal sanitized live invalidation payload broadcast over `bot.teamCards` / `bots:team-cards`. */
+export interface BotTeamCardsLiveEventPayload {
+  teamId: string
+  seq: number
+  type: BotTeamCardEventType
+  boardId: string | null
+  cardId: string | null
+  at: number
+}
+
+/** Raw SQLite/replay projection row types. */
+export interface BotTeamBoardRecord {
+  id: string
+  teamId: string
+  name: string
+  description: string
+  color: BotCardColorToken | null
+  archived: boolean
+  version: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamBoardColumnRecord {
+  id: string
+  teamId: string
+  boardId: string
+  name: string
+  rank: number
+  color: BotCardColorToken | null
+  archived: boolean
+  version: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamCardRecord {
+  id: string
+  teamId: string
+  boardId: string
+  columnId: string
+  rank: number
+  title: string
+  description: string
+  labels: string[]
+  archived: boolean
+  version: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamCardAssigneeRecord {
+  teamId: string
+  cardId: string
+  botId: string
+  nameAtAssign: string
+  assignedAt: number
+}
+
+export interface BotTeamCardCommentRecord {
+  id: string
+  teamId: string
+  boardId: string
+  cardId: string
+  authorKind: BotTeamCardActorKind
+  authorBotId: string | null
+  authorNameAtEvent: string
+  body: string
+  createdAt: number
+}
+
+/** Deterministic replayed projection state for a single team. */
+export interface ReplayedTeamCardsState {
+  teamId: string | null
+  latestSeq: number
+  boards: Record<string, BotTeamBoardRecord>
+  columns: Record<string, BotTeamBoardColumnRecord>
+  cards: Record<string, BotTeamCardRecord>
+  /** Keyed by `cardId` -> ordered assignees sorted by `assignedAt ASC, botId ASC`. */
+  assignees: Record<string, BotTeamCardAssigneeRecord[]>
+  /** Keyed by `cardId` -> chronological comments sorted by `createdAt ASC, id ASC`. */
+  comments: Record<string, BotTeamCardCommentRecord[]>
+}
+
+/**
+ * Pure deterministic event reducer: replays an ordered stream of
+ * `bot_team_card_events` for a team and reproduces the exact projection tables
+ * (`bot_team_boards`, `bot_team_board_columns`, `bot_team_cards`,
+ * `bot_team_card_assignees`, `bot_team_card_comments`).
+ */
+export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): ReplayedTeamCardsState {
+  const ordered = [...events].sort((a, b) => a.seq - b.seq)
+  const state: ReplayedTeamCardsState = {
+    teamId: ordered[0]?.teamId ?? null,
+    latestSeq: 0,
+    boards: {},
+    columns: {},
+    cards: {},
+    assignees: {},
+    comments: {},
+  }
+
+  for (const ev of ordered) {
+    if (!state.teamId) state.teamId = ev.teamId
+    if (ev.seq > state.latestSeq) state.latestSeq = ev.seq
+
+    switch (ev.type) {
+      case 'board.created': {
+        const boardId = ev.boardId
+        if (!boardId) break
+        state.boards[boardId] = {
+          id: boardId,
+          teamId: ev.teamId,
+          name: ev.payload.name,
+          description: ev.payload.description,
+          color: ev.payload.color ?? null,
+          archived: false,
+          version: 1,
+          createdAt: ev.at,
+          updatedAt: ev.at,
+          archivedAt: null,
+        }
+        for (const col of ev.payload.columns) {
+          state.columns[col.id] = {
+            id: col.id,
+            teamId: ev.teamId,
+            boardId,
+            name: col.name,
+            rank: col.rank,
+            color: col.color ?? null,
+            archived: false,
+            version: 1,
+            createdAt: ev.at,
+            updatedAt: ev.at,
+            archivedAt: null,
+          }
+        }
+        break
+      }
+
+      case 'board.updated': {
+        const board = ev.boardId ? state.boards[ev.boardId] : undefined
+        if (!board) break
+        if (ev.payload.changes.name) board.name = ev.payload.changes.name.new
+        if (ev.payload.changes.description) board.description = ev.payload.changes.description.new
+        if (ev.payload.changes.color) board.color = ev.payload.changes.color.new
+        board.version += 1
+        board.updatedAt = ev.at
+        break
+      }
+
+      case 'board.archived': {
+        const board = ev.boardId ? state.boards[ev.boardId] : undefined
+        if (!board) break
+        board.archived = true
+        board.archivedAt = ev.at
+        board.version += 1
+        board.updatedAt = ev.at
+        break
+      }
+
+      case 'board.restored': {
+        const board = ev.boardId ? state.boards[ev.boardId] : undefined
+        if (!board) break
+        board.archived = false
+        board.archivedAt = null
+        board.version += 1
+        board.updatedAt = ev.at
+        break
+      }
+
+      case 'column.created': {
+        const boardId = ev.boardId
+        const columnId = ev.columnId
+        if (!boardId || !columnId) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.columns[id]) state.columns[id].rank = newRank
+          }
+        }
+        state.columns[columnId] = {
+          id: columnId,
+          teamId: ev.teamId,
+          boardId,
+          name: ev.payload.name,
+          rank: ev.payload.rank,
+          color: ev.payload.color ?? null,
+          archived: false,
+          version: 1,
+          createdAt: ev.at,
+          updatedAt: ev.at,
+          archivedAt: null,
+        }
+        const board = state.boards[boardId]
+        if (board) {
+          board.version += 1
+          board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'column.updated': {
+        const col = ev.columnId ? state.columns[ev.columnId] : undefined
+        if (!col) break
+        if (ev.payload.changes.name) col.name = ev.payload.changes.name.new
+        if (ev.payload.changes.color) col.color = ev.payload.changes.color.new
+        col.version += 1
+        col.updatedAt = ev.at
+        const board = state.boards[col.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'column.moved': {
+        const col = ev.columnId ? state.columns[ev.columnId] : undefined
+        if (!col) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.columns[id]) state.columns[id].rank = newRank
+          }
+        }
+        col.rank = ev.payload.toRank
+        col.version += 1
+        col.updatedAt = ev.at
+        const board = state.boards[col.boardId]
+        if (board) {
+          board.version += 1
+          board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'column.archived': {
+        const col = ev.columnId ? state.columns[ev.columnId] : undefined
+        if (!col) break
+        col.archived = true
+        col.archivedAt = ev.at
+        col.version += 1
+        col.updatedAt = ev.at
+        const board = state.boards[col.boardId]
+        if (board) {
+          board.version += 1
+          board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'column.restored': {
+        const col = ev.columnId ? state.columns[ev.columnId] : undefined
+        if (!col) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.columns[id]) state.columns[id].rank = newRank
+          }
+        }
+        col.archived = false
+        col.archivedAt = null
+        col.rank = ev.payload.rank
+        col.version += 1
+        col.updatedAt = ev.at
+        const board = state.boards[col.boardId]
+        if (board) {
+          board.version += 1
+          board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'card.created': {
+        const boardId = ev.boardId
+        const columnId = ev.columnId
+        const cardId = ev.cardId
+        if (!boardId || !columnId || !cardId) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.cards[id]) state.cards[id].rank = newRank
+          }
+        }
+        state.cards[cardId] = {
+          id: cardId,
+          teamId: ev.teamId,
+          boardId,
+          columnId,
+          rank: ev.payload.rank,
+          title: ev.payload.title,
+          description: ev.payload.description,
+          labels: [...ev.payload.labels],
+          archived: false,
+          version: 1,
+          createdAt: ev.at,
+          updatedAt: ev.at,
+          archivedAt: null,
+        }
+        state.assignees[cardId] = ev.payload.assignees
+          .map((a) => ({
+            teamId: ev.teamId,
+            cardId,
+            botId: a.botId,
+            nameAtAssign: a.nameAtAssign,
+            assignedAt: ev.at,
+          }))
+          .sort((a, b) => a.assignedAt - b.assignedAt || a.botId.localeCompare(b.botId))
+        state.comments[cardId] = []
+        const col = state.columns[columnId]
+        if (col) {
+          col.version += 1
+          col.updatedAt = ev.at
+        }
+        const board = state.boards[boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'card.updated': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        if (ev.payload.changes.title) card.title = ev.payload.changes.title.new
+        if (ev.payload.changes.description) card.description = ev.payload.changes.description.new
+        if (ev.payload.changes.labels) card.labels = [...ev.payload.changes.labels.new]
+        if (ev.payload.changes.assignees) {
+          const existing = [...(state.assignees[card.id] ?? [])]
+          const removedSet = new Set(ev.payload.changes.assignees.removed.map((a) => a.botId))
+          const kept = existing.filter((a) => !removedSet.has(a.botId))
+          const keptIds = new Set(kept.map((a) => a.botId))
+          for (const added of ev.payload.changes.assignees.added) {
+            if (!keptIds.has(added.botId)) {
+              kept.push({
+                teamId: ev.teamId,
+                cardId: card.id,
+                botId: added.botId,
+                nameAtAssign: added.nameAtAssign,
+                assignedAt: ev.at,
+              })
+              keptIds.add(added.botId)
+            }
+          }
+          kept.sort((a, b) => a.assignedAt - b.assignedAt || a.botId.localeCompare(b.botId))
+          state.assignees[card.id] = kept
+        }
+        card.version += 1
+        card.updatedAt = ev.at
+        const board = state.boards[card.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'card.moved': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.cards[id]) state.cards[id].rank = newRank
+          }
+        }
+        const fromCol = state.columns[ev.payload.fromColumnId]
+        const toCol = state.columns[ev.payload.toColumnId]
+        card.columnId = ev.payload.toColumnId
+        card.rank = ev.payload.toRank
+        card.version += 1
+        card.updatedAt = ev.at
+        if (fromCol) {
+          fromCol.version += 1
+          fromCol.updatedAt = ev.at
+        }
+        if (toCol && toCol.id !== fromCol?.id) {
+          toCol.version += 1
+          toCol.updatedAt = ev.at
+        }
+        const board = state.boards[card.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'card.archived': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        card.archived = true
+        card.archivedAt = ev.at
+        card.version += 1
+        card.updatedAt = ev.at
+        const col = state.columns[card.columnId]
+        if (col) {
+          col.version += 1
+          col.updatedAt = ev.at
+        }
+        const board = state.boards[card.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'card.restored': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        if (ev.payload.rebalancedRanks) {
+          for (const [id, newRank] of Object.entries(ev.payload.rebalancedRanks)) {
+            if (state.cards[id]) state.cards[id].rank = newRank
+          }
+        }
+        card.archived = false
+        card.archivedAt = null
+        card.columnId = ev.payload.toColumnId
+        card.rank = ev.payload.rank
+        card.version += 1
+        card.updatedAt = ev.at
+        const col = state.columns[ev.payload.toColumnId]
+        if (col) {
+          col.version += 1
+          col.updatedAt = ev.at
+        }
+        const board = state.boards[card.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'comment.added': {
+        const boardId = ev.boardId
+        const cardId = ev.cardId
+        if (!boardId || !cardId) break
+        const list = state.comments[cardId] ?? (state.comments[cardId] = [])
+        list.push({
+          id: ev.payload.commentId,
+          teamId: ev.teamId,
+          boardId,
+          cardId,
+          authorKind: ev.actorKind,
+          authorBotId: ev.actorBotId,
+          authorNameAtEvent: ev.actorNameAtEvent,
+          body: ev.payload.body,
+          createdAt: ev.at,
+        })
+        const card = state.cards[cardId]
+        if (card) {
+          card.updatedAt = ev.at
+        }
+        const board = state.boards[boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+    }
+  }
+
+  return state
+}
+
+export interface OrderedRankItem {
+  id: string
+  rank: number
+}
+
+export type RankPlacementResult =
+  | {
+      ok: true
+      rank: number
+      resolvedAnchor: BotCardMoveAnchor
+      rebalancedRanks?: Record<string, number>
+    }
+  | {
+      ok: false
+      code: 'invalid_input' | 'not_found'
+      error: string
+    }
+
+/**
+ * Pure relative-order rank allocator with gap-spaced integer ranks and
+ * deterministic rebalancing whenever the gap between neighbors narrows to <= 1.
+ *
+ * `siblings` must contain all currently active items in the target container
+ * (board for columns; column for cards), optionally including `movingId` (which
+ * is automatically excluded before computing the insertion slot).
+ */
+export function computeRelativeRank(input: {
+  siblings: readonly OrderedRankItem[]
+  movingId?: string | null
+  anchor?: BotCardMoveAnchor | null
+  defaultToEnd?: boolean
+}): RankPlacementResult {
+  const anchor = input.anchor ?? {}
+  const beforeId = typeof anchor.beforeId === 'string' && anchor.beforeId.trim() ? anchor.beforeId.trim() : null
+  const afterId = typeof anchor.afterId === 'string' && anchor.afterId.trim() ? anchor.afterId.trim() : null
+  const position =
+    anchor.position === 'start' || anchor.position === 'end' ? anchor.position : null
+
+  if (
+    anchor.position !== undefined &&
+    anchor.position !== null &&
+    anchor.position !== 'start' &&
+    anchor.position !== 'end'
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_input',
+      error: 'Invalid position: expected "start" or "end".',
+    }
+  }
+
+  const specifiedCount = (beforeId ? 1 : 0) + (afterId ? 1 : 0) + (position ? 1 : 0)
+  if (specifiedCount > 1) {
+    return {
+      ok: false,
+      code: 'invalid_input',
+      error: 'Conflicting move anchors: specify at most one of beforeId, afterId, or position.',
+    }
+  }
+
+  if (input.movingId && (beforeId === input.movingId || afterId === input.movingId)) {
+    return {
+      ok: false,
+      code: 'invalid_input',
+      error: 'Cannot anchor an item relative to itself.',
+    }
+  }
+
+  if (specifiedCount === 0 && !input.defaultToEnd) {
+    return {
+      ok: false,
+      code: 'invalid_input',
+      error: 'Provide beforeId, afterId, or position ("start" | "end") to reorder.',
+    }
+  }
+
+  const sortedOthers = input.siblings
+    .filter((item) => item.id !== input.movingId)
+    .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
+
+  const effectivePosition: 'start' | 'end' | null =
+    specifiedCount === 0 ? 'end' : position
+
+  let insertIndex = sortedOthers.length
+  let resolvedAnchor: BotCardMoveAnchor = {}
+
+  if (effectivePosition === 'start') {
+    insertIndex = 0
+    resolvedAnchor = { position: 'start' }
+  } else if (effectivePosition === 'end') {
+    insertIndex = sortedOthers.length
+    resolvedAnchor = { position: 'end' }
+  } else if (beforeId) {
+    const idx = sortedOthers.findIndex((item) => item.id === beforeId)
+    if (idx < 0) {
+      return {
+        ok: false,
+        code: 'not_found',
+        error: `Anchor beforeId "${beforeId}" was not found among active items in the target container.`,
+      }
+    }
+    insertIndex = idx
+    resolvedAnchor = { beforeId }
+  } else if (afterId) {
+    const idx = sortedOthers.findIndex((item) => item.id === afterId)
+    if (idx < 0) {
+      return {
+        ok: false,
+        code: 'not_found',
+        error: `Anchor afterId "${afterId}" was not found among active items in the target container.`,
+      }
+    }
+    insertIndex = idx + 1
+    resolvedAnchor = { afterId }
+  }
+
+  const rebalanceAll = (): RankPlacementResult => {
+    const rebalancedRanks: Record<string, number> = {}
+    let nextRank = BOT_CARD_RANK_STEP
+    let assignedRank = BOT_CARD_RANK_STEP
+    for (let i = 0; i <= sortedOthers.length; i++) {
+      if (i === insertIndex) {
+        assignedRank = nextRank
+        nextRank += BOT_CARD_RANK_STEP
+      }
+      if (i < sortedOthers.length) {
+        rebalancedRanks[sortedOthers[i].id] = nextRank
+        nextRank += BOT_CARD_RANK_STEP
+      }
+    }
+    return {
+      ok: true,
+      rank: assignedRank,
+      resolvedAnchor,
+      rebalancedRanks,
+    }
+  }
+
+  if (sortedOthers.length === 0) {
+    return { ok: true, rank: BOT_CARD_RANK_STEP, resolvedAnchor }
+  }
+
+  if (insertIndex === 0) {
+    const firstRank = sortedOthers[0].rank
+    if (firstRank <= 1) {
+      return rebalanceAll()
+    }
+    return {
+      ok: true,
+      rank: Math.floor(firstRank / 2),
+      resolvedAnchor,
+    }
+  }
+
+  if (insertIndex === sortedOthers.length) {
+    const lastRank = sortedOthers[sortedOthers.length - 1].rank
+    if (lastRank > Number.MAX_SAFE_INTEGER - BOT_CARD_RANK_STEP * 2) {
+      return rebalanceAll()
+    }
+    return {
+      ok: true,
+      rank: lastRank + BOT_CARD_RANK_STEP,
+      resolvedAnchor,
+    }
+  }
+
+  const prevRank = sortedOthers[insertIndex - 1].rank
+  const nextRank = sortedOthers[insertIndex].rank
+  if (nextRank - prevRank <= 1) {
+    return rebalanceAll()
+  }
+  return {
+    ok: true,
+    rank: prevRank + Math.floor((nextRank - prevRank) / 2),
+    resolvedAnchor,
+  }
+}
+
+/* ========================================================================== *
+ * Projected read DTOs returned by main-process service, IPC, REST, and tools *
+ * ========================================================================== */
+
+export interface BotTeamBoardSummary {
+  id: string
+  teamId: string
+  name: string
+  description: string
+  color: BotCardColorToken | null
+  archived: boolean
+  version: number
+  columnCount: number
+  activeColumnCount: number
+  cardCount: number
+  activeCardCount: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+/** Compact card summary used inside `get_team_board` and `list_team_cards` (omits full Markdown description). */
+export interface BotTeamCardSummary {
+  id: string
+  teamId: string
+  boardId: string
+  columnId: string
+  rank: number
+  title: string
+  hasDescription: boolean
+  labels: string[]
+  assignees: ProjectedTeamCardAssignee[]
+  commentCount: number
+  archived: boolean
+  version: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamBoardColumnView {
+  id: string
+  teamId: string
+  boardId: string
+  name: string
+  rank: number
+  color: BotCardColorToken | null
+  archived: boolean
+  version: number
+  cardCount: number
+  activeCardCount: number
+  cards: BotTeamCardSummary[]
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamBoardDetail {
+  board: BotTeamBoardSummary
+  columns: BotTeamBoardColumnView[]
+  archivedColumns: BotTeamBoardColumnView[]
+  archivedCards: BotTeamCardSummary[]
+  latestSeq: number
+}
+
+export interface BotTeamCardCommentView {
+  id: string
+  teamId: string
+  boardId: string
+  cardId: string
+  author: ProjectedTeamCardActor
+  body: string
+  createdAt: number
+}
+
+export interface BotTeamCardDetail {
+  id: string
+  teamId: string
+  boardId: string
+  columnId: string
+  columnName: string
+  columnArchived: boolean
+  rank: number
+  title: string
+  description: string
+  labels: string[]
+  assignees: ProjectedTeamCardAssignee[]
+  comments: BotTeamCardCommentView[]
+  commentCount: number
+  archived: boolean
+  version: number
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface BotTeamCardHistoryItem {
+  teamId: string
+  seq: number
+  type: BotTeamCardEventType
+  actor: ProjectedTeamCardActor
+  boardId: string | null
+  columnId: string | null
+  cardId: string | null
+  payload: BotTeamCardEventPayload
+  summary: string
+  at: number
+}
+
+export interface BotTeamCardHistoryPage {
+  teamId: string
+  cardId: string
+  events: BotTeamCardHistoryItem[]
+  hasMore: boolean
+  nextBeforeSeq: number | null
+  totalEvents: number
+}
+
+export interface BotTeamCardsListPage {
+  teamId: string
+  cards: BotTeamCardSummary[]
+  total: number
+  hasMore: boolean
+  offset: number
+  limit: number
+}
+
+export interface BotTeamBoardsListResult {
+  teamId: string
+  boards: BotTeamBoardSummary[]
+  latestSeq: number
+  degraded?: boolean
+}
+
+export interface ListTeamBoardsOptions {
+  includeArchived?: boolean
+}
+
+export interface GetTeamBoardOptions {
+  includeArchived?: boolean
+}
+
+export interface ListTeamCardsOptions {
+  boardId?: string
+  columnId?: string
+  assigneeBotId?: string
+  label?: string
+  archived?: 'active' | 'archived' | 'all'
+  query?: string
+  limit?: number
+  offset?: number
+}
+
+export interface GetTeamCardHistoryOptions {
+  beforeSeq?: number
+  limit?: number
+}
+
+export interface CreateTeamBoardInput {
+  name: string
+  description?: string
+  color?: BotCardColorToken | null
+}
+
+export interface UpdateTeamBoardInput {
+  name?: string
+  description?: string
+  color?: BotCardColorToken | null
+  expectedVersion?: number
+}
+
+export interface SetTeamBoardArchivedInput {
+  archived: boolean
+  expectedVersion?: number
+}
+
+export interface CreateTeamColumnInput {
+  name: string
+  color?: BotCardColorToken | null
+  beforeId?: string | null
+  afterId?: string | null
+  position?: 'start' | 'end' | null
+  expectedVersion?: number
+}
+
+export interface UpdateTeamColumnInput {
+  name?: string
+  color?: BotCardColorToken | null
+  expectedVersion?: number
+}
+
+export interface MoveTeamColumnInput {
+  beforeId?: string | null
+  afterId?: string | null
+  position?: 'start' | 'end' | null
+  expectedVersion?: number
+  expectedColumnVersion?: number
+}
+
+export interface SetTeamColumnArchivedInput {
+  archived: boolean
+  expectedVersion?: number
+}
+
+export interface CreateTeamCardInput {
+  boardId: string
+  columnId: string
+  title: string
+  description?: string
+  labels?: string[]
+  /** Canonical bot IDs or `@handles` (resolved to active team member canonical IDs). */
+  assigneeBotIds?: string[]
+  beforeId?: string | null
+  afterId?: string | null
+  position?: 'start' | 'end' | null
+  expectedVersion?: number
+}
+
+export interface UpdateTeamCardInput {
+  title?: string
+  description?: string
+  labels?: string[]
+  /** Replaces the full assignee list when provided. */
+  assigneeBotIds?: string[]
+  addAssigneeBotIds?: string[]
+  removeAssigneeBotIds?: string[]
+  expectedVersion?: number
+}
+
+export interface MoveTeamCardInput {
+  columnId: string
+  beforeId?: string | null
+  afterId?: string | null
+  position?: 'start' | 'end' | null
+  expectedVersion?: number
+  expectedColumnVersion?: number
+}
+
+export interface SetTeamCardArchivedInput {
+  archived: boolean
+  /** Optional target active column override when restoring a card whose original column is archived. */
+  columnId?: string
+  expectedVersion?: number
+}
+
+export interface AddTeamCardCommentInput {
+  body: string
+  expectedVersion?: number
+}
+
+export type BotTeamCardErrorCode =
+  | 'degraded'
+  | 'not_found'
+  | 'forbidden'
+  | 'invalid_input'
+  | 'version_conflict'
+  | 'column_not_empty'
+  | 'last_active_column'
+  | 'column_archived'
+  | 'board_archived'
+  | 'limit_exceeded'
+
+export interface BotTeamCardConflictInfo {
+  entityType: 'board' | 'column' | 'card'
+  entityId: string
+  expectedVersion: number
+  currentVersion: number
+  currentState: Record<string, unknown>
+}
+
+/** Structured error thrown by Team Cards service mutations and reads. */
+export class BotTeamCardError extends Error {
+  readonly code: BotTeamCardErrorCode
+  readonly conflict?: BotTeamCardConflictInfo
+
+  constructor(code: BotTeamCardErrorCode, message: string, conflict?: BotTeamCardConflictInfo) {
+    super(message)
+    this.name = 'BotTeamCardError'
+    this.code = code
+    if (conflict) this.conflict = conflict
+  }
+}
+
+/** Format a concise human-readable summary of a single Team Card history event. */
+export function formatTeamCardEventSummary(
+  ev: BotTeamCardEvent,
+  options?: {
+    columnNameById?: ReadonlyMap<string, string>
+    currentNameById?: ReadonlyMap<string, string>
+  },
+): string {
+  const colLabel = (id: string | null | undefined): string => {
+    if (!id) return 'column'
+    return options?.columnNameById?.get(id) || id
+  }
+  const memberLabel = (botId: string, snapshot: string): string => {
+    const map = options?.currentNameById ?? new Map<string, string>()
+    const proj = projectTeamCardAssignee(botId, snapshot, map)
+    return proj.deleted ? `${proj.displayName} (deleted)` : proj.mention
+  }
+
+  switch (ev.type) {
+    case 'board.created':
+      return `Created board "${ev.payload.name}"`
+    case 'board.updated': {
+      const parts: string[] = []
+      if (ev.payload.changes.name) {
+        parts.push(`renamed board from "${ev.payload.changes.name.old}" to "${ev.payload.changes.name.new}"`)
+      }
+      if (ev.payload.changes.description) parts.push('updated board description')
+      if (ev.payload.changes.color) {
+        parts.push(`changed board color to ${ev.payload.changes.color.new ?? 'default'}`)
+      }
+      return parts.length > 0 ? parts.join('; ') : 'Updated board'
+    }
+    case 'board.archived':
+      return `Archived board "${ev.payload.name}"`
+    case 'board.restored':
+      return `Restored board "${ev.payload.name}"`
+    case 'column.created':
+      return `Created column "${ev.payload.name}"`
+    case 'column.updated': {
+      const parts: string[] = []
+      if (ev.payload.changes.name) {
+        parts.push(`renamed column from "${ev.payload.changes.name.old}" to "${ev.payload.changes.name.new}"`)
+      }
+      if (ev.payload.changes.color) {
+        parts.push(`changed column color to ${ev.payload.changes.color.new ?? 'default'}`)
+      }
+      return parts.length > 0 ? parts.join('; ') : 'Updated column'
+    }
+    case 'column.moved':
+      return 'Reordered column'
+    case 'column.archived':
+      return `Archived column "${ev.payload.name}"`
+    case 'column.restored':
+      return `Restored column "${ev.payload.name}"`
+    case 'card.created':
+      return `Created card "${ev.payload.title}" in "${colLabel(ev.columnId)}"`
+    case 'card.updated': {
+      const parts: string[] = []
+      if (ev.payload.changes.title) {
+        parts.push(`renamed card from "${ev.payload.changes.title.old}" to "${ev.payload.changes.title.new}"`)
+      }
+      if (ev.payload.changes.description) {
+        parts.push('updated description')
+      }
+      if (ev.payload.changes.labels) {
+        const { added, removed } = ev.payload.changes.labels
+        if (added.length > 0) parts.push(`added labels: ${added.join(', ')}`)
+        if (removed.length > 0) parts.push(`removed labels: ${removed.join(', ')}`)
+      }
+      if (ev.payload.changes.assignees) {
+        const { added, removed } = ev.payload.changes.assignees
+        if (added.length > 0) {
+          parts.push(`assigned ${added.map((a) => memberLabel(a.botId, a.nameAtAssign)).join(', ')}`)
+        }
+        if (removed.length > 0) {
+          parts.push(`unassigned ${removed.map((a) => memberLabel(a.botId, a.nameAtAssign)).join(', ')}`)
+        }
+      }
+      return parts.length > 0 ? parts.join('; ') : 'Updated card'
+    }
+    case 'card.moved':
+      if (ev.payload.fromColumnId === ev.payload.toColumnId) {
+        return `Reordered card within "${colLabel(ev.payload.toColumnId)}"`
+      }
+      return `Moved card from "${colLabel(ev.payload.fromColumnId)}" to "${colLabel(ev.payload.toColumnId)}"`
+    case 'card.archived':
+      return `Archived card "${ev.payload.title}"`
+    case 'card.restored':
+      if (ev.payload.fromColumnId !== ev.payload.toColumnId) {
+        return `Restored card "${ev.payload.title}" into "${colLabel(ev.payload.toColumnId)}"`
+      }
+      return `Restored card "${ev.payload.title}"`
+    case 'comment.added': {
+      const snippet = ev.payload.body.replace(/\s+/g, ' ').trim()
+      const preview = snippet.length > 100 ? `${snippet.slice(0, 99)}…` : snippet
+      return `Commented: "${preview}"`
+    }
+  }
+}

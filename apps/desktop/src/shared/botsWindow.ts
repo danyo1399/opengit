@@ -13,6 +13,7 @@ export type WindowRole = 'primary' | 'bots'
 export type BotSubView =
   | 'chat'
   | 'team'
+  | 'boards'
   | 'members'
   | 'attachments'
   | 'knowledge'

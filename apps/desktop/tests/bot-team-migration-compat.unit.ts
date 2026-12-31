@@ -306,8 +306,8 @@ describe('bots.sqlite v32 -> v33 migration (TR-1)', () => {
     // 2. Open via openBotsDb -> triggers v32 -> v33 migration!
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
-    expect(db.getSchemaVersion()).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
+    expect(db.getSchemaVersion()).toBe(38)
 
     // 3. Verify sqlite_master contains ZERO legacy bot_channel_* objects and passes FK + FTS5 checks.
     const checkRaw = openSqliteConnection(dbPath)

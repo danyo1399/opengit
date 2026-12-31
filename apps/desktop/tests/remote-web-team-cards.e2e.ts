@@ -1,0 +1,179 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium, type Browser } from 'playwright-core'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createBotsApi } from '../src/main/bots'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { createEventBus } from '../src/main/events'
+import { createPiBackend } from '../src/main/piBackend'
+import { createRemoteWebServer } from '../src/main/remoteWebServer'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const webDistDir = path.resolve(__dirname, '../out/remote-web')
+
+const cleanups: Array<() => Promise<void>> = []
+let browser: Browser | null = null
+
+afterEach(async () => {
+  await browser?.close()
+  browser = null
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn().catch(() => undefined)
+  }
+})
+
+describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
+  test(
+    'supports team-leader-only Boards sub-view (omitted on sub-bots), CRUD, accessible moves, card detail/comments/history, live SSE sync, and strict CSP (zero inline styles)',
+    { timeout: 90_000 },
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-cards-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const eventBus = createEventBus()
+      const backend = createPiBackend({
+        agentDir: () => path.join(dataDir, 'agent-runtime'),
+        initialSettings: {
+          providers: [],
+          defaultModel: null,
+          chatModel: null,
+          chatDisabledModels: [],
+        },
+      })
+      const botsMgr = createBotsApi({
+        backend,
+        dataDir: () => dataDir,
+        toolCatalog: new BotToolRegistry(),
+        eventBus,
+      })
+      cleanups.push(() => botsMgr.shutdown())
+
+      const leader = await botsMgr.api.create({
+        name: 'RW Team Leader',
+        about: 'Coordinates team boards.',
+      })
+
+      // Seed a direct sub-bot directly in DB to verify Boards sub-view is omitted for sub-bots
+      const db = botsMgr.getDb()!
+      const now = Date.now()
+      db.insertBot({
+        id: 'sub-worker-rw',
+        name: 'RW Worker',
+        parentBotId: leader.id,
+        createdAt: now,
+        updatedAt: now,
+        about: 'Sub-bot worker',
+        model: null,
+        reasoningEffort: 'medium',
+        settings: { showThinkingAndTools: false },
+        piSessionFile: null,
+        greeted: false,
+        lastMessage: '',
+        lastMessageAt: null,
+        unread: 0,
+      })
+
+      const rw = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: botsMgr.api,
+        eventBus,
+        webDistDir,
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+        getTheme: () => 'dark',
+        getProfileName: () => 'Remote Cards Test',
+      })
+      cleanups.push(() => rw.close())
+      const { apiKey } = await rw.api.generateApiKey()
+      const status = await rw.start()
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+      const page = await context.newPage()
+
+      const cspViolations: string[] = []
+      const pageErrors: string[] = []
+      page.on('pageerror', (err) => pageErrors.push(err.message))
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+          cspViolations.push(msg.text())
+        }
+      })
+
+      await page.goto(status.url!, { waitUntil: 'networkidle' })
+      await page.getByTestId('remote-login-key').fill(apiKey)
+      await page.getByTestId('remote-login-submit').click()
+      await page.getByTestId('remote-app-shell').waitFor({ timeout: 15_000 })
+
+      // 1. Open leader bot -> Boards toggle is visible
+      await page.locator('[data-testid="bot-row"]', { hasText: 'RW Team Leader' }).locator('.rw-bot-row__btn').click()
+      await page.getByTestId('bot-boards-toggle').waitFor()
+      await page.getByTestId('bot-boards-toggle').click()
+      await page.getByTestId('bot-boards-view').waitFor()
+
+      // 2. Create a board via UI dialog with semantic palette color token
+      await page.getByTestId('boards-empty-create-btn').click()
+      await page.getByTestId('board-name-input').fill('Mobile Sprint')
+      await page.getByTestId('board-description-input').fill('Responsive Remote Web board')
+      await page.getByTestId('cards-color-indigo').click()
+      await page.getByTestId('board-dialog-submit').click()
+
+      await page.getByTestId('boards-active-banner').filter({ hasText: 'Mobile Sprint' }).waitFor()
+      expect(await page.getByTestId('boards-active-banner').getAttribute('data-board-color')).toBe('indigo')
+
+      // Verify zero inline styles inside Boards view (strict CSP)
+      expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
+
+      // 3. Add a card and move it using accessible Move button (iOS Safari / mobile friendly)
+      const columns = page.getByTestId('boards-column')
+      await expect.poll(async () => await columns.count()).toBe(3)
+      const todoCol = columns.nth(0)
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').fill('Verify SSE live sync')
+      await todoCol.getByTestId('column-new-card-submit').click()
+
+      const card = todoCol.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' })
+      await card.waitFor()
+      await card.getByTestId('card-move-next-col-btn').click()
+
+      const doingCol = columns.nth(1)
+      await doingCol.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' }).waitFor()
+
+      // 4. Live SSE sync: mutate from backend API (simulating a bot tool mutation) and verify live UI refresh!
+      const boardsList = await botsMgr.api.listTeamBoards(leader.id)
+      const boardDetail = await botsMgr.api.getTeamBoard(leader.id, boardsList.boards[0].id)
+      await botsMgr.api.createTeamCard(leader.id, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[2].id,
+        title: 'Live SSE Bot Card',
+        labels: ['sse'],
+      })
+
+      const doneCol = columns.nth(2)
+      const sseCard = doneCol.getByTestId('boards-card').filter({ hasText: 'Live SSE Bot Card' })
+      await sseCard.waitFor({ timeout: 10_000 })
+
+      // 5. Open card detail -> add comment -> view Activity timeline
+      await sseCard.getByTestId('boards-card-open-btn').click()
+      const dialog = page.getByTestId('card-detail-dialog')
+      await dialog.waitFor()
+      await dialog.getByTestId('card-comment-input').fill('Verified from Remote Web!')
+      await dialog.getByTestId('card-comment-submit').click()
+      await dialog.getByTestId('card-comment-item').filter({ hasText: 'Verified from Remote Web!' }).waitFor()
+
+      await dialog.getByTestId('card-tab-history').click()
+      await expect.poll(async () => await dialog.getByTestId('card-history-item').count()).toBeGreaterThanOrEqual(2)
+      await dialog.getByTestId('card-detail-close-btn').click()
+
+      // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)
+      await page.goto(`${status.url!}/b/sub-worker-rw`, { waitUntil: 'domcontentloaded' })
+      await page.getByTestId('bot-chat-title').filter({ hasText: 'RW Worker' }).waitFor()
+      expect(await page.getByTestId('bot-boards-toggle').count()).toBe(0)
+
+      expect(cspViolations).toEqual([])
+      expect(pageErrors).toEqual([])
+    },
+  )
+})

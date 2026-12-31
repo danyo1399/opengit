@@ -4,8 +4,32 @@
  */
 import type { AgentApproval, MessageQuote } from '@shared/agentChat'
 import type {
+  AddTeamCardCommentInput,
+  BotTeamBoardColumnView,
+  BotTeamBoardDetail,
+  BotTeamBoardSummary,
+  BotTeamBoardsListResult,
+  BotTeamCardCommentView,
+  BotTeamCardDetail,
+  BotTeamCardHistoryPage,
+  BotTeamCardsListPage,
   BotTeamDetail,
   BotTeamQueryOptions,
+  CreateTeamBoardInput,
+  CreateTeamCardInput,
+  CreateTeamColumnInput,
+  GetTeamBoardOptions,
+  GetTeamCardHistoryOptions,
+  ListTeamBoardsOptions,
+  ListTeamCardsOptions,
+  MoveTeamCardInput,
+  MoveTeamColumnInput,
+  SetTeamBoardArchivedInput,
+  SetTeamCardArchivedInput,
+  SetTeamColumnArchivedInput,
+  UpdateTeamBoardInput,
+  UpdateTeamCardInput,
+  UpdateTeamColumnInput,
   BotCompactionResult,
   BotGroup,
   BotKnowledgeItem,
@@ -929,6 +953,196 @@ export const remoteApi = {
       `/api/bots/${encodeURIComponent(botId)}/team${qs ? `?${qs}` : ''}`,
     )
   },
+
+  async listTeamBoards(
+    botId: string,
+    options?: ListTeamBoardsOptions,
+  ): Promise<BotTeamBoardsListResult> {
+    const qs = options?.includeArchived ? '?includeArchived=1' : ''
+    return requestJson<BotTeamBoardsListResult>(
+      `/api/bots/${encodeURIComponent(botId)}/boards${qs}`,
+    )
+  },
+
+  async getTeamBoard(
+    botId: string,
+    boardId: string,
+    options?: GetTeamBoardOptions,
+  ): Promise<BotTeamBoardDetail> {
+    const qs = options?.includeArchived ? '?includeArchived=1' : ''
+    return requestJson<BotTeamBoardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/boards/${encodeURIComponent(boardId)}${qs}`,
+    )
+  },
+
+  async listTeamCards(
+    botId: string,
+    options?: ListTeamCardsOptions,
+  ): Promise<BotTeamCardsListPage> {
+    const params = new URLSearchParams()
+    if (options?.boardId) params.set('boardId', options.boardId)
+    if (options?.columnId) params.set('columnId', options.columnId)
+    if (options?.assigneeBotId) params.set('assigneeBotId', options.assigneeBotId)
+    if (options?.label) params.set('label', options.label)
+    if (options?.archived) params.set('archived', options.archived)
+    if (options?.query) params.set('query', options.query)
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    if (options?.offset !== undefined) params.set('offset', String(options.offset))
+    const qs = params.toString()
+    return requestJson<BotTeamCardsListPage>(
+      `/api/bots/${encodeURIComponent(botId)}/cards${qs ? `?${qs}` : ''}`,
+    )
+  },
+
+  async getTeamCard(botId: string, cardId: string): Promise<BotTeamCardDetail> {
+    return requestJson<BotTeamCardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}`,
+    )
+  },
+
+  async getTeamCardHistory(
+    botId: string,
+    cardId: string,
+    options?: GetTeamCardHistoryOptions,
+  ): Promise<BotTeamCardHistoryPage> {
+    const params = new URLSearchParams()
+    if (options?.beforeSeq !== undefined) params.set('beforeSeq', String(options.beforeSeq))
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    const qs = params.toString()
+    return requestJson<BotTeamCardHistoryPage>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/history${qs ? `?${qs}` : ''}`,
+    )
+  },
+
+  async createTeamBoard(
+    botId: string,
+    input: CreateTeamBoardInput,
+  ): Promise<BotTeamBoardDetail> {
+    return requestJson<BotTeamBoardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/boards`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async updateTeamBoard(
+    botId: string,
+    boardId: string,
+    input: UpdateTeamBoardInput,
+  ): Promise<BotTeamBoardSummary> {
+    return requestJson<BotTeamBoardSummary>(
+      `/api/bots/${encodeURIComponent(botId)}/boards/${encodeURIComponent(boardId)}`,
+      { method: 'PATCH', body: input },
+    )
+  },
+
+  async setTeamBoardArchived(
+    botId: string,
+    boardId: string,
+    input: SetTeamBoardArchivedInput,
+  ): Promise<BotTeamBoardSummary> {
+    return requestJson<BotTeamBoardSummary>(
+      `/api/bots/${encodeURIComponent(botId)}/boards/${encodeURIComponent(boardId)}/archive`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async createTeamColumn(
+    botId: string,
+    boardId: string,
+    input: CreateTeamColumnInput,
+  ): Promise<BotTeamBoardColumnView> {
+    return requestJson<BotTeamBoardColumnView>(
+      `/api/bots/${encodeURIComponent(botId)}/boards/${encodeURIComponent(boardId)}/columns`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async updateTeamColumn(
+    botId: string,
+    columnId: string,
+    input: UpdateTeamColumnInput,
+  ): Promise<BotTeamBoardColumnView> {
+    return requestJson<BotTeamBoardColumnView>(
+      `/api/bots/${encodeURIComponent(botId)}/columns/${encodeURIComponent(columnId)}`,
+      { method: 'PATCH', body: input },
+    )
+  },
+
+  async moveTeamColumn(
+    botId: string,
+    columnId: string,
+    input: MoveTeamColumnInput,
+  ): Promise<BotTeamBoardDetail> {
+    return requestJson<BotTeamBoardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/columns/${encodeURIComponent(columnId)}/move`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async setTeamColumnArchived(
+    botId: string,
+    columnId: string,
+    input: SetTeamColumnArchivedInput,
+  ): Promise<BotTeamBoardColumnView> {
+    return requestJson<BotTeamBoardColumnView>(
+      `/api/bots/${encodeURIComponent(botId)}/columns/${encodeURIComponent(columnId)}/archive`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async createTeamCard(
+    botId: string,
+    input: CreateTeamCardInput,
+  ): Promise<BotTeamCardDetail> {
+    return requestJson<BotTeamCardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/cards`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async updateTeamCard(
+    botId: string,
+    cardId: string,
+    input: UpdateTeamCardInput,
+  ): Promise<BotTeamCardDetail> {
+    return requestJson<BotTeamCardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}`,
+      { method: 'PATCH', body: input },
+    )
+  },
+
+  async moveTeamCard(
+    botId: string,
+    cardId: string,
+    input: MoveTeamCardInput,
+  ): Promise<BotTeamCardDetail> {
+    return requestJson<BotTeamCardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/move`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async setTeamCardArchived(
+    botId: string,
+    cardId: string,
+    input: SetTeamCardArchivedInput,
+  ): Promise<BotTeamCardDetail> {
+    return requestJson<BotTeamCardDetail>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/archive`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async addTeamCardComment(
+    botId: string,
+    cardId: string,
+    input: AddTeamCardCommentInput,
+  ): Promise<{ comment: BotTeamCardCommentView; card: BotTeamCardDetail }> {
+    return requestJson<{ comment: BotTeamCardCommentView; card: BotTeamCardDetail }>(
+      `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/comments`,
+      { method: 'POST', body: input },
+    )
+  },
 }
 
 export interface EventStreamHandlers {
@@ -942,6 +1156,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:event',
   'bots:conversation-cleared',
   'bots:team',
+  'bots:team-cards',
   'bots:attachments',
   'bots:knowledge',
   'bots:skill-library',

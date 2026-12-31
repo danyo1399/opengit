@@ -36,6 +36,7 @@ import type {
   BotTemplateRoutine,
 } from './botTemplates'
 
+export * from './botCards'
 export {
   activeTasksSummaryEqual,
   BOT_TASK_ACTIVE_STATUSES,
@@ -3440,8 +3441,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     '## Team & sub-bots',
     '',
     parentId
-      ? '- Flat teams (no nested sub-bots); discover team members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Team turns record `bot.turn.settled` without auto-publishing.'
-      : '- Flat teams (you are the team leader; no nested sub-bots); discover bots by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Create team members via `list_bot_templates` + `create_bot` with an assigned `template` (no raw overrides). Team turns record `bot.turn.settled` without auto-publishing.',
+      ? '- Flat teams (no nested sub-bots); discover members/top-level peers by search/section, inspect via `get_bot` (`@<id>` if ambiguous); `update_bot` is self-only. Boards: `list_team_boards`. Team turns record `bot.turn.settled` without auto-publishing.'
+      : '- Flat teams (team leader; no nested sub-bots); discover by search/section, inspect via `get_bot` (`@<id>` if ambiguous), manage via `update_bot`/`botId`. Create members via `list_bot_templates` + `create_bot` with assigned `template` (no overrides). Boards: `list_team_boards`. Team turns record `bot.turn.settled` without auto-publishing.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()

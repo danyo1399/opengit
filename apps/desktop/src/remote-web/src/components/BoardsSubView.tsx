@@ -1,0 +1,1853 @@
+/**
+ * Remote Web Trello-style Team Boards / Cards sub-view for a top-level bot (team leader).
+ *
+ * Responsive mobile-first + desktop layout with:
+ * - Board selector, Create/Edit/Archive/Restore boards with fixed semantic palette tokens.
+ * - Horizontal ordered columns: create, edit, reorder (accessible Move left/right), archive/restore.
+ * - Ordered cards: HTML5 drag-and-drop paired with accessible touch/mobile/keyboard Move-up,
+ *   Move-down, and Move-to-column controls (required for iOS Safari & ARIA accessibility).
+ * - Card detail modal/sheet: GFM Markdown description, assignees (active team members + deleted-member
+ *   `(deleted)` snapshot fallback), semantic-styled labels, comments, and paginated chronological
+ *   Activity/History timeline.
+ * - Live SSE `bots:team-cards` auto-refresh, search/assignee/label filters, Show archived toggle,
+ *   and zero inline styles (strict `style-src 'self'` CSP compliance).
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import {
+  AlignLeft,
+  Archive,
+  ArchiveRestore,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Kanban,
+  LoaderCircle,
+  MessageSquare,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Tag,
+  User,
+  X,
+} from 'lucide-react'
+import {
+  BOT_CARD_COLORS,
+  formatBotMessageTime,
+  getBotCardLabelColorToken,
+  type BotCardColorToken,
+  type BotTeamBoardColumnView,
+  type BotTeamBoardDetail,
+  type BotTeamBoardSummary,
+  type BotTeamCardDetail,
+  type BotTeamCardHistoryPage,
+  type BotTeamCardSummary,
+  type ProjectedTeamCardAssignee,
+} from '@shared/bots'
+import type { RemoteWebBotSummary } from '@shared/remoteWeb'
+import { cx } from '@renderer/util/cx'
+import { remoteApi } from '../api'
+import { useRemoteBots } from '../store'
+import { MarkdownContent } from './MarkdownContent'
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function ColorTokenPicker({
+  value,
+  onChange,
+  label,
+}: {
+  value: BotCardColorToken | null
+  onChange: (next: BotCardColorToken | null) => void
+  label: string
+}) {
+  return (
+    <div className="rw-cards-palette" role="radiogroup" aria-label={label}>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={value === null}
+        className={cx(
+          'rw-cards-swatch rw-cards-swatch--none',
+          value === null && 'rw-cards-swatch--active',
+        )}
+        onClick={() => onChange(null)}
+        data-testid="cards-color-none"
+      >
+        None
+      </button>
+      {BOT_CARD_COLORS.map((c) => (
+        <button
+          key={c.id}
+          type="button"
+          role="radio"
+          aria-checked={value === c.id}
+          aria-label={c.label}
+          title={c.label}
+          className={cx(
+            'rw-cards-swatch',
+            `rw-cards-swatch--${c.id}`,
+            value === c.id && 'rw-cards-swatch--active',
+          )}
+          data-color-token={c.id}
+          data-testid={`cards-color-${c.id}`}
+          onClick={() => onChange(c.id)}
+        />
+      ))}
+    </div>
+  )
+}
+
+function AssigneePill({ assignee }: { assignee: ProjectedTeamCardAssignee }) {
+  const label = assignee.deleted ? `${assignee.displayName} (deleted)` : assignee.mention
+  return (
+    <span
+      className={cx('rw-cards-assignee-pill', assignee.deleted && 'rw-cards-assignee-pill--deleted')}
+      data-bot-id={assignee.botId}
+      data-deleted={assignee.deleted ? 'true' : 'false'}
+      title={assignee.deleted ? `${assignee.displayName} (deleted)` : `${assignee.displayName} (${assignee.mention})`}
+    >
+      <User className="rw-icon-xs" aria-hidden />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+export function BoardsSubView({
+  bot,
+  onBack,
+}: {
+  bot: RemoteWebBotSummary
+  onBack: () => void
+}) {
+  const allBots = useRemoteBots((state) => state.bots)
+  const degraded = useRemoteBots((state) => Boolean(state.degraded))
+  const cardsRevision = useRemoteBots((state) => state.teamCardsRevisionByTeam[bot.id] ?? 0)
+
+  const teamMembers = useMemo(
+    () =>
+      allBots
+        .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
+        .sort((a, b) => (a.id === bot.id ? -1 : b.id === bot.id ? 1 : a.name.localeCompare(b.name))),
+    [allBots, bot.id],
+  )
+
+  const [boards, setBoards] = useState<BotTeamBoardSummary[]>([])
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null)
+  const [boardDetail, setBoardDetail] = useState<BotTeamBoardDetail | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [showArchived, setShowArchived] = useState(false)
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState('')
+  const [assigneeFilter, setAssigneeFilter] = useState('')
+  const [labelFilter, setLabelFilter] = useState('')
+
+  // Board dialog
+  const [boardDialogMode, setBoardDialogMode] = useState<'create' | 'edit' | null>(null)
+  const [boardNameInput, setBoardNameInput] = useState('')
+  const [boardDescInput, setBoardDescInput] = useState('')
+  const [boardColorInput, setBoardColorInput] = useState<BotCardColorToken | null>(null)
+  const [boardSaving, setBoardSaving] = useState(false)
+
+  // Column dialog
+  const [colDialog, setColDialog] = useState<
+    | { mode: 'create' }
+    | { mode: 'edit'; column: BotTeamBoardColumnView }
+    | null
+  >(null)
+  const [colNameInput, setColNameInput] = useState('')
+  const [colColorInput, setColColorInput] = useState<BotCardColorToken | null>(null)
+  const [colSaving, setColSaving] = useState(false)
+
+  // Quick-add card
+  const [addingCardColId, setAddingCardColId] = useState<string | null>(null)
+  const [newCardTitle, setNewCardTitle] = useState('')
+  const [creatingCard, setCreatingCard] = useState(false)
+
+  // Drag-and-drop
+  const [draggingCardId, setDraggingCardId] = useState<string | null>(null)
+  const [dropColumnId, setDropColumnId] = useState<string | null>(null)
+
+  // Card detail sheet
+  const [openCardId, setOpenCardId] = useState<string | null>(null)
+  const [cardDetail, setCardDetail] = useState<BotTeamCardDetail | null>(null)
+  const [cardLoading, setCardLoading] = useState(false)
+  const [cardEditing, setCardEditing] = useState(false)
+  const [cardTitleDraft, setCardTitleDraft] = useState('')
+  const [cardDescDraft, setCardDescDraft] = useState('')
+  const [cardLabelsDraft, setCardLabelsDraft] = useState('')
+  const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
+  const [cardSaving, setCardSaving] = useState(false)
+  const [restoreTargetColId, setRestoreTargetColId] = useState('')
+
+  // Comments & History
+  const [cardTab, setCardTab] = useState<'comments' | 'history'>('comments')
+  const [commentDraft, setCommentDraft] = useState('')
+  const [commentSaving, setCommentSaving] = useState(false)
+  const [cardHistory, setCardHistory] = useState<BotTeamCardHistoryPage | null>(null)
+  const [historyLoading, setHistoryLoading] = useState(false)
+
+  const selectedBoardIdRef = useRef(selectedBoardId)
+  selectedBoardIdRef.current = selectedBoardId
+
+  const loadBoardsAndSelected = useCallback(
+    async (opts?: { preferredBoardId?: string | null; silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true)
+      setError(null)
+      try {
+        const res = await remoteApi.listTeamBoards(bot.id, { includeArchived: showArchived })
+        setBoards(res.boards)
+        if (res.degraded) {
+          setBoardDetail(null)
+          setError('Bots database is in degraded mode; team boards are temporarily unavailable.')
+          return
+        }
+        const preferred =
+          opts?.preferredBoardId !== undefined ? opts.preferredBoardId : selectedBoardIdRef.current
+        const nextBoardId =
+          (preferred && res.boards.some((b) => b.id === preferred) ? preferred : null) ??
+          res.boards[0]?.id ??
+          null
+        setSelectedBoardId(nextBoardId)
+        if (nextBoardId) {
+          const detail = await remoteApi.getTeamBoard(bot.id, nextBoardId, {
+            includeArchived: showArchived,
+          })
+          setBoardDetail(detail)
+        } else {
+          setBoardDetail(null)
+        }
+      } catch (err) {
+        setError(formatError(err))
+      } finally {
+        setLoading(false)
+      }
+    },
+    [bot.id, showArchived],
+  )
+
+  const loadCardDetailAndHistory = useCallback(
+    async (cardId: string) => {
+      setCardLoading(true)
+      try {
+        const detail = await remoteApi.getTeamCard(bot.id, cardId)
+        setCardDetail(detail)
+        setCardTitleDraft(detail.title)
+        setCardDescDraft(detail.description)
+        setCardLabelsDraft(detail.labels.join(', '))
+        setCardAssigneesDraft(detail.assignees.map((a) => a.botId))
+        const hist = await remoteApi.getTeamCardHistory(bot.id, cardId, { limit: 50 })
+        setCardHistory(hist)
+      } catch (err) {
+        setActionError(formatError(err))
+        setOpenCardId(null)
+        setCardDetail(null)
+      } finally {
+        setCardLoading(false)
+      }
+    },
+    [bot.id],
+  )
+
+  useEffect(() => {
+    setSelectedBoardId(null)
+    setBoardDetail(null)
+    setOpenCardId(null)
+    setCardDetail(null)
+    setCardHistory(null)
+    setSearchQuery('')
+    setAssigneeFilter('')
+    setLabelFilter('')
+    setActionError(null)
+  }, [bot.id])
+
+  useEffect(() => {
+    void loadBoardsAndSelected()
+  }, [loadBoardsAndSelected])
+
+  // Live refresh via SSE `bots:team-cards`
+  useEffect(() => {
+    if (cardsRevision === 0) return
+    void loadBoardsAndSelected({ silent: true })
+    if (openCardId) {
+      void loadCardDetailAndHistory(openCardId)
+    }
+  }, [cardsRevision, loadBoardsAndSelected, openCardId, loadCardDetailAndHistory])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (openCardId) {
+        e.stopPropagation()
+        setOpenCardId(null)
+        setCardDetail(null)
+        setCardEditing(false)
+      } else if (colDialog) {
+        e.stopPropagation()
+        setColDialog(null)
+      } else if (boardDialogMode) {
+        e.stopPropagation()
+        setBoardDialogMode(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openCardId, colDialog, boardDialogMode])
+
+  const allLabelsOnBoard = useMemo(() => {
+    const set = new Set<string>()
+    if (boardDetail) {
+      for (const col of boardDetail.columns) {
+        for (const card of col.cards) {
+          for (const lbl of card.labels) set.add(lbl)
+        }
+      }
+      for (const card of boardDetail.archivedCards) {
+        for (const lbl of card.labels) set.add(lbl)
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [boardDetail])
+
+  const cardMatchesFilters = useCallback(
+    (card: BotTeamCardSummary): boolean => {
+      const q = searchQuery.trim().toLowerCase()
+      if (q) {
+        const hitTitle = card.title.toLowerCase().includes(q)
+        const hitLabel = card.labels.some((l) => l.toLowerCase().includes(q))
+        const hitAssignee = card.assignees.some(
+          (a) =>
+            a.displayName.toLowerCase().includes(q) || a.mention.toLowerCase().includes(q),
+        )
+        if (!hitTitle && !hitLabel && !hitAssignee) return false
+      }
+      if (assigneeFilter && !card.assignees.some((a) => a.botId === assigneeFilter)) return false
+      if (labelFilter && !card.labels.some((l) => l.toLowerCase() === labelFilter.toLowerCase())) {
+        return false
+      }
+      return true
+    },
+    [searchQuery, assigneeFilter, labelFilter],
+  )
+
+  const handleSelectBoard = async (boardId: string) => {
+    setSelectedBoardId(boardId)
+    setLoading(true)
+    setActionError(null)
+    try {
+      const detail = await remoteApi.getTeamBoard(bot.id, boardId, {
+        includeArchived: showArchived,
+      })
+      setBoardDetail(detail)
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const openCreateBoardDialog = () => {
+    setBoardNameInput('')
+    setBoardDescInput('')
+    setBoardColorInput(null)
+    setActionError(null)
+    setBoardDialogMode('create')
+  }
+
+  const openEditBoardDialog = () => {
+    if (!boardDetail) return
+    setBoardNameInput(boardDetail.board.name)
+    setBoardDescInput(boardDetail.board.description)
+    setBoardColorInput(boardDetail.board.color)
+    setActionError(null)
+    setBoardDialogMode('edit')
+  }
+
+  const handleSubmitBoardDialog = async (e: FormEvent) => {
+    e.preventDefault()
+    if (boardSaving) return
+    const trimmed = boardNameInput.trim()
+    if (!trimmed) {
+      setActionError('Enter a board name.')
+      return
+    }
+    setBoardSaving(true)
+    setActionError(null)
+    try {
+      if (boardDialogMode === 'create') {
+        const created = await remoteApi.createTeamBoard(bot.id, {
+          name: trimmed,
+          description: boardDescInput,
+          color: boardColorInput,
+        })
+        setBoardDialogMode(null)
+        setBoardDetail(created)
+        setSelectedBoardId(created.board.id)
+        await loadBoardsAndSelected({ preferredBoardId: created.board.id, silent: true })
+      } else if (boardDialogMode === 'edit' && boardDetail) {
+        await remoteApi.updateTeamBoard(bot.id, boardDetail.board.id, {
+          name: trimmed,
+          description: boardDescInput,
+          color: boardColorInput,
+          expectedVersion: boardDetail.board.version,
+        })
+        setBoardDialogMode(null)
+        await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+      }
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setBoardSaving(false)
+    }
+  }
+
+  const handleToggleBoardArchived = async () => {
+    if (!boardDetail) return
+    setActionError(null)
+    try {
+      await remoteApi.setTeamBoardArchived(bot.id, boardDetail.board.id, {
+        archived: !boardDetail.board.archived,
+        expectedVersion: boardDetail.board.version,
+      })
+      await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.archived ? boardDetail.board.id : null,
+        silent: true,
+      })
+    } catch (err) {
+      setActionError(formatError(err))
+    }
+  }
+
+  const openCreateColumnDialog = () => {
+    setColNameInput('')
+    setColColorInput(null)
+    setActionError(null)
+    setColDialog({ mode: 'create' })
+  }
+
+  const openEditColumnDialog = (column: BotTeamBoardColumnView) => {
+    setColNameInput(column.name)
+    setColColorInput(column.color)
+    setActionError(null)
+    setColDialog({ mode: 'edit', column })
+  }
+
+  const handleSubmitColumnDialog = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!boardDetail || !colDialog || colSaving) return
+    const trimmed = colNameInput.trim()
+    if (!trimmed) {
+      setActionError('Enter a column name.')
+      return
+    }
+    setColSaving(true)
+    setActionError(null)
+    try {
+      if (colDialog.mode === 'create') {
+        await remoteApi.createTeamColumn(bot.id, boardDetail.board.id, {
+          name: trimmed,
+          color: colColorInput,
+          expectedVersion: boardDetail.board.version,
+        })
+      } else {
+        await remoteApi.updateTeamColumn(bot.id, colDialog.column.id, {
+          name: trimmed,
+          color: colColorInput,
+          expectedVersion: colDialog.column.version,
+        })
+      }
+      setColDialog(null)
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setColSaving(false)
+    }
+  }
+
+  const handleMoveColumn = async (column: BotTeamBoardColumnView, direction: 'left' | 'right') => {
+    if (!boardDetail) return
+    const cols = boardDetail.columns
+    const idx = cols.findIndex((c) => c.id === column.id)
+    const targetIdx = direction === 'left' ? idx - 1 : idx + 1
+    if (idx < 0 || targetIdx < 0 || targetIdx >= cols.length) return
+    const sibling = cols[targetIdx]
+    setActionError(null)
+    try {
+      const updated = await remoteApi.moveTeamColumn(bot.id, column.id, {
+        ...(direction === 'left' ? { beforeId: sibling.id } : { afterId: sibling.id }),
+        expectedVersion: boardDetail.board.version,
+        expectedColumnVersion: column.version,
+      })
+      setBoardDetail(updated)
+    } catch (err) {
+      setActionError(formatError(err))
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    }
+  }
+
+  const handleSetColumnArchived = async (column: BotTeamBoardColumnView, archived: boolean) => {
+    if (!boardDetail) return
+    setActionError(null)
+    try {
+      await remoteApi.setTeamColumnArchived(bot.id, column.id, {
+        archived,
+        expectedVersion: column.version,
+      })
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    }
+  }
+
+  const handleCreateCard = async (column: BotTeamBoardColumnView) => {
+    if (!boardDetail || creatingCard) return
+    const trimmed = newCardTitle.trim()
+    if (!trimmed) return
+    setCreatingCard(true)
+    setActionError(null)
+    try {
+      await remoteApi.createTeamCard(bot.id, {
+        boardId: boardDetail.board.id,
+        columnId: column.id,
+        title: trimmed,
+        expectedVersion: column.version,
+      })
+      setNewCardTitle('')
+      setAddingCardColId(null)
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setCreatingCard(false)
+    }
+  }
+
+  const handleMoveCard = async (
+    card: BotTeamCardSummary | BotTeamCardDetail,
+    targetColumnId: string,
+    anchor?: { beforeId?: string; afterId?: string; position?: 'start' | 'end' },
+  ) => {
+    if (!boardDetail) return
+    const targetCol = boardDetail.columns.find((c) => c.id === targetColumnId)
+    setActionError(null)
+    try {
+      const moved = await remoteApi.moveTeamCard(bot.id, card.id, {
+        columnId: targetColumnId,
+        ...anchor,
+        expectedVersion: card.version,
+        ...(targetCol ? { expectedColumnVersion: targetCol.version } : {}),
+      })
+      if (openCardId === card.id) {
+        setCardDetail(moved)
+        const hist = await remoteApi.getTeamCardHistory(bot.id, card.id, { limit: 50 })
+        setCardHistory(hist)
+      }
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+      await loadBoardsAndSelected({ preferredBoardId: boardDetail.board.id, silent: true })
+    }
+  }
+
+  const handleMoveCardVertical = async (
+    column: BotTeamBoardColumnView,
+    card: BotTeamCardSummary,
+    direction: 'up' | 'down',
+  ) => {
+    const idx = column.cards.findIndex((c) => c.id === card.id)
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1
+    if (idx < 0 || targetIdx < 0 || targetIdx >= column.cards.length) return
+    const sibling = column.cards[targetIdx]
+    await handleMoveCard(
+      card,
+      column.id,
+      direction === 'up' ? { beforeId: sibling.id } : { afterId: sibling.id },
+    )
+  }
+
+  const handleCardDragStart = (e: DragEvent, cardId: string) => {
+    setDraggingCardId(cardId)
+    e.dataTransfer.setData('text/plain', cardId)
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
+  const handleColumnDrop = async (e: DragEvent, targetCol: BotTeamBoardColumnView, beforeCardId?: string) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const cardId = draggingCardId || e.dataTransfer.getData('text/plain')
+    setDraggingCardId(null)
+    setDropColumnId(null)
+    if (!cardId || !boardDetail || beforeCardId === cardId) return
+    let sourceCard: BotTeamCardSummary | undefined
+    for (const col of boardDetail.columns) {
+      const found = col.cards.find((c) => c.id === cardId)
+      if (found) {
+        sourceCard = found
+        break
+      }
+    }
+    if (!sourceCard) return
+    await handleMoveCard(
+      sourceCard,
+      targetCol.id,
+      beforeCardId ? { beforeId: beforeCardId } : { position: 'end' },
+    )
+  }
+
+  const openCardModal = (cardId: string) => {
+    setOpenCardId(cardId)
+    setCardEditing(false)
+    setCardTab('comments')
+    setCommentDraft('')
+    setRestoreTargetColId(boardDetail?.columns[0]?.id ?? '')
+    void loadCardDetailAndHistory(cardId)
+  }
+
+  const handleSaveCardEdits = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!cardDetail || cardSaving) return
+    const trimmedTitle = cardTitleDraft.trim()
+    if (!trimmedTitle) {
+      setActionError('Card title cannot be empty.')
+      return
+    }
+    const labels = cardLabelsDraft
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    setCardSaving(true)
+    setActionError(null)
+    try {
+      const updated = await remoteApi.updateTeamCard(bot.id, cardDetail.id, {
+        title: trimmedTitle,
+        description: cardDescDraft,
+        labels,
+        assigneeBotIds: cardAssigneesDraft,
+        expectedVersion: cardDetail.version,
+      })
+      setCardDetail(updated)
+      setCardEditing(false)
+      const hist = await remoteApi.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
+      setCardHistory(hist)
+      await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setCardSaving(false)
+    }
+  }
+
+  const handleArchiveOrRestoreCard = async (
+    card: BotTeamCardDetail | BotTeamCardSummary,
+    archived: boolean,
+    columnIdOverride?: string,
+  ) => {
+    setActionError(null)
+    try {
+      const updated = await remoteApi.setTeamCardArchived(bot.id, card.id, {
+        archived,
+        ...(columnIdOverride ? { columnId: columnIdOverride } : {}),
+        expectedVersion: card.version,
+      })
+      if (openCardId === card.id) {
+        setCardDetail(updated)
+        const hist = await remoteApi.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
+        setCardHistory(hist)
+      }
+      await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    }
+  }
+
+  const handleAddComment = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!cardDetail || commentSaving) return
+    const body = commentDraft.trim()
+    if (!body) return
+    setCommentSaving(true)
+    setActionError(null)
+    try {
+      const res = await remoteApi.addTeamCardComment(bot.id, cardDetail.id, { body })
+      setCardDetail(res.card)
+      setCommentDraft('')
+      const hist = await remoteApi.getTeamCardHistory(bot.id, res.card.id, { limit: 50 })
+      setCardHistory(hist)
+      await loadBoardsAndSelected({ preferredBoardId: res.card.boardId, silent: true })
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setCommentSaving(false)
+    }
+  }
+
+  const handleLoadOlderHistory = async () => {
+    if (!cardDetail || !cardHistory || !cardHistory.hasMore || !cardHistory.nextBeforeSeq || historyLoading) {
+      return
+    }
+    setHistoryLoading(true)
+    try {
+      const older = await remoteApi.getTeamCardHistory(bot.id, cardDetail.id, {
+        beforeSeq: cardHistory.nextBeforeSeq,
+        limit: 50,
+      })
+      setCardHistory({
+        ...older,
+        events: [...older.events, ...cardHistory.events],
+      })
+    } catch (err) {
+      setActionError(formatError(err))
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  const toggleDraftAssignee = (memberBotId: string) => {
+    setCardAssigneesDraft((prev) =>
+      prev.includes(memberBotId) ? prev.filter((id) => id !== memberBotId) : [...prev, memberBotId],
+    )
+  }
+
+  return (
+    <div className="rw-cards-view" data-testid="bot-boards-view">
+      {/* Header / Toolbar */}
+      <div className="rw-cards-toolbar">
+        <div className="rw-cards-toolbar__left">
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label="Back to chat"
+            onClick={onBack}
+            data-testid="boards-back-btn"
+          >
+            <ArrowLeft className="rw-icon" aria-hidden />
+          </button>
+          <Kanban className="rw-icon" aria-hidden />
+          <span className="rw-cards-toolbar__heading">Boards</span>
+          {boards.length > 0 && (
+            <select
+              className="rw-cards-select"
+              aria-label="Select board"
+              data-testid="boards-selector"
+              value={selectedBoardId ?? ''}
+              onChange={(e) => void handleSelectBoard(e.target.value)}
+            >
+              {boards.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                  {b.archived ? ' [Archived]' : ''}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div className="rw-cards-toolbar__right">
+          <button
+            type="button"
+            className="rw-btn rw-btn--primary rw-btn--sm"
+            disabled={degraded}
+            onClick={openCreateBoardDialog}
+            data-testid="boards-create-btn"
+          >
+            <Plus className="rw-icon-xs" aria-hidden />
+            <span>New board</span>
+          </button>
+          {boardDetail && (
+            <>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Edit board"
+                disabled={degraded}
+                onClick={openEditBoardDialog}
+                data-testid="boards-edit-btn"
+              >
+                <Pencil className="rw-icon" aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label={boardDetail.board.archived ? 'Restore board' : 'Archive board'}
+                disabled={degraded}
+                onClick={() => void handleToggleBoardArchived()}
+                data-testid="boards-archive-toggle-btn"
+              >
+                {boardDetail.board.archived ? (
+                  <ArchiveRestore className="rw-icon" aria-hidden />
+                ) : (
+                  <Archive className="rw-icon" aria-hidden />
+                )}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label="Refresh boards"
+            onClick={() => void loadBoardsAndSelected()}
+            data-testid="boards-refresh-btn"
+          >
+            <RefreshCw className="rw-icon" aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {actionError && (
+        <div className="rw-banner rw-banner--error" role="alert" data-testid="boards-error-banner">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label="Dismiss error"
+            onClick={() => setActionError(null)}
+          >
+            <X className="rw-icon-xs" aria-hidden />
+          </button>
+        </div>
+      )}
+
+      {/* Filter bar */}
+      <div className="rw-cards-filters">
+        <div className="rw-cards-search-wrap">
+          <Search className="rw-icon-xs" aria-hidden />
+          <input
+            type="search"
+            className="rw-cards-search"
+            placeholder="Filter cards…"
+            aria-label="Filter cards"
+            data-testid="boards-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="rw-cards-clear-btn"
+              aria-label="Clear filter"
+              onClick={() => setSearchQuery('')}
+            >
+              <X className="rw-icon-xs" aria-hidden />
+            </button>
+          )}
+        </div>
+
+        <select
+          className="rw-cards-select rw-cards-select--sm"
+          aria-label="Filter by assignee"
+          data-testid="boards-assignee-filter"
+          value={assigneeFilter}
+          onChange={(e) => setAssigneeFilter(e.target.value)}
+        >
+          <option value="">All assignees</option>
+          {teamMembers.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          className="rw-cards-select rw-cards-select--sm"
+          aria-label="Filter by label"
+          data-testid="boards-label-filter"
+          value={labelFilter}
+          onChange={(e) => setLabelFilter(e.target.value)}
+        >
+          <option value="">All labels</option>
+          {allLabelsOnBoard.map((lbl) => (
+            <option key={lbl} value={lbl}>
+              {lbl}
+            </option>
+          ))}
+        </select>
+
+        <label className="rw-cards-archived-toggle">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+            data-testid="boards-show-archived-toggle"
+          />
+          <span>Show archived</span>
+        </label>
+      </div>
+
+      {/* Board header banner */}
+      {boardDetail && (
+        <div
+          className={cx(
+            'rw-cards-board-banner',
+            boardDetail.board.color && `rw-cards-accent--${boardDetail.board.color}`,
+          )}
+          data-testid="boards-active-banner"
+          data-board-color={boardDetail.board.color ?? ''}
+        >
+          <div className="rw-cards-board-banner__meta">
+            <strong className="rw-cards-board-banner__title">{boardDetail.board.name}</strong>
+            {boardDetail.board.archived && (
+              <span className="rw-cards-badge rw-cards-badge--archived">Archived</span>
+            )}
+            {boardDetail.board.description && (
+              <span className="rw-cards-board-banner__desc">{boardDetail.board.description}</span>
+            )}
+          </div>
+          {boardDetail.board.archived && (
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              disabled={degraded}
+              onClick={() => void handleToggleBoardArchived()}
+            >
+              Restore board
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Body */}
+      {loading && !boardDetail ? (
+        <div className="rw-cards-empty">
+          <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+          <span>Loading team boards…</span>
+        </div>
+      ) : error && !boardDetail ? (
+        <div className="rw-cards-empty" role="alert">
+          <span>{error}</span>
+        </div>
+      ) : !boardDetail ? (
+        <div className="rw-cards-empty rw-cards-empty--stack" data-testid="boards-empty-state">
+          <Kanban className="rw-cards-empty__icon" aria-hidden />
+          <h3 className="rw-cards-empty__title">No team boards yet</h3>
+          <p className="rw-cards-empty__desc">
+            Create a board with default To do, Doing, and Done columns so your team bots and you can
+            coordinate work together.
+          </p>
+          <button
+            type="button"
+            className="rw-btn rw-btn--primary"
+            disabled={degraded}
+            onClick={openCreateBoardDialog}
+            data-testid="boards-empty-create-btn"
+          >
+            Create board
+          </button>
+        </div>
+      ) : (
+        <div className="rw-cards-canvas" data-testid="boards-canvas">
+          <div className="rw-cards-columns">
+            {boardDetail.columns.map((col, colIdx) => {
+              const visibleCards = col.cards.filter(cardMatchesFilters)
+              return (
+                <section
+                  key={col.id}
+                  className={cx(
+                    'rw-cards-column',
+                    col.color && `rw-cards-accent--${col.color}`,
+                    dropColumnId === col.id && 'rw-cards-column--drop-target',
+                  )}
+                  aria-label={`Column ${col.name}`}
+                  data-testid="boards-column"
+                  data-column-id={col.id}
+                  data-column-color={col.color ?? ''}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    if (dropColumnId !== col.id) setDropColumnId(col.id)
+                  }}
+                  onDragLeave={() => {
+                    if (dropColumnId === col.id) setDropColumnId(null)
+                  }}
+                  onDrop={(e) => void handleColumnDrop(e, col)}
+                >
+                  <header className="rw-cards-column__head">
+                    <div className="rw-cards-column__title-row">
+                      <h3 className="rw-cards-column__title" title={col.name}>
+                        {col.name}
+                      </h3>
+                      <span className="rw-cards-column__count">{visibleCards.length}</span>
+                    </div>
+                    <div className="rw-cards-column__actions">
+                      <button
+                        type="button"
+                        className="rw-icon-btn rw-icon-btn--sm"
+                        aria-label={`Move column ${col.name} left`}
+                        disabled={degraded || boardDetail.board.archived || colIdx === 0}
+                        onClick={() => void handleMoveColumn(col, 'left')}
+                        data-testid="column-move-left-btn"
+                      >
+                        <ChevronLeft className="rw-icon-xs" aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className="rw-icon-btn rw-icon-btn--sm"
+                        aria-label={`Move column ${col.name} right`}
+                        disabled={
+                          degraded ||
+                          boardDetail.board.archived ||
+                          colIdx === boardDetail.columns.length - 1
+                        }
+                        onClick={() => void handleMoveColumn(col, 'right')}
+                        data-testid="column-move-right-btn"
+                      >
+                        <ChevronRight className="rw-icon-xs" aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className="rw-icon-btn rw-icon-btn--sm"
+                        aria-label={`Edit column ${col.name}`}
+                        disabled={degraded}
+                        onClick={() => openEditColumnDialog(col)}
+                        data-testid="column-edit-btn"
+                      >
+                        <Pencil className="rw-icon-xs" aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className="rw-icon-btn rw-icon-btn--sm"
+                        aria-label={`Archive column ${col.name}`}
+                        disabled={degraded}
+                        onClick={() => void handleSetColumnArchived(col, true)}
+                        data-testid="column-archive-btn"
+                      >
+                        <Archive className="rw-icon-xs" aria-hidden />
+                      </button>
+                    </div>
+                  </header>
+
+                  <div className="rw-cards-column__list">
+                    {visibleCards.map((card, cardIdx) => {
+                      const prevCol = colIdx > 0 ? boardDetail.columns[colIdx - 1] : null
+                      const nextCol =
+                        colIdx < boardDetail.columns.length - 1
+                          ? boardDetail.columns[colIdx + 1]
+                          : null
+                      return (
+                        <article
+                          key={card.id}
+                          className={cx(
+                            'rw-cards-card',
+                            draggingCardId === card.id && 'rw-cards-card--dragging',
+                          )}
+                          draggable={!degraded && !boardDetail.board.archived}
+                          onDragStart={(e) => handleCardDragStart(e, card.id)}
+                          onDragEnd={() => {
+                            setDraggingCardId(null)
+                            setDropColumnId(null)
+                          }}
+                          onDragOver={(e) => {
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = 'move'
+                          }}
+                          onDrop={(e) => void handleColumnDrop(e, col, card.id)}
+                          data-testid="boards-card"
+                          data-card-id={card.id}
+                        >
+                          <button
+                            type="button"
+                            className="rw-cards-card__body"
+                            onClick={() => openCardModal(card.id)}
+                            data-testid="boards-card-open-btn"
+                          >
+                            {card.labels.length > 0 && (
+                              <div className="rw-cards-labels">
+                                {card.labels.map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className={cx(
+                                      'rw-cards-label',
+                                      `rw-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                    )}
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="rw-cards-card__title">{card.title}</div>
+                            <div className="rw-cards-card__meta">
+                              {card.hasDescription && (
+                                <span className="rw-cards-meta-item" title="Has description">
+                                  <AlignLeft className="rw-icon-xs" aria-hidden />
+                                </span>
+                              )}
+                              {card.commentCount > 0 && (
+                                <span className="rw-cards-meta-item">
+                                  <MessageSquare className="rw-icon-xs" aria-hidden />
+                                  <span>{card.commentCount}</span>
+                                </span>
+                              )}
+                              {card.assignees.map((a) => (
+                                <AssigneePill key={a.botId} assignee={a} />
+                              ))}
+                            </div>
+                          </button>
+
+                          {/* Accessible mobile/touch/keyboard move controls */}
+                          {!boardDetail.board.archived && (
+                            <div
+                              className="rw-cards-card__controls"
+                              aria-label={`Move ${card.title}`}
+                            >
+                              <button
+                                type="button"
+                                className="rw-cards-move-btn"
+                                aria-label={`Move ${card.title} up`}
+                                disabled={degraded || cardIdx === 0}
+                                onClick={() => void handleMoveCardVertical(col, card, 'up')}
+                                data-testid="card-move-up-btn"
+                              >
+                                <ArrowUp className="rw-icon-xs" aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className="rw-cards-move-btn"
+                                aria-label={`Move ${card.title} down`}
+                                disabled={degraded || cardIdx === visibleCards.length - 1}
+                                onClick={() => void handleMoveCardVertical(col, card, 'down')}
+                                data-testid="card-move-down-btn"
+                              >
+                                <ArrowDown className="rw-icon-xs" aria-hidden />
+                              </button>
+                              {prevCol && (
+                                <button
+                                  type="button"
+                                  className="rw-cards-move-btn"
+                                  aria-label={`Move ${card.title} to ${prevCol.name}`}
+                                  disabled={degraded}
+                                  onClick={() =>
+                                    void handleMoveCard(card, prevCol.id, { position: 'end' })
+                                  }
+                                  data-testid="card-move-prev-col-btn"
+                                >
+                                  <ArrowLeft className="rw-icon-xs" aria-hidden />
+                                </button>
+                              )}
+                              {nextCol && (
+                                <button
+                                  type="button"
+                                  className="rw-cards-move-btn"
+                                  aria-label={`Move ${card.title} to ${nextCol.name}`}
+                                  disabled={degraded}
+                                  onClick={() =>
+                                    void handleMoveCard(card, nextCol.id, { position: 'end' })
+                                  }
+                                  data-testid="card-move-next-col-btn"
+                                >
+                                  <ArrowRight className="rw-icon-xs" aria-hidden />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      )
+                    })}
+                  </div>
+
+                  {!boardDetail.board.archived && (
+                    <div className="rw-cards-column__foot">
+                      {addingCardColId === col.id ? (
+                        <form
+                          className="rw-cards-add-card-form"
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            void handleCreateCard(col)
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="rw-input"
+                            placeholder="Card title…"
+                            aria-label="New card title"
+                            autoFocus
+                            value={newCardTitle}
+                            onChange={(e) => setNewCardTitle(e.target.value)}
+                            data-testid="column-new-card-input"
+                          />
+                          <div className="rw-cards-add-card-actions">
+                            <button
+                              type="submit"
+                              className="rw-btn rw-btn--primary rw-btn--sm"
+                              disabled={creatingCard || !newCardTitle.trim()}
+                              data-testid="column-new-card-submit"
+                            >
+                              Add
+                            </button>
+                            <button
+                              type="button"
+                              className="rw-btn rw-btn--sm"
+                              onClick={() => {
+                                setAddingCardColId(null)
+                                setNewCardTitle('')
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rw-cards-add-card-trigger"
+                          disabled={degraded}
+                          onClick={() => {
+                            setAddingCardColId(col.id)
+                            setNewCardTitle('')
+                          }}
+                          data-testid="column-add-card-btn"
+                        >
+                          <Plus className="rw-icon-xs" aria-hidden />
+                          <span>Add card</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+
+            {!boardDetail.board.archived && (
+              <div className="rw-cards-add-column">
+                <button
+                  type="button"
+                  className="rw-btn rw-btn--sm"
+                  disabled={degraded}
+                  onClick={openCreateColumnDialog}
+                  data-testid="boards-add-column-btn"
+                >
+                  <Plus className="rw-icon-xs" aria-hidden />
+                  <span>Add column</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {showArchived &&
+            (boardDetail.archivedColumns.length > 0 || boardDetail.archivedCards.length > 0) && (
+              <section className="rw-cards-archived-panel" data-testid="boards-archived-section">
+                {boardDetail.archivedColumns.length > 0 && (
+                  <div className="rw-cards-archived-group">
+                    <h4>Archived columns ({boardDetail.archivedColumns.length})</h4>
+                    <ul className="rw-cards-archived-list">
+                      {boardDetail.archivedColumns.map((col) => (
+                        <li key={col.id} className="rw-cards-archived-row">
+                          <span>{col.name}</span>
+                          <button
+                            type="button"
+                            className="rw-btn rw-btn--sm"
+                            disabled={degraded}
+                            onClick={() => void handleSetColumnArchived(col, false)}
+                            data-testid="archived-column-restore-btn"
+                          >
+                            Restore
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {boardDetail.archivedCards.length > 0 && (
+                  <div className="rw-cards-archived-group">
+                    <h4>Archived cards ({boardDetail.archivedCards.length})</h4>
+                    <ul className="rw-cards-archived-list">
+                      {boardDetail.archivedCards.filter(cardMatchesFilters).map((card) => (
+                        <li key={card.id} className="rw-cards-archived-row">
+                          <button
+                            type="button"
+                            className="rw-cards-link-btn"
+                            onClick={() => openCardModal(card.id)}
+                          >
+                            {card.title}
+                          </button>
+                          <button
+                            type="button"
+                            className="rw-btn rw-btn--sm"
+                            disabled={degraded}
+                            onClick={() =>
+                              void handleArchiveOrRestoreCard(
+                                card,
+                                false,
+                                boardDetail.columns.some((c) => c.id === card.columnId)
+                                  ? undefined
+                                  : boardDetail.columns[0]?.id,
+                              )
+                            }
+                            data-testid="archived-card-restore-btn"
+                          >
+                            Restore
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+            )}
+        </div>
+      )}
+
+      {/* Board dialog */}
+      {boardDialogMode && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={boardDialogMode === 'create' ? 'Create board' : 'Edit board'}
+          data-testid="board-dialog"
+          onClick={() => setBoardDialogMode(null)}
+        >
+          <form
+            className="rw-sheet rw-sheet--sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleSubmitBoardDialog(e)}
+          >
+            <div className="rw-sheet__head">
+              <h2>{boardDialogMode === 'create' ? 'New team board' : 'Edit board'}</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close"
+                onClick={() => setBoardDialogMode(null)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body rw-cards-form-body">
+              <label className="rw-field">
+                <span>Name</span>
+                <input
+                  type="text"
+                  className="rw-input"
+                  value={boardNameInput}
+                  onChange={(e) => setBoardNameInput(e.target.value)}
+                  placeholder="e.g. Sprint Roadmap"
+                  autoFocus
+                  required
+                  data-testid="board-name-input"
+                />
+              </label>
+              <label className="rw-field">
+                <span>Description (optional)</span>
+                <textarea
+                  className="rw-textarea"
+                  value={boardDescInput}
+                  onChange={(e) => setBoardDescInput(e.target.value)}
+                  placeholder="Board purpose or workflow notes…"
+                  data-testid="board-description-input"
+                />
+              </label>
+              <div className="rw-field">
+                <span>Color accent</span>
+                <ColorTokenPicker
+                  value={boardColorInput}
+                  onChange={setBoardColorInput}
+                  label="Board color"
+                />
+              </div>
+            </div>
+            <div className="rw-sheet__foot">
+              <button type="button" className="rw-btn" onClick={() => setBoardDialogMode(null)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rw-btn rw-btn--primary"
+                disabled={boardSaving || !boardNameInput.trim()}
+                data-testid="board-dialog-submit"
+              >
+                {boardDialogMode === 'create' ? 'Create board' : 'Save changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Column dialog */}
+      {colDialog && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={colDialog.mode === 'create' ? 'Add column' : 'Edit column'}
+          data-testid="column-dialog"
+          onClick={() => setColDialog(null)}
+        >
+          <form
+            className="rw-sheet rw-sheet--sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleSubmitColumnDialog(e)}
+          >
+            <div className="rw-sheet__head">
+              <h2>{colDialog.mode === 'create' ? 'Add column' : 'Edit column'}</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close"
+                onClick={() => setColDialog(null)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body rw-cards-form-body">
+              <label className="rw-field">
+                <span>Column name</span>
+                <input
+                  type="text"
+                  className="rw-input"
+                  value={colNameInput}
+                  onChange={(e) => setColNameInput(e.target.value)}
+                  placeholder="e.g. In Review"
+                  autoFocus
+                  required
+                  data-testid="column-name-input"
+                />
+              </label>
+              <div className="rw-field">
+                <span>Color accent</span>
+                <ColorTokenPicker
+                  value={colColorInput}
+                  onChange={setColColorInput}
+                  label="Column color"
+                />
+              </div>
+            </div>
+            <div className="rw-sheet__foot">
+              <button type="button" className="rw-btn" onClick={() => setColDialog(null)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rw-btn rw-btn--primary"
+                disabled={colSaving || !colNameInput.trim()}
+                data-testid="column-dialog-submit"
+              >
+                {colDialog.mode === 'create' ? 'Add column' : 'Save'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Card Detail sheet */}
+      {openCardId && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={cardDetail?.title ?? 'Card details'}
+          data-testid="card-detail-dialog"
+          onClick={() => {
+            setOpenCardId(null)
+            setCardDetail(null)
+            setCardEditing(false)
+          }}
+        >
+          <div className="rw-sheet rw-sheet--lg" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <div className="rw-cards-detail-head-title">
+                <h2>{cardDetail ? cardDetail.title : 'Loading card…'}</h2>
+                {cardDetail && (
+                  <span className="rw-cards-badge">
+                    {cardDetail.columnName} · v{cardDetail.version}
+                  </span>
+                )}
+                {cardDetail?.archived && (
+                  <span className="rw-cards-badge rw-cards-badge--archived">Archived</span>
+                )}
+              </div>
+              <div className="rw-cards-detail-head-actions">
+                {cardDetail && !cardEditing && (
+                  <button
+                    type="button"
+                    className="rw-btn rw-btn--sm"
+                    disabled={degraded}
+                    onClick={() => setCardEditing(true)}
+                    data-testid="card-detail-edit-btn"
+                  >
+                    <Pencil className="rw-icon-xs" aria-hidden />
+                    <span>Edit</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rw-icon-btn"
+                  aria-label="Close card dialog"
+                  onClick={() => {
+                    setOpenCardId(null)
+                    setCardDetail(null)
+                    setCardEditing(false)
+                  }}
+                  data-testid="card-detail-close-btn"
+                >
+                  <X className="rw-icon" aria-hidden />
+                </button>
+              </div>
+            </div>
+
+            {cardLoading && !cardDetail ? (
+              <div className="rw-cards-empty">
+                <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+                <span>Loading card…</span>
+              </div>
+            ) : cardDetail ? (
+              <div className="rw-sheet__body rw-cards-detail-body">
+                {cardEditing ? (
+                  <form
+                    className="rw-cards-form-body"
+                    onSubmit={(e) => void handleSaveCardEdits(e)}
+                  >
+                    <label className="rw-field">
+                      <span>Title</span>
+                      <input
+                        type="text"
+                        className="rw-input"
+                        value={cardTitleDraft}
+                        onChange={(e) => setCardTitleDraft(e.target.value)}
+                        required
+                        data-testid="card-edit-title-input"
+                      />
+                    </label>
+                    <label className="rw-field">
+                      <span>Description (Markdown)</span>
+                      <textarea
+                        className="rw-textarea"
+                        value={cardDescDraft}
+                        onChange={(e) => setCardDescDraft(e.target.value)}
+                        placeholder="Add details using Markdown…"
+                        data-testid="card-edit-description-input"
+                      />
+                    </label>
+                    <label className="rw-field">
+                      <span>Labels (comma-separated)</span>
+                      <input
+                        type="text"
+                        className="rw-input"
+                        value={cardLabelsDraft}
+                        onChange={(e) => setCardLabelsDraft(e.target.value)}
+                        placeholder="e.g. bug, urgent"
+                        data-testid="card-edit-labels-input"
+                      />
+                    </label>
+                    <div className="rw-field">
+                      <span>Assignees</span>
+                      <div className="rw-cards-assignee-picker">
+                        {teamMembers.map((m) => (
+                          <label key={m.id} className="rw-cards-assignee-option">
+                            <input
+                              type="checkbox"
+                              checked={cardAssigneesDraft.includes(m.id)}
+                              onChange={() => toggleDraftAssignee(m.id)}
+                              data-testid={`card-assignee-checkbox-${m.id}`}
+                            />
+                            <span>{m.name}</span>
+                          </label>
+                        ))}
+                        {cardDetail.assignees
+                          .filter((a) => a.deleted && cardAssigneesDraft.includes(a.botId))
+                          .map((a) => (
+                            <label
+                              key={a.botId}
+                              className="rw-cards-assignee-option rw-cards-assignee-option--deleted"
+                            >
+                              <input
+                                type="checkbox"
+                                checked
+                                onChange={() => toggleDraftAssignee(a.botId)}
+                              />
+                              <span>{a.displayName} (deleted)</span>
+                            </label>
+                          ))}
+                      </div>
+                    </div>
+                    <div className="rw-cards-edit-actions">
+                      <button
+                        type="submit"
+                        className="rw-btn rw-btn--primary rw-btn--sm"
+                        disabled={cardSaving}
+                        data-testid="card-edit-save-btn"
+                      >
+                        Save changes
+                      </button>
+                      <button
+                        type="button"
+                        className="rw-btn rw-btn--sm"
+                        onClick={() => {
+                          setCardEditing(false)
+                          setCardTitleDraft(cardDetail.title)
+                          setCardDescDraft(cardDetail.description)
+                          setCardLabelsDraft(cardDetail.labels.join(', '))
+                          setCardAssigneesDraft(cardDetail.assignees.map((a) => a.botId))
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="rw-cards-detail-overview">
+                    <div className="rw-cards-detail-bar">
+                      {!cardDetail.archived && boardDetail && (
+                        <label className="rw-cards-move-select-label">
+                          <span>Column:</span>
+                          <select
+                            className="rw-cards-select rw-cards-select--sm"
+                            aria-label="Move card to column"
+                            data-testid="card-detail-column-select"
+                            disabled={degraded || boardDetail.board.archived}
+                            value={cardDetail.columnId}
+                            onChange={(e) =>
+                              void handleMoveCard(cardDetail, e.target.value, { position: 'end' })
+                            }
+                          >
+                            {boardDetail.columns.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+
+                      {cardDetail.archived ? (
+                        <div className="rw-cards-restore-controls">
+                          {cardDetail.columnArchived && boardDetail && boardDetail.columns.length > 0 && (
+                            <select
+                              className="rw-cards-select rw-cards-select--sm"
+                              aria-label="Target column for restore"
+                              value={restoreTargetColId || boardDetail.columns[0].id}
+                              onChange={(e) => setRestoreTargetColId(e.target.value)}
+                              data-testid="card-restore-column-select"
+                            >
+                              {boardDetail.columns.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  Restore to {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            className="rw-btn rw-btn--sm"
+                            disabled={degraded}
+                            onClick={() =>
+                              void handleArchiveOrRestoreCard(
+                                cardDetail,
+                                false,
+                                cardDetail.columnArchived
+                                  ? restoreTargetColId || boardDetail?.columns[0]?.id
+                                  : undefined,
+                              )
+                            }
+                            data-testid="card-detail-restore-btn"
+                          >
+                            <ArchiveRestore className="rw-icon-xs" aria-hidden />
+                            <span>Restore card</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rw-btn rw-btn--sm"
+                          disabled={degraded}
+                          onClick={() => void handleArchiveOrRestoreCard(cardDetail, true)}
+                          data-testid="card-detail-archive-btn"
+                        >
+                          <Archive className="rw-icon-xs" aria-hidden />
+                          <span>Archive card</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="rw-cards-detail-chips">
+                      {cardDetail.labels.length > 0 && (
+                        <div className="rw-cards-labels">
+                          <Tag className="rw-icon-xs" aria-hidden />
+                          {cardDetail.labels.map((lbl) => (
+                            <span
+                              key={lbl}
+                              className={cx(
+                                'rw-cards-label',
+                                `rw-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                              )}
+                            >
+                              {lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {cardDetail.assignees.length > 0 && (
+                        <div className="rw-cards-assignees" data-testid="card-detail-assignees">
+                          {cardDetail.assignees.map((a) => (
+                            <AssigneePill key={a.botId} assignee={a} />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rw-cards-detail-desc" data-testid="card-detail-description">
+                      {cardDetail.description.trim() ? (
+                        <MarkdownContent source={cardDetail.description} />
+                      ) : (
+                        <p className="rw-cards-muted">No description yet.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="rw-cards-detail-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === 'comments'}
+                    className={cx('rw-cards-tab', cardTab === 'comments' && 'rw-cards-tab--active')}
+                    onClick={() => setCardTab('comments')}
+                    data-testid="card-tab-comments"
+                  >
+                    <MessageSquare className="rw-icon-xs" aria-hidden />
+                    <span>Comments ({cardDetail.comments.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === 'history'}
+                    className={cx('rw-cards-tab', cardTab === 'history' && 'rw-cards-tab--active')}
+                    onClick={() => setCardTab('history')}
+                    data-testid="card-tab-history"
+                  >
+                    <Clock className="rw-icon-xs" aria-hidden />
+                    <span>Activity ({cardHistory?.totalEvents ?? 0})</span>
+                  </button>
+                </div>
+
+                {cardTab === 'comments' ? (
+                  <div className="rw-cards-comments" data-testid="card-comments-panel">
+                    {cardDetail.comments.length === 0 ? (
+                      <p className="rw-cards-muted">No comments yet.</p>
+                    ) : (
+                      <ul className="rw-cards-comments-list">
+                        {cardDetail.comments.map((c) => {
+                          const authorLabel =
+                            c.author.kind === 'user'
+                              ? c.author.displayName
+                              : c.author.deleted
+                                ? `${c.author.displayName} (deleted)`
+                                : `${c.author.mention ?? c.author.displayName}`
+                          return (
+                            <li key={c.id} className="rw-cards-comment" data-testid="card-comment-item">
+                              <div className="rw-cards-comment__head">
+                                <span
+                                  className={cx(
+                                    'rw-cards-comment__author',
+                                    c.author.deleted && 'rw-cards-comment__author--deleted',
+                                  )}
+                                >
+                                  {authorLabel}
+                                </span>
+                                <span className="rw-cards-comment__time">
+                                  {formatBotMessageTime(c.createdAt)}
+                                </span>
+                              </div>
+                              <div className="rw-cards-comment__body">
+                                <MarkdownContent source={c.body} />
+                              </div>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+
+                    <form
+                      className="rw-cards-comment-form"
+                      onSubmit={(e) => void handleAddComment(e)}
+                    >
+                      <textarea
+                        className="rw-textarea"
+                        placeholder="Write a comment (Markdown supported)…"
+                        aria-label="Add comment"
+                        disabled={degraded}
+                        value={commentDraft}
+                        onChange={(e) => setCommentDraft(e.target.value)}
+                        data-testid="card-comment-input"
+                      />
+                      <div className="rw-cards-comment-form__foot">
+                        <button
+                          type="submit"
+                          className="rw-btn rw-btn--primary rw-btn--sm"
+                          disabled={degraded || commentSaving || !commentDraft.trim()}
+                          data-testid="card-comment-submit"
+                        >
+                          Add comment
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                ) : (
+                  <div className="rw-cards-history" data-testid="card-history-panel">
+                    {cardHistory?.hasMore && (
+                      <button
+                        type="button"
+                        className="rw-btn rw-btn--sm"
+                        disabled={historyLoading}
+                        onClick={() => void handleLoadOlderHistory()}
+                        data-testid="card-history-load-older"
+                      >
+                        Load older events
+                      </button>
+                    )}
+                    {!cardHistory || cardHistory.events.length === 0 ? (
+                      <p className="rw-cards-muted">No recorded activity.</p>
+                    ) : (
+                      <ul className="rw-cards-history-list">
+                        {cardHistory.events.map((ev) => {
+                          const actorLabel =
+                            ev.actor.kind === 'user'
+                              ? ev.actor.displayName
+                              : ev.actor.deleted
+                                ? `${ev.actor.displayName} (deleted)`
+                                : `${ev.actor.mention ?? ev.actor.displayName}`
+                          return (
+                            <li
+                              key={ev.seq}
+                              className="rw-cards-history-item"
+                              data-testid="card-history-item"
+                              data-event-type={ev.type}
+                            >
+                              <span className="rw-cards-history-seq">#{ev.seq}</span>
+                              <span
+                                className={cx(
+                                  'rw-cards-history-actor',
+                                  ev.actor.deleted && 'rw-cards-history-actor--deleted',
+                                )}
+                              >
+                                {actorLabel}
+                              </span>
+                              <span className="rw-cards-history-summary">{ev.summary}</span>
+                              <span className="rw-cards-history-time">
+                                {formatBotMessageTime(ev.at)}
+                              </span>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

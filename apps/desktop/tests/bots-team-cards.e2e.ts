@@ -1,0 +1,266 @@
+import { promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { AI_KEY, launchApp, openBotsWindow, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const fn of cleanups.splice(0)) await fn()
+})
+
+interface RecordedReq {
+  messages: Array<{ role: string; text: string }>
+  lastUser: string
+  toolNames: string[]
+}
+
+type MockReply =
+  | string
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+
+function extractText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : (part as { text?: string })?.text ?? ''))
+      .join('')
+  }
+  return ''
+}
+
+async function startStandinAiServer(
+  onRequest: (req: RecordedReq) => MockReply | Promise<MockReply>,
+) {
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += String(c)
+    })
+    req.on('end', () => {
+      void (async () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'cards-standin' }] }))
+          return
+        }
+        const parsed = JSON.parse(raw) as {
+          stream?: boolean
+          messages?: Array<{ role?: string; content?: unknown }>
+          tools?: Array<{ function?: { name?: string } }>
+        }
+        const messages = (parsed.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          text: extractText(m.content),
+        }))
+        const toolNames = (parsed.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
+        const lastUser = messages.filter((m) => m.role === 'user').at(-1)?.text ?? ''
+        const rawReply = await onRequest({ messages, lastUser, toolNames })
+        const answer: Exclude<MockReply, string> =
+          typeof rawReply === 'string' ? { type: 'text', text: rawReply } : rawReply
+        if (parsed.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (answer.type === 'tool_call') {
+            res.end(
+              [
+                `data: ${JSON.stringify({
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        role: 'assistant',
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: answer.id,
+                            type: 'function',
+                            function: { name: answer.name, arguments: JSON.stringify(answer.args) },
+                          },
+                        ],
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                })}\n\n`,
+                `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+                'data: [DONE]\n\n',
+              ].join(''),
+            )
+            return
+          }
+          res.end(
+            [
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: answer.text }, finish_reason: null }] })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-cards',
+            object: 'chat.completion',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: answer.type === 'text' ? answer.text : '' },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        )
+      })()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address() as { port: number }
+  return {
+    url: `http://127.0.0.1:${addr.port}/v1`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
+  test(
+    'creates boards via bot tools and UI, supports accessible moves, card detail Markdown/comments/history, filters, and archive/restore with zero inline styles',
+    { timeout: 90_000 },
+    async () => {
+      const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-desktop-cards-e2e-'))
+      cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+      let toolStep = 0
+      const ai = await startStandinAiServer((req) => {
+        if (req.lastUser.includes('Create sprint board')) {
+          if (toolStep === 0) {
+            toolStep = 1
+            expect(req.toolNames).toContain('create_team_board')
+            expect(req.toolNames).toContain('list_team_boards')
+            return {
+              type: 'tool_call',
+              id: 'call-board-1',
+              name: 'create_team_board',
+              args: { name: 'Sprint Alpha', description: 'Bot-created board', color: 'teal' },
+            }
+          }
+          return 'Created Sprint Alpha board.'
+        }
+        return 'OK'
+      })
+      cleanups.push(() => ai.close())
+
+      await fs.writeFile(
+        path.join(userDataDir, 'settings.json'),
+        JSON.stringify({
+          ai: {
+            providers: [
+              {
+                id: 'custom-cards-standin',
+                kind: 'custom',
+                name: 'Cards Stand-in',
+                api: 'openai-completions',
+                baseUrl: ai.url,
+                apiKey: AI_KEY,
+                enabled: true,
+                models: [{ id: 'cards-standin', name: 'Cards Stand-in', images: false, reasoning: false }],
+              },
+            ],
+            defaultModel: { provider: 'custom-cards-standin', id: 'cards-standin' },
+            chatModel: { provider: 'custom-cards-standin', id: 'cards-standin' },
+            chatDisabledModels: [],
+          },
+        }),
+        'utf8',
+      )
+
+      app = await launchApp({ userDataDir })
+      const { page } = app
+      await page.getByTestId('welcome-view').waitFor()
+      const botsPage = await openBotsWindow(app)
+
+      await botsPage.getByTestId('bots-new').click()
+      await botsPage.getByLabel('Name').fill('Cards Leader')
+      await botsPage.getByRole('button', { name: 'Create bot' }).click()
+      await botsPage.getByTestId('bot-chat-title').filter({ hasText: 'Cards Leader' }).waitFor()
+
+      // 1. Bot creates a board via create_team_board tool
+      await botsPage.getByTestId('bot-input').fill('Create sprint board')
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
+        .getByTestId('bot-message-assistant')
+        .filter({ hasText: 'Created Sprint Alpha board.' })
+        .waitFor({ timeout: 20_000 })
+
+      // 2. Open Boards sub-view on team leader
+      await botsPage.getByTestId('bot-boards-toggle').click()
+      await botsPage.getByTestId('bot-boards-view').waitFor()
+      await botsPage
+        .getByTestId('boards-active-banner')
+        .filter({ hasText: 'Sprint Alpha' })
+        .waitFor()
+
+      // Verify default columns To do, Doing, Done and palette color attribute (zero inline styles)
+      const columns = botsPage.getByTestId('boards-column')
+      await expect.poll(async () => await columns.count()).toBe(3)
+      expect(await botsPage.getByTestId('boards-active-banner').getAttribute('data-board-color')).toBe('teal')
+
+      const inlineStyleCount = await botsPage
+        .locator('[data-testid="bot-boards-view"] [style]')
+        .count()
+      expect(inlineStyleCount).toBe(0)
+
+      // 3. Add a card to To do, move it to Doing using accessible Move button
+      const todoCol = columns.nth(0)
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').fill('Ship Boards UI')
+      await todoCol.getByTestId('column-new-card-submit').click()
+
+      const card = todoCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
+      await card.waitFor()
+      await card.getByTestId('card-move-next-col-btn').click()
+
+      const doingCol = columns.nth(1)
+      const movedCard = doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
+      await movedCard.waitFor()
+
+      // 4. Open Card Detail dialog -> Edit description & labels -> Add comment -> Check Activity history
+      await movedCard.getByTestId('boards-card-open-btn').click()
+      const dialog = botsPage.getByTestId('card-detail-dialog')
+      await dialog.waitFor()
+
+      await dialog.getByTestId('card-detail-edit-btn').click()
+      await dialog.getByTestId('card-edit-description-input').fill('**Markdown** spec verified.')
+      await dialog.getByTestId('card-edit-labels-input').fill('frontend, release')
+      await dialog.getByTestId('card-edit-save-btn').click()
+
+      await dialog.getByTestId('card-detail-description').filter({ hasText: 'Markdown spec verified.' }).waitFor()
+
+      await dialog.getByTestId('card-comment-input').fill('All acceptance criteria checked.')
+      await dialog.getByTestId('card-comment-submit').click()
+      await dialog.getByTestId('card-comment-item').filter({ hasText: 'All acceptance criteria checked.' }).waitFor()
+
+      await dialog.getByTestId('card-tab-history').click()
+      await expect
+        .poll(async () => await dialog.getByTestId('card-history-item').count())
+        .toBeGreaterThanOrEqual(4)
+
+      // 5. Archive card -> toggle Show archived -> restore card
+      await dialog.getByTestId('card-detail-archive-btn').click()
+      await dialog.getByTestId('card-detail-restore-btn').waitFor()
+      await dialog.getByTestId('card-detail-close-btn').click()
+
+      await expect.poll(async () => await doingCol.getByTestId('boards-card').count()).toBe(0)
+      await botsPage.getByTestId('boards-show-archived-toggle').check()
+      await botsPage.getByTestId('boards-archived-section').waitFor()
+      await botsPage.getByTestId('archived-card-restore-btn').first().click()
+      await doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' }).waitFor()
+    },
+  )
+})

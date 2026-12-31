@@ -1811,6 +1811,23 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'get_team_event',
       'search_team',
       'notify_user',
+      'list_team_boards',
+      'get_team_board',
+      'list_team_cards',
+      'get_team_card',
+      'get_team_card_history',
+      'create_team_board',
+      'update_team_board',
+      'set_team_board_archived',
+      'create_team_column',
+      'update_team_column',
+      'move_team_column',
+      'set_team_column_archived',
+      'create_team_card',
+      'update_team_card',
+      'move_team_card',
+      'set_team_card_archived',
+      'add_team_card_comment',
       'list_bot_templates',
       'create_bot',
       'update_bot',
@@ -4251,7 +4268,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.about).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.about).toBe('')
@@ -4324,7 +4341,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
 
     const parent = db.getBot('v18-parent')
     const child = db.getBot('v18-child')
@@ -5655,7 +5672,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -5716,7 +5733,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -5853,7 +5870,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -6542,7 +6559,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(37)
+    expect(BOTS_SCHEMA_VERSION).toBe(38)
 
     const rows = db.listMessages('mig-bot')
     expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([

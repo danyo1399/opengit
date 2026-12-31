@@ -3,6 +3,32 @@
  * is invoked over IPC; arguments and results must be JSON-serializable.
  */
 import type {
+  AddTeamCardCommentInput,
+  BotTeamBoardColumnView,
+  BotTeamBoardDetail,
+  BotTeamBoardSummary,
+  BotTeamBoardsListResult,
+  BotTeamCardCommentView,
+  BotTeamCardDetail,
+  BotTeamCardHistoryPage,
+  BotTeamCardsListPage,
+  CreateTeamBoardInput,
+  CreateTeamCardInput,
+  CreateTeamColumnInput,
+  GetTeamBoardOptions,
+  GetTeamCardHistoryOptions,
+  ListTeamBoardsOptions,
+  ListTeamCardsOptions,
+  MoveTeamCardInput,
+  MoveTeamColumnInput,
+  SetTeamBoardArchivedInput,
+  SetTeamCardArchivedInput,
+  SetTeamColumnArchivedInput,
+  UpdateTeamBoardInput,
+  UpdateTeamCardInput,
+  UpdateTeamColumnInput,
+} from './botCards'
+import type {
   BotSkillInclusionItem,
   BotSkillInclusionMode,
   CopyBotSkillToLibraryResult,
@@ -1339,6 +1365,72 @@ export interface BotsApi {
   searchMessages(botId: string, options: BotMessageSearchQuery): Promise<BotMessageSearchHit[]>
   /** Read a top-level leader bot's flat team roster and paginated/filtered immutable activity stream. */
   getTeam(teamId: string, options?: BotTeamQueryOptions): Promise<BotTeamDetail>
+  /** List all boards in a top-level leader bot's Team Cards app. */
+  listTeamBoards(teamId: string, options?: ListTeamBoardsOptions): Promise<BotTeamBoardsListResult>
+  /** Read one board with ordered columns and compact card summaries. */
+  getTeamBoard(teamId: string, boardId: string, options?: GetTeamBoardOptions): Promise<BotTeamBoardDetail>
+  /** List and filter cards across a team's boards with bounded pagination. */
+  listTeamCards(teamId: string, options?: ListTeamCardsOptions): Promise<BotTeamCardsListPage>
+  /** Read full card details including Markdown description, assignees, and comments. */
+  getTeamCard(teamId: string, cardId: string): Promise<BotTeamCardDetail>
+  /** Read paginated chronological audit history for a team card. */
+  getTeamCardHistory(
+    teamId: string,
+    cardId: string,
+    options?: GetTeamCardHistoryOptions,
+  ): Promise<BotTeamCardHistoryPage>
+  /** Create a new board with default editable columns ("To do", "Doing", "Done"). */
+  createTeamBoard(teamId: string, input: CreateTeamBoardInput): Promise<BotTeamBoardDetail>
+  /** Update a board's name, description, or semantic palette color token. */
+  updateTeamBoard(teamId: string, boardId: string, input: UpdateTeamBoardInput): Promise<BotTeamBoardSummary>
+  /** Archive or restore a board without deleting history. */
+  setTeamBoardArchived(
+    teamId: string,
+    boardId: string,
+    input: SetTeamBoardArchivedInput,
+  ): Promise<BotTeamBoardSummary>
+  /** Create an ordered column on a board. */
+  createTeamColumn(
+    teamId: string,
+    boardId: string,
+    input: CreateTeamColumnInput,
+  ): Promise<BotTeamBoardColumnView>
+  /** Rename or recolor a board column. */
+  updateTeamColumn(
+    teamId: string,
+    columnId: string,
+    input: UpdateTeamColumnInput,
+  ): Promise<BotTeamBoardColumnView>
+  /** Reorder an active column on its board. */
+  moveTeamColumn(
+    teamId: string,
+    columnId: string,
+    input: MoveTeamColumnInput,
+  ): Promise<BotTeamBoardDetail>
+  /** Archive an empty column or restore an archived column. */
+  setTeamColumnArchived(
+    teamId: string,
+    columnId: string,
+    input: SetTeamColumnArchivedInput,
+  ): Promise<BotTeamBoardColumnView>
+  /** Create a card in an active board column. */
+  createTeamCard(teamId: string, input: CreateTeamCardInput): Promise<BotTeamCardDetail>
+  /** Edit a card's title, description, labels, or assignees. */
+  updateTeamCard(teamId: string, cardId: string, input: UpdateTeamCardInput): Promise<BotTeamCardDetail>
+  /** Move a card across columns or reorder it within a column. */
+  moveTeamCard(teamId: string, cardId: string, input: MoveTeamCardInput): Promise<BotTeamCardDetail>
+  /** Archive or restore a card (with optional active columnId override on restore). */
+  setTeamCardArchived(
+    teamId: string,
+    cardId: string,
+    input: SetTeamCardArchivedInput,
+  ): Promise<BotTeamCardDetail>
+  /** Append a Markdown comment to a team card. */
+  addTeamCardComment(
+    teamId: string,
+    cardId: string,
+    input: AddTeamCardCommentInput,
+  ): Promise<{ comment: BotTeamCardCommentView; card: BotTeamCardDetail }>
   /** Fetch one persisted full AI request/response exchange by opaque id for the activity-log inspector. */
   getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null>
   /** List persisted AI exchange summaries (newest first, lightweight without payloads), optionally filtered to one bot. */
