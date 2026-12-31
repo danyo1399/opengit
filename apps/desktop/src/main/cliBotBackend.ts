@@ -49,6 +49,19 @@ import {
 } from '../shared/agents'
 import { normalizeAntigravityNativeToolCall } from '../shared/antigravityTools'
 import {
+  MAX_PTY_SIGNAL_WINDOW_CHARS,
+  detectAntigravityApprovalPrompt,
+  normalizePtyChunkForSignals,
+  stripAnsiSequences,
+} from '../shared/antigravityPty'
+import {
+  ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
+  DEFAULT_ANTIGRAVITY_VERSION_POLICY,
+  evaluateAntigravityVersion,
+  type AgentVersionStatus,
+  type AntigravityVersionPolicy,
+} from '../shared/antigravityVersion'
+import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
   OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
   OPENGIT_CLI_BOT_MCP_SERVER_KEY,
@@ -90,7 +103,7 @@ import {
   type HiddenPtySession,
   type SessionExitInfo,
 } from './terminal'
-import { findExecutable } from './tooling'
+import { findExecutable, probeAntigravityVersion } from './tooling'
 
 const log = logger('cli-bot-backend')
 
@@ -98,6 +111,8 @@ export {
   OPENGIT_ANTIGRAVITY_MCP_SERVER_NAME,
   OPENGIT_CLI_BOT_MCP_SERVER_KEY,
   OPENGIT_CLI_BOT_PLUGIN_NAME,
+  normalizePtyChunkForSignals,
+  stripAnsiSequences,
 }
 /** Antigravity's namespaced server names for plugin `opengit-bot` + server `tools`. */
 const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
@@ -116,23 +131,10 @@ const DEFAULT_COMPACTION_TIMEOUT_MS = 120_000
 const DEFAULT_SLASH_COMMAND_SETTLE_MS = 800
 const DEFAULT_ACTIVE_SYNC_POLL_MS = 250
 const DEFAULT_SUBMIT_DELAY_MS = 40
-const MAX_PTY_SIGNAL_WINDOW_CHARS = 4_096
-const MAX_ANSI_CARRY_CHARS = 256
 const PRE_READY_ECHO_TTL_MS = 250
 const MAX_RECONCILED_KEYS = 2_000
 const MAX_PRIOR_TOOL_CALL_IDS = 2_000
 const MAX_LIFECYCLE_LOG_BYTES = 2 * 1024 * 1024
-
-// eslint-disable-next-line no-control-regex
-const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()*+\-./%#][0-~]|[@-Z\\-_])/g
-// eslint-disable-next-line no-control-regex
-const CSI_VERTICAL_MOVE_RE = /\x1b\[(?:\d*(?:;\d*)?[Hf]|\d*[EB])/g
-// eslint-disable-next-line no-control-regex
-const CSI_CURSOR_FORWARD_RE = /\x1b\[\d*C/g
-// eslint-disable-next-line no-control-regex
-const CSI_CLEAR_SCREEN_RE = /\x1b\[2J/g
-// eslint-disable-next-line no-control-regex
-const NON_PRINTABLE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
 
 const executableProbeCache = new Map<string, { value: string | null; expiresAt: number }>()
 
@@ -147,128 +149,6 @@ async function findAntigravityExecutableCached(command: string, platform: NodeJS
   const value = await findExecutable(command)
   executableProbeCache.set(key, { value, expiresAt: nowMs + EXECUTABLE_CACHE_TTL_MS })
   return value
-}
-
-export function stripAnsiSequences(raw: string): string {
-  return raw.replace(ANSI_ESCAPE_RE, '')
-}
-
-/**
- * Split any trailing incomplete ANSI escape sequence (bare ESC, split CSI, split OSC, or
- * split 3-byte charset escape) so chunk boundaries never leak partial escape bytes into
- * PTY signal detection. Bounded to `MAX_ANSI_CARRY_CHARS` so malformed streams cannot stall.
- */
-function splitTrailingIncompleteAnsi(raw: string): { complete: string; carry: string } {
-  let i = 0
-  while (i < raw.length) {
-    const pos = raw.indexOf('\x1b', i)
-    if (pos < 0) break
-    const next = raw[pos + 1]
-    if (next === undefined) {
-      return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
-    }
-    if (next === '[') {
-      let j = pos + 2
-      while (j < raw.length) {
-        const code = raw.charCodeAt(j)
-        if (code >= 0x20 && code <= 0x3f) {
-          j++
-          continue
-        }
-        break
-      }
-      if (j >= raw.length) {
-        if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
-          return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
-        }
-        return { complete: raw, carry: '' }
-      }
-      const finalCode = raw.charCodeAt(j)
-      if (finalCode >= 0x40 && finalCode <= 0x7e) {
-        i = j + 1
-      } else {
-        i = pos + 2
-      }
-      continue
-    }
-    if (next === ']') {
-      let j = pos + 2
-      let closed = false
-      while (j < raw.length) {
-        const ch = raw[j]
-        if (ch === '\x07') {
-          i = j + 1
-          closed = true
-          break
-        }
-        if (ch === '\x1b') {
-          if (j + 1 >= raw.length) {
-            if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
-              return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
-            }
-            return { complete: raw, carry: '' }
-          }
-          if (raw[j + 1] === '\\') {
-            i = j + 2
-            closed = true
-            break
-          }
-        }
-        j++
-      }
-      if (!closed) {
-        if (raw.length - pos <= MAX_ANSI_CARRY_CHARS) {
-          return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
-        }
-        return { complete: raw, carry: '' }
-      }
-      continue
-    }
-    if ('()*+-./%#'.includes(next)) {
-      if (pos + 2 >= raw.length) {
-        return { complete: raw.slice(0, pos), carry: raw.slice(pos) }
-      }
-      i = pos + 3
-      continue
-    }
-    i = pos + 2
-  }
-  return { complete: raw, carry: '' }
-}
-
-/**
- * Normalize a PTY output chunk for TUI signal detection while preserving multi-row
- * layout across CSI cursor moves, resetting on full-screen clear (`\x1b[2J`), and
- * carrying incomplete escape sequences across chunk boundaries.
- */
-export function normalizePtyChunkForSignals(
-  chunk: string,
-  prevCarry = '',
-): { normalized: string; carry: string; clearedScreen: boolean } {
-  const combined = prevCarry ? `${prevCarry}${chunk}` : chunk
-  const { complete, carry } = splitTrailingIncompleteAnsi(combined)
-  if (!complete) {
-    return { normalized: '', carry, clearedScreen: false }
-  }
-  let text = complete
-  let clearedScreen = false
-  let lastClearEnd = -1
-  CSI_CLEAR_SCREEN_RE.lastIndex = 0
-  let clearMatch: RegExpExecArray | null
-  while ((clearMatch = CSI_CLEAR_SCREEN_RE.exec(text)) !== null) {
-    lastClearEnd = clearMatch.index + clearMatch[0].length
-  }
-  if (lastClearEnd >= 0) {
-    clearedScreen = true
-    text = text.slice(lastClearEnd)
-  }
-  const normalized = text
-    .replace(CSI_VERTICAL_MOVE_RE, '\n')
-    .replace(CSI_CURSOR_FORWARD_RE, ' ')
-    .replace(ANSI_ESCAPE_RE, '')
-    .replace(/\r\n?/g, '\n')
-    .replace(NON_PRINTABLE_CTRL_RE, '')
-  return { normalized, carry, clearedScreen }
 }
 
 /** Canonical per-bot diagnostic log file path under `<botHome>/logs/`. */
@@ -326,6 +206,9 @@ export interface CliBotLifecycleDiagnosticEvent {
   pid?: number | null
   resumed?: boolean
   conversationId?: string | null
+  cliVersion?: string | null
+  cliVersionStatus?: AgentVersionStatus
+  cliVersionWarning?: string | null
   readinessSource?: CliBotReadinessSource
   readinessDetail?: string
   sessionStartObserved?: boolean
@@ -345,18 +228,20 @@ export interface CliBotLifecycleDiagnosticEvent {
 }
 
 class CliBotLaunchError extends Error {
+  readonly code?: 'agent_unavailable'
   readonly failureKind: CliBotLifecycleFailureKind
   readonly diagnosticAlreadyEmitted: boolean
 
   constructor(
     message: string,
     failureKind: CliBotLifecycleFailureKind,
-    opts?: { diagnosticAlreadyEmitted?: boolean },
+    opts?: { diagnosticAlreadyEmitted?: boolean; code?: 'agent_unavailable' },
   ) {
     super(message)
     this.name = 'CliBotLaunchError'
     this.failureKind = failureKind
     this.diagnosticAlreadyEmitted = Boolean(opts?.diagnosticAlreadyEmitted)
+    if (opts?.code) this.code = opts.code
   }
 }
 
@@ -458,6 +343,11 @@ export interface CliBotHarnessAvailability {
   available: boolean
   commandPath?: string
   reason?: string
+  version?: string | null
+  versionStatus?: AgentVersionStatus
+  versionWarning?: string | null
+  /** True when the installed version is explicitly blocked by compatibility policy. */
+  blocked?: boolean
 }
 
 export interface CliBotInteractiveLaunchSpec {
@@ -470,6 +360,8 @@ export interface CliBotInteractiveLaunchSpec {
   resumed: boolean
   conversationId: string | null
   logFilePath: string
+  cliVersion?: string | null
+  cliVersionStatus?: AgentVersionStatus
 }
 
 export interface CliBotTurnLaunchSpec {
@@ -482,6 +374,8 @@ export interface CliBotTurnLaunchSpec {
   resumed: boolean
   conversationId: string | null
   logFilePath?: string | null
+  cliVersion?: string | null
+  cliVersionStatus?: AgentVersionStatus
 }
 
 export interface CliBotParsedStreamEvent {
@@ -597,6 +491,10 @@ export interface CliBotAdapterResolverOptions {
   antigravityBin?: string | null | (() => Promise<string | null> | string | null)
   /** Optional executable finder override for deterministic testing. */
   findExecutable?: (command: string) => Promise<string | null>
+  /** Optional version prober override for deterministic testing. */
+  probeVersion?: (commandPath: string) => Promise<string | null>
+  /** Optional compatibility policy override for deterministic testing. */
+  versionPolicy?: AntigravityVersionPolicy
   platform?: NodeJS.Platform
 }
 
@@ -1158,8 +1056,9 @@ export function detectAntigravityPtySignals(ansiStrippedChunk: string): CliBotPt
     const tailLines = recentLines.slice(-8)
     const tailText = tailLines.join('\n')
     const hasBusyCue = PTY_BUSY_CUE_RE.test(tailText)
+    const hasApprovalPrompt = detectAntigravityApprovalPrompt(text) !== null
 
-    if (!hasBusyCue) {
+    if (!hasBusyCue && !hasApprovalPrompt) {
       const lastLine = recentLines[recentLines.length - 1]
       let readyMatched = false
 
@@ -1255,7 +1154,24 @@ export function createAntigravityCliBotAdapter(
           reason: `Antigravity CLI ("${agentDef.command}") is not installed or not found on PATH.`,
         }
       }
-      return { available: true, commandPath }
+      const probedVersion = await (
+        options.probeVersion
+          ? options.probeVersion(commandPath).catch(() => null)
+          : probeAntigravityVersion(commandPath, { platform })
+      )
+      const evaluation = evaluateAntigravityVersion(
+        probedVersion,
+        options.versionPolicy ?? DEFAULT_ANTIGRAVITY_VERSION_POLICY,
+      )
+      const blocked = evaluation.versionStatus === 'blocked'
+      return {
+        available: true,
+        commandPath,
+        version: evaluation.version,
+        ...(evaluation.versionStatus ? { versionStatus: evaluation.versionStatus } : {}),
+        versionWarning: evaluation.versionWarning,
+        ...(blocked ? { blocked: true, reason: evaluation.blockedReason ?? evaluation.versionWarning ?? undefined } : {}),
+      }
     },
     getLogFilePath(homeDir: string): string {
       return cliBotLogFilePath(homeDir, 'antigravity')
@@ -1302,6 +1218,7 @@ export function createAntigravityCliBotAdapter(
       delete env.OPENGIT_AGENT_SPOOL
       env.OPENGIT_CLI_BOT_SPOOL = spoolPath
       env.OPENGIT_CLI_BOT_ID = botId
+      env[ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV] = '1'
       return {
         command: commandPath,
         args,
@@ -1336,6 +1253,7 @@ export function createAntigravityCliBotAdapter(
       delete env.OPENGIT_AGENT_HOOK
       delete env.OPENGIT_AGENT_NOTE
       delete env.OPENGIT_AGENT_SPOOL
+      env[ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV] = '1'
       return {
         command: commandPath,
         args,
@@ -1359,6 +1277,8 @@ export function createAntigravityCliBotAdapter(
         effectiveReasoningEffort: spec.effectiveReasoningEffort,
         resumed: spec.resumed,
         conversationId: spec.conversationId,
+        ...(spec.cliVersion !== undefined ? { cliVersion: spec.cliVersion } : {}),
+        ...(spec.cliVersionStatus !== undefined ? { cliVersionStatus: spec.cliVersionStatus } : {}),
         ...(spec.logFilePath ? { logFilePath: spec.logFilePath } : {}),
         mode: isInteractive ? 'interactive' : 'print',
         launchedAt,
@@ -1587,6 +1507,9 @@ export function createCliBotBackendRegistry(options: CliBotAdapterResolverOption
           command: adapter.command,
           available: avail.available,
           ...(avail.reason ? { reason: avail.reason } : { reason: null }),
+          ...(avail.version !== undefined ? { version: avail.version } : {}),
+          ...(avail.versionStatus !== undefined ? { versionStatus: avail.versionStatus } : {}),
+          ...(avail.versionWarning !== undefined ? { versionWarning: avail.versionWarning } : {}),
           modelPlaceholder: adapter.modelPlaceholder,
           reasoningEfforts: adapter.reasoningEfforts,
         })
@@ -1718,6 +1641,7 @@ export async function createCliBotSessionHandle(
   const submitDelayMs = Math.max(0, options.timings?.submitDelayMs ?? DEFAULT_SUBMIT_DELAY_MS)
 
   const availability = await options.adapter.checkAvailability()
+  const initiallyLaunchable = availability.available && availability.versionStatus !== 'blocked' && !availability.blocked
   const logFilePath = options.adapter.getLogFilePath(options.homeDir)
   const lifecycleLogPath = cliBotLifecycleLogFilePath(options.homeDir)
   let cliModel: string | null = options.initialModel?.trim() || null
@@ -1730,14 +1654,14 @@ export async function createCliBotSessionHandle(
   let currentModel: AgentModelInfo | null = buildSyntheticCliModelInfo(
     options.harnessId,
     cliModel,
-    availability.available,
+    initiallyLaunchable,
   )
 
   let streaming = false
   let compacting = false
   let compactLaunching = false
   let disposed = false
-  let sessionStatus: CliBotSessionStatus = availability.available ? 'idle' : 'error'
+  let sessionStatus: CliBotSessionStatus = initiallyLaunchable ? 'idle' : 'error'
 
   let activePty: HiddenPtySession | null = null
   let launchPromise: Promise<HiddenPtySession> | null = null
@@ -3934,9 +3858,12 @@ export async function createCliBotSessionHandle(
       })
 
       const avail = await options.adapter.checkAvailability()
-      if (!avail.available || !avail.commandPath) {
+      const versionBlocked = avail.versionStatus === 'blocked' || Boolean(avail.blocked)
+      if (!avail.available || versionBlocked || !avail.commandPath) {
         const reason =
-          avail.reason ?? `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
+          avail.reason ??
+          avail.versionWarning ??
+          `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
         currentModel = null
         setStatus('error')
         emitLifecycleDiagnostic({
@@ -3946,10 +3873,24 @@ export async function createCliBotSessionHandle(
           requestId: launchCorr.requestId,
           resumed: currentLaunchResumed,
           conversationId,
+          ...(avail.version !== undefined ? { cliVersion: avail.version } : {}),
+          ...(avail.versionStatus !== undefined ? { cliVersionStatus: avail.versionStatus } : {}),
+          ...(avail.versionWarning ? { cliVersionWarning: avail.versionWarning } : {}),
           failureKind: 'launch_failed',
           reason,
         })
-        throw new CliBotLaunchError(reason, 'launch_failed', { diagnosticAlreadyEmitted: true })
+        throw new CliBotLaunchError(reason, 'launch_failed', {
+          diagnosticAlreadyEmitted: true,
+          code: 'agent_unavailable',
+        })
+      }
+      if (avail.versionStatus === 'untested' && avail.versionWarning) {
+        log.warn('launching CLI-backed bot on untested harness version', {
+          botId: options.botId,
+          harnessId: options.harnessId,
+          cliVersion: avail.version ?? null,
+          warning: avail.versionWarning,
+        })
       }
       if (path.isAbsolute(avail.commandPath) && !existsSync(avail.commandPath)) {
         const reason = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: executable not found at ${avail.commandPath}`
@@ -4009,6 +3950,8 @@ export async function createCliBotSessionHandle(
         botId: options.botId,
         platform: options.platform,
       })
+      if (avail.version !== undefined) spec.cliVersion = avail.version
+      if (avail.versionStatus !== undefined) spec.cliVersionStatus = avail.versionStatus
       launchedModel = spec.effectiveModel
       launchedReasoningEffort = spec.effectiveReasoningEffort
       pendingConfigRestart = false
@@ -4071,6 +4014,11 @@ export async function createCliBotSessionHandle(
         pid: pty.pid,
         resumed: spec.resumed,
         conversationId: spec.conversationId,
+        ...(avail.version !== undefined ? { cliVersion: avail.version } : {}),
+        ...(avail.versionStatus !== undefined ? { cliVersionStatus: avail.versionStatus } : {}),
+        ...(avail.versionStatus === 'untested' && avail.versionWarning
+          ? { cliVersionWarning: avail.versionWarning }
+          : {}),
         elapsedMs: Math.max(0, now() - currentLaunchStartedAt),
       })
 
@@ -5030,9 +4978,10 @@ export async function createCliBotSessionHandle(
     },
     async syncModel(): Promise<void> {
       const avail = await options.adapter.checkAvailability()
-      currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, avail.available)
+      const launchable = avail.available && avail.versionStatus !== 'blocked' && !avail.blocked
+      currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, launchable)
       if (!streaming && !compacting && !manualControlActive && !disposed) {
-        setStatus(avail.available ? 'idle' : 'error')
+        setStatus(launchable ? 'idle' : 'error')
       }
     },
     setContextFiles(): void {

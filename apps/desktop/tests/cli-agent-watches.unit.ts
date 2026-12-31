@@ -298,6 +298,7 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
     listAgents: async () => [
       { id: 'claude', name: 'Claude Code', command: 'claude', available: true },
       { id: 'codex', name: 'Codex', command: 'codex', available: true },
+      { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', available: true, version: '1.6.7', versionStatus: 'ok' as const, versionWarning: null },
     ],
     agentPlugins: async () => [],
     installAgentPlugin: async () => undefined,
@@ -329,6 +330,13 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
     about: 'Default Codex template for watch tests',
     harnessId: 'codex',
     model: 'gpt-5',
+    assignToAllBots: true,
+  })
+  await templates.api.create({
+    name: 'Antigravity Watch Template',
+    about: 'Default Antigravity template for watch tests',
+    harnessId: 'antigravity',
+    model: 'gemini-2.5-pro',
     assignToAllBots: true,
   })
 
@@ -2662,5 +2670,78 @@ describe('reliable wake delivery under enqueue failure injection', () => {
     expect(delivered2[0].watchId).toBe(watchId)
     expect(delivered2[0].outcome).toBe('ended')
     expect(watches2.getWatch(watchId)?.status).toBe('fired')
+  })
+
+  it('satisfies waiting and attention watches when Antigravity PTY emits Grant requested permission? and clears on PostToolUse (issue #237)', async () => {
+    const h = await setupWatchHarness()
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Antigravity Watch Template',
+        task: 'Update steps with approval',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'working', detail: 'update_steps', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-watch-conv-1',
+      rawNote: { hookEventName: 'PreToolUse', conversationId: 'agy-watch-conv-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+
+    // 1. Register `until: 'attention'` watch -> fires on PTY approval prompt!
+    const wAttention = await h.watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: started.cliAgentId,
+      until: 'attention',
+    })
+    expect(wAttention.ok).toBe(true)
+    if (!wAttention.ok || wAttention.matched) throw new Error('Expected active attention watch')
+    expect(wAttention.watch.id).toBeTruthy()
+
+    h.cliAgents.terminalHooks.handleTerminalData?.(
+      started.terminalId,
+      'Grant requested permission?\r\n  tool:update_steps\r\n❯ Allow once\r\n  Deny\r\n',
+    )
+
+    await waitForCondition(() => h.deliveredWakes.length >= 1, 3_000)
+    const attentionWake = h.deliveredWakes[0]?.items[0]
+    expect(attentionWake).toMatchObject({
+      cliAgentId: started.cliAgentId,
+      until: 'attention',
+      outcome: 'waiting',
+    })
+    expect(h.watches.getWatch(wAttention.watch.id)?.lastObservedActivity).toBe('Needs your permission: tool:update_steps')
+
+    // 2. PostToolUse clears waiting cleanly so a new `until: 'waiting'` watch does NOT immediately match!
+    h.cliAgents.handleHookNote(started.terminalId, {
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-watch-conv-1',
+      rawNote: { hookEventName: 'PostToolUse', conversationId: 'agy-watch-conv-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+    const wWaiting = await h.watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: started.cliAgentId,
+      until: 'waiting',
+    })
+    expect(wWaiting.ok).toBe(true)
+    if (!wWaiting.ok || wWaiting.matched) throw new Error('Expected active post-clear waiting watch')
+    expect(wWaiting.watch.id).toBeTruthy()
+    expect(wWaiting.snapshot.activity).toBe('update_steps')
+
+    // 3. A second approval prompt fires the `until: 'waiting'` watch!
+    h.cliAgents.terminalHooks.handleTerminalData?.(
+      started.terminalId,
+      'Grant requested permission?\r\n  tool:run_command\r\n❯ Allow once\r\n  Deny\r\n',
+    )
+    await waitForCondition(() => h.deliveredWakes.length >= 2, 3_000)
+    const waitingWake = h.deliveredWakes[1]?.items[0]
+    expect(waitingWake).toMatchObject({
+      cliAgentId: started.cliAgentId,
+      until: 'waiting',
+      outcome: 'waiting',
+    })
+    expect(h.watches.getWatch(wWaiting.watch.id)?.lastObservedActivity).toBe('Needs your permission: tool:run_command')
   })
 })

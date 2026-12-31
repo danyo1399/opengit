@@ -116,6 +116,8 @@ export function BotFormDialog({
   const isCli = backend === 'cli-agent'
   const antigravityInfo = cliHarnesses.find((h) => h.id === (bot?.cliHarnessId ?? 'antigravity'))
   const harnessUnavailable = isCli && antigravityInfo && !antigravityInfo.available
+  const harnessVersionWarning = isCli && antigravityInfo?.available ? antigravityInfo.versionWarning : null
+  const harnessVersionBlocked = isCli && antigravityInfo?.available && antigravityInfo.versionStatus === 'blocked'
 
   const [avatarMode, setAvatarMode] = useState<BotAvatarKind>(hadExistingImage ? 'image' : 'emoji')
   const [avatarColor, setAvatarColor] = useState<BotAvatarColorId>(initialColor)
@@ -678,7 +680,8 @@ export function BotFormDialog({
                 <Terminal className="rw-icon-xs" aria-hidden />
                 <span>
                   Harness: <strong>{antigravityInfo?.name ?? cliBotHarnessDisplayName(bot?.cliHarnessId)}</strong> (
-                  <code>{antigravityInfo?.command ?? 'agy'}</code>)
+                  <code>{antigravityInfo?.command ?? 'agy'}</code>
+                  {antigravityInfo?.version ? <> v{antigravityInfo.version}</> : null})
                 </span>
               </div>
 
@@ -686,6 +689,17 @@ export function BotFormDialog({
                 <div className="rw-form-error" role="alert" data-testid="bot-cli-unavailable-warning">
                   <AlertTriangle className="rw-icon-xs" aria-hidden />{' '}
                   {antigravityInfo.reason || 'Antigravity CLI ("agy") is unavailable.'}
+                </div>
+              )}
+
+              {harnessVersionWarning && (
+                <div
+                  className={harnessVersionBlocked ? 'rw-form-error' : 'rw-cli-identity'}
+                  role={harnessVersionBlocked ? 'alert' : 'status'}
+                  data-testid="bot-cli-version-warning"
+                  data-version-status={antigravityInfo?.versionStatus}
+                >
+                  <AlertTriangle className="rw-icon-xs" aria-hidden /> {harnessVersionWarning}
                 </div>
               )}
 

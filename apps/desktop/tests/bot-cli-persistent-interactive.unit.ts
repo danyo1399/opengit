@@ -22,6 +22,7 @@ import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolR
 import {
   cliBotLifecycleLogFilePath,
   createAntigravityCliBotAdapter,
+  createCliBotBackendRegistry,
   createCliBotSessionHandle,
   DEFAULT_PROMPT_ACCEPTANCE_TIMEOUT_MS,
   DEFAULT_READINESS_TIMEOUT_MS,
@@ -3750,5 +3751,224 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       })
       await p
     }
+  })
+})
+
+describe('Antigravity CLI approval guard, auto-update suppression, and version drift containment (Issue #237)', () => {
+  it('suppresses false ready signals in detectAntigravityPtySignals while an approval menu is visible', () => {
+    const approvalMenu = [
+      '╭──────────────────────────────────────────╮',
+      '│ Grant requested permission?              │',
+      '│ tool:update_steps                        │',
+      '│ ❯ Allow once                             │',
+      '│   Allow for this session                 │',
+      '│   Deny                                   │',
+      '╰──────────────────────────────────────────╯',
+      '  Auto mode · gemini-2.5-pro',
+      '  ? for shortcuts',
+    ].join('\n')
+    expect(detectAntigravityPtySignals(approvalMenu).some((s) => s.type === 'ready')).toBe(false)
+
+    // Once cleared to normal interactive prompt, ready signal fires normally.
+    const idlePrompt = [
+      '╭──────────────────────────────────────────╮',
+      '│ > Ask anything...                        │',
+      '╰──────────────────────────────────────────╯',
+      '  Auto mode · gemini-2.5-pro',
+      '  ? for shortcuts',
+    ].join('\n')
+    expect(detectAntigravityPtySignals(idlePrompt).some((s) => s.type === 'ready')).toBe(true)
+  })
+
+  it('injects AGY_CLI_DISABLE_AUTO_UPDATE=1 on both buildInteractiveLaunch and buildTurnLaunch and delivers it to spawned processes', async () => {
+    const dir = await makeTempDir('opengit-cli-autoupdate-237-')
+    const binDir = await makeTempDir('opengit-fake-agy-autoupdate-237-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const adapter = createAntigravityCliBotAdapter({ antigravityBin: fakeCli.binPath })
+
+    const interactiveSpec = adapter.buildInteractiveLaunch({
+      commandPath: fakeCli.binPath,
+      homeDir: dir,
+      conversationId: null,
+      model: null,
+      reasoningEffort: null,
+      logFilePath: path.join(dir, 'logs', 'antigravity.log'),
+      spoolPath: path.join(dir, 'spool.jsonl'),
+      botId: 'bot-autoupdate',
+    })
+    expect(interactiveSpec.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+
+    const turnSpec = adapter.buildTurnLaunch({
+      commandPath: fakeCli.binPath,
+      homeDir: dir,
+      prompt: 'Hello',
+      conversationId: null,
+      model: null,
+      reasoningEffort: null,
+    })
+    expect(turnSpec.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+
+    // Spawn a real interactive CLI bot turn and verify the child process observed AGY_CLI_DISABLE_AUTO_UPDATE=1.
+    await fakeCli.setScript({
+      version: '1.6.7',
+      conversationId: 'agy-autoupdate-conv',
+      turns: [{ response: 'Auto-update suppressed cleanly.' }],
+    })
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: FAST_TIMINGS,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'No Auto Update Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+    await svc.api.prompt(bot.id, 'Verify env')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Auto-update suppressed'))).toBe(
+          true,
+        )
+      },
+      { timeout: 6_000 },
+    )
+    const procs = await fakeCli.readProcesses()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].disableAutoUpdateEnv).toBe('1')
+  })
+
+  it('probes Antigravity CLI version in checkAvailability/listHarnesses, warns on untested versions, degrades on failure, and blocks known-broken versions with diagnostics', async () => {
+    const dir = await makeTempDir('opengit-cli-ver-237-')
+    const binDir = await makeTempDir('opengit-fake-agy-ver-237-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const homeDir = path.join(dir, 'bot-home')
+    await fs.mkdir(homeDir, { recursive: true })
+
+    // 1. Tested version 1.6.7 -> ok, no warning.
+    const okRegistry = createCliBotBackendRegistry({
+      antigravityBin: fakeCli.binPath,
+      probeVersion: async () => '1.6.7',
+    })
+    const okHarnesses = await okRegistry.listHarnesses()
+    expect(okHarnesses[0]).toMatchObject({
+      id: 'antigravity',
+      available: true,
+      version: '1.6.7',
+      versionStatus: 'ok',
+      versionWarning: null,
+    })
+
+    // 2. Untested version 1.6.8 -> available: true, non-blocking warning, still launches and records version in diagnostics/snapshot.
+    const untestedAdapter = createAntigravityCliBotAdapter({
+      antigravityBin: fakeCli.binPath,
+      probeVersion: async () => '1.6.8',
+    })
+    const untestedAvail = await untestedAdapter.checkAvailability()
+    expect(untestedAvail).toMatchObject({
+      available: true,
+      version: '1.6.8',
+      versionStatus: 'untested',
+    })
+    expect(untestedAvail.versionWarning).toContain('1.6.8')
+
+    await fakeCli.setScript({
+      version: '1.6.8',
+      conversationId: 'agy-untested-conv',
+      turns: [{ response: 'Untested version ran fine.' }],
+    })
+    const mcpBridge = await createBotMcpBridgeServer()
+    closeables.push(() => mcpBridge.close())
+    const diagnostics: CliBotLifecycleDiagnosticEvent[] = []
+    let lastLaunchSnapshot: { cliVersion?: string | null; cliVersionStatus?: string } | null = null
+    const handle = await createCliBotSessionHandle({
+      botId: 'bot-untested',
+      getBotName: () => 'Untested Bot',
+      homeDir,
+      harnessId: 'antigravity',
+      adapter: untestedAdapter,
+      mcpBridge,
+      registry: new BotToolRegistry(),
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      initialModel: null,
+      initialReasoningEffort: null,
+      initialConversationId: null,
+      timings: FAST_TIMINGS,
+      onLaunchConfig: (snap) => {
+        lastLaunchSnapshot = snap
+      },
+      onLifecycleDiagnostic: (ev) => diagnostics.push(ev),
+    })
+    closeables.push(() => handle.dispose())
+    await handle.prompt('Run on untested version')
+    expect(lastLaunchSnapshot).toMatchObject({ cliVersion: '1.6.8', cliVersionStatus: 'untested' })
+    expect(diagnostics.find((d) => d.type === 'pty_live')).toMatchObject({
+      cliVersion: '1.6.8',
+      cliVersionStatus: 'untested',
+    })
+
+    // 3. Probe failure degrades cleanly (available: true, version: null, no warning).
+    const failedProbeAdapter = createAntigravityCliBotAdapter({
+      antigravityBin: fakeCli.binPath,
+      probeVersion: async () => null,
+    })
+    expect(await failedProbeAdapter.checkAvailability()).toMatchObject({
+      available: true,
+      version: null,
+      versionWarning: null,
+    })
+
+    // 4. Known-broken version keeps available: true with versionStatus: 'blocked' and blocks launch with actionable error!
+    const blockedAdapter = createAntigravityCliBotAdapter({
+      antigravityBin: fakeCli.binPath,
+      probeVersion: async () => '1.6.9',
+      versionPolicy: { testedMin: '1.6.5', testedMax: '1.6.7', knownBroken: ['1.6.9'] },
+    })
+    const blockedAvail = await blockedAdapter.checkAvailability()
+    expect(blockedAvail).toMatchObject({
+      available: true,
+      blocked: true,
+      version: '1.6.9',
+      versionStatus: 'blocked',
+    })
+    expect(blockedAvail.reason).toContain('1.6.9')
+
+    const blockedDiagnostics: CliBotLifecycleDiagnosticEvent[] = []
+    const blockedHandle = await createCliBotSessionHandle({
+      botId: 'bot-blocked',
+      getBotName: () => 'Blocked Bot',
+      homeDir,
+      harnessId: 'antigravity',
+      adapter: blockedAdapter,
+      mcpBridge,
+      registry: new BotToolRegistry(),
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      initialModel: null,
+      initialReasoningEffort: null,
+      initialConversationId: null,
+      timings: FAST_TIMINGS,
+      onLifecycleDiagnostic: (ev) => blockedDiagnostics.push(ev),
+    })
+    closeables.push(() => blockedHandle.dispose())
+    expect(blockedHandle.model).toBeNull()
+    const blockedErrors: string[] = []
+    blockedHandle.subscribe((ev) => {
+      if (ev.type === 'message_end' && ev.error) blockedErrors.push(ev.error)
+    })
+    await blockedHandle.prompt('Should not spawn')
+    expect(blockedDiagnostics.find((d) => d.type === 'terminal_failure')).toMatchObject({
+      cliVersion: '1.6.9',
+      cliVersionStatus: 'blocked',
+      failureKind: 'launch_failed',
+    })
+    expect(blockedErrors.some((msg) => msg.includes('1.6.9'))).toBe(true)
   })
 })

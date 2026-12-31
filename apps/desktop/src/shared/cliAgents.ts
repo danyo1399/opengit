@@ -5,6 +5,7 @@
  * Must stay free of Node and DOM APIs.
  */
 import type { AgentActivity, AgentHooks } from './agentStatus'
+import type { AgentVersionStatus } from './antigravityVersion'
 import { CUSTOM_AGENT, findAgentById, normalizeSessionName, type SessionAttachment } from './agents'
 import type { CliAgentTemplateProvenance } from './cliAgentTemplates'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
@@ -67,6 +68,10 @@ export interface CliAgentLaunchConfig {
   launchedByBotId?: string | null
   /** True when the session created and owns its managed linked worktree; false when run in an existing checkout. */
   managedWorktree?: boolean
+  /** Detected CLI harness version captured at launch time (if probed), with zero secrets. */
+  cliVersion?: string | null
+  /** Compatibility status captured at launch time (if probed). */
+  cliVersionStatus?: AgentVersionStatus
   /** Immutable redacted CLI Agent Template provenance snapshot when launched from a template. */
   template?: CliAgentTemplateProvenance | null
 }
@@ -482,6 +487,8 @@ export interface BuildCliAgentLaunchConfigInput {
   origin?: CliAgentLaunchOrigin
   launchedByBotId?: string | null
   managedWorktree?: boolean
+  cliVersion?: string | null
+  cliVersionStatus?: AgentVersionStatus
   template?: CliAgentTemplateProvenance | null
 }
 
@@ -587,6 +594,16 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
         ? null
         : undefined
   const template = normalizeTemplateProvenance(input.template)
+  const cliVersion =
+    typeof input.cliVersion === 'string' && input.cliVersion.trim()
+      ? redactCliConfigText(input.cliVersion.trim()).slice(0, 64)
+      : input.cliVersion === null
+        ? null
+        : undefined
+  const cliVersionStatus: AgentVersionStatus | undefined =
+    input.cliVersionStatus === 'ok' || input.cliVersionStatus === 'untested' || input.cliVersionStatus === 'blocked'
+      ? input.cliVersionStatus
+      : undefined
 
   return {
     harnessId,
@@ -610,6 +627,8 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     ...(origin ? { origin } : {}),
     ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
     ...(typeof input.managedWorktree === 'boolean' ? { managedWorktree: input.managedWorktree } : {}),
+    ...(cliVersion !== undefined ? { cliVersion } : {}),
+    ...(cliVersionStatus !== undefined ? { cliVersionStatus } : {}),
     ...(template ? { template } : {}),
   }
 }
@@ -669,6 +688,16 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
       ? obj.reasoningEffort.trim()
       : undefined
   const template = normalizeTemplateProvenance(obj.template)
+  const cliVersion =
+    typeof obj.cliVersion === 'string' && obj.cliVersion.trim()
+      ? redactCliConfigText(obj.cliVersion.trim()).slice(0, 64)
+      : obj.cliVersion === null
+        ? null
+        : undefined
+  const cliVersionStatus: AgentVersionStatus | undefined =
+    obj.cliVersionStatus === 'ok' || obj.cliVersionStatus === 'untested' || obj.cliVersionStatus === 'blocked'
+      ? obj.cliVersionStatus
+      : undefined
 
   return {
     harnessId,
@@ -694,6 +723,8 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
     ...(origin ? { origin } : {}),
     ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
     ...(typeof obj.managedWorktree === 'boolean' ? { managedWorktree: obj.managedWorktree } : {}),
+    ...(cliVersion !== undefined ? { cliVersion } : {}),
+    ...(cliVersionStatus !== undefined ? { cliVersionStatus } : {}),
     ...(template ? { template } : {}),
   }
 }
@@ -755,6 +786,16 @@ export function mergeCliAgentResumedConfig(
     ...(mergedOrigin ? { origin: mergedOrigin } : {}),
     ...(mergedLaunchedByBotId !== undefined ? { launchedByBotId: mergedLaunchedByBotId } : {}),
     ...(typeof mergedManagedWorktree === 'boolean' ? { managedWorktree: mergedManagedWorktree } : {}),
+    ...(resumed.cliVersion !== undefined
+      ? { cliVersion: resumed.cliVersion }
+      : existing.cliVersion !== undefined
+        ? { cliVersion: existing.cliVersion }
+        : {}),
+    ...(resumed.cliVersionStatus !== undefined
+      ? { cliVersionStatus: resumed.cliVersionStatus }
+      : existing.cliVersionStatus !== undefined
+        ? { cliVersionStatus: existing.cliVersionStatus }
+        : {}),
     ...(mergedTemplate ? { template: mergedTemplate } : {}),
   })
 }

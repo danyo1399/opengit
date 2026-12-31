@@ -4,18 +4,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  ANTIGRAVITY_VERSION_CACHE_TTL_MS,
   appleScriptString,
   buildPosixLaunchScript,
   buildWindowsLaunchScript,
+  clearAntigravityVersionCache,
   compareGitVersion,
   detectGit,
   isSupportedGitVersion,
+  listAgents,
   listEditors,
   listTerminals,
   parseGitVersion,
+  probeAntigravityVersion,
   resolveEditorLaunch,
   resolveTerminalLaunch,
   winBatchCommandLine,
+  type AntigravityVersionProbeResult,
   type GitVersionProbeResult,
   type ToolingEnv,
 } from '../src/main/tooling'
@@ -34,6 +39,8 @@ function fakeEnv(
     dirs?: readonly string[]
     dirEntries?: Record<string, string[]>
     execGitVersion?: (bin: string) => Promise<GitVersionProbeResult>
+    execAntigravityVersion?: (bin: string) => Promise<AntigravityVersionProbeResult>
+    statFile?: (filePath: string) => Promise<{ mtimeMs: number; size: number } | null>
     hasMacXcodeClt?: () => Promise<boolean>
   } = {},
 ): ToolingEnv {
@@ -53,7 +60,9 @@ function fakeEnv(
     isExecutable: async (p) => executables.has(p),
     exists: async (p) => files.has(p) || executables.has(p) || dirs.has(p),
     readDir: async (p) => dirEntries[p] ?? [],
+    ...(options.statFile ? { statFile: options.statFile } : {}),
     ...(options.execGitVersion ? { execGitVersion: options.execGitVersion } : {}),
+    ...(options.execAntigravityVersion ? { execAntigravityVersion: options.execAntigravityVersion } : {}),
     ...(options.hasMacXcodeClt ? { hasMacXcodeClt: options.hasMacXcodeClt } : {}),
   }
 }
@@ -714,5 +723,94 @@ describe('Git prerequisite detection', () => {
     expect(describeGitStatus({ status: 'invalid-custom-path', path: '', configuredPath: '/bad', version: '', minVersion: '2.31.0' }).tone).toBe('error')
     expect(describeGitStatus({ status: 'unsupported-version', path: '/usr/bin/git', version: 'git version 2.25.0', parsedVersion: { major: 2, minor: 25, patch: 0 }, minVersion: '2.31.0' }).tone).toBe('warning')
     expect(describeGitStatus({ status: 'error', path: '/usr/bin/git', version: '', minVersion: '2.31.0' }).tone).toBe('error')
+  })
+})
+
+describe('Antigravity CLI version probing and caching (issue #237)', () => {
+  it('probes agy --version in listAgents, caches by path+mtime/TTL, invalidates on mtime/TTL change, and degrades gracefully on failure', async () => {
+    clearAntigravityVersionCache()
+    let probeCalls = 0
+    let currentMtime = 1000
+    let currentStdout = '1.6.7\n'
+    let currentOk = true
+    let clock = 50_000
+
+    const env = fakeEnv('darwin', {
+      searchPath: '/Users/ada/.local/bin:/opt/homebrew/bin',
+      executables: ['/Users/ada/.local/bin/agy', '/opt/homebrew/bin/claude'],
+      statFile: async () => ({ mtimeMs: currentMtime, size: 1234 }),
+      execAntigravityVersion: async () => {
+        probeCalls += 1
+        return { ok: currentOk, stdout: currentStdout, stderr: currentOk ? '' : 'timed out' }
+      },
+    })
+
+    // 1. Tested version 1.6.7 -> ok, no warning.
+    const first = await listAgents({ env, now: () => clock })
+    const agy1 = first.find((a) => a.id === 'antigravity')
+    expect(agy1).toEqual({
+      id: 'antigravity',
+      name: 'Antigravity CLI',
+      available: true,
+      version: '1.6.7',
+      versionStatus: 'ok',
+      versionWarning: null,
+    })
+    expect(first.find((a) => a.id === 'claude')).toEqual({ id: 'claude', name: 'Claude Code', available: true })
+    expect(probeCalls).toBe(1)
+
+    // 2. Repeated call within TTL with same mtime hits cache (zero extra spawns).
+    clock += 1_000
+    const second = await listAgents({ env, now: () => clock })
+    expect(second.find((a) => a.id === 'antigravity')?.version).toBe('1.6.7')
+    expect(probeCalls).toBe(1)
+
+    // 3. Binary mtime changes -> cache invalidates immediately, picks up untested version 1.6.8.
+    currentMtime = 2000
+    currentStdout = '1.6.8\n'
+    const third = await listAgents({ env, now: () => clock })
+    const agy3 = third.find((a) => a.id === 'antigravity')
+    expect(agy3).toMatchObject({
+      available: true,
+      version: '1.6.8',
+      versionStatus: 'untested',
+    })
+    expect(agy3?.versionWarning).toContain('1.6.8')
+    expect(probeCalls).toBe(2)
+
+    // 4. Known-broken policy keeps available: true with versionStatus: 'blocked'.
+    const blocked = await listAgents({
+      env,
+      now: () => clock,
+      versionPolicy: { testedMin: '1.6.5', testedMax: '1.6.7', knownBroken: ['1.6.8'] },
+    })
+    expect(blocked.find((a) => a.id === 'antigravity')).toMatchObject({
+      available: true,
+      version: '1.6.8',
+      versionStatus: 'blocked',
+    })
+    expect(blocked.find((a) => a.id === 'antigravity')?.versionWarning).toContain('blocked')
+
+    // 5. TTL expiry + probe timeout/failure degrades cleanly to version: null, available: true.
+    clock += ANTIGRAVITY_VERSION_CACHE_TTL_MS + 1
+    currentOk = false
+    currentStdout = ''
+    const degraded = await listAgents({ env, now: () => clock })
+    expect(degraded.find((a) => a.id === 'antigravity')).toEqual({
+      id: 'antigravity',
+      name: 'Antigravity CLI',
+      available: true,
+      version: null,
+      versionWarning: null,
+    })
+    expect(probeCalls).toBe(3)
+
+    // 6. Unparseable output also degrades cleanly.
+    clearAntigravityVersionCache()
+    const unparseable = await probeAntigravityVersion('/Users/ada/.local/bin/agy', {
+      statFile: async () => ({ mtimeMs: 3000, size: 10 }),
+      execVersion: async () => ({ ok: true, stdout: 'not a semver\n', stderr: '' }),
+    })
+    expect(unparseable).toBeNull()
   })
 })

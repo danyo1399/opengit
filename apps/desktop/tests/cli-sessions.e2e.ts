@@ -568,7 +568,11 @@ if (!isResume) {
 
     const standInAgy = `#!/usr/bin/env node
 const fs = require('node:fs')
-fs.appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.6.7\\n')
+  process.exit(0)
+}
+fs.appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify({ argv: process.argv.slice(2), disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null }) + '\\n')
 process.exit(0)
 `
 
@@ -626,8 +630,9 @@ process.exit(0)
       .trim()
       .split('\n')
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as string[])
-    const agyArgs = invocations[0]
+      .map((line) => JSON.parse(line) as { argv: string[]; disableAutoUpdate: string | null })
+    const agyArgs = invocations[0].argv
+    expect(invocations[0].disableAutoUpdate).toBe('1')
     expect(agyArgs.filter((a) => a === '--settings')).toHaveLength(1)
     const settingsIdx = agyArgs.indexOf('--settings')
     const settingsVal = agyArgs[settingsIdx + 1]

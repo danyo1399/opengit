@@ -983,6 +983,10 @@ const AGY_AGENT = `#!/usr/bin/env node
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.6.7\\n')
+  process.exit(0)
+}
 const file = path.join(process.env.HOME, '.gemini', 'config', 'hooks.json')
 const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
 const base = {
@@ -1446,6 +1450,7 @@ describe('agent session persistence across restarts', () => {
       [
         '#!/usr/bin/env node',
         "const fs = require('node:fs')",
+        "if (process.argv.includes('--version')) { process.stdout.write('1.6.7\\n'); process.exit(0) }",
         `fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
         'setInterval(() => {}, 1000)',
         '',
@@ -1765,6 +1770,7 @@ describe('per-agent configuration', () => {
         [
           '#!/usr/bin/env node',
           'const fs = require("node:fs")',
+          'if (process.argv.includes("--version")) { process.stdout.write("1.6.7\\n"); process.exit(0) }',
           includeOpencodeEnv
             ? `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null }) + "\\n")`
             : `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + "\\n")`,

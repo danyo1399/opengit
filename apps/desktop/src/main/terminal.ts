@@ -5,6 +5,7 @@ import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
 import type { TerminalAgentOpenOptions, TerminalApi, TerminalHandle } from '../shared/api'
 import { buildResumeSessionCommand, buildSessionCommand } from '../shared/agents'
+import { ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV } from '../shared/antigravityVersion'
 import { buildCliAgentLaunchConfig, type CliAgentLaunchConfig } from '../shared/cliAgents'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
 import type { CliAgentTerminalHooks } from './cliAgents'
@@ -482,9 +483,14 @@ export function buildTerminalEnv(
   base: NodeJS.ProcessEnv = process.env,
   credentials: Record<string, string | undefined> = currentCredentialEnv(),
   statusEnv?: Record<string, string>,
+  options?: { harnessId?: string | null },
 ): Record<string, string> {
+  const harnessEnv =
+    options?.harnessId === 'antigravity'
+      ? { [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: '1' }
+      : undefined
   const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries({ ...base, ...credentials, ...statusEnv })) {
+  for (const [key, value] of Object.entries({ ...base, ...credentials, ...statusEnv, ...harnessEnv })) {
     if (value !== undefined) env[key] = value
   }
   return env
@@ -604,6 +610,8 @@ export function captureLaunchConfigForTerminal(
     ...(launch?.origin ? { origin: launch.origin } : {}),
     ...(launch?.launchedByBotId !== undefined ? { launchedByBotId: launch.launchedByBotId } : {}),
     ...(typeof launch?.managedWorktree === 'boolean' ? { managedWorktree: launch.managedWorktree } : {}),
+    ...(launch?.cliVersion !== undefined ? { cliVersion: launch.cliVersion } : {}),
+    ...(launch?.cliVersionStatus !== undefined ? { cliVersionStatus: launch.cliVersionStatus } : {}),
     ...(launch?.template !== undefined ? { template: launch.template } : {}),
   })
 }
@@ -762,7 +770,9 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
             cols: size?.cols,
             rows: size?.rows,
             cwd,
-            env: buildTerminalEnv(process.env, currentCredentialEnv(), status?.env),
+            env: buildTerminalEnv(process.env, currentCredentialEnv(), status?.env, {
+              harnessId: agent?.harnessId,
+            }),
           })
         } catch (cause) {
           log.error('terminal could not start its shell', { id, file, args, cwd, error: cause })
@@ -812,6 +822,11 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
         }
         pty.onData((data) => {
           session.hasOutput = true
+          try {
+            cliAgents?.handleTerminalData?.(id, data)
+          } catch {
+            // Ignore terminal status detector errors.
+          }
           if (session.dataListeners.size > 0) {
             for (const listener of [...session.dataListeners]) {
               try {

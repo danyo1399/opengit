@@ -240,6 +240,12 @@ function createFakeTerminalController(
 async function createRuntimeHarness(options?: {
   settingsPatch?: Parameters<typeof mergeSettings>[1]
   installedAgents?: string[]
+  antigravityAgentInfo?: Partial<{
+    available: boolean
+    version: string | null
+    versionStatus: 'ok' | 'untested' | 'blocked'
+    versionWarning: string | null
+  }>
   maxConcurrentPerBot?: number
   repoDir?: string
   deferRunWhenReady?: boolean
@@ -275,6 +281,7 @@ async function createRuntimeHarness(options?: {
   })
 
   let currentSettings: AppSettings = mergeSettings(DEFAULT_SETTINGS, options?.settingsPatch ?? {})
+  let currentAntigravityInfo = { ...(options?.antigravityAgentInfo ?? {}) }
   const installedSet = new Set(options?.installedAgents ?? ['claude', 'codex'])
   const trustedCalls: Array<{ agentId: string; cwd: string }> = []
   const installedPlugins = new Set<string>()
@@ -296,7 +303,13 @@ async function createRuntimeHarness(options?: {
     listAgents: async () => [
       { id: 'claude', name: 'Claude Code', command: 'claude', available: installedSet.has('claude') },
       { id: 'codex', name: 'Codex', command: 'codex', available: installedSet.has('codex') },
-      { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', available: installedSet.has('antigravity') },
+      {
+        id: 'antigravity',
+        name: 'Antigravity CLI',
+        command: 'agy',
+        available: installedSet.has('antigravity'),
+        ...currentAntigravityInfo,
+      },
       { id: 'pi', name: 'pi', command: 'pi', available: installedSet.has('pi') },
     ],
     agentPlugins: async () => [
@@ -426,6 +439,9 @@ async function createRuntimeHarness(options?: {
     getSettings: () => currentSettings,
     setSettings: (patch: Parameters<typeof mergeSettings>[1]) => {
       currentSettings = mergeSettings(currentSettings, patch)
+    },
+    setAntigravityAgentInfo: (patch: typeof currentAntigravityInfo) => {
+      currentAntigravityInfo = { ...patch }
     },
   }
 }
@@ -2838,5 +2854,148 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     const winNormalCmd = winNormal.terminal.sessions.get(startedWinNormal.terminalId)!.startupCommands[0]
     expect(winNormalCmd).not.toContain('--settings')
     expect(winNormalCmd).not.toContain('artifactReviewPolicy')
+  })
+
+  it('surfaces Antigravity PTY approval prompts as waiting in runtime/sendMessage and clears cleanly on PostToolUse (issue #237)', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['antigravity'] })
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
+
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+        task: 'Update checklist steps',
+      },
+      ownerCaller,
+    )
+
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'working', detail: 'update_steps', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-pty-wait-1',
+      rawNote: { hookEventName: 'PreToolUse', conversationId: 'agy-pty-wait-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+
+    // Simulate Antigravity approval prompt split across PTY chunks.
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, 'Grant requested ')
+    h.cliAgents.terminalHooks.handleTerminalData?.(
+      started.terminalId,
+      'permission?\r\n  tool:update_steps\r\n❯ Allow once\r\n  Deny\r\n',
+    )
+
+    const waitingSnap = await h.runtime.getSessionSnapshot(started.cliAgentId)
+    expect(waitingSnap?.liveActivity).toBe('waiting')
+    expect(waitingSnap?.activity).toBe('Needs your permission: tool:update_steps')
+    expect(waitingSnap?.record.activity).toBe('Needs your permission: tool:update_steps')
+
+    // send_cli_agent_message must reject while waiting on PTY approval prompt.
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow up now', ownerCaller)).rejects.toMatchObject({
+      code: 'waiting',
+    })
+
+    // PostToolUse hook clears waiting cleanly even though statusFromHook returns null.
+    h.cliAgents.handleHookNote(started.terminalId, {
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-pty-wait-1',
+      rawNote: { hookEventName: 'PostToolUse', conversationId: 'agy-pty-wait-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+    const clearedSnap = await h.runtime.getSessionSnapshot(started.cliAgentId)
+    expect(clearedSnap?.liveActivity).toBe('working')
+    expect(clearedSnap?.activity).toBe('update_steps')
+
+    // Stop hook settles to idle so follow-up sendMessage succeeds.
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'done', detail: 'Finished', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-pty-wait-1',
+      rawNote: { hookEventName: 'Stop', conversationId: 'agy-pty-wait-1', fullyIdle: true },
+    })
+    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Continue', ownerCaller)
+    expect(sent.accepted).toBe(true)
+  })
+
+  it('allows untested Antigravity versions with recorded launch version, and blocks known-broken versions on both startSession and resumeSession (issue #237)', async () => {
+    const ownerCaller: CliAgentCaller = { kind: 'owner' }
+
+    // 1. Untested version remains launchable and records cliVersion/cliVersionStatus in frozen config.
+    const untested = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      antigravityAgentInfo: {
+        available: true,
+        version: '1.6.8',
+        versionStatus: 'untested',
+        versionWarning: 'Antigravity CLI v1.6.8 is outside OpenGit tested range (1.6.5–1.6.7).',
+      },
+    })
+    const startedUntested = await untested.runtime.startSession(
+      {
+        repoPath: untested.repo.dir,
+        worktreePath: untested.repo.dir,
+        agent: 'antigravity',
+        task: 'Launch on untested version',
+      },
+      ownerCaller,
+    )
+    expect(startedUntested.config?.cliVersion).toBe('1.6.8')
+    expect(startedUntested.config?.cliVersionStatus).toBe('untested')
+
+    // 2. Known-broken version (available: true, versionStatus: 'blocked') blocks startSession AND resumeSession!
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      antigravityAgentInfo: {
+        available: true,
+        version: '1.6.7',
+        versionStatus: 'ok',
+        versionWarning: null,
+      },
+    })
+
+    // Start while 1.6.7 is ok, record harnessSessionId, then stop so it is resumable.
+    const startedOk = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+        task: 'Resumable session',
+      },
+      ownerCaller,
+    )
+    expect(startedOk.config?.cliVersion).toBe('1.6.7')
+    h.cliAgents.handleHookNote(startedOk.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-block-check',
+    })
+    await h.runtime.stopSession(startedOk.cliAgentId, {}, ownerCaller)
+
+    // Switch installed binary status to known-broken -> BOTH startSession and resumeSession fail with agent_unavailable!
+    h.setAntigravityAgentInfo({
+      available: true,
+      version: '1.6.9',
+      versionStatus: 'blocked',
+      versionWarning: 'Antigravity CLI v1.6.9 is known to be incompatible with OpenGit and is blocked from launching.',
+    })
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          agent: 'antigravity',
+          task: 'Should be blocked',
+        },
+        ownerCaller,
+      ),
+    ).rejects.toMatchObject({
+      code: 'agent_unavailable',
+      message: expect.stringContaining('1.6.9'),
+    })
+
+    await expect(
+      h.runtime.resumeSession({ cliAgentId: startedOk.cliAgentId }, ownerCaller),
+    ).rejects.toMatchObject({
+      code: 'agent_unavailable',
+      message: expect.stringContaining('1.6.9'),
+    })
   })
 })

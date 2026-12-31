@@ -63,6 +63,8 @@ export function BotBackendSection({
   const effectiveHarnessId = harnessId || 'antigravity'
   const harnessInfo = cliHarnesses.find((h) => h.id === effectiveHarnessId)
   const harnessUnavailable = isCli && harnessInfo && !harnessInfo.available
+  const harnessVersionWarning = isCli && harnessInfo?.available ? harnessInfo.versionWarning : null
+  const harnessVersionBlocked = isCli && harnessInfo?.available && harnessInfo.versionStatus === 'blocked'
 
   return (
     <div className="og-bots__backend-section" data-testid="bot-backend-section" data-backend={backend}>
@@ -129,7 +131,14 @@ export function BotBackendSection({
             <Terminal className="og-bots__cli-icon" aria-hidden />
             <span>
               Harness: <strong>{harnessInfo?.name ?? cliBotHarnessDisplayName(effectiveHarnessId)}</strong> (
-              <code>{harnessInfo?.command ?? 'agy'}</code>) — runs in the bot’s home folder with opengit bot tools over MCP.
+              <code>{harnessInfo?.command ?? 'agy'}</code>
+              {harnessInfo?.version ? (
+                <>
+                  {' '}
+                  <span data-testid="bot-cli-harness-version">v{harnessInfo.version}</span>
+                </>
+              ) : null}
+              ) — runs in the bot’s home folder with opengit bot tools over MCP.
             </span>
           </div>
 
@@ -139,6 +148,18 @@ export function BotBackendSection({
               <span>
                 {harnessInfo.reason || 'Antigravity CLI ("agy") is not installed or unavailable on PATH.'}
               </span>
+            </div>
+          )}
+
+          {harnessVersionWarning && (
+            <div
+              className={harnessVersionBlocked ? 'og-bots__cli-warning' : 'og-bots__cli-warning og-bots__cli-warning--caution'}
+              role={harnessVersionBlocked ? 'alert' : 'status'}
+              data-testid="bot-cli-version-warning"
+              data-version-status={harnessInfo?.versionStatus}
+            >
+              <AlertTriangle className="og-bots__cli-icon" aria-hidden />
+              <span>{harnessVersionWarning}</span>
             </div>
           )}
 

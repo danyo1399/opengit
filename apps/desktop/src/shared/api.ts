@@ -177,6 +177,7 @@ import type {
 } from './remoteWeb'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
+import type { AgentVersionStatus } from './antigravityVersion'
 import type {
   AgentMetadataUpdatedPayload,
   CliAgentLaunchEvent,
@@ -1009,6 +1010,10 @@ export interface TerminalAgentLaunchOptions {
   launchedByBotId?: string | null
   /** True when the session created and owns its managed linked worktree; false when run in an existing checkout. */
   managedWorktree?: boolean
+  /** Detected CLI version captured at launch time (if probed). */
+  cliVersion?: string | null
+  /** Compatibility status captured at launch time (if probed). */
+  cliVersionStatus?: AgentVersionStatus
   /** Immutable redacted CLI Agent Template provenance snapshot when launched from a template. */
   template?: CliAgentTemplateProvenance | null
 }

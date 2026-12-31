@@ -21,6 +21,7 @@ import {
   TRANSCRIPT_PARSER_VERSIONS,
 } from '../src/main/cliAgentTranscript'
 import { createCliAgentsService } from '../src/main/cliAgents'
+import { createEventBus } from '../src/main/events'
 import { clearDatabaseAlerts } from '../src/main/db/alerts'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { OPENGIT_MIGRATIONS, OPENGIT_SCHEMA_VERSION, openOpengitDb } from '../src/main/db/opengitDb'
@@ -1919,5 +1920,139 @@ describe('cliAgentsService conversation sync, dedupe, fallback, and preferences 
       transcriptPath: transcript2,
       parserVersion: TRANSCRIPT_PARSER_VERSIONS.claude,
     })
+  })
+})
+
+describe('Antigravity PTY approval prompt detection in cliAgents (issue #237)', () => {
+  it('updates live/persisted status on Grant requested permission?, deduplicates redraws, avoids conversation pollution, protects explicit hook waiting, and clears on PostToolUse / PTY exit / terminal close', async () => {
+    const dir = await makeTempDir('opengit-agy-pty-')
+    let tick = 10_000
+    const eventBus = createEventBus()
+    const publishedStatuses: Array<{ id: string; status?: { activity: string; detail: string }; cliAgentId?: string }> = []
+    eventBus.subscribe('agent.status', (payload) => {
+      publishedStatuses.push(payload as typeof publishedStatuses[number])
+    })
+
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      eventBus,
+      now: () => ++tick,
+    })
+    service.open()
+    closeables.push(() => {
+      service.shutdown()
+      eventBus.dispose()
+    })
+
+    const observerUpdates: Array<{ activity: string | undefined; detail: string | undefined; source: string | undefined }> = []
+    service.setLifecycleObserver({
+      onSessionUpdated(_agent, _terminalId, note) {
+        observerUpdates.push({
+          activity: note.status?.activity,
+          detail: note.status?.detail,
+          source: note.source,
+        })
+      },
+    })
+
+    const agyAgent = service.terminalHooks.createFromTerminal('term-agy', {
+      harnessId: 'antigravity',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Run step update',
+      initialStatus: 'working',
+    })!
+
+    // Initial PreToolUse hook sets working detail.
+    service.handleHookNote('term-agy', {
+      status: { activity: 'working', detail: 'update_steps', at: ++tick },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-1',
+      rawNote: { hookEventName: 'PreToolUse', conversationId: 'agy-conv-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+    const messageCountBeforePty = (await service.cliAgentsApi.messages(agyAgent.id)).messages.length
+
+    // Split chunks + redraws of approval dialog emit enter + update (for tool label), then deduplicate redraws.
+    service.terminalHooks.handleTerminalData?.('term-agy', '\x1b[1;33mGrant requ')
+    service.terminalHooks.handleTerminalData?.('term-agy', 'ested permission?\x1b[0m\r\n')
+    service.terminalHooks.handleTerminalData?.('term-agy', '  tool:update_steps\r\n❯ Allow once\r\n  Deny\r\n')
+    // Duplicate redraw -> must NOT emit another status update.
+    const countBeforeRedraw = publishedStatuses.length
+    service.terminalHooks.handleTerminalData?.(
+      'term-agy',
+      '\x1b[2J\x1b[1;1HGrant requested permission?\r\n  tool:update_steps\r\n  Allow once\r\n❯ Deny\r\n',
+    )
+    expect(publishedStatuses.length).toBe(countBeforeRedraw)
+
+    const waitingRecord = await service.cliAgentsApi.get(agyAgent.id)
+    expect(waitingRecord?.status).toBe('working')
+    expect(waitingRecord?.activity).toBe('Needs your permission: tool:update_steps')
+    expect(publishedStatuses.at(-1)?.status).toMatchObject({
+      activity: 'waiting',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+    expect(observerUpdates.at(-1)).toMatchObject({
+      activity: 'waiting',
+      detail: 'Needs your permission: tool:update_steps',
+      source: 'pty',
+    })
+
+    // Synthetic PTY transitions must NOT pollute recorded conversation messages.
+    const msgs = await service.cliAgentsApi.messages(agyAgent.id)
+    expect(msgs.messages).toHaveLength(messageCountBeforePty)
+
+    // PostToolUse hook (which returns null from statusFromHook) clears PTY-derived waiting deterministically!
+    service.handleHookNote('term-agy', {
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-1',
+      rawNote: { hookEventName: 'PostToolUse', conversationId: 'agy-conv-1', toolCall: { name: 'update_steps', args: {} } },
+    })
+    expect((await service.cliAgentsApi.get(agyAgent.id))?.activity).toBe('update_steps')
+    expect(publishedStatuses.at(-1)?.status).toMatchObject({
+      activity: 'working',
+      detail: 'update_steps',
+    })
+    expect(observerUpdates.at(-1)).toMatchObject({
+      activity: 'working',
+      detail: 'update_steps',
+    })
+
+    // Unrelated PTY chunk after PostToolUse must NOT re-trigger stale waiting.
+    const countAfterClear = publishedStatuses.length
+    service.terminalHooks.handleTerminalData?.('term-agy', 'Continuing task execution...\r\n')
+    expect(publishedStatuses.length).toBe(countAfterClear)
+
+    // Explicit ask_permission hook waiting state must NOT be overwritten by PTY prompt detection.
+    service.handleHookNote('term-agy', {
+      status: { activity: 'waiting', detail: 'Allow shell access?', at: ++tick },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-conv-1',
+      rawNote: { hookEventName: 'PreToolUse', toolCall: { name: 'ask_permission', args: { Reason: 'Allow shell access?' } } },
+    })
+    const countAtHookWait = publishedStatuses.length
+    service.terminalHooks.handleTerminalData?.('term-agy', 'Grant requested permission?\r\ntool:other\r\n')
+    expect(publishedStatuses.length).toBe(countAtHookWait)
+    expect((await service.cliAgentsApi.get(agyAgent.id))?.activity).toBe('Allow shell access?')
+
+    // Non-Antigravity agents must NEVER trigger Antigravity PTY approval detection.
+    const claudeAgent = service.terminalHooks.createFromTerminal('term-claude', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Claude task',
+      initialStatus: 'working',
+    })!
+    const countBeforeClaude = publishedStatuses.length
+    service.terminalHooks.handleTerminalData?.('term-claude', 'Grant requested permission?\r\ntool:update_steps\r\n')
+    expect(publishedStatuses.length).toBe(countBeforeClaude)
+    expect((await service.cliAgentsApi.get(claudeAgent.id))?.activity).toBeNull()
+
+    // Terminal exit clears state cleanly with zero stale waiting.
+    service.terminalHooks.handleTerminalClosed('term-agy', 0)
+    expect((await service.cliAgentsApi.get(agyAgent.id))?.endedAt).not.toBeNull()
   })
 })

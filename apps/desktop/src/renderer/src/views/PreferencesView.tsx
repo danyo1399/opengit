@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { Check, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
 import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
@@ -1981,12 +1981,33 @@ function AgentConfigCard({
   }
 
   const hasArgs = Boolean(agent.allowAllToolsArgs?.length)
+  const versionWarning = info?.available ? info.versionWarning : null
+  const isBlockedVersion = info?.available && info.versionStatus === 'blocked'
   return (
     <div className="og-agent-config" data-testid="agent-config" data-agent={agent.id}>
       <div className="og-agent-config__head">
         <span className="og-agent-config__name">{agent.name}</span>
+        {info?.available && info.version && (
+          <span className="og-muted og-agent-config__version" data-testid={`agent-version-${agent.id}`}>
+            v{info.version}
+          </span>
+        )}
         {info && !info.available && <span className="og-muted">not installed</span>}
       </div>
+      {versionWarning && (
+        <div
+          className={cx(
+            'og-agent-config__version-warning',
+            isBlockedVersion ? 'og-agent-config__version-warning--blocked' : 'og-agent-config__version-warning--untested',
+          )}
+          role={isBlockedVersion ? 'alert' : 'status'}
+          data-testid={`agent-version-warning-${agent.id}`}
+          data-version-status={info?.versionStatus}
+        >
+          <AlertTriangle size={14} aria-hidden />
+          <span>{versionWarning}</span>
+        </div>
+      )}
       <div className="og-agent-config__body">
         <div className="og-pref__row">
           <div className="og-pref__label">
@@ -2121,7 +2142,15 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
             onChange={(event) => void update({ agents: { defaultAgent: event.target.value } })}
             options={[
               { value: '', label: 'The first one installed' },
-              ...installed.map((agent) => ({ value: agent.id, label: agent.available ? agent.name : `${agent.name} (not installed)`, disabled: !agent.available })),
+              ...installed.map((agent) => ({
+                value: agent.id,
+                label: !agent.available
+                  ? `${agent.name} (not installed)`
+                  : agent.versionStatus === 'blocked'
+                    ? `${agent.name} (blocked${agent.version ? ` v${agent.version}` : ''})`
+                    : agent.name,
+                disabled: !agent.available || agent.versionStatus === 'blocked',
+              })),
             ]}
           />
         </Row>

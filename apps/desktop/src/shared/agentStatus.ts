@@ -131,7 +131,7 @@ export function toolUse(call: { tool_name?: unknown; tool_input?: unknown }): st
 }
 
 /** Resolve an Antigravity CLI hook payload's event name, falling back to payload shape for older builds. */
-function antigravityHookEvent(hook: Record<string, unknown>): string {
+export function antigravityHookEvent(hook: Record<string, unknown>): string {
   return typeof hook.hookEventName === 'string'
     ? hook.hookEventName
     : 'terminationReason' in hook || 'fullyIdle' in hook

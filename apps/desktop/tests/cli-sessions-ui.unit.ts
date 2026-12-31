@@ -41,6 +41,7 @@ const {
   CliSessionConfigSection,
   CliSessionTranscriptTurn,
 } = await import('@renderer/views/CliSessionsView')
+const { BotBackendSection } = await import('@renderer/components/bots/BotBackendSection')
 
 const REACT_MEMO_SYMBOL = Symbol.for('react.memo')
 
@@ -328,5 +329,70 @@ describe('CliSessionsView renderer components', () => {
     expect(html).toContain(MISSING_CONFIG_NOTICE)
     expect(html).toContain('data-testid="cli-session-transcript-empty"')
     expect(html).toContain('No transcript recorded')
+  })
+
+  it('renders BotBackendSection version badge and untested/blocked warnings without misreporting blocked as not installed (issue #237)', () => {
+    const baseProps = {
+      mode: 'create' as const,
+      backend: 'cli-agent' as const,
+      harnessId: 'antigravity',
+      cliModel: '',
+      cliReasoningEffort: '',
+      piModelValue: '',
+      piModelOptions: [],
+      mcpServers: [],
+      selectedMcpServers: [],
+      onCliModelChange: () => undefined,
+      onCliReasoningEffortChange: () => undefined,
+      onPiModelChange: () => undefined,
+      onMcpServersChange: () => undefined,
+    }
+
+    const untestedHtml = renderToStaticMarkup(
+      createElement(BotBackendSection, {
+        ...baseProps,
+        cliHarnesses: [
+          {
+            id: 'antigravity',
+            name: 'Antigravity CLI',
+            command: 'agy',
+            available: true,
+            version: '1.6.8',
+            versionStatus: 'untested',
+            versionWarning: 'Antigravity CLI v1.6.8 is outside OpenGit tested range.',
+            modelPlaceholder: 'e.g. gemini-2.5-pro',
+            reasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ],
+      }),
+    )
+    expect(untestedHtml).toContain('v1.6.8')
+    expect(untestedHtml).toContain('data-testid="bot-cli-version-warning"')
+    expect(untestedHtml).toContain('data-version-status="untested"')
+    expect(untestedHtml).not.toContain('data-testid="bot-cli-unavailable-warning"')
+
+    const blockedHtml = renderToStaticMarkup(
+      createElement(BotBackendSection, {
+        ...baseProps,
+        cliHarnesses: [
+          {
+            id: 'antigravity',
+            name: 'Antigravity CLI',
+            command: 'agy',
+            available: true,
+            version: '1.6.9',
+            versionStatus: 'blocked',
+            versionWarning: 'Antigravity CLI v1.6.9 is blocked.',
+            modelPlaceholder: 'e.g. gemini-2.5-pro',
+            reasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ],
+      }),
+    )
+    expect(blockedHtml).toContain('v1.6.9')
+    expect(blockedHtml).toContain('data-testid="bot-cli-version-warning"')
+    expect(blockedHtml).toContain('data-version-status="blocked"')
+    expect(blockedHtml).not.toContain('data-testid="bot-cli-unavailable-warning"')
+    expect(blockedHtml).not.toContain('not installed')
   })
 })

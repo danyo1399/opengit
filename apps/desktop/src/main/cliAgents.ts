@@ -10,7 +10,11 @@
 import { existsSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import { findAgentByName } from '../shared/agents'
-import type { AgentStatus } from '../shared/agentStatus'
+import { antigravityHookEvent, type AgentStatus } from '../shared/agentStatus'
+import {
+  createAntigravityApprovalPromptDetector,
+  type AntigravityApprovalPromptDetector,
+} from '../shared/antigravityPty'
 import type { CliAgentsApi, EventStreamApi } from '../shared/api'
 import {
   CLI_AGENT_STREAM_KIND,
@@ -61,6 +65,7 @@ import {
   type OpenManagedDatabaseOptions,
 } from './db/recovery'
 import { logger } from './log'
+import { publishAgentStatus } from './agentStatus'
 import type { EventPublisher } from './events'
 import { broadcast } from './rpc'
 
@@ -118,12 +123,15 @@ export interface HookNoteInput {
   reason?: string
   /** Full untruncated hook/plugin payload from the lossless spool. */
   rawNote?: Record<string, unknown>
+  /** Source of the status update (`'hook'` default, or `'pty'` for PTY-derived approval detection). */
+  source?: 'hook' | 'pty'
 }
 
 export interface CliAgentTerminalHooks {
   registerTerminalContext(terminalId: string, ctx: TerminalContext): void
   createFromTerminal(terminalId: string, input: CreateCliAgentTerminalInput): CliAgentRecord | null
   resumeFromTerminal(terminalId: string, cliAgentId: string, input: ResumeCliAgentTerminalInput): CliAgentRecord | null
+  handleTerminalData?(terminalId: string, chunk: string): void
   handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void
 }
 
@@ -328,10 +336,46 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   /** Hook `event_id` values already consumed on a terminal, to block replayed notes from spawning duplicate sessions. */
   const consumedEventIdsByTerminal = new Map<string, Set<string>>()
   const captureRuntimes = new Map<string, AgentCaptureRuntime>()
+  const antigravityPtyStates = new Map<
+    string,
+    {
+      detector: AntigravityApprovalPromptDetector
+      ptyWaitingActive: boolean
+      explicitHookWaitingActive: boolean
+      preWaitingDetail: string | null
+    }
+  >()
   let lifecycleObserver: {
     onSessionExited?: (agent: CliAgentRecord, terminalId: string) => void
     onSessionUpdated?: (agent: CliAgentRecord, terminalId: string, note: HookNoteInput) => void
   } | null = null
+
+  function getOrCreateAntigravityPtyState(terminalId: string) {
+    let state = antigravityPtyStates.get(terminalId)
+    if (!state) {
+      state = {
+        detector: createAntigravityApprovalPromptDetector(),
+        ptyWaitingActive: false,
+        explicitHookWaitingActive: false,
+        preWaitingDetail: null,
+      }
+      antigravityPtyStates.set(terminalId, state)
+    }
+    return state
+  }
+
+  function emitLiveAgentStatus(payload: {
+    id: string
+    status: AgentStatus
+    agent?: string
+    cliAgentId?: string
+  }): void {
+    if (eventBus) {
+      eventBus.publish('agent.status', payload)
+    } else {
+      publishAgentStatus(payload)
+    }
+  }
 
   function recordConsumedEventId(terminalId: string, eventId: string | null): void {
     if (!eventId) return
@@ -932,6 +976,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   function createFromTerminal(terminalId: string, input: CreateCliAgentTerminalInput): CliAgentRecord | null {
     managedTerminals.add(terminalId)
     terminalContexts.delete(terminalId)
+    antigravityPtyStates.delete(terminalId)
 
     const store = tryEnsureDb()
     if (!store) return null
@@ -997,6 +1042,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   ): CliAgentRecord | null {
     managedTerminals.add(terminalId)
     terminalContexts.delete(terminalId)
+    antigravityPtyStates.delete(terminalId)
 
     const store = tryEnsureDb()
     if (!store) return null
@@ -1225,7 +1271,38 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     }
 
     recordConsumedEventId(terminalId, eventId)
-    const isEnded = note.status?.activity === 'ended'
+    const isAntigravity = current.harnessId === 'antigravity' || detected?.id === 'antigravity'
+    let effectiveStatus: AgentStatus | undefined = note.status
+    let synthesizedClearStatus: AgentStatus | undefined
+    if (isAntigravity) {
+      const ptyState = getOrCreateAntigravityPtyState(terminalId)
+      const agyHookName = note.rawNote ? antigravityHookEvent(note.rawNote) : ''
+      if (note.status?.activity === 'waiting') {
+        ptyState.explicitHookWaitingActive = true
+        ptyState.ptyWaitingActive = false
+        ptyState.detector.reset({ preserveAnsiCarry: true })
+      } else {
+        ptyState.detector.reset({ preserveAnsiCarry: true })
+        if (note.status) {
+          ptyState.explicitHookWaitingActive = false
+          ptyState.ptyWaitingActive = false
+          if (note.status.activity === 'working' && note.status.detail) {
+            ptyState.preWaitingDetail = note.status.detail
+          }
+        } else if (ptyState.ptyWaitingActive || (ptyState.explicitHookWaitingActive && agyHookName === 'PostToolUse')) {
+          ptyState.ptyWaitingActive = false
+          ptyState.explicitHookWaitingActive = false
+          synthesizedClearStatus = {
+            activity: 'working',
+            detail: ptyState.preWaitingDetail || 'Working',
+            at,
+          }
+          effectiveStatus = synthesizedClearStatus
+        }
+      }
+    }
+
+    const isEnded = effectiveStatus?.activity === 'ended'
     const events: AppendEventInput[] = []
     const metadataPatch: AgentMetadataUpdatedPayload = {}
     if (detected?.id && (current.harnessId === 'custom' || current.harnessId === 'unknown')) {
@@ -1243,12 +1320,12 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       events.push({ type: 'agent_metadata_updated', payload: { ...diff }, at })
     }
 
-    if (note.status) {
-      const nextStatus = cliAgentStatusFromHookActivity(note.status.activity)
+    if (effectiveStatus) {
+      const nextStatus = cliAgentStatusFromHookActivity(effectiveStatus.activity)
       if (nextStatus !== current.status) {
         events.push({ type: 'agent_status_changed', payload: { status: nextStatus }, at })
       }
-      const nextActivity = normalizeOptionalText(note.status.detail)
+      const nextActivity = normalizeOptionalText(effectiveStatus.detail)
       if (nextActivity !== current.activity) {
         events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
       }
@@ -1297,10 +1374,19 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     }
 
     const refreshed = store.getCliAgent(current.id) ?? current
+    if (synthesizedClearStatus) {
+      emitLiveAgentStatus({
+        id: terminalId,
+        status: synthesizedClearStatus,
+        agent: note.agentName ?? 'Antigravity CLI',
+        cliAgentId: refreshed.id,
+      })
+    }
     if (note.rawNote && !handledCaptureInline) {
       handleConversationCapture(store, refreshed, note.rawNote, at, isEnded)
     }
-    lifecycleObserver?.onSessionUpdated?.(refreshed, terminalId, note)
+    const observerNote = synthesizedClearStatus ? { ...note, status: synthesizedClearStatus } : note
+    lifecycleObserver?.onSessionUpdated?.(refreshed, terminalId, observerNote)
     if (isEnded) {
       lifecycleObserver?.onSessionExited?.(refreshed, terminalId)
     }
@@ -1308,11 +1394,107 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     return current.id
   }
 
+  function handleTerminalData(terminalId: string, chunk: string): void {
+    if (!chunk) return
+    const agentId = terminalToAgentId.get(terminalId)
+    if (!agentId) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const current = store.getCliAgent(agentId)
+    if (!current || current.endedAt !== null || current.harnessId !== 'antigravity') return
+
+    const ptyState = getOrCreateAntigravityPtyState(terminalId)
+    const transition = ptyState.detector.feed(chunk)
+    if (!transition) return
+
+    const at = now()
+    if (transition.type === 'enter' || transition.type === 'update') {
+      // Do not overwrite explicit `ask_question` / `ask_permission` hook waiting states.
+      if (ptyState.explicitHookWaitingActive) return
+      if (!ptyState.ptyWaitingActive && current.activity && !current.activity.startsWith('Needs your permission')) {
+        ptyState.preWaitingDetail = current.activity
+      }
+      ptyState.ptyWaitingActive = true
+      const waitingStatus: AgentStatus = {
+        activity: 'waiting',
+        detail: transition.detail,
+        at,
+      }
+      const events: AppendEventInput[] = []
+      if (current.status !== 'working') {
+        events.push({ type: 'agent_status_changed', payload: { status: 'working' }, at })
+      }
+      const nextActivity = normalizeOptionalText(waitingStatus.detail)
+      if (nextActivity !== current.activity) {
+        events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
+      }
+      if (events.length > 0) {
+        try {
+          commitAndBroadcast(store, current.id, events, at)
+        } catch (error) {
+          log.warn('failed to record antigravity PTY approval waiting status', { terminalId, agentId: current.id, error })
+          return
+        }
+      }
+      const refreshed = store.getCliAgent(current.id) ?? current
+      emitLiveAgentStatus({
+        id: terminalId,
+        status: waitingStatus,
+        agent: 'Antigravity CLI',
+        cliAgentId: refreshed.id,
+      })
+      lifecycleObserver?.onSessionUpdated?.(refreshed, terminalId, {
+        status: waitingStatus,
+        agentName: 'Antigravity CLI',
+        source: 'pty',
+      })
+      return
+    }
+
+    // transition.type === 'exit'
+    if (!ptyState.ptyWaitingActive) return
+    ptyState.ptyWaitingActive = false
+    const restoredStatus: AgentStatus = {
+      activity: 'working',
+      detail: ptyState.preWaitingDetail || 'Working',
+      at,
+    }
+    const events: AppendEventInput[] = []
+    if (current.status !== 'working') {
+      events.push({ type: 'agent_status_changed', payload: { status: 'working' }, at })
+    }
+    const nextActivity = normalizeOptionalText(restoredStatus.detail)
+    if (nextActivity !== current.activity) {
+      events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
+    }
+    if (events.length > 0) {
+      try {
+        commitAndBroadcast(store, current.id, events, at)
+      } catch (error) {
+        log.warn('failed to clear antigravity PTY approval waiting status', { terminalId, agentId: current.id, error })
+        return
+      }
+    }
+    const refreshed = store.getCliAgent(current.id) ?? current
+    emitLiveAgentStatus({
+      id: terminalId,
+      status: restoredStatus,
+      agent: 'Antigravity CLI',
+      cliAgentId: refreshed.id,
+    })
+    lifecycleObserver?.onSessionUpdated?.(refreshed, terminalId, {
+      status: restoredStatus,
+      agentName: 'Antigravity CLI',
+      source: 'pty',
+    })
+  }
+
   function handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void {
     terminalContexts.delete(terminalId)
     managedTerminals.delete(terminalId)
     endedSessionIdsByTerminal.delete(terminalId)
     consumedEventIdsByTerminal.delete(terminalId)
+    antigravityPtyStates.delete(terminalId)
     const agentId = unbindTerminalAgent(terminalId)
     if (!agentId) return
 
@@ -1438,6 +1620,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       registerTerminalContext,
       createFromTerminal,
       resumeFromTerminal,
+      handleTerminalData,
       handleTerminalClosed,
     },
     handleHookNote,
@@ -1554,6 +1737,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       managedTerminals.clear()
       endedSessionIdsByTerminal.clear()
       consumedEventIdsByTerminal.clear()
+      antigravityPtyStates.clear()
       lifecycleObserver = null
       if (db) {
         try {

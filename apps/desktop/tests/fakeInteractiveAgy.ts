@@ -25,6 +25,7 @@ export interface FakeAgyProcessRecord {
   envHookPresent: boolean
   botSpoolPresent: boolean
   agentsMdExists: boolean
+  disableAutoUpdateEnv: string | null
 }
 
 export interface FakeAgyTurnRecord {
@@ -73,6 +74,12 @@ export function buildFakeAntigravity166ReadyChunks(): FakeInteractiveAgyStartupC
 }
 
 export interface FakeInteractiveAgyScript extends FakeInteractiveAgyLaunchScript {
+  /** Version printed when invoked with `--version` (defaults to `'1.6.7'`). */
+  version?: string
+  /** Optional non-zero exit code when invoked with `--version`. */
+  versionExitCode?: number
+  /** Optional stderr output when `--version` fails. */
+  versionStderr?: string
   conversationId?: string
   omitConversationId?: boolean
   /** Omit transcriptPath on hooks and skip writing transcript lines (exercises hook-only fallback). */
@@ -195,6 +202,26 @@ const stateCounterPath = ${JSON.stringify(stateCounterPath)}
 
 const argv = process.argv.slice(2)
 const cwd = process.cwd()
+
+function readScriptEarly() {
+  if (!fs.existsSync(scriptPath)) return {}
+  try {
+    return JSON.parse(fs.readFileSync(scriptPath, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+if (argv.includes('--version')) {
+  const versionScript = readScriptEarly()
+  if (typeof versionScript.versionExitCode === 'number' && versionScript.versionExitCode !== 0) {
+    process.stderr.write((versionScript.versionStderr || 'version error') + '\\n')
+    process.exit(versionScript.versionExitCode)
+  }
+  const ver = typeof versionScript.version === 'string' ? versionScript.version : '1.6.7'
+  process.stdout.write(ver + '\\n')
+  process.exit(0)
+}
 
 function flagValue(flag) {
   const idx = argv.indexOf(flag)
@@ -348,6 +375,7 @@ fs.appendFileSync(
     envHookPresent: 'OPENGIT_AGENT_HOOK' in process.env || 'OPENGIT_AGENT_NOTE' in process.env || 'OPENGIT_AGENT_SPOOL' in process.env,
     botSpoolPresent: Boolean(spoolPath),
     agentsMdExists: fs.existsSync(path.join(cwd, 'AGENTS.md')),
+    disableAutoUpdateEnv: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
   }) + '\\n',
 )
 

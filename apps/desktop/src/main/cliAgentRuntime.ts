@@ -28,6 +28,7 @@ import {
 import { generateWorkspaceName } from '../shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../shared/agentPluginAutoInstall'
 import { resumedAgentStatus, type AgentActivity, type AgentHooks } from '../shared/agentStatus'
+import type { AgentVersionStatus } from '../shared/antigravityVersion'
 import type { AgentChatApi, AppApi, GitApi, TerminalAgentOpenOptions } from '../shared/api'
 import {
   cliAgentLaunchedByBotIdOf,
@@ -725,7 +726,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       if (binding) {
         if (note.status) {
           const activity = note.status.activity
-          binding.hasSeenHook = true
+          if (note.source !== 'pty') {
+            binding.hasSeenHook = true
+          }
           binding.startupState = 'ready'
           binding.liveActivity = activity
           binding.liveDetail = note.status.detail || null
@@ -986,7 +989,15 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
   async function validateAgentSelection(
     agentId: string,
     customCommand?: string,
-  ): Promise<{ harnessId: string; agentName: string; hooks?: AgentHooks; customCommand?: string }> {
+  ): Promise<{
+    harnessId: string
+    agentName: string
+    hooks?: AgentHooks
+    customCommand?: string
+    version?: string | null
+    versionStatus?: AgentVersionStatus
+    versionWarning?: string | null
+  }> {
     const trimmedAgent = typeof agentId === 'string' ? agentId.trim() : ''
     if (!trimmedAgent) {
       throw new CliAgentRuntimeError('invalid_input', 'agent is required.')
@@ -1023,10 +1034,26 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         { agent: known.id, installedAgents: installed },
       )
     }
+    if (matched.versionStatus === 'blocked') {
+      throw new CliAgentRuntimeError(
+        'agent_unavailable',
+        matched.versionWarning ||
+          `Agent "${known.name}" (${known.id}) version ${matched.version ?? 'unknown'} is blocked due to a known incompatibility with OpenGit.`,
+        {
+          agent: known.id,
+          version: matched.version ?? null,
+          versionStatus: matched.versionStatus,
+          versionWarning: matched.versionWarning ?? null,
+        },
+      )
+    }
     return {
       harnessId: known.id,
       agentName: known.name,
       hooks: known.hooks,
+      ...(matched.version !== undefined ? { version: matched.version } : {}),
+      ...(matched.versionStatus !== undefined ? { versionStatus: matched.versionStatus } : {}),
+      ...(matched.versionWarning !== undefined ? { versionWarning: matched.versionWarning } : {}),
     }
   }
 
@@ -1605,6 +1632,20 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       )
     }
 
+    if (agentSelection.versionStatus === 'untested' && agentSelection.versionWarning) {
+      log.warn('starting CLI agent on untested harness version', {
+        harnessId: agentSelection.harnessId,
+        cliVersion: agentSelection.version ?? null,
+        warning: agentSelection.versionWarning,
+      })
+    } else if (agentSelection.version) {
+      log.info('starting CLI agent', {
+        harnessId: agentSelection.harnessId,
+        cliVersion: agentSelection.version,
+        cliVersionStatus: agentSelection.versionStatus ?? null,
+      })
+    }
+
     const openOptions: TerminalAgentOpenOptions = {
       ...(agentSelection.hooks ? { hooks: agentSelection.hooks } : {}),
       ...(preallocatedCliAgentId ? { cliAgentId: preallocatedCliAgentId } : {}),
@@ -1632,6 +1673,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         origin,
         ...(launchedByBotId !== null ? { launchedByBotId } : {}),
         managedWorktree: useNewWorktree,
+        ...(agentSelection.version !== undefined ? { cliVersion: agentSelection.version } : {}),
+        ...(agentSelection.versionStatus !== undefined ? { cliVersionStatus: agentSelection.versionStatus } : {}),
         ...(templatePlan ? { template: templatePlan.provenance } : {}),
       },
     }
@@ -2234,6 +2277,20 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       )
     }
 
+    if (agentSelection.versionStatus === 'untested' && agentSelection.versionWarning) {
+      log.warn('resuming CLI agent on untested harness version', {
+        harnessId: known.id,
+        cliVersion: agentSelection.version ?? null,
+        warning: agentSelection.versionWarning,
+      })
+    } else if (agentSelection.version) {
+      log.info('resuming CLI agent', {
+        harnessId: known.id,
+        cliVersion: agentSelection.version,
+        cliVersionStatus: agentSelection.versionStatus ?? null,
+      })
+    }
+
     const openOptions: TerminalAgentOpenOptions = {
       ...(known.hooks ? { hooks: known.hooks } : {}),
       ...(preallocatedCliAgentId ? { cliAgentId: preallocatedCliAgentId } : {}),
@@ -2261,6 +2318,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         ...(typeof targetRecord?.config?.managedWorktree === 'boolean'
           ? { managedWorktree: targetRecord.config.managedWorktree }
           : {}),
+        ...(agentSelection.version !== undefined ? { cliVersion: agentSelection.version } : {}),
+        ...(agentSelection.versionStatus !== undefined ? { cliVersionStatus: agentSelection.versionStatus } : {}),
         ...(frozenTemplatePlan ? { template: frozenTemplatePlan.provenance } : {}),
       },
     }

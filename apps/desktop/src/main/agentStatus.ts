@@ -90,6 +90,22 @@ export function setAgentStatusEventBus(bus: EventPublisher | null): void {
   statusEventBus = bus
 }
 
+/** Publish a live agent status payload over the configured event bus (or direct IPC broadcast fallback). */
+export function publishAgentStatus(payload: {
+  id: string
+  status?: AgentStatus
+  agent?: string
+  sessionId?: string
+  prompt?: string
+  cliAgentId?: string
+}): void {
+  if (statusEventBus) {
+    statusEventBus.publish('agent.status', payload)
+  } else {
+    broadcast('agent:status', payload)
+  }
+}
+
 function terminalIdFromFileName(name: string): { id: string; kind: 'note' | 'spool' } | null {
   if (name.endsWith('.spool.jsonl')) {
     const id = name.slice(0, -'.spool.jsonl'.length)
@@ -189,11 +205,7 @@ function dispatchParsedNote(id: string, note: unknown): void {
       ...(prompt ? { prompt } : {}),
       ...(cliAgentId ? { cliAgentId } : {}),
     }
-    if (statusEventBus) {
-      statusEventBus.publish('agent.status', payload)
-    } else {
-      broadcast('agent:status', payload)
-    }
+    publishAgentStatus(payload)
   }
 }
 

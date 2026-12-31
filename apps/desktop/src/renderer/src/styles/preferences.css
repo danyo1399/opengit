@@ -503,6 +503,31 @@
   color: var(--text-strong);
 }
 
+.og-agent-config__version {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.og-agent-config__version-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-agent-config__version-warning--untested {
+  background: color-mix(in srgb, var(--warning, #e0a842) 14%, transparent);
+  color: var(--text);
+}
+
+.og-agent-config__version-warning--blocked {
+  background: color-mix(in srgb, var(--danger, #e05d5d) 12%, transparent);
+  color: var(--danger, #e05d5d);
+}
+
 .og-agent-config__body {
   padding: 2px 12px;
 }

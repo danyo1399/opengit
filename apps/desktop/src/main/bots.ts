@@ -2473,10 +2473,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     const found = cliHarnesses?.find((h) => h.id === record.cliHarnessId)
     if (found) {
-      return {
-        available: found.available,
-        reason: found.available ? null : (found.reason ?? `${found.name} is not installed or unavailable.`),
+      if (!found.available) {
+        return {
+          available: false,
+          reason: found.reason ?? `${found.name} is not installed or unavailable.`,
+        }
       }
+      if (found.versionStatus === 'blocked') {
+        return {
+          available: false,
+          reason:
+            found.versionWarning ??
+            found.reason ??
+            `${found.name}${found.version ? ` v${found.version}` : ''} is blocked due to a known incompatibility.`,
+        }
+      }
+      return { available: true, reason: null }
     }
     const adapter = cliBackendRegistry.getAdapter(record.cliHarnessId)
     if (!adapter) {

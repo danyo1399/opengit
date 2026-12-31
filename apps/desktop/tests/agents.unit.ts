@@ -33,6 +33,19 @@ import { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId } from '@renderer/u
 import { agentTerminalLabel, sessionTip } from '@renderer/util/agentSession'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
 import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, resumedAgentStatus, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
+import {
+  createAntigravityApprovalPromptDetector,
+  detectAntigravityApprovalPrompt,
+  normalizePtyChunkForSignals,
+} from '../src/shared/antigravityPty'
+import {
+  ANTIGRAVITY_KNOWN_BROKEN_VERSIONS,
+  ANTIGRAVITY_TESTED_MAX_VERSION,
+  ANTIGRAVITY_TESTED_MIN_VERSION,
+  compareSemver,
+  evaluateAntigravityVersion,
+  parseAntigravityVersion,
+} from '../src/shared/antigravityVersion'
 import { shouldNotifyAgentExit } from '../src/shared/notifications'
 import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
@@ -1085,5 +1098,161 @@ describe('AgentIcon and agent session formatting', () => {
     expect(agentTerminalLabel({ name: 'Claude Code', task: '' }, '/repos/wt-a/')).toBe('wt-a')
     expect(agentTerminalLabel({ name: 'Claude Code', task: '' }, 'C:\\repos\\wt-b\\')).toBe('wt-b')
     expect(agentTerminalLabel({ name: 'Claude Code', task: '' })).toBe('Claude Code')
+  })
+})
+
+describe('antigravityPty approval prompt detector (issue #237)', () => {
+  it('detects Grant requested permission? with extracted tool label across ANSI escapes, cursor moves, and chunk splits', () => {
+    const detector = createAntigravityApprovalPromptDetector()
+    // Split mid-ANSI escape and mid-phrase across multiple chunks.
+    expect(detector.feed('\x1b[1;3')).toBeNull()
+    expect(detector.feed('3m│ Grant requ')).toBeNull()
+    expect(detector.feed('ested permission?\x1b[0m\x1b[2;1H')).toEqual({
+      type: 'enter',
+      tool: null,
+      detail: 'Needs your permission',
+    })
+    // Next chunk supplies the tool label -> upgrades detail cleanly.
+    expect(detector.feed('\x1b[2Ctool:update_steps\r\n❯ Allow once\r\n  Deny\r\n')).toEqual({
+      type: 'update',
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+    // Repeated TUI redraws (even with cursor moves or full-screen clear) are deduplicated.
+    expect(
+      detector.feed(
+        '\x1b[2J\x1b[1;1H│ Grant requested permission? │\x1b[2;1H│ tool:update_steps │\x1b[3;1H  Allow once\x1b[4;1H❯ Deny',
+      ),
+    ).toBeNull()
+    expect(detector.current()).toEqual({
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+    // Screen clear to working output exits cleanly.
+    expect(detector.feed('\x1b[2J\x1b[1;1HWorking on updating steps...\r\n')).toEqual({ type: 'exit' })
+    expect(detector.current()).toBeNull()
+    // Subsequent unrelated output never re-triggers.
+    expect(detector.feed('All steps updated.\r\n')).toBeNull()
+  })
+
+  it('exits on explicit permission outcome, bare idle prompt, or reset() without re-triggering on stale tail', () => {
+    const d1 = createAntigravityApprovalPromptDetector()
+    expect(d1.feed('Grant requested permission?\r\ntool:run_command\r\n❯ Allow once\r\n')).toEqual({
+      type: 'enter',
+      tool: 'tool:run_command',
+      detail: 'Needs your permission: tool:run_command',
+    })
+    expect(d1.feed('Permission denied\r\n')).toEqual({ type: 'exit' })
+    expect(d1.feed('Continuing without running tool.\r\n')).toBeNull()
+
+    const d2 = createAntigravityApprovalPromptDetector()
+    expect(d2.feed('Grant requested permission?\r\ntool:update_steps\r\n')).toEqual({
+      type: 'enter',
+      tool: 'tool:update_steps',
+      detail: 'Needs your permission: tool:update_steps',
+    })
+    // Hook clear calls reset(); subsequent output must NOT re-detect old buffered prompt.
+    d2.reset({ preserveAnsiCarry: true })
+    expect(d2.current()).toBeNull()
+    expect(d2.feed('Step list updated.\r\n')).toBeNull()
+
+    const d3 = createAntigravityApprovalPromptDetector()
+    expect(d3.feed('Grant requested permission?\r\n❯ Allow\r\n')).toEqual({
+      type: 'enter',
+      tool: null,
+      detail: 'Needs your permission',
+    })
+    expect(d3.feed('\r\n❯ \r\n')).toEqual({ type: 'exit' })
+  })
+
+  it('avoids false positives on normal prompts, loading/auth screens, prose mentions, and historical scrollback', () => {
+    const { normalized: normalPrompt } = normalizePtyChunkForSignals(
+      '\x1b[2J\x1b[1;1H│ > Ask anything... │\x1b[2;1HAuto mode · gemini-2.5-pro\x1b[3;1H? for shortcuts',
+    )
+    expect(detectAntigravityApprovalPrompt(normalPrompt)).toBeNull()
+
+    expect(detectAntigravityApprovalPrompt('Starting language server...\nAuthenticating with Google...\n')).toBeNull()
+    expect(detectAntigravityApprovalPrompt('The docs explain "Grant requested permission?" in detail.\n')).toBeNull()
+
+    // Historical scrollback: prompt scrolled past >12 lines of subsequent output.
+    const historical = [
+      'Grant requested permission?',
+      'tool:update_steps',
+      ...Array.from({ length: 15 }, (_, i) => `output line ${i + 1}`),
+    ].join('\n')
+    expect(detectAntigravityApprovalPrompt(historical)).toBeNull()
+  })
+})
+
+describe('antigravityVersion semver parser and compatibility policy (issue #237)', () => {
+  it('parses plain semver, v-prefixed, and tool-prefixed outputs while rejecting invalid output', () => {
+    expect(parseAntigravityVersion('1.6.7\n')).toEqual({
+      major: 1,
+      minor: 6,
+      patch: 7,
+      prerelease: null,
+      raw: '1.6.7',
+    })
+    expect(parseAntigravityVersion('\x1b[32mv1.6.5-rc.1+build.9\x1b[0m\n')).toEqual({
+      major: 1,
+      minor: 6,
+      patch: 5,
+      prerelease: 'rc.1',
+      raw: '1.6.5-rc.1',
+    })
+    expect(parseAntigravityVersion('Antigravity CLI 1.6.6\n')).toMatchObject({ raw: '1.6.6' })
+    expect(parseAntigravityVersion('')).toBeNull()
+    expect(parseAntigravityVersion('error: command failed with code 1.2.3')).toBeNull()
+    expect(compareSemver(parseAntigravityVersion('1.6.5')!, parseAntigravityVersion('1.6.7')!)).toBe(-1)
+    expect(compareSemver(parseAntigravityVersion('1.6.7-rc.1')!, parseAntigravityVersion('1.6.7')!)).toBe(-1)
+  })
+
+  it('evaluates default tested range 1.6.5–1.6.7, untested warnings, known-broken blocks, and null fallback', () => {
+    expect(ANTIGRAVITY_TESTED_MIN_VERSION).toBe('1.6.5')
+    expect(ANTIGRAVITY_TESTED_MAX_VERSION).toBe('1.6.7')
+    expect(ANTIGRAVITY_KNOWN_BROKEN_VERSIONS).toEqual([])
+
+    expect(evaluateAntigravityVersion('1.6.5')).toEqual({
+      version: '1.6.5',
+      versionStatus: 'ok',
+      versionWarning: null,
+      blockedReason: null,
+    })
+    expect(evaluateAntigravityVersion('1.6.7')).toEqual({
+      version: '1.6.7',
+      versionStatus: 'ok',
+      versionWarning: null,
+      blockedReason: null,
+    })
+
+    const below = evaluateAntigravityVersion('1.6.4')
+    expect(below.versionStatus).toBe('untested')
+    expect(below.versionWarning).toContain('1.6.4')
+    expect(below.versionWarning).toContain('1.6.5–1.6.7')
+    expect(below.blockedReason).toBeNull()
+
+    const above = evaluateAntigravityVersion('1.7.0')
+    expect(above.versionStatus).toBe('untested')
+    expect(above.blockedReason).toBeNull()
+
+    const broken = evaluateAntigravityVersion('1.6.9', {
+      testedMin: '1.6.5',
+      testedMax: '1.6.7',
+      knownBroken: ['1.6.9'],
+    })
+    expect(broken.versionStatus).toBe('blocked')
+    expect(broken.blockedReason).toContain('1.6.9')
+    expect(broken.versionWarning).toContain('1.6.9')
+
+    expect(evaluateAntigravityVersion(null)).toEqual({
+      version: null,
+      versionWarning: null,
+      blockedReason: null,
+    })
+    expect(evaluateAntigravityVersion('unparseable')).toEqual({
+      version: null,
+      versionWarning: null,
+      blockedReason: null,
+    })
   })
 })

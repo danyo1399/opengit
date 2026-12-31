@@ -22,6 +22,7 @@ import type {
   OutgoingBotMessageToolName,
 } from './agentChat'
 import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
+import type { AgentVersionStatus } from './antigravityVersion'
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings, sanitizeUserContextNameForPrompt } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
@@ -442,6 +443,12 @@ export interface BotCliHarnessInfo {
   command: string
   available: boolean
   reason?: string | null
+  /** Detected CLI version when probed, or `null` when unavailable/unparseable. */
+  version?: string | null
+  /** Compatibility status against OpenGit's tested version policy. */
+  versionStatus?: AgentVersionStatus
+  /** Compatibility warning message when outside the tested range or blocked. */
+  versionWarning?: string | null
   modelPlaceholder: string
   reasoningEfforts: readonly string[]
 }
@@ -456,6 +463,10 @@ export interface CliBotLaunchConfigSnapshot {
   effectiveReasoningEffort: string | null
   resumed: boolean
   conversationId: string | null
+  /** Detected CLI version captured at launch time (if known). */
+  cliVersion?: string | null
+  /** Compatibility status captured at launch time (if known). */
+  cliVersionStatus?: AgentVersionStatus
   /** Per-bot diagnostic log file path configured via `--log-file` (omitted in Remote Web). */
   logFilePath?: string | null
   /** Launch mode (`'interactive'` persistent PTY session). */

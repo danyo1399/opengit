@@ -4,6 +4,13 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AGENTS, shellQuote } from '../shared/agents'
+import {
+  ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
+  DEFAULT_ANTIGRAVITY_VERSION_POLICY,
+  evaluateAntigravityVersion,
+  parseAntigravityVersion,
+  type AntigravityVersionPolicy,
+} from '../shared/antigravityVersion'
 import { MIN_GIT_VERSION, compareGitVersion, formatParsedGitVersion, isSupportedGitVersion, parseGitVersion } from '../shared/gitStatus'
 import { CUSTOM_TERMINAL, renderCustomTerminalArgs } from '../shared/terminals'
 import type { AgentInfo, CustomTerminalConfig, EditorInfo, GitStatus, TerminalInfo } from '../shared/types'
@@ -80,6 +87,14 @@ export interface GitVersionProbeResult {
   errorMessage?: string
 }
 
+export interface AntigravityVersionProbeResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+  errorCode?: string
+  errorMessage?: string
+}
+
 export interface ToolingEnv {
   platform: NodeJS.Platform
   env: NodeJS.ProcessEnv
@@ -89,7 +104,9 @@ export interface ToolingEnv {
   isExecutable: (filePath: string) => Promise<boolean>
   exists: (targetPath: string) => Promise<boolean>
   readDir: (dirPath: string) => Promise<string[]>
+  statFile?: (filePath: string) => Promise<{ mtimeMs: number; size: number } | null>
   execGitVersion?: (bin: string) => Promise<GitVersionProbeResult>
+  execAntigravityVersion?: (bin: string) => Promise<AntigravityVersionProbeResult>
   hasMacXcodeClt?: () => Promise<boolean>
 }
 
@@ -223,10 +240,195 @@ export function runDetached(
   child.unref()
 }
 
+export const ANTIGRAVITY_VERSION_PROBE_TIMEOUT_MS = 3_000
+export const ANTIGRAVITY_VERSION_CACHE_TTL_MS = 10_000
+
+interface CachedAntigravityVersionEntry {
+  mtimeMs: number | null
+  size: number | null
+  expiresAt: number
+  version: string | null
+}
+
+const antigravityVersionCache = new Map<string, CachedAntigravityVersionEntry>()
+const antigravityVersionInFlight = new Map<string, Promise<string | null>>()
+
+/** Clear cached `agy --version` probe entries (intended for tests and explicit refreshes). */
+export function clearAntigravityVersionCache(): void {
+  antigravityVersionCache.clear()
+  antigravityVersionInFlight.clear()
+}
+
+async function defaultStatFile(filePath: string): Promise<{ mtimeMs: number; size: number } | null> {
+  try {
+    const st = await fs.stat(filePath)
+    return { mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    return null
+  }
+}
+
+function defaultExecAntigravityVersion(
+  bin: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<AntigravityVersionProbeResult> {
+  const probeEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    LC_ALL: 'C',
+    [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: '1',
+  }
+  return new Promise((resolve) => {
+    const onDone = (error: Error | null, stdout: string, stderr: string): void => {
+      const errno = error as NodeJS.ErrnoException | null
+      resolve({
+        ok: !error,
+        stdout: stdout ?? '',
+        stderr: stderr ?? '',
+        ...(errno?.code !== undefined ? { errorCode: String(errno.code) } : {}),
+        ...(error?.message ? { errorMessage: error.message } : {}),
+      })
+    }
+    if (platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
+      const comspec = process.env.ComSpec ?? 'cmd.exe'
+      execFile(
+        comspec,
+        ['/d', '/s', '/c', winBatchCommandLine(bin, ['--version'])],
+        {
+          encoding: 'utf8',
+          timeout: ANTIGRAVITY_VERSION_PROBE_TIMEOUT_MS,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          env: probeEnv,
+        },
+        onDone,
+      ).stdin?.end()
+      return
+    }
+    execFile(
+      bin,
+      ['--version'],
+      {
+        encoding: 'utf8',
+        timeout: ANTIGRAVITY_VERSION_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        env: probeEnv,
+      },
+      onDone,
+    ).stdin?.end()
+  })
+}
+
+export interface ProbeAntigravityVersionOptions {
+  platform?: NodeJS.Platform
+  execVersion?: (bin: string) => Promise<AntigravityVersionProbeResult>
+  statFile?: (filePath: string) => Promise<{ mtimeMs: number; size: number } | null>
+  now?: () => number
+  forceRefresh?: boolean
+}
+
+/**
+ * Probe `agy --version` with a 3 s timeout and path+mtime/TTL caching so hot
+ * `listAgents()` / availability checks do not incur repeated spawn latency.
+ * Degrades cleanly to `null` on timeout, error, or unparseable output.
+ */
+export async function probeAntigravityVersion(
+  binPath: string,
+  options: ProbeAntigravityVersionOptions = {},
+): Promise<string | null> {
+  const platform = options.platform ?? process.platform
+  const now = options.now ?? Date.now
+  const statFn = options.statFile ?? defaultStatFile
+  const execFn = options.execVersion ?? ((bin: string) => defaultExecAntigravityVersion(bin, platform))
+  const cacheKey = platform === 'win32' ? binPath.toLowerCase() : binPath
+
+  const meta = await statFn(binPath).catch(() => null)
+  const nowMs = now()
+  const cached = antigravityVersionCache.get(cacheKey)
+  if (
+    !options.forceRefresh &&
+    cached &&
+    cached.expiresAt > nowMs &&
+    (meta === null ||
+      cached.mtimeMs === null ||
+      (cached.mtimeMs === meta.mtimeMs && cached.size === meta.size))
+  ) {
+    return cached.version
+  }
+
+  const existingInFlight = antigravityVersionInFlight.get(cacheKey)
+  if (!options.forceRefresh && existingInFlight) {
+    return existingInFlight
+  }
+
+  const run = (async (): Promise<string | null> => {
+    try {
+      const res = await execFn(binPath)
+      const parsed = res.ok ? parseAntigravityVersion(res.stdout) : null
+      const version = parsed?.raw ?? null
+      antigravityVersionCache.set(cacheKey, {
+        mtimeMs: meta?.mtimeMs ?? null,
+        size: meta?.size ?? null,
+        expiresAt: now() + ANTIGRAVITY_VERSION_CACHE_TTL_MS,
+        version,
+      })
+      return version
+    } catch {
+      antigravityVersionCache.set(cacheKey, {
+        mtimeMs: meta?.mtimeMs ?? null,
+        size: meta?.size ?? null,
+        expiresAt: now() + ANTIGRAVITY_VERSION_CACHE_TTL_MS,
+        version: null,
+      })
+      return null
+    }
+  })()
+
+  antigravityVersionInFlight.set(cacheKey, run)
+  void run.finally(() => {
+    if (antigravityVersionInFlight.get(cacheKey) === run) {
+      antigravityVersionInFlight.delete(cacheKey)
+    }
+  })
+  return run
+}
+
+export interface ListAgentsOptions {
+  env?: ToolingEnv
+  versionPolicy?: AntigravityVersionPolicy
+  now?: () => number
+  forceVersionRefresh?: boolean
+}
+
 /** The coding agents that can be started in the terminal, and which of them are installed. */
-export async function listAgents(): Promise<AgentInfo[]> {
+export async function listAgents(options: ListAgentsOptions = {}): Promise<AgentInfo[]> {
+  const env = options.env ?? defaultToolingEnv
+  const policy = options.versionPolicy ?? DEFAULT_ANTIGRAVITY_VERSION_POLICY
   return Promise.all(
-    AGENTS.map(async (agent) => ({ id: agent.id, name: agent.name, available: (await findExecutable(agent.command)) !== null })),
+    AGENTS.map(async (agent): Promise<AgentInfo> => {
+      const binPath = await findExecutableIn(agent.command, env)
+      if (!binPath) {
+        return { id: agent.id, name: agent.name, available: false }
+      }
+      if (agent.id === 'antigravity') {
+        const probedVersion = await probeAntigravityVersion(binPath, {
+          platform: env.platform,
+          ...(env.execAntigravityVersion ? { execVersion: env.execAntigravityVersion } : {}),
+          ...(env.statFile ? { statFile: env.statFile } : {}),
+          ...(options.now ? { now: options.now } : {}),
+          ...(options.forceVersionRefresh ? { forceRefresh: true } : {}),
+        })
+        const evaluation = evaluateAntigravityVersion(probedVersion, policy)
+        return {
+          id: agent.id,
+          name: agent.name,
+          available: true,
+          version: evaluation.version,
+          ...(evaluation.versionStatus ? { versionStatus: evaluation.versionStatus } : {}),
+          versionWarning: evaluation.versionWarning,
+        }
+      }
+      return { id: agent.id, name: agent.name, available: true }
+    }),
   )
 }
 

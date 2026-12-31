@@ -5631,6 +5631,12 @@
   font-size: 12px;
 }
 
+.og-bots__cli-warning--caution {
+  background: color-mix(in srgb, var(--warning, #e0a842) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #e0a842) 40%, transparent);
+  color: var(--text);
+}
+
 .og-bots__new-conv-dialog {
   display: flex;
   flex-direction: column;

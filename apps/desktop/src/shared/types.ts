@@ -4,6 +4,7 @@
  */
 import type { GitProgress } from '@opengit/core'
 import type { AgentStatus } from './agentStatus'
+import type { AgentVersionStatus } from './antigravityVersion'
 import type { CliAgentLaunchEvent, EventBatch, WorktreeRemovedEvent } from './cliAgents'
 import type { CliAgentTemplatesChangedEvent } from './cliAgentTemplates'
 import type { BotTemplatesChangedEvent } from './botTemplates'
@@ -557,6 +558,12 @@ export interface AgentInfo {
   name: string
   /** Its command is installed. */
   available: boolean
+  /** Detected CLI version when probed (e.g. `1.6.7`), or `null` when unavailable/unparseable. */
+  version?: string | null
+  /** Compatibility status against OpenGit's tested version policy. */
+  versionStatus?: AgentVersionStatus
+  /** Non-blocking or blocking compatibility warning message, when applicable. */
+  versionWarning?: string | null
 }
 
 /** A coding agent's plugin: the hook in its own settings that makes it tell opengit what it is doing. */
