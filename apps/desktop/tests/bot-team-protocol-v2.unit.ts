@@ -262,7 +262,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
       if (!res.ok) {
         expect(res.code).toBe('invalid_args')
         expect(res.reason).toContain('replyToSeq')
-        expect(res.reason).toContain('@<handle>')
+        expect(res.reason).toContain('@<slug>')
       }
     }
 
@@ -302,15 +302,27 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     expect(zero).toEqual({ ok: true, teamId: 'lead-1', mentions: [], targets: [] })
 
     // Multiple mentions deduplicated by canonical ID preserving first-appearance order,
-    // including hyphen non-boundary (@qa-helper != @qa) and quoted display name (@"Docs Worker").
+    // including hyphen non-boundary (@qa-helper != @qa) and case-insensitive slugs (@QA-Helper, @Docs-Worker).
     const multi = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
-      text: 'Sync @qa-helper, @"Docs Worker", @qa, @docs-1, and @QA Helper please.',
+      text: 'Sync @qa-helper, @docs-worker, @qa, @DOCS-WORKER, and @QA-Helper please.',
       allBots,
     })
     expect(multi.ok).toBe(true)
     if (multi.ok) {
       expect(multi.mentions.map((m) => m.botId)).toEqual(['qa-helper', 'docs-1', 'qa-bot'])
+    }
+
+    // Quoted display names and canonical IDs (when id !== slug) are rejected atomically with @<slug> hints.
+    const quotedRejected = resolveTeamMessageMentions({
+      senderBotId: 'lead-1',
+      text: 'Sync @"Docs Worker" and @docs-1 please.',
+      allBots,
+    })
+    expect(quotedRejected.ok).toBe(false)
+    if (!quotedRejected.ok) {
+      expect(quotedRejected.code).toBe('invalid_args')
+      expect(quotedRejected.reason).toContain('@docs-worker')
     }
 
     // Self-mention rejected
@@ -321,7 +333,7 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     })
     expect(selfRes).toMatchObject({ ok: false, code: 'self_message' })
 
-    // Ambiguous mention returns structured candidate @<id> handles
+    // Legacy duplicate slug fails atomically with rename guidance (never suggesting canonical @<id>!).
     const ambigRes = resolveTeamMessageMentions({
       senderBotId: 'lead-1',
       text: 'Please check @Helper',
@@ -331,9 +343,11 @@ describe('1. Mention parsing, validation, scope-first security, and removed reci
     if (!ambigRes.ok) {
       expect(ambigRes.code).toBe('ambiguous_mention')
       expect(ambigRes.candidates).toEqual([
-        { botId: 'dup-1', name: 'Helper', handle: '@dup-1' },
-        { botId: 'dup-2', name: 'Helper', handle: '@dup-2' },
+        { botId: 'dup-1', name: 'Helper' },
+        { botId: 'dup-2', name: 'Helper' },
       ])
+      expect(ambigRes.reason).toContain('Rename')
+      expect(ambigRes.reason).not.toContain('@dup-1')
     }
 
     // Unknown token includes backtick escaping hint
@@ -418,9 +432,9 @@ describe('2 & 3. Zero-recipient posts, channel replies (replyToSeq), deduplicate
             replyToSeq: firstSeq,
           })
         } else if (sessionId === workerAId && message.includes('WORKER_A_REPLY_AND_MENTION')) {
-          // Worker A replies to Owner's post (#firstSeq) AND mentions @Lead (overlap -> deduped!) + @"Worker B"
+          // Worker A replies to Owner's post (#firstSeq) AND mentions @lead (overlap -> deduped!) + @worker-b
           toolResults.replyOverlap = await callTool('post_team_message', {
-            text: 'Reviewing this with @Lead and @"Worker B".',
+            text: 'Reviewing this with @lead and @worker-b.',
             replyToSeq: firstSeq,
           })
           replySeq = Number((toolResults.replyOverlap.details as { teamSeq?: number })?.teamSeq ?? 0)
@@ -589,7 +603,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
           const attPath = path.join(dir, 'plan.txt')
           await fs.writeFile(attPath, 'Plan content', 'utf8')
           postResult = await callTool('post_team_message', {
-            text: '@"Good Sub" @"Broken Sub" review plan',
+            text: '@good-sub @broken-sub review plan',
             attachments: [{ path: attPath }],
           })
         }
@@ -636,7 +650,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
           const attPath = path.join(dir, 'diagram.txt')
           await fs.writeFile(attPath, 'Architecture diagram notes', 'utf8')
           postResult = await callTool('post_team_message', {
-            text: '@"First Sub" @"Second Sub" inspect attached diagram',
+            text: '@first-sub @second-sub inspect attached diagram',
             attachments: [{ path: attPath }],
           })
         }
@@ -694,7 +708,7 @@ describe('4 & 10. Atomic pre-post failure, attachment rollback, fan-out cap, and
           const attPath = path.join(dir, 'large-notes.txt')
           await fs.writeFile(attPath, 'Detailed release notes '.repeat(80), 'utf8')
           guardBlockedResult = await callTool('post_team_message', {
-            text: '@"Alpha Sub" @"Beta Sub" review large notes',
+            text: '@alpha-sub @beta-sub review large notes',
             attachments: [{ path: attPath }],
           })
           // Inspect disk IMMEDIATELY on return (no tick/wait) to prove rollback was awaited!
@@ -758,7 +772,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       onPrompt: async ({ sessionId, message, stepIndex, emit, callTool }) => {
         if (sessionId === ownerId && message.includes('START_FANOUT')) {
           const res = await callTool('post_team_message', {
-            text: '@"Sub A" @"Sub B" please confirm readiness',
+            text: '@sub-a @sub-b please confirm readiness',
           })
           expect(res.isError).toBe(false)
           postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
@@ -1023,7 +1037,7 @@ describe('5, 6, 7. respond_to_channel_message obligations, reminders, per-recipi
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message.includes('POST_AND_HOLD')) {
-          await callTool('post_team_message', { text: '@"Sub A" @"Sub B" FYI status update' })
+          await callTool('post_team_message', { text: '@sub-a @sub-b FYI status update' })
           ownerBusyResolve()
           await ownerGate
         } else if (sessionId === subAId || sessionId === subBId) {
@@ -1274,11 +1288,11 @@ describe('8. Full read_team projection, batch budgeting, cursor-neutral get_team
     }
     const summary = formatTeamEventSummary(ev)
     expect(summary).toContain('↩ #2')
-    expect(summary).toContain('@Alpha, @Beta')
+    expect(summary).toContain('@alpha, @beta')
 
     const full = formatTeamEventForReadTool(ev)
-    expect(full.rendered).toContain('reply to #2 by Alpha')
-    expect(full.rendered).toContain('@Alpha (@b2), @Beta (@b3)')
+    expect(full.rendered).toContain('reply to #2 by @alpha')
+    expect(full.rendered).toContain('@alpha, @beta')
   })
 })
 
@@ -1417,7 +1431,7 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
           { botId: subA.id, nameAtSend: 'Sub A' },
           { botId: subB.id, nameAtSend: 'Sub B' },
         ],
-        text: '@"Sub A" @"Sub B" FYI',
+        text: '@sub-a @sub-b FYI',
       },
       at: nowMs,
     })
@@ -1522,7 +1536,7 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
       enforceBeforeSettle: true,
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message.includes('POST_BOTH')) {
-          const res = await callTool('post_team_message', { text: '@"Sub A" @"Sub B" parallel task' })
+          const res = await callTool('post_team_message', { text: '@sub-a @sub-b parallel task' })
           postSeq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
         } else if (sessionId === subAId) {
           subAStartedResolve()
@@ -1691,13 +1705,13 @@ describe('9. CLI MCP bridge parity for all team v2 tools', () => {
         onPrompt: async ({ sessionId, message, emit, callTool }) => {
           if (sessionId === ownerId && message.includes('PING_CLI_1')) {
             const res = await callTool('post_team_message', {
-              text: '@"CLI Worker" run team audit #1',
+              text: '@cli-worker run team audit #1',
             })
             expect(res.isError).toBe(false)
             post1Seq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)
           } else if (sessionId === ownerId && message.includes('PING_CLI_2')) {
             const res = await callTool('post_team_message', {
-              text: '@"CLI Worker" FYI post-reset note',
+              text: '@cli-worker FYI post-reset note',
             })
             expect(res.isError).toBe(false)
             post2Seq = Number((res.details as { teamSeq?: number })?.teamSeq ?? 0)

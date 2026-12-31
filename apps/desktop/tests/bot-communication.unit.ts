@@ -2020,7 +2020,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
       onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
           if (message.includes('POST_CHANNEL_PING')) {
-            await callTool('post_team_message', { text: '@"CI Monitor" Team check-in' })
+            await callTool('post_team_message', { text: '@ci-monitor Team check-in' })
             emit({ type: 'text', delta: 'Posted to team.' })
             emit({ type: 'message_end' })
             return 'completed'
@@ -2353,7 +2353,7 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
             return 'completed'
           }
           if (message.includes('SEND_CHANNEL')) {
-            await callTool('post_team_message', { text: '@"Sub Steer" CHANNEL_STEER_MSG' })
+            await callTool('post_team_message', { text: '@sub-steer CHANNEL_STEER_MSG' })
             emit({ type: 'text', delta: 'Sent team message.' })
             emit({ type: 'message_end' })
             return 'completed'

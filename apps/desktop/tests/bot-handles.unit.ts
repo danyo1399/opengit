@@ -563,26 +563,45 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     { id: 'amber-fox', name: 'qa-bot' }, // name slug 'qa-bot' shadowed by qa-bot's canonical ID
   ]
 
-  it('resolves explicit mentions in canonical ID -> name slug -> display name order and preserves quoted names', () => {
-    // Canonical ID beats name slug ('qa-bot' resolves to id 'qa-bot', NOT amber-fox named 'qa-bot')
-    expect(resolveExplicitTeamMention({ rawMention: '@qa-bot', senderBotId: 'mottled-crab', members })).toEqual({
-      ok: true,
-      mention: { botId: 'qa-bot', nameAtSend: 'QA' },
-    })
-    // Name slug with punctuation
+  it('enforces slug-only explicit mentions, rejects canonical IDs and quoted/display names with @<slug> guidance, and detects legacy ID collisions', () => {
+    // Legacy collision: amber-fox has slug 'qa-bot' colliding with qa-bot's canonical ID -> fails atomically with rename guidance!
+    const collided = resolveExplicitTeamMention({ rawMention: '@qa-bot', senderBotId: 'mottled-crab', members })
+    expect(collided.ok).toBe(false)
+    if (!collided.ok) {
+      expect(collided.code).toBe('ambiguous_mention')
+      expect(collided.reason).toContain('Rename')
+    }
+    // Name slug with punctuation (case-insensitive)
     expect(resolveExplicitTeamMention({ rawMention: '@docs-wiki', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
-    // Legacy quoted display name
-    expect(resolveExplicitTeamMention({ rawMention: '@"Docs / Wiki"', senderBotId: 'mottled-crab', members })).toEqual({
+    expect(resolveExplicitTeamMention({ rawMention: '@DOCS-WIKI', senderBotId: 'mottled-crab', members })).toEqual({
       ok: true,
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
-    // Legacy ID
-    expect(resolveExplicitTeamMention({ rawMention: '@bot-1a2b3c4d5e', senderBotId: 'mottled-crab', members })).toEqual({
+    // Quoted display name -> rejected with @<slug> hint
+    const quotedRejected = resolveExplicitTeamMention({ rawMention: '@"Docs / Wiki"', senderBotId: 'mottled-crab', members })
+    expect(quotedRejected.ok).toBe(false)
+    if (!quotedRejected.ok) {
+      expect(quotedRejected.code).toBe('invalid_mention')
+      expect(quotedRejected.reason).toContain('@docs-wiki')
+    }
+    // Canonical ID (when id !== slug) -> rejected with @<slug> hint
+    const idRejected = resolveExplicitTeamMention({ rawMention: '@bot-1a2b3c4d5e', senderBotId: 'mottled-crab', members })
+    expect(idRejected.ok).toBe(false)
+    if (!idRejected.ok) {
+      expect(idRejected.code).toBe('invalid_mention')
+      expect(idRejected.reason).toContain('@docs-wiki')
+    }
+    // Own slug matching own canonical ID resolves cleanly!
+    const ownIdMembers = [
+      { id: 'mottled-crab', name: 'Owner' },
+      { id: 'swift-lynx', name: 'Swift Lynx' },
+    ]
+    expect(resolveExplicitTeamMention({ rawMention: '@swift-lynx', senderBotId: 'mottled-crab', members: ownIdMembers })).toEqual({
       ok: true,
-      mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
+      mention: { botId: 'swift-lynx', nameAtSend: 'Swift Lynx' },
     })
   })
 
@@ -629,17 +648,17 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       mention: { botId: 'bot-1a2b3c4d5e', nameAtSend: 'Docs / Wiki' },
     })
 
-    // @<id> inline mention
-    expect(
-      resolveTeamMentionFromText({
-        text: 'Ping @brisk-owl please.',
-        senderBotId: 'mottled-crab',
-        members,
-      }),
-    ).toEqual({
-      ok: true,
-      mention: { botId: 'brisk-owl', nameAtSend: 'QA Helper' },
+    // @<id> inline mention (when id !== slug) -> rejected atomically with @<slug> hint
+    const idInline = resolveTeamMentionFromText({
+      text: 'Ping @brisk-owl please.',
+      senderBotId: 'mottled-crab',
+      members,
     })
+    expect(idInline.ok).toBe(false)
+    if (!idInline.ok) {
+      expect(idInline.code).toBe('invalid_mention')
+      expect(idInline.reason).toContain('@qa-helper')
+    }
 
     // Punctuation-preceded mentions (ASCII chars between '+' and '@', e.g. `:`, `<`, `,`, `/`, `=`)
     for (const sample of [
@@ -757,23 +776,33 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       { id: 'foreign-1', name: 'Hidden Worker', parentBotId: 'peer-1' },
     ]
 
-    // Both mention and botId resolving to same canonical bot -> ok
+    // Both mention and botId resolving to same canonical bot via @<slug> -> ok
     expect(
       resolveTeamMessageTarget({
         senderBotId: 'owner-1',
-        mention: '@QA / Release',
+        mention: '@QA-Release',
         targetBotId: '@qa-release',
         text: 'hello',
         allBots,
       }),
     ).toMatchObject({ ok: true, target: { id: 'sub-1' } })
 
+    // Non-slug display name or canonical ID in team mention -> rejected with @<slug> hint
+    const nonSlug = resolveTeamMessageTarget({
+      senderBotId: 'owner-1',
+      mention: '@QA / Release',
+      text: 'hello',
+      allBots,
+    })
+    expect(nonSlug.ok).toBe(false)
+    if (!nonSlug.ok) expect(nonSlug.reason).toContain('@qa-release')
+
     // Conflicting mention and botId -> self_message
     expect(
       resolveTeamMessageTarget({
         senderBotId: 'owner-1',
-        mention: '@sub-1',
-        targetBotId: '@owner-1',
+        mention: '@qa-release',
+        targetBotId: '@lead',
         text: 'hello',
         allBots,
       }),
@@ -889,7 +918,7 @@ describe('Manager integration: policy + handler + communicationGuard canonical-I
     const subAgentsMd = await fs.readFile(path.join(sub.homeDir, 'AGENTS.md'), 'utf8')
     expect(ownerAgentsMd).toContain(`\`@principal-lead\``)
     expect(ownerAgentsMd).toContain(`\`@${owner.id}\``)
-    expect(ownerAgentsMd).toContain('`@<name-slug>`/`@<id>`')
+    expect(ownerAgentsMd).toContain('`@<slug>` only')
     expect(subAgentsMd).toContain(`\`@qa-release\``)
     expect(subAgentsMd).toContain(`\`@${sub.id}\``)
     expect(subAgentsMd).toContain(`Leader handles: \`@principal-lead\` / \`@${owner.id}\``)
@@ -1073,16 +1102,22 @@ describe('Team-scoped sub-bot visibility, operation-scoped handle metadata, non-
       })
     }
 
-    // 2. Non-self-first resolution in team mentions: when two team members share a name with the sender
-    //    (here suppose a team has sender + 1 other member with same name), sender never collides with itself!
+    // 2. Legacy duplicate team names (sender + another member in the same team sharing a slug):
+    //    Team chat rejects @principal-developer atomically with rename guidance (no @<id> fallback)!
     const sameNameMembers = [
       { id: 'self-bot', name: 'Principal Developer' },
       { id: 'other-bot', name: 'Principal Developer' },
     ]
-    expect(resolveExplicitTeamMention({ rawMention: '@principal-developer', senderBotId: 'self-bot', members: sameNameMembers })).toEqual({
-      ok: true,
-      mention: { botId: 'other-bot', nameAtSend: 'Principal Developer' },
+    const dupTeamMention = resolveExplicitTeamMention({
+      rawMention: '@principal-developer',
+      senderBotId: 'self-bot',
+      members: sameNameMembers,
     })
+    expect(dupTeamMention.ok).toBe(false)
+    if (!dupTeamMention.ok) {
+      expect(dupTeamMention.code).toBe('ambiguous_mention')
+      expect(dupTeamMention.reason).toContain('Rename')
+    }
     // Exact canonical self ID STILL returns self_mention!
     expect(resolveExplicitTeamMention({ rawMention: '@self-bot', senderBotId: 'self-bot', members: sameNameMembers })).toMatchObject({
       ok: false,

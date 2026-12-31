@@ -21,8 +21,10 @@ import {
   DEFAULT_BOT_HOURLY_CALL_BUDGET,
   DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
+  deriveBotNameSlug,
   formatBotNotificationPreview,
   formatTeamEventForReadTool,
+  isReservedTeamMemberSlug,
   isValidBotTeamEventType,
   validateBotUserNotificationInput,
   validateTeamPostArgs,
@@ -756,10 +758,15 @@ export type RespondToTeamMessageResult =
 
 export type ReadTeamToolEvent = BotTeamEvent & {
   actorName: string
+  actorSlug?: string | null
+  actorMention?: string
   summary: string
   rendered: string
   projectedText?: string
+  mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
   replyToAuthorName?: string
+  replyToAuthorSlug?: string | null
+  replyToAuthorMention?: string
   truncated?: boolean
   totalChars?: number
   nextOffset?: number | null
@@ -790,6 +797,8 @@ export type GetTeamEventToolResult =
       at: number
       actorBotId: string
       actorName: string
+      actorSlug?: string | null
+      actorMention?: string
       event: BotTeamEvent
       rendered: string
       content: string
@@ -800,10 +809,12 @@ export type GetTeamEventToolResult =
       truncated: boolean
       hasMore: boolean
       nextOffset: number | null
-      mentions?: Array<BotTeamMention & { displayName: string }>
+      mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
       replyToSeq?: number
       replyToAuthorBotId?: string
       replyToAuthorName?: string
+      replyToAuthorSlug?: string | null
+      replyToAuthorMention?: string
       replyToPreview?: string
       attachments?: BotTeamAttachmentMeta[]
     }
@@ -819,13 +830,17 @@ export interface SearchTeamToolHit {
   at: number
   actorBotId: string
   actorName: string
+  actorSlug?: string | null
+  actorMention?: string
   rank: number | null
   excerpt: string
   summary: string
   replyToSeq?: number
   replyToAuthorBotId?: string
   replyToAuthorName?: string
-  mentions?: Array<BotTeamMention & { displayName: string }>
+  replyToAuthorSlug?: string | null
+  replyToAuthorMention?: string
+  mentions?: Array<BotTeamMention & { slug: string | null; mention: string; displayName: string }>
   attachments?: BotTeamAttachmentMeta[]
   event: BotTeamEvent
 }
@@ -1339,7 +1354,9 @@ function formatTeamDeliveriesSummary(deliveries: readonly TeamDeliveryRecord[]):
   return deliveries
     .map((d) => {
       const mode = d.queued ? 'queued' : 'woken'
-      return `"${d.targetBotName}" (${d.targetBotId}, ${mode}, hop ${d.chain.hops})`
+      const slug = deriveBotNameSlug(d.targetBotName)
+      const label = slug && !isReservedTeamMemberSlug(slug) ? `@${slug}` : `"${d.targetBotName}"`
+      return `${label} (${d.targetBotId}, ${mode}, hop ${d.chain.hops})`
     })
     .join(', ')
 }
@@ -1359,22 +1376,22 @@ export function createPostTeamMessageTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Post a message or reply to your flat bot team using inline @<handle> mentions and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
+      'Post a message or reply to your flat bot team using inline @<slug> mentions only and/or replyToSeq (no recipient property; 0, 1, or N woken recipients)',
     description:
-      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot team, appending one canonical message.posted event to team activity. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline @<handle> mentions in text (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` resolved strictly against current members of your team) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body @handles) are allowed and append to team activity without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_team_message obligation and team_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), ambiguous names, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Use list_bots (scope: "team") to discover team members and team-scoped handles. For answering a team message that triggered your current turn, call respond_to_team_message instead (post_team_message does NOT satisfy an active team response obligation). For private direct exchanges with your team leader, direct team members, or external top-level peers without team events, use message_bot and respond_to_message.',
+      'Post a message (and optionally 1–20 file attachments and/or replyToSeq) to your flat bot team, appending one canonical message.posted event to team activity. Does NOT accept botId, mention, or recipientBotId parameters — recipients are derived exclusively from valid inline `@<slug>` mentions in text (case-insensitive ASCII slug derived from each team member’s unique display name; `@<canonical-id>` when id !== slug, `@Display Name`, and `@"Display Name"` are rejected atomically) and, when replyToSeq is provided, the referenced message.posted event’s author (if active and not self), deduplicated by canonical bot ID. Zero-recipient posts (no replyToSeq and no body `@<slug>` mentions) are allowed and append to team activity without waking any bot. Multi-mention and reply posts wake/queue each deduplicated recipient once with an independent mandatory respond_to_team_message obligation and team_wait task. Self-mentions in text, unknown @tokens (wrap literal @tokens in backticks), legacy duplicate/unsluggable team members, invalid replyToSeq references, fan-out cap violations (default max 10 woken recipients), and guard refusals (profile-configurable hop limit — default 5, 0 = unlimited — cycle detection, and hourly per-bot budgets) fail atomically with zero side effects. Call list_bots (scope: "team") to inspect each team member’s `slug` and `mention` (`@<slug>`). For answering a team message that triggered your current turn, call respond_to_team_message instead (post_team_message does NOT satisfy an active team response obligation). For private direct exchanges with your team leader, direct team members, or external top-level peers without team events, use message_bot and respond_to_message.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'The message text to post to the team. Mention zero, one, or more same-team members inline using `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` (wrap literal @tokens in backticks). May be empty only when attachments are provided.',
+            'The message text to post to the team. Mention zero, one, or more same-team members inline using `@<slug>` only (case-insensitive; call list_bots(scope: "team") to see each teammate’s `@<slug>`; wrap literal @tokens in backticks). May be empty only when attachments are provided.',
         },
         replyToSeq: {
           type: 'integer',
           minimum: 1,
           description:
-            'Optional positive integer seq of an existing message.posted event in your team to reply to. Wakes/queues that event’s author (if active and not self) alongside any inline @<handle> mentions (deduplicated).',
+            'Optional positive integer seq of an existing message.posted event in your team to reply to. Wakes/queues that event’s author (if active and not self) alongside any inline `@<slug>` mentions (deduplicated).',
         },
         attachments: {
           type: 'array',
@@ -1477,14 +1494,14 @@ export function createRespondToTeamMessageTool(options: {
     promptSnippet:
       'Respond to the team message that triggered your current turn (auto-replies to its seq) or close silently with { noResponse: true }',
     description:
-      'Mandatory response tool for team-triggered turns. Every woken recipient of a team message (replied-to author and every body-mentioned bot, including FYI mentions) MUST call respond_to_team_message before normal settlement — plain assistant text is NEVER auto-published to the team and does NOT satisfy the obligation, and post_team_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering team event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline @<handle> mentions in text, deduplicated) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different team event during your turn, use post_team_message instead. Returns an error outside an active team-message turn or after already responding on this turn.',
+      'Mandatory response tool for team-triggered turns. Every woken recipient of a team message (replied-to author and every body-mentioned bot, including FYI mentions) MUST call respond_to_team_message before normal settlement — plain assistant text is NEVER auto-published to the team and does NOT satisfy the obligation, and post_team_message does NOT satisfy the obligation either. Does NOT accept replyToSeq, botId, mention, or recipientBotId: the triggering team event seq is bound automatically from your active turn context. Call with EITHER { text?, attachments? } (automatically threads a reply with replyToSeq = triggering seq, waking the triggering event’s author if active plus any inline `@<slug>` mentions in text — call list_bots(scope: "team") for teammate slugs — deduplicated) OR { noResponse: true } to close your obligation silently without posting, waking anyone, or consuming hop/budget limits. To reply to a different team event during your turn, use post_team_message instead. Returns an error outside an active team-message turn or after already responding on this turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            'Team reply text to post (may include inline `@<handle>` mentions; omit when noResponse is true; may be empty only when attachments are provided).',
+            'Team reply text to post (may include inline `@<slug>` mentions only; omit when noResponse is true; may be empty only when attachments are provided).',
         },
         attachments: {
           type: 'array',
@@ -1781,6 +1798,8 @@ export function createGetTeamEventTool(options: {
           at: result.at,
           actorBotId: result.actorBotId,
           actorName: result.actorName,
+          ...(result.actorSlug !== undefined ? { actorSlug: result.actorSlug } : {}),
+          ...(result.actorMention ? { actorMention: result.actorMention } : {}),
           content: result.content,
           offset: result.offset,
           maxChars: result.maxChars,
@@ -1793,6 +1812,8 @@ export function createGetTeamEventTool(options: {
           ...(result.replyToSeq !== undefined ? { replyToSeq: result.replyToSeq } : {}),
           ...(result.replyToAuthorBotId ? { replyToAuthorBotId: result.replyToAuthorBotId } : {}),
           ...(result.replyToAuthorName ? { replyToAuthorName: result.replyToAuthorName } : {}),
+          ...(result.replyToAuthorSlug !== undefined ? { replyToAuthorSlug: result.replyToAuthorSlug } : {}),
+          ...(result.replyToAuthorMention ? { replyToAuthorMention: result.replyToAuthorMention } : {}),
           ...(result.replyToPreview ? { replyToPreview: result.replyToPreview } : {}),
           ...(result.attachments ? { attachments: result.attachments } : {}),
           event: result.event,
@@ -1999,7 +2020,8 @@ export function createSearchTeamTool(options: {
         const ts = new Date(hit.at).toISOString()
         const replyPart = hit.replyToSeq !== undefined ? ` (reply to #${hit.replyToSeq})` : ''
         const snippet = hit.excerpt.replace(/\s+/g, ' ').trim()
-        return `#${hit.seq} [${hit.type}] (${ts}) ${hit.actorName}${replyPart}: ${snippet}`
+        const actorLabel = hit.actorMention || hit.actorName
+        return `#${hit.seq} [${hit.type}] (${ts}) ${actorLabel}${replyPart}: ${snippet}`
       })
       return {
         text: `Team ${result.teamId} — ${result.totalReturned} matching ${result.totalReturned === 1 ? 'event' : 'events'}:\n${lines.join('\n')}\nUse get_team_event({ seq }) to read full event content.`,

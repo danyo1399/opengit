@@ -1110,7 +1110,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === leadId && message.includes('DISPATCH')) {
-          await callTool('post_team_message', { text: `@${childId} Run smoke audit.` })
+          await callTool('post_team_message', { text: '@worker Run smoke audit.' })
           emit({ type: 'text', delta: 'Delegated to child.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })

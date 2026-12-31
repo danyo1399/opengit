@@ -148,7 +148,7 @@ async function startMetricsStandInAi() {
                         function: {
                           name: 'post_team_message',
                           arguments: JSON.stringify({
-                            text: `@${subBotId} SUB_WORK_E2E finish the child task.`,
+                            text: '@subworker SUB_WORK_E2E finish the child task.',
                           }),
                         },
                       },

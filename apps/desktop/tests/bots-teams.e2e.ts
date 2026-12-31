@@ -17,6 +17,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { AgentModelInfo } from '../src/shared/agentChat'
@@ -468,18 +469,25 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(await roster.textContent()).toContain('Team Leader')
     expect(await roster.textContent()).toContain('Analyst')
     expect(await roster.textContent()).toContain('Scribe')
+    expect(await roster.getByTestId('team-participant-slug').allTextContents()).toEqual([
+      '@team-leader',
+      '@analyst',
+      '@scribe',
+    ])
+    expect(await botsPage.locator('[data-testid="bot-members-view"] [style]').count()).toBe(0)
 
     // Navigating Back from Members opens the messages-only Team sub-view and clears the unseen activity dot.
     await botsPage.getByTestId('bot-members-back').click()
     await botsPage.getByTestId('bot-team-view').waitFor()
     await expect.poll(() => botsPage.getByTestId('bot-team-activity-dot').count()).toBe(0)
     expect(await botsPage.getByTestId('bot-team-readonly-badge').textContent()).toContain('Read-only')
+    expect(await botsPage.locator('[data-testid="bot-team-view"] [style]').count()).toBe(0)
     // Team sub-view is messages-only: zero participant roster, deleted toggle, or transcript drawer DOM.
     expect(await botsPage.getByTestId('bot-team-participants').count()).toBe(0)
     expect(await botsPage.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
     expect(await botsPage.getByTestId('bot-team-transcript-drawer').count()).toBe(0)
 
-    // Chronological event stream renders multi-mention post (@Analyst + @Scribe), reply context (#replyToSeq + preview),
+    // Chronological event stream renders multi-mention post (@analyst + @scribe), reply context (#replyToSeq + preview),
     // zero-mention announcement (0 mention chips), and lifecycle-only bot.turn.settled.
     const stream = botsPage.getByTestId('bot-team-events')
     await stream.locator('[data-testid="bot-team-event"][data-event-type="message.posted"]').first().waitFor()
@@ -488,9 +496,10 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
       .locator('[data-testid="bot-team-event"][data-event-type="message.posted"]')
       .filter({ hasText: 'TEAM_TASK_TOKEN_77', hasNotText: 'ANALYST_TEAM_REPLY_42' })
     await multiMentionEvent.waitFor()
+    expect(await multiMentionEvent.textContent()).toContain('@team-leader')
     expect(await multiMentionEvent.getByTestId('bot-team-mention').allTextContents()).toEqual([
-      '@Analyst',
-      '@Scribe',
+      '@analyst',
+      '@scribe',
     ])
 
     const replyEvent = stream
@@ -499,7 +508,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await replyEvent.waitFor()
     const replyCtx = replyEvent.getByTestId('bot-team-reply-context')
     await replyCtx.waitFor()
-    expect(await replyCtx.textContent()).toContain('Team Leader')
+    expect(await replyCtx.textContent()).toContain('@team-leader')
     expect(await replyCtx.textContent()).toContain('TEAM_TASK_TOKEN_77')
 
     const zeroMentionEvent = stream
@@ -843,9 +852,10 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
 
     const rwMulti = rwStream.locator(`[data-testid="bot-team-event"][data-seq="${multiEv.seq}"]`)
     await rwMulti.waitFor()
+    expect(await rwMulti.textContent()).toContain('@remote-owner')
     expect(await rwMulti.getByTestId('bot-team-mention').allTextContents()).toEqual([
-      '@Hidden Worker 1',
-      '@Hidden Worker 2',
+      '@hidden-worker-1',
+      '@hidden-worker-2',
     ])
 
     const rwReply = rwStream
@@ -855,7 +865,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     const rwReplyCtx = rwReply.getByTestId('bot-team-reply-context')
     await rwReplyCtx.waitFor()
     expect(await rwReplyCtx.textContent()).toContain(`#${multiEv.seq}`)
-    expect(await rwReplyCtx.textContent()).toContain('Remote Owner')
+    expect(await rwReplyCtx.textContent()).toContain('@remote-owner')
     // Local filesystem paths must be stripped in both body and replyToPreview!
     expect(await rwStream.textContent()).not.toContain('/Users/alice/private')
 
@@ -872,7 +882,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
         replyToAuthorBotId: owner.id,
         replyToAuthorNameAtSend: 'Remote Owner',
         replyToPreview: 'REMOTE_ZERO_MENTION_NOTE',
-        text: 'LIVE_SSE_REPLY_TOKEN @"Hidden Worker 1" confirmed.',
+        text: 'LIVE_SSE_REPLY_TOKEN @hidden-worker-1 confirmed.',
       },
       at: Date.now() + 40,
     })
@@ -884,7 +894,7 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     const rwLive = rwStream.locator(`[data-testid="bot-team-event"][data-seq="${liveReplyEv.seq}"]`)
     await rwLive.waitFor({ timeout: 10_000 })
     expect(await rwLive.getByTestId('bot-team-reply-context').textContent()).toContain(`#${zeroEv.seq}`)
-    expect(await rwLive.getByTestId('bot-team-mention').allTextContents()).toEqual(['@Hidden Worker 1'])
+    expect(await rwLive.getByTestId('bot-team-mention').allTextContents()).toEqual(['@hidden-worker-1'])
 
     // Team view is messages-only (zero roster/deleted-toggle DOM) while keeping participant-backed attribution & mentions.
     expect(await page.getByTestId('bot-team-participants').count()).toBe(0)
@@ -900,6 +910,12 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     expect(await rwRoster.textContent()).toContain('Members (3)')
     expect(await rwRoster.textContent()).toContain('Team leader')
     expect(await rwRoster.textContent()).toContain('Team member')
+    expect(await rwRoster.getByTestId('team-participant-slug').allTextContents()).toEqual([
+      '@remote-owner',
+      '@hidden-worker-1',
+      '@hidden-worker-2',
+    ])
+    expect(await page.locator('[data-testid="bot-members-view"] [style]').count()).toBe(0)
     expect(await rwRoster.getByTestId('bot-team-show-deleted-toggle').count()).toBe(0)
 
     // Delete sub1 via UI delete button in Remote Web Members roster.
@@ -1355,5 +1371,176 @@ describe('Bots: flat event-sourced teams (Desktop & Remote Web E2E)', () => {
     await botsPage.getByTestId('bot-team-view').waitFor()
     await botsPage.getByTestId('bot-team-back').click()
     await botsPage.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
+  })
+
+  test('enforces unique team slugs, live-projects renamed @<slug> across historical events, and surfaces legacy collision banners on Remote Web (#238)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-slug-identity-e2e-'))
+    cleanups.push(() => fs.rm(dir, { recursive: true, force: true }))
+
+    const TEST_MODEL: AgentModelInfo = {
+      provider: 'standin',
+      providerName: 'Stand-in',
+      id: 'stand-in',
+      name: 'Stand-in Model',
+      images: false,
+    }
+    const fakeBackend: AiBackend = {
+      async listCatalogProviders() { return [] },
+      async listAvailableModels() { return [TEST_MODEL] },
+      async listChatModels() { return [TEST_MODEL] },
+      async resolveModel() { return TEST_MODEL },
+      async complete() { throw new Error('unused') },
+      async runReadOnlyTask() { throw new Error('unused') },
+      async syncSettings() {},
+      async createChatSession() { throw new Error('unused') },
+      shutdown() {},
+    }
+
+    const eventBus = createEventBus()
+    const botsMgr = createBotsApi({
+      backend: fakeBackend,
+      dataDir: () => dir,
+      eventBus,
+    })
+
+    const leader = await botsMgr.api.create({ name: 'Release Leader', about: 'Leads releases.' })
+    const qaBot = await botsMgr.api.create({ name: 'QA Bot', about: 'Runs QA.', parentBotId: leader.id })
+    const docsBot = await botsMgr.api.create({ name: 'Docs Bot', about: 'Writes docs.', parentBotId: leader.id })
+
+    // Seed a historical team message mentioning QA Bot via canonical ID.
+    const db = botsMgr.getDb()!
+    const histEv = db.appendTeamEvent({
+      teamId: leader.id,
+      type: 'message.posted',
+      actorBotId: leader.id,
+      payload: {
+        senderBotId: leader.id,
+        senderNameAtSend: 'Release Leader',
+        mentions: [{ botId: qaBot.id, nameAtSend: 'QA Bot' }],
+        text: '@qa-bot run pre-release checks.',
+      },
+      at: Date.now() + 10,
+    })
+
+    // Seed a second team with legacy colliding + unsluggable rows via raw SQL (simulating pre-upgrade DB).
+    const legacyLeader = await botsMgr.api.create({ name: 'Legacy Lead', about: 'Legacy team.' })
+    const legacySub1 = await botsMgr.api.create({ name: 'Legacy Alpha', about: 'Alpha.', parentBotId: legacyLeader.id })
+    const legacySub2 = await botsMgr.api.create({ name: 'Legacy Beta', about: 'Beta.', parentBotId: legacyLeader.id })
+    const legacySub3 = await botsMgr.api.create({ name: 'Legacy Gamma', about: 'Gamma.', parentBotId: legacyLeader.id })
+    const rawDb = new DatabaseSync(path.join(dir, 'bots.sqlite'))
+    try {
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('QA-Bot', legacySub1.id)
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('QA Bot', legacySub2.id)
+      rawDb.prepare('UPDATE bots SET name = ? WHERE id = ?').run('🤖✨', legacySub3.id)
+    } finally {
+      rawDb.close()
+    }
+
+    const server = createRemoteWebServer({
+      bots: botsMgr.api,
+      getBotHomeDir: (id) => botsMgr.getBotContext(id)?.homeDir ?? null,
+      eventBus,
+      dataDir: () => dir,
+      webDistDir: path.join(buildDir, 'remote-web'),
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    cleanups.push(async () => {
+      await server.close()
+      await botsMgr.shutdown()
+      eventBus.dispose()
+    })
+
+    const status = await server.start()
+    const { apiKey } = await server.api.generateApiKey()
+    browser = await chromium.launch({ headless: true })
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const page = await context.newPage()
+    const cspViolations: string[] = []
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+        cspViolations.push(msg.text())
+      }
+    })
+
+    await page.goto(status.url!)
+    await page.getByTestId('remote-login-key').fill(apiKey)
+    await page.getByTestId('remote-login-submit').click()
+    await page.getByTestId('bots-list').waitFor()
+
+    // 1. Open Release Leader -> Team -> verify initial projected @qa-bot mention chip.
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${leader.id}"]`).click()
+    await page.getByTestId('bot-team-toggle').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    const histRow = page.locator(`[data-testid="bot-team-event"][data-seq="${histEv.seq}"]`)
+    await histRow.waitFor()
+    expect(await histRow.getByTestId('bot-team-mention').allTextContents()).toEqual(['@qa-bot'])
+
+    // 2. Open QA Bot detail via Members -> Edit dialog rejects duplicate slug, reserved "all", and emoji-only name, then accepts a valid rename.
+    await page.getByTestId('bot-members-toggle').click()
+    await page.getByTestId('bot-members-view').waitFor()
+    const qaRow = page.locator(`[data-testid="bot-team-participant"][data-bot-id="${qaBot.id}"]`)
+    await qaRow.locator('button.rw-team__participant-btn').click()
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-edit').click()
+    const dialog = page.getByTestId('bot-form-dialog')
+    await dialog.waitFor()
+
+    // Duplicate derived slug ("Docs-Bot" collides with "Docs Bot" / @docs-bot)
+    await dialog.getByTestId('bot-dialog-name').fill('Docs-Bot')
+    await dialog.getByTestId('bot-dialog-submit').click()
+    await dialog.getByTestId('bot-dialog-error').waitFor()
+    expect(await dialog.getByTestId('bot-dialog-error').textContent()).toMatch(/docs-bot|Docs Bot/i)
+
+    // Reserved "all"
+    await dialog.getByTestId('bot-dialog-name').fill('All')
+    await dialog.getByTestId('bot-dialog-submit').click()
+    expect(await dialog.getByTestId('bot-dialog-error').textContent()).toMatch(/reserved|@all/i)
+
+    // Unsluggable emoji-only name
+    await dialog.getByTestId('bot-dialog-name').fill('🤖🚀')
+    await dialog.getByTestId('bot-dialog-submit').click()
+    expect(await dialog.getByTestId('bot-dialog-error').textContent()).toMatch(/ASCII|letter|number|slug/i)
+
+    // Valid rename -> "Release QA" -> closes dialog
+    await dialog.getByTestId('bot-dialog-name').fill('Release QA')
+    await dialog.getByTestId('bot-dialog-submit').click()
+    await expect.poll(() => page.getByTestId('bot-form-dialog').count()).toBe(0)
+
+    // Navigate back to Leader -> Team -> historical event now projects @release-qa while keeping canonical botId!
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${leader.id}"]`).click()
+    await page.getByTestId('bot-team-toggle').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    await expect
+      .poll(async () => await histRow.getByTestId('bot-team-mention').allTextContents())
+      .toEqual(['@release-qa'])
+    expect(
+      await histRow.getByTestId('bot-team-mention').first().getAttribute('data-bot-id'),
+    ).toBe(qaBot.id)
+    // Docs Bot untouched
+    expect(docsBot.id).toBeTruthy()
+
+    // 3. Switch to Legacy Lead -> both Team and Members surface collision banners & per-member warnings with 0 inline styles!
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${legacyLeader.id}"]`).click()
+    await page.getByTestId('bot-team-toggle').click()
+    await page.getByTestId('bot-team-view').waitFor()
+    const teamBanner = page.getByTestId('bot-team-name-collision-banner')
+    await teamBanner.waitFor()
+    const teamBannerText = (await teamBanner.textContent()) ?? ''
+    expect(teamBannerText).toContain('qa-bot')
+    expect(teamBannerText).toContain('🤖✨')
+    expect(await page.locator('[data-testid="bot-team-view"] [style]').count()).toBe(0)
+
+    await page.getByTestId('bot-members-toggle').click()
+    await page.getByTestId('bot-members-view').waitFor()
+    const membersBanner = page.getByTestId('bot-members-name-collision-banner')
+    await membersBanner.waitFor()
+    expect(await page.getByTestId('team-participant-slug-warning').count()).toBe(3)
+    expect(await page.locator('[data-testid="bot-members-view"] [style]').count()).toBe(0)
+
+    expect(cspViolations).toEqual([])
+    expect(pageErrors).toEqual([])
   })
 })

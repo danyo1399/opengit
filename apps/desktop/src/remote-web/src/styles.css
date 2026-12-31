@@ -6017,6 +6017,14 @@ body,
   gap: 2px;
 }
 
+.rw-team__participant-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
 .rw-team__participant-name {
   font-size: 13.5px;
   font-weight: 600;
@@ -6024,6 +6032,62 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rw-team__participant-slug {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.rw-team__participant-slug-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning, #d97706);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rw-team__collision-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning, #d97706) 12%, var(--bg-panel));
+  color: var(--text-strong);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.rw-team__collision-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warning, #d97706);
+}
+
+.rw-team__collision-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rw-team__collision-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
 }
 
 .rw-team__participant-meta {
@@ -6167,8 +6231,14 @@ body,
 }
 
 .rw-team__event-actor {
+  font-family: var(--font-mono, monospace);
   font-weight: 600;
   color: var(--text-strong);
+}
+
+.rw-team__event-display-name {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .rw-team__event-arrow {

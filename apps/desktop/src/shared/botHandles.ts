@@ -194,8 +194,297 @@ export function parseBotTargetInput(
   }
 }
 
-function normalizeDisplayNameKey(name: string): string {
+export function normalizeDisplayNameKey(name: string): string {
   return name.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/**
+ * Reserved team-chat slugs that cannot be claimed as a bot's derived team `@<slug>`
+ * so they can never shadow reserved team broadcast tokens (e.g. `@all`).
+ */
+export const RESERVED_TEAM_MEMBER_SLUGS: ReadonlySet<string> = new Set(['all'])
+
+/** Return true iff `slugValue` is a reserved team-chat slug (case-insensitive). */
+export function isReservedTeamMemberSlug(slugValue: string | null | undefined): boolean {
+  if (typeof slugValue !== 'string') return false
+  const normalized = slugValue.trim().toLowerCase()
+  return normalized.length > 0 && RESERVED_TEAM_MEMBER_SLUGS.has(normalized)
+}
+
+export type TeamMemberNameValidationErrorCode =
+  | 'empty_slug'
+  | 'reserved_slug'
+  | 'duplicate_name'
+  | 'duplicate_slug'
+  | 'collides_with_bot_id'
+
+export type TeamMemberNameValidationResult =
+  | {
+      ok: true
+      slug: string
+      mention: string
+      normalizedName: string
+    }
+  | {
+      ok: false
+      code: TeamMemberNameValidationErrorCode
+      reason: string
+      slug: string | null
+      conflictingBotId?: string
+      conflictingBotName?: string
+      conflictingBotSlug?: string | null
+    }
+
+/** Typed error carrying structured team member name/slug conflict details across create/rename boundaries. */
+export class TeamNameConflictError extends Error {
+  readonly code: TeamMemberNameValidationErrorCode
+  readonly slug: string | null
+  readonly conflictingBotId?: string
+  readonly conflictingBotName?: string
+  readonly conflictingBotSlug?: string | null
+
+  constructor(result: Extract<TeamMemberNameValidationResult, { ok: false }>) {
+    super(result.reason)
+    this.name = 'TeamNameConflictError'
+    this.code = result.code
+    this.slug = result.slug
+    this.conflictingBotId = result.conflictingBotId
+    this.conflictingBotName = result.conflictingBotName
+    this.conflictingBotSlug = result.conflictingBotSlug
+  }
+}
+
+function formatConflictMemberLabel(member: Pick<BotHandleNode, 'id' | 'name'>): string {
+  const display = member.name?.trim() || member.id
+  const memberSlug = deriveBotNameSlug(member.name)
+  if (memberSlug && !isReservedTeamMemberSlug(memberSlug)) {
+    return `"${display}" (@${memberSlug})`
+  }
+  return `"${display}" (${formatBotHandle(member.id)})`
+}
+
+/**
+ * Validate all team-scoped naming invariants for a create or rename within a flat team
+ * (team leader + direct sub-bots):
+ * 1. Non-empty ASCII derived slug via `deriveBotNameSlug` (rejects emoji-only / CJK-only names).
+ * 2. Not a reserved team slug (e.g. `all` for `@all`).
+ * 3. Unique normalized display name (`normalizeDisplayNameKey`) within the team.
+ * 4. Unique derived slug within the team.
+ * 5. Derived slug must not equal another team member's canonical `botId` (own slug === own ID is allowed).
+ *
+ * Excludes `excludeBotId` on rename so self-renames changing only case/punctuation succeed.
+ */
+export function validateTeamMemberNameUniqueness(input: {
+  name: string
+  teamMembers: ReadonlyArray<Pick<BotHandleNode, 'id' | 'name'>>
+  excludeBotId?: string | null
+}): TeamMemberNameValidationResult {
+  const trimmed = input.name.trim()
+  const derivedSlug = deriveBotNameSlug(trimmed)
+  if (!derivedSlug) {
+    return {
+      ok: false,
+      code: 'empty_slug',
+      slug: null,
+      reason:
+        'Bot name must include at least one ASCII letter or digit (a-z, 0-9) so a valid @<slug> team mention handle can be derived.',
+    }
+  }
+  if (isReservedTeamMemberSlug(derivedSlug)) {
+    return {
+      ok: false,
+      code: 'reserved_slug',
+      slug: derivedSlug,
+      reason: `The name "${trimmed}" derives reserved team handle "@${derivedSlug}", which is reserved for team broadcasts. Choose a different name.`,
+    }
+  }
+
+  const normalizedName = normalizeDisplayNameKey(trimmed)
+  const excludeId = input.excludeBotId?.trim() || null
+
+  for (const member of input.teamMembers) {
+    if (excludeId && member.id === excludeId) continue
+    const memberName = member.name?.trim() ?? ''
+    const memberSlug = deriveBotNameSlug(memberName)
+    const memberLabel = formatConflictMemberLabel(member)
+
+    if (memberName && normalizeDisplayNameKey(memberName) === normalizedName) {
+      return {
+        ok: false,
+        code: 'duplicate_name',
+        slug: derivedSlug,
+        conflictingBotId: member.id,
+        conflictingBotName: memberName,
+        conflictingBotSlug: memberSlug,
+        reason: `This team already has a member named ${memberLabel}. Choose a unique display name within the team.`,
+      }
+    }
+
+    if (memberSlug && memberSlug === derivedSlug) {
+      return {
+        ok: false,
+        code: 'duplicate_slug',
+        slug: derivedSlug,
+        conflictingBotId: member.id,
+        conflictingBotName: memberName || member.id,
+        conflictingBotSlug: memberSlug,
+        reason: `Name "${trimmed}" derives team handle @${derivedSlug}, which conflicts with team member ${memberLabel}. Choose a name with a unique @<slug> within the team.`,
+      }
+    }
+
+    if (member.id.toLowerCase() === derivedSlug) {
+      return {
+        ok: false,
+        code: 'collides_with_bot_id',
+        slug: derivedSlug,
+        conflictingBotId: member.id,
+        conflictingBotName: memberName || member.id,
+        conflictingBotSlug: memberSlug,
+        reason: `Name "${trimmed}" derives team handle @${derivedSlug}, which collides with another team member’s canonical ID (${memberLabel}). Choose a different name.`,
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    slug: derivedSlug,
+    mention: `@${derivedSlug}`,
+    normalizedName,
+  }
+}
+
+export type TeamNameCollisionKind =
+  | 'empty_slug'
+  | 'reserved_slug'
+  | 'duplicate_name'
+  | 'duplicate_slug'
+  | 'collides_with_bot_id'
+
+export interface TeamNameCollisionIssue {
+  botId: string
+  botName: string
+  slug: string | null
+  kind: TeamNameCollisionKind
+  conflictingBotIds: string[]
+  message: string
+}
+
+export interface TeamNameCollisionReport {
+  hasCollisions: boolean
+  issues: TeamNameCollisionIssue[]
+  affectedBotIds: string[]
+  issuesByBotId: Record<string, TeamNameCollisionIssue[]>
+}
+
+/**
+ * Non-destructively detect legacy team naming issues across a team's live members
+ * (duplicate display names, duplicate derived slugs, unsluggable emoji/CJK-only names,
+ * reserved `@all` slugs, or slugs colliding with another team member's canonical `botId`).
+ */
+export function findTeamNameCollisions(
+  teamMembers: ReadonlyArray<Pick<BotHandleNode, 'id' | 'name'>>,
+): TeamNameCollisionReport {
+  const byNormalizedName = new Map<string, Array<Pick<BotHandleNode, 'id' | 'name'>>>()
+  const bySlug = new Map<string, Array<Pick<BotHandleNode, 'id' | 'name'>>>()
+  const byIdLower = new Map<string, Pick<BotHandleNode, 'id' | 'name'>>()
+
+  for (const member of teamMembers) {
+    byIdLower.set(member.id.toLowerCase(), member)
+    const trimmed = member.name?.trim() ?? ''
+    if (trimmed) {
+      const nameKey = normalizeDisplayNameKey(trimmed)
+      const list = byNormalizedName.get(nameKey)
+      if (list) list.push(member)
+      else byNormalizedName.set(nameKey, [member])
+    }
+    const derived = deriveBotNameSlug(trimmed)
+    if (derived) {
+      const list = bySlug.get(derived)
+      if (list) list.push(member)
+      else bySlug.set(derived, [member])
+    }
+  }
+
+  const issues: TeamNameCollisionIssue[] = []
+  const issuesByBotId: Record<string, TeamNameCollisionIssue[]> = {}
+  const addIssue = (issue: TeamNameCollisionIssue) => {
+    issues.push(issue)
+    if (!issuesByBotId[issue.botId]) issuesByBotId[issue.botId] = []
+    issuesByBotId[issue.botId].push(issue)
+  }
+
+  for (const member of teamMembers) {
+    const botName = member.name?.trim() || member.id
+    const derived = deriveBotNameSlug(member.name)
+
+    if (!derived) {
+      addIssue({
+        botId: member.id,
+        botName,
+        slug: null,
+        kind: 'empty_slug',
+        conflictingBotIds: [],
+        message: `"${botName}" has no ASCII @<slug> for team chat mentions; rename it to include at least one ASCII letter or digit.`,
+      })
+      continue
+    }
+
+    if (isReservedTeamMemberSlug(derived)) {
+      addIssue({
+        botId: member.id,
+        botName,
+        slug: derived,
+        kind: 'reserved_slug',
+        conflictingBotIds: [],
+        message: `"${botName}" derives reserved team handle "@${derived}"; rename it so it does not conflict with "@${derived}".`,
+      })
+      continue
+    }
+
+    const nameKey = normalizeDisplayNameKey(botName)
+    const sameName = (byNormalizedName.get(nameKey) ?? []).filter((m) => m.id !== member.id)
+    const sameSlug = (bySlug.get(derived) ?? []).filter((m) => m.id !== member.id)
+
+    if (sameName.length > 0) {
+      addIssue({
+        botId: member.id,
+        botName,
+        slug: derived,
+        kind: 'duplicate_name',
+        conflictingBotIds: sameName.map((m) => m.id),
+        message: `"${botName}" (@${derived}) duplicates another team member’s display name; rename one of them to restore team @<slug> mentions.`,
+      })
+    } else if (sameSlug.length > 0) {
+      const others = sameSlug.map((m) => `"${m.name?.trim() || m.id}"`).join(', ')
+      addIssue({
+        botId: member.id,
+        botName,
+        slug: derived,
+        kind: 'duplicate_slug',
+        conflictingBotIds: sameSlug.map((m) => m.id),
+        message: `"${botName}" derives duplicate team handle "@${derived}" shared with ${others}; rename one of them to restore team @<slug> mentions.`,
+      })
+    }
+
+    const idOwner = byIdLower.get(derived)
+    if (idOwner && idOwner.id !== member.id) {
+      addIssue({
+        botId: member.id,
+        botName,
+        slug: derived,
+        kind: 'collides_with_bot_id',
+        conflictingBotIds: [idOwner.id],
+        message: `"${botName}" derives team handle "@${derived}", which collides with team member "${idOwner.name?.trim() || idOwner.id}"’s canonical ID; rename it to restore team @<slug> mentions.`,
+      })
+    }
+  }
+
+  return {
+    hasCollisions: issues.length > 0,
+    issues,
+    affectedBotIds: Object.keys(issuesByBotId),
+    issuesByBotId,
+  }
 }
 
 function resolveTeamIdInternal(
@@ -315,7 +604,7 @@ export function computeBotHandleMetadata(
   const targetIdLower = target.id.toLowerCase()
   const rawSlug = deriveBotNameSlug(target.name)
 
-  if (!rawSlug) {
+  if (!rawSlug || isReservedTeamMemberSlug(rawSlug)) {
     return {
       handle,
       nameHandle: null,

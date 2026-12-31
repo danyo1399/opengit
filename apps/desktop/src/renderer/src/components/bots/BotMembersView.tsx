@@ -24,6 +24,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react'
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUpRight,
@@ -47,7 +48,10 @@ import {
 } from '@shared/transcriptProjection'
 import {
   cliBotHarnessDisplayName,
+  deriveBotNameSlug,
+  findTeamNameCollisions,
   formatBotActiveTasksTooltip,
+  isReservedTeamMemberSlug,
   resolveQuoteAuthorLabel,
   selectTeamRosterParticipants,
   type BotAvatarColorId,
@@ -774,6 +778,24 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
 
   const botsById = useMemo(() => new Map(allBots.map((b) => [b.id, b])), [allBots])
   const participants = detail?.participants ?? []
+  const teamCollisions = useMemo(() => {
+    if (detail?.nameCollisions && detail.nameCollisions.length > 0) {
+      return detail.nameCollisions
+    }
+    const liveMembers = participants
+      .filter((p) => p.status !== 'left')
+      .map((p) => ({ id: p.botId, name: p.name }))
+    if (liveMembers.length === 0) return []
+    return findTeamNameCollisions(liveMembers).issues
+  }, [detail?.nameCollisions, participants])
+  const collisionsByBotId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const issue of teamCollisions) {
+      const prev = map.get(issue.botId)
+      map.set(issue.botId, prev ? `${prev} ${issue.message}` : issue.message)
+    }
+    return map
+  }, [teamCollisions])
   const showDeletedForTeam = showDeletedTeamId === bot.id
   const roster = useMemo(
     () => selectTeamRosterParticipants(participants, { showDeleted: showDeletedForTeam }),
@@ -877,6 +899,23 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         aria-label="Team members"
         data-testid="bot-team-participants"
       >
+        {teamCollisions.length > 0 && (
+          <div
+            className="og-bots__team-collision-banner"
+            role="alert"
+            data-testid="bot-members-name-collision-banner"
+          >
+            <AlertTriangle className="og-bots__team-collision-icon" aria-hidden />
+            <div className="og-bots__team-collision-body">
+              <strong>Team member @slug conflict</strong>
+              <ul className="og-bots__team-collision-list">
+                {teamCollisions.map((issue, idx) => (
+                  <li key={`${issue.botId}-${issue.kind}-${idx}`}>{issue.message}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
         {error && (
           <div className="og-chat__notice og-chat__notice--error">
             {error}{' '}
@@ -919,6 +958,15 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                 const summary = botsById.get(p.botId)
                 const isCliParticipant = summary?.backend === 'cli-agent'
                 const unreadCount = summary?.unread ?? 0
+                const collisionWarning = !isLeft
+                  ? (p.nameCollisionWarning ?? collisionsByBotId.get(p.botId) ?? null)
+                  : null
+                const memberMention = (() => {
+                  if (p.mention !== undefined) return p.mention
+                  if (collisionWarning) return null
+                  const derived = deriveBotNameSlug(p.name)
+                  return derived && !isReservedTeamMemberSlug(derived) ? `@${derived}` : null
+                })()
                 return (
                   <li
                     key={p.botId}
@@ -943,7 +991,27 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                     >
                       <BotAvatar bot={participantAvatarSubject(p)} size="sm" />
                       <span className="og-bots__team-participant-info">
-                        <span className="og-bots__team-participant-name">{p.name}</span>
+                        <span className="og-bots__team-participant-name-row">
+                          <span className="og-bots__team-participant-name">{p.name}</span>
+                          {memberMention && (
+                            <span
+                              className="og-bots__team-participant-slug"
+                              data-testid="team-participant-slug"
+                            >
+                              {memberMention}
+                            </span>
+                          )}
+                          {collisionWarning && (
+                            <span
+                              className="og-bots__team-participant-slug-warning"
+                              data-testid="team-participant-slug-warning"
+                              title={collisionWarning}
+                            >
+                              <AlertTriangle className="og-bots__team-warning-icon" aria-hidden />
+                              <span>Rename needed</span>
+                            </span>
+                          )}
+                        </span>
                         <span className="og-bots__team-participant-meta">
                           <span className="og-bots__team-role-tag">
                             {p.role === 'leader' ? 'Team leader' : 'Team member'}

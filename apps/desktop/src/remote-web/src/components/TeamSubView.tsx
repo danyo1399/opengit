@@ -27,12 +27,15 @@ import {
   X,
 } from 'lucide-react'
 import {
+  deriveBotNameSlug,
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
+  findTeamNameCollisions,
   formatBotMessageTime,
+  isReservedTeamMemberSlug,
   projectTeamMessageText,
-  resolveTeamDisplayName,
   resolveTeamEventMentionsForDisplay,
+  resolveTeamMemberAttribution,
   type BotAvatarColorId,
   type BotTeamEvent,
   type BotTeamEventFilter,
@@ -161,6 +164,16 @@ export function TeamSubView({
 
   const participants = detail?.participants ?? []
   const participantsById = useMemo(() => new Map(participants.map((p) => [p.botId, p])), [participants])
+  const teamCollisions = useMemo(() => {
+    if (detail?.nameCollisions && detail.nameCollisions.length > 0) {
+      return detail.nameCollisions
+    }
+    const liveMembers = participants
+      .filter((p) => p.status !== 'left')
+      .map((p) => ({ id: p.botId, name: p.name }))
+    if (liveMembers.length === 0) return []
+    return findTeamNameCollisions(liveMembers).issues
+  }, [detail?.nameCollisions, participants])
 
   const handleLoadOlder = useCallback(async () => {
     if (!detail || !detail.hasMore || detail.oldestSeq === null || loadingOlder) return
@@ -181,25 +194,29 @@ export function TeamSubView({
     const timeText = formatBotMessageTime(ev.at)
     switch (ev.type) {
       case 'message.posted': {
-        const senderName = resolveTeamDisplayName(
+        const senderAttr = resolveTeamMemberAttribution(
           ev.payload.senderBotId,
           ev.payload.senderNameAtSend,
           currentNameById,
         )
-        const senderDeleted = !currentNameById.has(ev.payload.senderBotId)
         const displayMentions = resolveTeamEventMentionsForDisplay(ev.payload)
         const hasReply = typeof ev.payload.replyToSeq === 'number'
         const replyAuthorBotId = ev.payload.replyToAuthorBotId
-        const replyAuthorName = replyAuthorBotId
-          ? resolveTeamDisplayName(
+        const replyAuthorAttr = replyAuthorBotId
+          ? resolveTeamMemberAttribution(
               replyAuthorBotId,
               ev.payload.replyToAuthorNameAtSend ?? replyAuthorBotId,
               currentNameById,
             )
-          : ev.payload.replyToAuthorNameAtSend?.trim() || ''
-        const replyAuthorDeleted = Boolean(replyAuthorBotId && !currentNameById.has(replyAuthorBotId))
+          : null
+        const replyAuthorFallback = ev.payload.replyToAuthorNameAtSend?.trim() || ''
         const projectedText = projectTeamMessageText(ev.payload.text, ev.payload.mentions, currentNameById)
-        const senderAvatar = avatarForBotId(ev.payload.senderBotId, senderName, participantsById, botsById)
+        const senderAvatar = avatarForBotId(
+          ev.payload.senderBotId,
+          senderAttr.displayName,
+          participantsById,
+          botsById,
+        )
         return (
           <li
             key={ev.seq}
@@ -210,33 +227,44 @@ export function TeamSubView({
           >
             <div className="rw-team__event-head">
               <BotAvatar bot={senderAvatar} size="sm" />
-              <span className="rw-team__event-actor" data-deleted={senderDeleted ? 'true' : 'false'}>
-                {senderName}
+              <span
+                className="rw-team__event-actor"
+                data-deleted={senderAttr.deleted ? 'true' : 'false'}
+                data-slug={senderAttr.slug ?? ''}
+                title={senderAttr.displayName}
+              >
+                {senderAttr.mention}
               </span>
+              {senderAttr.slug && (
+                <span className="rw-team__event-display-name" title={senderAttr.displayName}>
+                  {senderAttr.displayName}
+                </span>
+              )}
               {displayMentions.length > 0 && (
                 <>
                   <span className="rw-team__event-arrow" aria-hidden>
                     →
                   </span>
                   {displayMentions.map((mention) => {
-                    const recipientName = resolveTeamDisplayName(
+                    const recipientAttr = resolveTeamMemberAttribution(
                       mention.botId,
                       mention.nameAtSend,
                       currentNameById,
                     )
-                    const recipientDeleted = !currentNameById.has(mention.botId)
                     return (
                       <span
                         key={mention.botId}
                         className={cx(
                           'rw-team__mention-chip',
-                          recipientDeleted && 'rw-team__mention-chip--deleted',
+                          recipientAttr.deleted && 'rw-team__mention-chip--deleted',
                         )}
                         data-testid="bot-team-mention"
                         data-bot-id={mention.botId}
-                        data-deleted={recipientDeleted ? 'true' : 'false'}
+                        data-slug={recipientAttr.slug ?? ''}
+                        data-deleted={recipientAttr.deleted ? 'true' : 'false'}
+                        title={recipientAttr.displayName}
                       >
-                        @{recipientName}
+                        {recipientAttr.mention}
                       </span>
                     )
                   })}
@@ -256,17 +284,19 @@ export function TeamSubView({
                 <CornerDownRight className="rw-icon-xs rw-team__reply-icon" aria-hidden />
                 <span className="rw-team__reply-ref">
                   Replying to <span className="rw-team__seq">#{ev.payload.replyToSeq}</span>
-                  {replyAuthorName && (
+                  {(replyAuthorAttr || replyAuthorFallback) && (
                     <>
                       {' · '}
                       <span
                         className={cx(
                           'rw-team__reply-author',
-                          replyAuthorDeleted && 'rw-team__reply-author--deleted',
+                          replyAuthorAttr?.deleted && 'rw-team__reply-author--deleted',
                         )}
-                        data-deleted={replyAuthorDeleted ? 'true' : 'false'}
+                        data-deleted={replyAuthorAttr?.deleted ? 'true' : 'false'}
+                        data-slug={replyAuthorAttr?.slug ?? ''}
+                        title={replyAuthorAttr?.displayName ?? replyAuthorFallback}
                       >
-                        {replyAuthorName}
+                        {replyAuthorAttr ? replyAuthorAttr.mention : replyAuthorFallback}
                       </span>
                     </>
                   )}
@@ -296,9 +326,9 @@ export function TeamSubView({
         )
       }
       case 'bot.turn.settled': {
-        const botName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botNameAtSend, currentNameById)
+        const botAttr = resolveTeamMemberAttribution(ev.payload.botId, ev.payload.botNameAtSend, currentNameById)
         const isError = ev.payload.status === 'error'
-        const botAvatar = avatarForBotId(ev.payload.botId, botName, participantsById, botsById)
+        const botAvatar = avatarForBotId(ev.payload.botId, botAttr.displayName, participantsById, botsById)
         return (
           <li
             key={ev.seq}
@@ -312,7 +342,18 @@ export function TeamSubView({
           >
             <div className="rw-team__event-head">
               <BotAvatar bot={botAvatar} size="sm" />
-              <span className="rw-team__event-actor">{botName}</span>
+              <span
+                className="rw-team__event-actor"
+                data-slug={botAttr.slug ?? ''}
+                title={botAttr.displayName}
+              >
+                {botAttr.mention}
+              </span>
+              {botAttr.slug && (
+                <span className="rw-team__event-display-name" title={botAttr.displayName}>
+                  {botAttr.displayName}
+                </span>
+              )}
               <span
                 className={cx(
                   'rw-team__badge',
@@ -338,7 +379,7 @@ export function TeamSubView({
         )
       }
       case 'team.created': {
-        const leaderName = resolveTeamDisplayName(
+        const leaderAttr = resolveTeamMemberAttribution(
           ev.payload.leaderBotId,
           ev.payload.leaderName,
           currentNameById,
@@ -353,7 +394,8 @@ export function TeamSubView({
           >
             <Hash className="rw-icon-xs rw-team__lifecycle-icon" aria-hidden />
             <span className="rw-team__lifecycle-text">
-              Team created by <strong>{leaderName}</strong>
+              Team created by <strong title={leaderAttr.displayName}>{leaderAttr.mention}</strong>
+              {leaderAttr.slug ? ` (${leaderAttr.displayName})` : ''}
             </span>
             <span className="rw-team__event-meta">
               <span className="rw-team__seq">#{ev.seq}</span>
@@ -363,7 +405,7 @@ export function TeamSubView({
         )
       }
       case 'bot.joined': {
-        const memberName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
+        const memberAttr = resolveTeamMemberAttribution(ev.payload.botId, ev.payload.botName, currentNameById)
         return (
           <li
             key={ev.seq}
@@ -374,7 +416,9 @@ export function TeamSubView({
           >
             <UserPlus className="rw-icon-xs rw-team__lifecycle-icon" aria-hidden />
             <span className="rw-team__lifecycle-text">
-              <strong>{memberName}</strong> joined{ev.payload.role === 'leader' ? ' as team leader' : ' the team'}
+              <strong title={memberAttr.displayName}>{memberAttr.mention}</strong>
+              {memberAttr.slug ? ` (${memberAttr.displayName})` : ''} joined
+              {ev.payload.role === 'leader' ? ' as team leader' : ' the team'}
             </span>
             <span className="rw-team__event-meta">
               <span className="rw-team__seq">#{ev.seq}</span>
@@ -384,7 +428,7 @@ export function TeamSubView({
         )
       }
       case 'bot.left': {
-        const memberName = resolveTeamDisplayName(ev.payload.botId, ev.payload.botName, currentNameById)
+        const memberAttr = resolveTeamMemberAttribution(ev.payload.botId, ev.payload.botName, currentNameById)
         return (
           <li
             key={ev.seq}
@@ -395,7 +439,8 @@ export function TeamSubView({
           >
             <UserMinus className="rw-icon-xs rw-team__lifecycle-icon" aria-hidden />
             <span className="rw-team__lifecycle-text">
-              <strong>{memberName}</strong> left the team ({ev.payload.reason})
+              <strong title={memberAttr.displayName}>{memberAttr.mention}</strong>
+              {memberAttr.slug ? ` (${memberAttr.displayName})` : ''} left the team ({ev.payload.reason})
             </span>
             <span className="rw-team__event-meta">
               <span className="rw-team__seq">#{ev.seq}</span>
@@ -405,6 +450,10 @@ export function TeamSubView({
         )
       }
       case 'bot.renamed': {
+        const prevSlug = deriveBotNameSlug(ev.payload.previousName)
+        const nextSlug = deriveBotNameSlug(ev.payload.newName)
+        const prevValidSlug = prevSlug && !isReservedTeamMemberSlug(prevSlug) ? `@${prevSlug}` : null
+        const nextValidSlug = nextSlug && !isReservedTeamMemberSlug(nextSlug) ? `@${nextSlug}` : null
         return (
           <li
             key={ev.seq}
@@ -415,7 +464,9 @@ export function TeamSubView({
           >
             <Pencil className="rw-icon-xs rw-team__lifecycle-icon" aria-hidden />
             <span className="rw-team__lifecycle-text">
-              <strong>{ev.payload.previousName}</strong> renamed to <strong>{ev.payload.newName}</strong>
+              <strong>{ev.payload.previousName}</strong>
+              {prevValidSlug ? ` (${prevValidSlug})` : ''} renamed to <strong>{ev.payload.newName}</strong>
+              {nextValidSlug ? ` (${nextValidSlug})` : ''}
             </span>
             <span className="rw-team__event-meta">
               <span className="rw-team__seq">#{ev.seq}</span>
@@ -505,6 +556,23 @@ export function TeamSubView({
 
       {/* Team activity stream */}
       <div className="rw-team__stream" data-testid="bot-team-events">
+        {teamCollisions.length > 0 && (
+          <div
+            className="rw-team__collision-banner"
+            role="alert"
+            data-testid="bot-team-name-collision-banner"
+          >
+            <AlertTriangle className="rw-icon-sm rw-team__collision-icon" aria-hidden />
+            <div className="rw-team__collision-body">
+              <strong>Team member @slug conflict</strong>
+              <ul className="rw-team__collision-list">
+                {teamCollisions.map((issue, idx) => (
+                  <li key={`${issue.botId}-${issue.kind}-${idx}`}>{issue.message}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
         {error && (
           <div className="rw-banner rw-banner--danger">
             <span>{error}</span>

@@ -4622,6 +4622,14 @@
   gap: 1px;
 }
 
+.og-bots__team-participant-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
 .og-bots__team-participant-name {
   font-size: 12px;
   font-weight: 600;
@@ -4629,6 +4637,71 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.og-bots__team-participant-slug {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.og-bots__team-participant-slug-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning, #d97706);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.og-bots__team-warning-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.og-bots__team-collision-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning, #d97706) 12%, var(--bg-panel));
+  color: var(--text-strong);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.og-bots__team-collision-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--warning, #d97706);
+}
+
+.og-bots__team-collision-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.og-bots__team-collision-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
 }
 
 .og-bots__team-participant-meta {
@@ -4912,8 +4985,14 @@
 }
 
 .og-bots__team-event-actor {
+  font-family: var(--font-mono, monospace);
   font-weight: 600;
   color: var(--text-strong);
+}
+
+.og-bots__team-event-display-name {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .og-bots__team-event-arrow {

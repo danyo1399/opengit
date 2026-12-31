@@ -7,9 +7,11 @@ import type { AgentModelInfo } from '@shared/agentChat'
 import {
   botNameError,
   buildNewConversationConfirmationCopy,
+  listTeamMembers,
   pickNextBotAvatarDefaults,
   validateCliBotModel,
   validateCliBotReasoningEffort,
+  validateTeamMemberNameUniqueness,
   type BotAttachmentRecord,
   type BotBackendKind,
   type BotGroup,
@@ -451,7 +453,19 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         value: bot.name,
         autoFocus: true,
         selectOnFocus: true,
-        validate: botNameError,
+        validate: (val) => {
+          const trimmed = val.trim()
+          if (trimmed === bot.name.trim()) return undefined
+          const basicErr = botNameError(trimmed)
+          if (basicErr) return basicErr
+          const teamId = bot.parentBotId ?? bot.id
+          const uniqueness = validateTeamMemberNameUniqueness({
+            name: trimmed,
+            teamMembers: listTeamMembers(teamId, bots),
+            excludeBotId: bot.id,
+          })
+          return uniqueness.ok ? undefined : uniqueness.reason
+        },
         after: createElement(BotIdField, { botId: bot.id }),
       },
       {

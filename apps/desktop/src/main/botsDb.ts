@@ -69,9 +69,12 @@ import {
   isValidCustomBotGroupId,
   isSupportedCliBotHarness,
   legacyBotAvatarColorId,
+  listTeamMembers,
   matchesTeamEventFilter,
   matchesTeamEventSearch,
   resolveTeamEventMentionsForDisplay,
+  TeamNameConflictError,
+  validateTeamMemberNameUniqueness,
   memoryContentError,
   memoryTitleError,
   nextDefaultBotGroupName,
@@ -5549,6 +5552,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       return withTransaction(
         db,
         () => {
+          let teamMembers: Array<{ id: string; name: string }> = []
           if (parentBotId !== null) {
             const parentRow = stmtGetBot.get(parentBotId)
             if (!parentRow) {
@@ -5559,6 +5563,15 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
                 'Team members cannot create child sub-bots. Teams are flat: only top-level team leaders may create team members.',
               )
             }
+            const allRows = stmtListBots.all().map(rowToBotRecord)
+            teamMembers = listTeamMembers(parentBotId, allRows)
+          }
+          const uniqueness = validateTeamMemberNameUniqueness({
+            name: bot.name,
+            teamMembers,
+          })
+          if (!uniqueness.ok) {
+            throw new TeamNameConflictError(uniqueness)
           }
           stmtInsertBot.run(
             bot.id,
@@ -5726,88 +5739,108 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       )
     },
     updateBot(id, patch) {
-      const existing = stmtGetBot.get(id)
-      if (!existing) return null
-      const current = rowToBotRecord(existing)
-      const normalizedAvatar = normalizeBotAvatarFields(
-        {
-          avatarKind: patch.avatarKind !== undefined ? patch.avatarKind : current.avatarKind,
-          avatarColor: patch.avatarColor !== undefined ? patch.avatarColor : current.avatarColor,
-          avatarEmoji: patch.avatarEmoji !== undefined ? patch.avatarEmoji : current.avatarEmoji,
-          avatarImageVersion:
-            patch.avatarImageVersion !== undefined ? patch.avatarImageVersion : current.avatarImageVersion,
-        },
-        id,
-      )
-      const nextInstructions =
-        patch.instructions !== undefined
-          ? typeof patch.instructions === 'string' && patch.instructions.trim()
-            ? patch.instructions
-            : null
-          : current.instructions
-      const next: BotRecord = {
-        ...current,
-        ...(patch.name !== undefined ? { name: patch.name } : {}),
-        ...(patch.about !== undefined ? { about: patch.about } : {}),
-        instructions: nextInstructions,
-        ...(patch.cliModel !== undefined ? { cliModel: current.backend === 'cli-agent' ? (patch.cliModel?.trim() || null) : null } : {}),
-        ...(patch.cliReasoningEffort !== undefined
-          ? { cliReasoningEffort: current.backend === 'cli-agent' ? (patch.cliReasoningEffort?.trim() || null) : null }
-          : {}),
-        ...(patch.cliSessionId !== undefined
-          ? { cliSessionId: current.backend === 'cli-agent' ? (patch.cliSessionId?.trim() || null) : null }
-          : {}),
-        ...(patch.cliLaunchConfig !== undefined
-          ? { cliLaunchConfig: current.backend === 'cli-agent' ? (patch.cliLaunchConfig ?? null) : null }
-          : {}),
-        ...(patch.model !== undefined ? { model: patch.model } : {}),
-        ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
-        ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
-        ...(patch.mcpServers !== undefined ? { mcpServers: normalizeBotMcpServerNames(patch.mcpServers) } : {}),
-        ...(patch.piSessionFile !== undefined ? { piSessionFile: patch.piSessionFile } : {}),
-        ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
-        ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
-        ...(patch.lastMessageAt !== undefined ? { lastMessageAt: patch.lastMessageAt } : {}),
-        ...(patch.idleCompactionAnchorAt !== undefined
-          ? { idleCompactionAnchorAt: patch.idleCompactionAnchorAt }
-          : {}),
-        ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
-        avatarKind: normalizedAvatar.avatarKind,
-        avatarColor: normalizedAvatar.avatarColor,
-        avatarEmoji: normalizedAvatar.avatarEmoji,
-        avatarImageVersion: normalizedAvatar.avatarImageVersion,
-        updatedAt: patch.updatedAt,
+      const executeUpdate = (): BotRecord | null => {
+        const existing = stmtGetBot.get(id)
+        if (!existing) return null
+        const current = rowToBotRecord(existing)
+        const nextName = patch.name !== undefined ? patch.name.trim() : current.name
+        if (patch.name !== undefined && nextName !== current.name) {
+          const teamId = current.parentBotId ?? current.id
+          const teamMembers = listTeamMembers(teamId, stmtListBots.all().map(rowToBotRecord))
+          const uniqueness = validateTeamMemberNameUniqueness({
+            name: nextName,
+            teamMembers,
+            excludeBotId: id,
+          })
+          if (!uniqueness.ok) {
+            throw new TeamNameConflictError(uniqueness)
+          }
+        }
+        const normalizedAvatar = normalizeBotAvatarFields(
+          {
+            avatarKind: patch.avatarKind !== undefined ? patch.avatarKind : current.avatarKind,
+            avatarColor: patch.avatarColor !== undefined ? patch.avatarColor : current.avatarColor,
+            avatarEmoji: patch.avatarEmoji !== undefined ? patch.avatarEmoji : current.avatarEmoji,
+            avatarImageVersion:
+              patch.avatarImageVersion !== undefined ? patch.avatarImageVersion : current.avatarImageVersion,
+          },
+          id,
+        )
+        const nextInstructions =
+          patch.instructions !== undefined
+            ? typeof patch.instructions === 'string' && patch.instructions.trim()
+              ? patch.instructions
+              : null
+            : current.instructions
+        const next: BotRecord = {
+          ...current,
+          ...(patch.name !== undefined ? { name: nextName } : {}),
+          ...(patch.about !== undefined ? { about: patch.about } : {}),
+          instructions: nextInstructions,
+          ...(patch.cliModel !== undefined ? { cliModel: current.backend === 'cli-agent' ? (patch.cliModel?.trim() || null) : null } : {}),
+          ...(patch.cliReasoningEffort !== undefined
+            ? { cliReasoningEffort: current.backend === 'cli-agent' ? (patch.cliReasoningEffort?.trim() || null) : null }
+            : {}),
+          ...(patch.cliSessionId !== undefined
+            ? { cliSessionId: current.backend === 'cli-agent' ? (patch.cliSessionId?.trim() || null) : null }
+            : {}),
+          ...(patch.cliLaunchConfig !== undefined
+            ? { cliLaunchConfig: current.backend === 'cli-agent' ? (patch.cliLaunchConfig ?? null) : null }
+            : {}),
+          ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
+          ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
+          ...(patch.mcpServers !== undefined ? { mcpServers: normalizeBotMcpServerNames(patch.mcpServers) } : {}),
+          ...(patch.piSessionFile !== undefined ? { piSessionFile: patch.piSessionFile } : {}),
+          ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
+          ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
+          ...(patch.lastMessageAt !== undefined ? { lastMessageAt: patch.lastMessageAt } : {}),
+          ...(patch.idleCompactionAnchorAt !== undefined
+            ? { idleCompactionAnchorAt: patch.idleCompactionAnchorAt }
+            : {}),
+          ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
+          avatarKind: normalizedAvatar.avatarKind,
+          avatarColor: normalizedAvatar.avatarColor,
+          avatarEmoji: normalizedAvatar.avatarEmoji,
+          avatarImageVersion: normalizedAvatar.avatarImageVersion,
+          updatedAt: patch.updatedAt,
+        }
+        const nextMcpServersJson =
+          patch.mcpServers !== undefined
+            ? serializeMcpServersJson(next.mcpServers)
+            : (existing.mcp_servers as string | null)
+        stmtUpdateBot.run(
+          next.name,
+          next.updatedAt,
+          next.about,
+          next.instructions,
+          next.cliModel,
+          next.cliReasoningEffort,
+          next.cliSessionId,
+          serializeCliLaunchConfigJson(next.cliLaunchConfig),
+          serializeModelJson(next.model),
+          next.reasoningEffort,
+          serializeBotSettingsJson(next.settings),
+          nextMcpServersJson,
+          next.piSessionFile,
+          next.greeted ? 1 : 0,
+          next.lastMessage,
+          next.lastMessageAt,
+          next.idleCompactionAnchorAt,
+          next.unread,
+          next.avatarKind,
+          next.avatarColor,
+          next.avatarEmoji,
+          next.avatarImageVersion,
+          id,
+        )
+        return next
       }
-      const nextMcpServersJson =
-        patch.mcpServers !== undefined
-          ? serializeMcpServersJson(next.mcpServers)
-          : (existing.mcp_servers as string | null)
-      stmtUpdateBot.run(
-        next.name,
-        next.updatedAt,
-        next.about,
-        next.instructions,
-        next.cliModel,
-        next.cliReasoningEffort,
-        next.cliSessionId,
-        serializeCliLaunchConfigJson(next.cliLaunchConfig),
-        serializeModelJson(next.model),
-        next.reasoningEffort,
-        serializeBotSettingsJson(next.settings),
-        nextMcpServersJson,
-        next.piSessionFile,
-        next.greeted ? 1 : 0,
-        next.lastMessage,
-        next.lastMessageAt,
-        next.idleCompactionAnchorAt,
-        next.unread,
-        next.avatarKind,
-        next.avatarColor,
-        next.avatarEmoji,
-        next.avatarImageVersion,
-        id,
-      )
-      return next
+
+      if (patch.name !== undefined) {
+        return withTransaction(db, executeUpdate, 'IMMEDIATE')
+      }
+      return executeUpdate()
     },
     setIdleCompactionAnchor(id, anchorAt) {
       const normalized = anchorAt !== null && Number.isFinite(anchorAt) ? Math.floor(anchorAt) : null

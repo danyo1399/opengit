@@ -272,7 +272,6 @@ describe('Bots: sub-bots and monitoring', () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-subbots-notify-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
-    let childId = ''
     let parentNotified = false
     const runnerOfferedTools: string[][] = []
     const coordinatorOfferedTools: string[][] = []
@@ -300,7 +299,7 @@ describe('Bots: sub-bots and monitoring', () => {
             type: 'tool_call',
             id: 'call-msg-child',
             name: 'post_team_message',
-            args: { text: `@${childId} Run audit check.` },
+            args: { text: '@runner Run audit check.' },
           }
         }
       }
@@ -337,7 +336,7 @@ describe('Bots: sub-bots and monitoring', () => {
         ]),
       parentId,
     )) as { ok: boolean; value: { id: string } }
-    childId = createdChild.value.id
+    expect(createdChild.ok).toBe(true)
 
     await page.evaluate((pid: string) => window.opengit.invoke('bots.prompt', [pid, 'Delegate audit']), parentId)
     await expect.poll(() => parentNotified, { timeout: 20_000 }).toBe(true)

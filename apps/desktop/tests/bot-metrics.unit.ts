@@ -1371,7 +1371,7 @@ describe('correlation/causation lineage propagation across inbox, message_bot, s
                 const postTeamTool = opts.customTools?.find((t) => t.name === 'post_team_message')
                 if (postTeamTool) {
                   emitEv({ type: 'tool_start', id: 'tc-msg-sub', name: 'post_team_message', summary: 'WorkerSub' })
-                  const res = await postTeamTool.execute({ text: `@${subBotId} Do sub task and report back` })
+                  const res = await postTeamTool.execute({ text: '@workersub Do sub task and report back' })
                   emitEv({ type: 'tool_end', id: 'tc-msg-sub', isError: Boolean(res.isError), output: res.text })
                 }
               }

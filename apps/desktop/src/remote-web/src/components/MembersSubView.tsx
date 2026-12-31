@@ -14,6 +14,7 @@
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
   Clock,
@@ -29,7 +30,10 @@ import {
 } from 'lucide-react'
 import {
   cliBotHarnessDisplayName,
+  deriveBotNameSlug,
+  findTeamNameCollisions,
   formatBotActiveTasksTooltip,
+  isReservedTeamMemberSlug,
   selectTeamRosterParticipants,
   type BotAvatarColorId,
   type BotTeamParticipant,
@@ -115,6 +119,24 @@ export function MembersSubView({
 
   const botsById = useMemo(() => new Map(allBots.map((b) => [b.id, b])), [allBots])
   const participants = detail?.participants ?? []
+  const teamCollisions = useMemo(() => {
+    if (detail?.nameCollisions && detail.nameCollisions.length > 0) {
+      return detail.nameCollisions
+    }
+    const liveMembers = participants
+      .filter((p) => p.status !== 'left')
+      .map((p) => ({ id: p.botId, name: p.name }))
+    if (liveMembers.length === 0) return []
+    return findTeamNameCollisions(liveMembers).issues
+  }, [detail?.nameCollisions, participants])
+  const collisionsByBotId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const issue of teamCollisions) {
+      const prev = map.get(issue.botId)
+      map.set(issue.botId, prev ? `${prev} ${issue.message}` : issue.message)
+    }
+    return map
+  }, [teamCollisions])
   const showDeletedForTeam = showDeletedTeamId === bot.id
   const roster = useMemo(
     () => selectTeamRosterParticipants(participants, { showDeleted: showDeletedForTeam }),
@@ -173,6 +195,23 @@ export function MembersSubView({
         aria-label="Team members"
         data-testid="bot-team-participants"
       >
+        {teamCollisions.length > 0 && (
+          <div
+            className="rw-team__collision-banner"
+            role="alert"
+            data-testid="bot-members-name-collision-banner"
+          >
+            <AlertTriangle className="rw-icon-sm rw-team__collision-icon" aria-hidden />
+            <div className="rw-team__collision-body">
+              <strong>Team member @slug conflict</strong>
+              <ul className="rw-team__collision-list">
+                {teamCollisions.map((issue, idx) => (
+                  <li key={`${issue.botId}-${issue.kind}-${idx}`}>{issue.message}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
         {error && (
           <div className="rw-banner rw-banner--danger">
             <span>{error}</span>
@@ -228,6 +267,15 @@ export function MembersSubView({
                   !summary?.busy &&
                   !summary?.compacting &&
                   !summary?.cliManualControl
+                const collisionWarning = !isLeft
+                  ? (p.nameCollisionWarning ?? collisionsByBotId.get(p.botId) ?? null)
+                  : null
+                const memberMention = (() => {
+                  if (p.mention !== undefined) return p.mention
+                  if (collisionWarning) return null
+                  const derived = deriveBotNameSlug(p.name)
+                  return derived && !isReservedTeamMemberSlug(derived) ? `@${derived}` : null
+                })()
                 return (
                   <li
                     key={p.botId}
@@ -257,7 +305,27 @@ export function MembersSubView({
                     >
                       <BotAvatar bot={participantAvatarSubject(p)} size="sm" />
                       <span className="rw-team__participant-info">
-                        <span className="rw-team__participant-name">{p.name}</span>
+                        <span className="rw-team__participant-name-row">
+                          <span className="rw-team__participant-name">{p.name}</span>
+                          {memberMention && (
+                            <span
+                              className="rw-team__participant-slug"
+                              data-testid="team-participant-slug"
+                            >
+                              {memberMention}
+                            </span>
+                          )}
+                          {collisionWarning && (
+                            <span
+                              className="rw-team__participant-slug-warning"
+                              data-testid="team-participant-slug-warning"
+                              title={collisionWarning}
+                            >
+                              <AlertTriangle className="rw-icon-2xs" aria-hidden />
+                              <span>Rename needed</span>
+                            </span>
+                          )}
+                        </span>
                         <span className="rw-team__participant-meta">
                           <span className="rw-team__role-tag">
                             {p.role === 'leader' ? 'Team leader' : 'Team member'}

@@ -319,33 +319,47 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
     { id: 'bot-dup2', name: 'Helper' },
   ]
 
-  it('resolves unique @<name> mentions, rejects unknown, self, ambiguous (with candidate botIds), and multi-recipient fan-out', () => {
+  it('resolves unique @<slug> mentions, rejects display names/canonical IDs with @<slug> hints, and rejects unknown, self, legacy duplicates, and multi-recipient fan-out', () => {
+    // Valid slug mention (case-insensitive)
     expect(
-      resolveExplicitTeamMention({ rawMention: '@Docs Worker', senderBotId: 'bot-owner', members }),
+      resolveExplicitTeamMention({ rawMention: '@docs-worker', senderBotId: 'bot-owner', members }),
     ).toEqual({
       ok: true,
       mention: { botId: 'bot-w1', nameAtSend: 'Docs Worker' },
     })
 
-    // Case-insensitive match
+    // Case-insensitive slug match
     expect(
-      resolveExplicitTeamMention({ rawMention: 'docs worker', senderBotId: 'bot-owner', members }),
+      resolveExplicitTeamMention({ rawMention: 'DOCS-WORKER', senderBotId: 'bot-owner', members }),
     ).toEqual({
       ok: true,
       mention: { botId: 'bot-w1', nameAtSend: 'Docs Worker' },
     })
 
-    // Ambiguous duplicate names return candidate bot IDs.
+    // Display name with spaces is rejected with @<slug> guidance
+    const displayNameRes = resolveExplicitTeamMention({
+      rawMention: '@Docs Worker',
+      senderBotId: 'bot-owner',
+      members,
+    })
+    expect(displayNameRes.ok).toBe(false)
+    if (!displayNameRes.ok) {
+      expect(displayNameRes.code).toBe('invalid_mention')
+      expect(displayNameRes.reason).toContain('@docs-worker')
+    }
+
+    // Legacy duplicate names fail atomically with rename guidance (never suggesting canonical @<id>!).
     const ambig = resolveExplicitTeamMention({ rawMention: '@Helper', senderBotId: 'bot-owner', members })
     expect(ambig.ok).toBe(false)
     if (!ambig.ok) {
       expect(ambig.code).toBe('ambiguous_mention')
       expect(ambig.candidates).toEqual([
-        { botId: 'bot-dup1', name: 'Helper', handle: '@bot-dup1' },
-        { botId: 'bot-dup2', name: 'Helper', handle: '@bot-dup2' },
+        { botId: 'bot-dup1', name: 'Helper' },
+        { botId: 'bot-dup2', name: 'Helper' },
       ])
-      expect(ambig.reason).toContain('bot-dup1')
-      expect(ambig.reason).toContain('bot-dup2')
+      expect(ambig.reason).toContain('Rename')
+      expect(ambig.reason).not.toContain('@bot-dup1')
+      expect(ambig.reason).not.toContain('@bot-dup2')
     }
 
     // Unknown name rejected.
@@ -358,16 +372,16 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
 
     // Group/fan-out multi-mention rejected.
     const fanout = resolveExplicitTeamMention({
-      rawMention: '@Lead @Docs Worker',
+      rawMention: '@lead @docs-worker',
       senderBotId: 'bot-dup1',
       members,
     })
     expect(fanout).toMatchObject({ ok: false, code: 'multiple_recipients' })
 
-    // Inline text extraction supports multi-word names, quoted names, ignores emails, and rejects multi-recipient fan-out.
+    // Inline text extraction resolves @<slug>, ignores emails, and rejects multi-recipient fan-out.
     expect(
       resolveTeamMentionFromText({
-        text: 'Hey @Docs Worker please check user@example.com',
+        text: 'Hey @docs-worker please check user@example.com',
         senderBotId: 'bot-owner',
         members,
       }),
@@ -378,7 +392,7 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
 
     expect(
       resolveTeamMentionFromText({
-        text: '@Lead and @Docs Worker please sync',
+        text: '@lead and @docs-worker please sync',
         senderBotId: 'bot-dup1',
         members,
       }),
@@ -415,9 +429,9 @@ describe('Pure mention resolution, ambiguity, fan-out rejection, and rename-safe
       at: 1000,
     }
     expect(formatTeamEventSummary(ev, new Map([['bot-owner', 'Principal'], ['bot-w1', 'Release Scribe']]))).toContain(
-      'Principal → @Release Scribe: Check @Release Scribe notes',
+      '@principal → @release-scribe: Check @Release Scribe notes',
     )
-    expect(formatTeamEventSummary(ev, new Map())).toContain('Lead → @Docs Worker: Check @Docs Worker notes')
+    expect(formatTeamEventSummary(ev, new Map())).toContain('@lead → @docs-worker: Check @Docs Worker notes')
   })
 })
 
@@ -550,7 +564,7 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
           receivedPrompts.push({ sessionId, message })
           if (message.includes('MENTION_WORKER_A')) {
             toolResults.mentionA = await callTool('post_team_message', {
-              text: '@"Worker A" Please analyze module X',
+              text: '@worker-a Please analyze module X',
             })
             // Try invalid self-mention and unknown mention -> must NOT append team events.
             toolResults.selfMention = await callTool('post_team_message', {
@@ -568,7 +582,7 @@ describe('Durable team event stream, cursors, read_team catch-up, mentions, and 
             toolResults.workerACatchUp = await callTool('read_team', {})
             // Sibling-to-sibling mention inside same flat team via post_team_message!
             toolResults.siblingMsg = await callTool('post_team_message', {
-              text: '@"Worker B" Cross-check module X results',
+              text: '@worker-b Cross-check module X results',
             })
             // Satisfy Worker A's team obligation silently so settle stays clean.
             await callTool('respond_to_team_message', { noResponse: true })
@@ -993,7 +1007,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
           })
           // Team member using post_team_message to sibling -> succeeds!
           toolResults.subPostSibling = await callTool('post_team_message', {
-            text: '@"Sub B" Team-only hello to Sub B',
+            text: '@sub-b Team-only hello to Sub B',
           })
         } else if (sessionId === subBId && message.includes('Team-only hello to Sub B')) {
           await callTool('respond_to_team_message', { noResponse: true })
@@ -1132,7 +1146,7 @@ describe('Team-only sub-bots (#167 / #223): tool removal, server-side rejection,
     const ownerTeamFinal = await mgr.api.getTeam(owner.id)
     const postedEvents = ownerTeamFinal.events.filter((e) => e.type === 'message.posted')
     expect(postedEvents).toHaveLength(1)
-    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('@"Sub B" Team-only hello to Sub B')
+    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('@sub-b Team-only hello to Sub B')
   })
 
   it('emits lifecycle-only bot.turn.settled event (never copying private assistant text) + durable team-settle leader wake with seq metadata on noResponse and continues cursor catch-up', async () => {

@@ -91,14 +91,20 @@ export {
 export {
   computeBotHandleMetadata,
   deriveBotNameSlug,
+  findTeamNameCollisions,
   formatBotHandle,
   formatBotHandleDisplay,
   formatBotNameHandle,
+  isReservedTeamMemberSlug,
   listHandleScopeCandidates,
   listVisibleBotsForCaller,
   matchBotCandidatesByRef,
+  normalizeDisplayNameKey,
   parseBotTargetInput,
+  RESERVED_TEAM_MEMBER_SLUGS,
   resolveBotTarget,
+  TeamNameConflictError,
+  validateTeamMemberNameUniqueness,
   type BotHandleAliasKind,
   type BotHandleMetadata,
   type BotHandleMetadataScope,
@@ -110,8 +116,18 @@ export {
   type ResolveBotTargetErrorCode,
   type ResolveBotTargetResult,
   type ResolveBotTargetVisibleHintKind,
+  type TeamMemberNameValidationErrorCode,
+  type TeamMemberNameValidationResult,
+  type TeamNameCollisionIssue,
+  type TeamNameCollisionKind,
+  type TeamNameCollisionReport,
 } from './botHandles'
-import { formatBotHandle, formatBotNameHandle } from './botHandles'
+import {
+  deriveBotNameSlug,
+  formatBotHandle,
+  formatBotNameHandle,
+  isReservedTeamMemberSlug,
+} from './botHandles'
 
 export {
   areBotsInSameTeam,
@@ -153,6 +169,8 @@ export {
   resolveExplicitTeamMention,
   resolveTeamDisplayName,
   resolveTeamEventMentionsForDisplay,
+  resolveTeamMemberAttribution,
+  resolveTeamMemberSlug,
   resolveTeamMentionFromText,
   resolveTeamMessageMentions,
   resolveTeamMessageTarget,
@@ -181,6 +199,7 @@ export {
   type BotTurnSettledPayload,
   type FormattedTeamEventForTool,
   type MentionCandidate,
+  type ProjectedTeamMemberIdentity,
   type ResolveTeamMentionResult,
   type ResolveTeamMentionsErrorCode,
   type ResolveTeamMentionsResult,
@@ -3208,6 +3227,13 @@ export function botNameError(name: string): string | undefined {
   const trimmed = name.trim()
   if (!trimmed) return 'Enter a name for the bot.'
   if (trimmed.length > 80) return 'Bot name must be 80 characters or fewer.'
+  const derivedSlug = deriveBotNameSlug(trimmed)
+  if (!derivedSlug) {
+    return 'Bot name must include at least one ASCII letter or digit (a-z, 0-9) for team @<slug> mentions.'
+  }
+  if (isReservedTeamMemberSlug(derivedSlug)) {
+    return `The name "@${derivedSlug}" is reserved for team broadcasts. Choose a different name.`
+  }
   return undefined
 }
 
@@ -3393,13 +3419,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, team leader or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Teams: `post_team_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_team_message` (or `{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
+          '- Teams: `post_team_message` (`@<slug>` only, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, team members or top-level peers, no team events): reply via `respond_to_message` or `{ noResponse: true }`; replies need no acknowledgement.',
-          '- Teams: `post_team_message` (`@<name-slug>`/`@<id>`, `replyToSeq`), `respond_to_team_message` (or `{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
+          '- Teams: `post_team_message` (`@<slug>` only, `replyToSeq`), `respond_to_team_message` (`{ noResponse: true }`), `read_team`/`get_team_event`/`search_team`.',
         ].join('\n'),
   )
   const subBotLines = [
@@ -3710,13 +3736,17 @@ export function formatTeamResponseObligationReminder(input: {
   attempt: number
   maxAttempts: number
 }): string {
-  const senderLabel = input.senderBotName?.trim()
-    ? `"${input.senderBotName.trim()}" (${input.senderBotId})`
-    : input.senderBotId
+  const senderSlug = deriveBotNameSlug(input.senderBotName)
+  const senderMention = senderSlug && !isReservedTeamMemberSlug(senderSlug) ? `@${senderSlug}` : null
+  const senderLabel = senderMention
+    ? `${senderMention}${input.senderBotName?.trim() ? ` ("${input.senderBotName.trim()}")` : ''}`
+    : input.senderBotName?.trim()
+      ? `"${input.senderBotName.trim()}" (${input.senderBotId})`
+      : input.senderBotId
   return [
     `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required team response obligation for team message #${input.teamSeq} from ${senderLabel}.`,
     'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy the obligation.',
-    'Before this turn can settle, call `respond_to_team_message` with either `{ text, attachments? }` (automatically replying to the triggering team event) or `{ noResponse: true }` to close silently without posting.',
+    'Before this turn can settle, call `respond_to_team_message` with either `{ text, attachments? }` (automatically replying to the triggering team event; address teammates inline with `@<slug>` only — check `list_bots(scope: "team")`) or `{ noResponse: true }` to close silently without posting.',
   ].join(' ')
 }
 
@@ -3842,7 +3872,7 @@ export function renderBotTurnInstructions(
         '## Active turn: team message (response required)',
         'Call `read_team` first to catch up on unseen team activity from your high-water mark before acting (use `get_team_event` or `search_team` for full historical lookup without moving your cursor).',
         'Plain assistant text in your transcript is NEVER auto-published to the team and does NOT satisfy your obligation.',
-        `Before this turn can settle, you MUST call \`respond_to_team_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@handle\` mentions) or \`{ noResponse: true }\` to close silently without posting.`,
+        `Before this turn can settle, you MUST call \`respond_to_team_message\` with either \`{ text, attachments? }\` (automatically replying to ${seqLabel} and waking its author plus any inline \`@<slug>\` mentions; call \`list_bots(scope: "team")\` to see teammate slugs) or \`{ noResponse: true }\` to close silently without posting.`,
         'You may still use `post_team_message` during the turn to coordinate with other team members, but `post_team_message` does not satisfy this turn’s `respond_to_team_message` obligation.',
       ]
       sections.push(lines.join('\n'))

@@ -101,11 +101,13 @@ import {
   DEFAULT_BOT_MAX_LIVE_SESSIONS,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   DEFAULT_DIRECT_RESPONSE_MAX_REMINDERS,
+  deriveBotNameSlug,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
   estimatePromptTokens,
   evaluateResumeCompaction,
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
+  findTeamNameCollisions,
   formatAttachmentBytes,
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
@@ -120,6 +122,7 @@ import {
   isBotInboxItem,
   isBuiltinBotGroupId,
   isDirectBotReplyOrigin,
+  isReservedTeamMemberSlug,
   isSkillScriptFilename,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
@@ -140,6 +143,7 @@ import {
   parseSafeReplyMessageId,
   pickNextBotAvatarDefaults,
   projectTeamMessageText,
+  RESERVED_TEAM_MEMBER_SLUGS,
   resetsIdleCompactionAnchor,
   formatTurnInstructionsBlock,
   prependOlderTranscriptItems,
@@ -149,13 +153,16 @@ import {
   resolveBotTeamId,
   resolveTeamDisplayName,
   resolveTeamEventMentionsForDisplay,
+  resolveTeamMemberAttribution,
   resolveTeamMessageMentions,
   sortBotSummariesForList,
+  TeamNameConflictError,
   validateBotAvatarEmoji,
   validateBotBackendCreateConfig,
   validateCliBotModel,
   validateCliBotReasoningEffort,
   validateRespondToTeamArgs,
+  validateTeamMemberNameUniqueness,
   validateTeamPostArgs,
   type BotActiveTasksSummary,
   type BotAttachmentRecord,
@@ -2415,13 +2422,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { agentsMdPath, sessionFile }
   }
 
-  function isBotIdAvailable(store: BotsDb, candidate: string): boolean {
+  function collectTeamForbiddenIdSlugs(store: BotsDb, teamId?: string | null): Set<string> {
+    const forbidden = new Set<string>(RESERVED_TEAM_MEMBER_SLUGS)
+    if (teamId) {
+      for (const member of listTeamMembers(teamId, store.listBots())) {
+        const memberSlug = deriveBotNameSlug(member.name)
+        if (memberSlug) forbidden.add(memberSlug)
+      }
+    }
+    return forbidden
+  }
+
+  function isBotIdAvailable(
+    store: BotsDb,
+    candidate: string,
+    forbiddenSlugs?: ReadonlySet<string>,
+  ): boolean {
     if (!isValidBotId(candidate)) return false
+    if (forbiddenSlugs?.has(candidate.toLowerCase())) return false
     return !store.getBot(candidate) && !existsSync(path.join(botsRootDir(), candidate))
   }
 
-  function mintBotId(storeArg?: BotsDb): string {
+  function mintBotId(storeArg?: BotsDb, mintOptions?: { teamId?: string | null }): string {
     const store = storeArg ?? ensureDb()
+    const forbiddenSlugs = collectTeamForbiddenIdSlugs(store, mintOptions?.teamId)
     for (let attempt = 0; attempt < BOT_ID_MINT_MAX_ATTEMPTS; attempt++) {
       let candidate: string
       try {
@@ -2433,13 +2457,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
         break
       }
-      if (isBotIdAvailable(store, candidate)) {
+      if (isBotIdAvailable(store, candidate, forbiddenSlugs)) {
         return candidate
       }
     }
     for (let attempt = 0; attempt < BOT_ID_MINT_MAX_ATTEMPTS; attempt++) {
       const candidate = `bot-${randomBytes(5).toString('hex')}`
-      if (isBotIdAvailable(store, candidate)) {
+      if (isBotIdAvailable(store, candidate, forbiddenSlugs)) {
         return candidate
       }
     }
@@ -4015,6 +4039,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       about: string
       aboutTruncated: boolean
       handles?: BotHandleMetadata
+      slug?: string | null
+      mention?: string | null
+      teamNameWarning?: string | null
     },
   ): SubBotStatusSnapshot {
     const live = resolvedLive.get(record.id)
@@ -4023,6 +4050,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return {
       id: record.id,
       name: record.name,
+      ...(metadata.slug !== undefined ? { slug: metadata.slug } : {}),
+      ...(metadata.mention !== undefined ? { mention: metadata.mention } : {}),
       ...(metadata.handles
         ? {
             handle: metadata.handles.handle,
@@ -4032,6 +4061,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             nameHandleAmbiguous: metadata.handles.nameHandleAmbiguous,
           }
         : {}),
+      ...(metadata.teamNameWarning ? { teamNameWarning: metadata.teamNameWarning } : {}),
       botKind: metadata.botKind,
       parentBotId: record.parentBotId,
       parentBotName: metadata.parentBotName,
@@ -5344,16 +5374,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     const projectedEvents: ReadTeamToolEvent[] = batch.events.map((ev) => {
       const actorName = actorNameForTeamEvent(ev, currentNameById)
+      const actorAttr = resolveTeamMemberAttribution(ev.actorBotId, actorName, currentNameById)
       const formatted = formatTeamEventForReadTool(ev, currentNameById, {
         maxChars: readTeamMaxChars,
       })
-      const replyToAuthorName =
+      const replyAuthorAttr =
         ev.type === 'message.posted' && ev.payload.replyToAuthorBotId
-          ? resolveTeamDisplayName(
+          ? resolveTeamMemberAttribution(
               ev.payload.replyToAuthorBotId,
               ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
               currentNameById,
             )
+          : undefined
+      const projectedMentions =
+        ev.type === 'message.posted'
+          ? resolveTeamEventMentionsForDisplay(ev.payload).map((m) => {
+              const attr = resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById)
+              return {
+                ...m,
+                slug: attr.slug,
+                mention: attr.mention,
+                displayName: attr.displayName,
+              }
+            })
           : undefined
       const sanitizedEvent: BotTeamEvent =
         ev.type === 'message.posted' && ev.payload.attachments?.length
@@ -5368,10 +5411,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return {
         ...sanitizedEvent,
         actorName,
+        actorSlug: actorAttr.slug,
+        actorMention: actorAttr.mention,
         summary: formatTeamEventSummary(ev, currentNameById),
         rendered: formatted.rendered,
         ...(ev.type === 'message.posted' ? { projectedText: formatted.returnedContent } : {}),
-        ...(replyToAuthorName ? { replyToAuthorName } : {}),
+        ...(projectedMentions ? { mentions: projectedMentions } : {}),
+        ...(replyAuthorAttr
+          ? {
+              replyToAuthorName: replyAuthorAttr.displayName,
+              replyToAuthorSlug: replyAuthorAttr.slug,
+              replyToAuthorMention: replyAuthorAttr.mention,
+            }
+          : {}),
         ...(formatted.truncated
           ? {
               truncated: true,
@@ -5426,6 +5478,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         : 0
     const formatted = formatTeamEventForReadTool(ev, currentNameById, { offset, maxChars })
     const actorName = actorNameForTeamEvent(ev, currentNameById)
+    const actorAttr = resolveTeamMemberAttribution(ev.actorBotId, actorName, currentNameById)
 
     const sanitizedEvent: BotTeamEvent =
       ev.type === 'message.posted' && ev.payload.attachments?.length
@@ -5438,22 +5491,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
         : ev
 
+    const replyAuthorAttr =
+      ev.type === 'message.posted' && ev.payload.replyToAuthorBotId
+        ? resolveTeamMemberAttribution(
+            ev.payload.replyToAuthorBotId,
+            ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
+            currentNameById,
+          )
+        : undefined
     const extra =
       ev.type === 'message.posted'
         ? {
-            mentions: resolveTeamEventMentionsForDisplay(ev.payload).map((m) => ({
-              ...m,
-              displayName: resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById),
-            })),
+            mentions: resolveTeamEventMentionsForDisplay(ev.payload).map((m) => {
+              const attr = resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById)
+              return {
+                ...m,
+                slug: attr.slug,
+                mention: attr.mention,
+                displayName: attr.displayName,
+              }
+            }),
             ...(ev.payload.replyToSeq !== undefined ? { replyToSeq: ev.payload.replyToSeq } : {}),
             ...(ev.payload.replyToAuthorBotId ? { replyToAuthorBotId: ev.payload.replyToAuthorBotId } : {}),
-            ...(ev.payload.replyToAuthorBotId
+            ...(replyAuthorAttr
               ? {
-                  replyToAuthorName: resolveTeamDisplayName(
-                    ev.payload.replyToAuthorBotId,
-                    ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
-                    currentNameById,
-                  ),
+                  replyToAuthorName: replyAuthorAttr.displayName,
+                  replyToAuthorSlug: replyAuthorAttr.slug,
+                  replyToAuthorMention: replyAuthorAttr.mention,
                 }
               : {}),
             ...(ev.payload.replyToPreview ? { replyToPreview: ev.payload.replyToPreview } : {}),
@@ -5471,6 +5535,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       at: ev.at,
       actorBotId: ev.actorBotId,
       actorName,
+      actorSlug: actorAttr.slug,
+      actorMention: actorAttr.mention,
       event: sanitizedEvent,
       rendered: formatted.rendered,
       content: formatted.returnedContent,
@@ -5543,6 +5609,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const hits: SearchTeamToolHit[] = rawHits.map(({ event: ev, rank, excerpt }) => {
       const actorName = actorNameForTeamEvent(ev, currentNameById)
+      const actorAttr = resolveTeamMemberAttribution(ev.actorBotId, actorName, currentNameById)
+      const replyAuthorAttr =
+        ev.type === 'message.posted' && ev.payload.replyToAuthorBotId
+          ? resolveTeamMemberAttribution(
+              ev.payload.replyToAuthorBotId,
+              ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
+              currentNameById,
+            )
+          : undefined
       const sanitizedEvent: BotTeamEvent =
         ev.type === 'message.posted' && ev.payload.attachments?.length
           ? {
@@ -5559,6 +5634,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         at: ev.at,
         actorBotId: ev.actorBotId,
         actorName,
+        actorSlug: actorAttr.slug,
+        actorMention: actorAttr.mention,
         rank,
         excerpt,
         summary: formatTeamEventSummary(ev, currentNameById),
@@ -5566,19 +5643,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ? {
               ...(ev.payload.replyToSeq !== undefined ? { replyToSeq: ev.payload.replyToSeq } : {}),
               ...(ev.payload.replyToAuthorBotId ? { replyToAuthorBotId: ev.payload.replyToAuthorBotId } : {}),
-              ...(ev.payload.replyToAuthorBotId
+              ...(replyAuthorAttr
                 ? {
-                    replyToAuthorName: resolveTeamDisplayName(
-                      ev.payload.replyToAuthorBotId,
-                      ev.payload.replyToAuthorNameAtSend ?? ev.payload.replyToAuthorBotId,
-                      currentNameById,
-                    ),
+                    replyToAuthorName: replyAuthorAttr.displayName,
+                    replyToAuthorSlug: replyAuthorAttr.slug,
+                    replyToAuthorMention: replyAuthorAttr.mention,
                   }
                 : {}),
-              mentions: resolveTeamEventMentionsForDisplay(ev.payload).map((m) => ({
-                ...m,
-                displayName: resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById),
-              })),
+              mentions: resolveTeamEventMentionsForDisplay(ev.payload).map((m) => {
+                const attr = resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById)
+                return {
+                  ...m,
+                  slug: attr.slug,
+                  mention: attr.mention,
+                  displayName: attr.displayName,
+                }
+              }),
               ...(ev.payload.attachments?.length
                 ? { attachments: metadataOnlyTeamAttachments(ev.payload.attachments) }
                 : {}),
@@ -8078,6 +8158,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   const BOTS_CREATE_LOCK_KEY = lockKey('bots.create')
+  const teamNameLockKey = (teamId: string): string => lockKey('bots.team-name', teamId)
 
   async function createBotRecord(
     input: CreateBotInput,
@@ -8241,6 +8322,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { record, joinedEvent, insertedRoutines } = await locks.withLock(
       BOTS_CREATE_LOCK_KEY,
       async () => {
+        const executeCreate = async () => {
         const lockedStore = ensureDb()
         if (signal?.aborted) {
           throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
@@ -8275,12 +8357,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
         const existingBots = lockedStore.listBots()
         let parentRecord: BotRecord | null = null
+        let teamMembers: BotRecord[] = []
         if (parentBotId) {
           const check = canCreateSubBot(parentBotId, existingBots, maxSubBotDepth)
           if (!check.allowed) {
             throw new Error(check.reason)
           }
           parentRecord = lockedStore.getBot(parentBotId)
+          teamMembers = listTeamMembers(parentBotId, existingBots)
+        }
+
+        const uniqueness = validateTeamMemberNameUniqueness({
+          name: input.name,
+          teamMembers,
+        })
+        if (!uniqueness.ok) {
+          throw new TeamNameConflictError(uniqueness)
         }
 
         const autoAvatar =
@@ -8302,7 +8394,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   : (defaultMcpServers ?? [])
 
         const timestamp = now()
-        const id = mintBotId(lockedStore)
+        const id = mintBotId(lockedStore, { teamId: parentBotId })
         const homeDir = botHomeDir(id)
         let templateProvenance: BotTemplateProvenance | null = null
         if (input.templateProvenance) {
@@ -8448,6 +8540,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           joinedEvent: parentBotId ? insertedJoinedEvent : null,
           insertedRoutines: committedRoutines,
         }
+        }
+        return parentBotId
+          ? locks.withLock(teamNameLockKey(parentBotId), executeCreate, {
+              label: 'bots.team-name.create',
+              ...(signal ? { signal } : {}),
+            })
+          : executeCreate()
       },
       {
         label: internalOptions?.lockLabel ?? 'bots.create',
@@ -8541,9 +8640,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const check = canCreateSubBot(input.callerBotId, store.listBots(), maxSubBotDepth)
+    const existingBots = store.listBots()
+    const check = canCreateSubBot(input.callerBotId, existingBots, maxSubBotDepth)
     if (!check.allowed) {
       return { ok: false, code: check.code, reason: check.reason }
+    }
+
+    const uniqueness = validateTeamMemberNameUniqueness({
+      name: input.name,
+      teamMembers: listTeamMembers(input.callerBotId, existingBots),
+    })
+    if (!uniqueness.ok) {
+      return {
+        ok: false,
+        code: 'invalid_input',
+        reason: uniqueness.reason,
+        conflict: {
+          code: uniqueness.code,
+          slug: uniqueness.slug,
+          ...(uniqueness.conflictingBotId ? { conflictingBotId: uniqueness.conflictingBotId } : {}),
+          ...(uniqueness.conflictingBotName ? { conflictingBotName: uniqueness.conflictingBotName } : {}),
+          ...(uniqueness.conflictingBotSlug !== undefined ? { conflictingBotSlug: uniqueness.conflictingBotSlug } : {}),
+        },
+      }
     }
 
     let assignedRecords: ReturnType<BotTemplatesService['listEffectiveTemplateRecordsForBot']>
@@ -8772,6 +8891,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (error instanceof LockAbortedError || input.signal?.aborted) {
         return { ok: false, code: 'aborted', reason: 'Aborted.' }
       }
+      if (error instanceof TeamNameConflictError) {
+        return {
+          ok: false,
+          code: 'invalid_input',
+          reason: error.message,
+          conflict: {
+            code: error.code,
+            slug: error.slug,
+            ...(error.conflictingBotId ? { conflictingBotId: error.conflictingBotId } : {}),
+            ...(error.conflictingBotName ? { conflictingBotName: error.conflictingBotName } : {}),
+            ...(error.conflictingBotSlug !== undefined ? { conflictingBotSlug: error.conflictingBotSlug } : {}),
+          },
+        }
+      }
       return {
         ok: false,
         code: 'error',
@@ -8807,9 +8940,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const parentMeta = resolveBotParentMetadata(target, botsById)
     const aboutPreview = formatBotAboutPreview(target.about)
     const handleScope = listHandleScopeCandidates(input.callerBotId, allBots, 'inspect_team')
-    const handleMeta = computeBotHandleMetadata(target, handleScope.candidates, {
+    const baseHandleMeta = computeBotHandleMetadata(target, handleScope.candidates, {
       extraShadowIds: handleScope.extraShadowIds,
     })
+    const teamId = resolveBotTeamId(target.id, allBots)
+    const teamCollisions = teamId ? findTeamNameCollisions(listTeamMembers(teamId, allBots)) : null
+    const memberIssues = teamCollisions?.issuesByBotId[target.id] ?? []
+    const hasTeamIssue = memberIssues.length > 0
+    const handleMeta: BotHandleMetadata = hasTeamIssue
+      ? {
+          handle: baseHandleMeta.handle,
+          nameHandle: null,
+          handles: [baseHandleMeta.handle],
+          nameHandleShadowed:
+            baseHandleMeta.nameHandleShadowed || memberIssues.some((i) => i.kind === 'collides_with_bot_id'),
+          nameHandleAmbiguous:
+            baseHandleMeta.nameHandleAmbiguous ||
+            memberIssues.some((i) => i.kind === 'duplicate_name' || i.kind === 'duplicate_slug'),
+        }
+      : baseHandleMeta
+    const derivedSlug = deriveBotNameSlug(target.name)
+    const slug = !hasTeamIssue && derivedSlug && !isReservedTeamMemberSlug(derivedSlug) ? derivedSlug : null
+    const mention = slug ? `@${slug}` : null
+    const teamNameWarning = hasTeamIssue ? memberIssues.map((i) => i.message).join(' ') : null
     return {
       ok: true,
       status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots), {
@@ -8820,6 +8973,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         about: aboutPreview.about,
         aboutTruncated: aboutPreview.aboutTruncated,
         handles: handleMeta,
+        slug,
+        mention,
+        teamNameWarning,
       }),
     }
   }
@@ -8860,17 +9016,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         nameHandleShadowed: match.nameHandleShadowed,
         nameHandleAmbiguous: match.nameHandleAmbiguous,
       },
+      slug: match.slug,
+      mention: match.mention,
+      teamNameWarning: match.teamNameWarning ?? null,
     })
     return {
       ok: true,
       bot: {
         id: snapshot.id,
         name: snapshot.name,
+        slug: match.slug,
+        mention: match.mention,
         handle: match.handle,
         nameHandle: match.nameHandle,
         handles: match.handles,
         nameHandleShadowed: match.nameHandleShadowed,
         nameHandleAmbiguous: match.nameHandleAmbiguous,
+        ...(match.teamNameWarning ? { teamNameWarning: match.teamNameWarning } : {}),
         about: match.about,
         botKind: snapshot.botKind,
         parentBotId: snapshot.parentBotId,
@@ -8921,6 +9083,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       scope: queried.scope,
       ...(queried.search ? { search: queried.search } : {}),
       ...(queried.section ? { section: queried.section } : {}),
+      ...(queried.teamNameCollisions?.length ? { teamNameCollisions: queried.teamNameCollisions } : {}),
       callerIsSubBot: queried.callerIsSubBot,
       callerParentBotId: queried.callerParentBotId,
       bots: queried.bots.map((match) =>
@@ -8939,6 +9102,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             nameHandleShadowed: match.nameHandleShadowed,
             nameHandleAmbiguous: match.nameHandleAmbiguous,
           },
+          slug: match.slug,
+          mention: match.mention,
+          teamNameWarning: match.teamNameWarning ?? null,
         }),
       ),
     }
@@ -8974,6 +9140,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const patch = input.patch
+    if (patch.name !== undefined && patch.name.trim() !== target.name) {
+      const targetTeamId = target.parentBotId ?? target.id
+      const uniqueness = validateTeamMemberNameUniqueness({
+        name: patch.name,
+        teamMembers: listTeamMembers(targetTeamId, allBots),
+        excludeBotId: target.id,
+      })
+      if (!uniqueness.ok) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: uniqueness.reason,
+          conflict: {
+            code: uniqueness.code,
+            slug: uniqueness.slug,
+            ...(uniqueness.conflictingBotId ? { conflictingBotId: uniqueness.conflictingBotId } : {}),
+            ...(uniqueness.conflictingBotName ? { conflictingBotName: uniqueness.conflictingBotName } : {}),
+            ...(uniqueness.conflictingBotSlug !== undefined
+              ? { conflictingBotSlug: uniqueness.conflictingBotSlug }
+              : {}),
+          },
+        }
+      }
+    }
     if (target.backend === 'cli-agent') {
       if (patch.model !== undefined) {
         return {
@@ -9188,6 +9378,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     } catch (error) {
       if (savedAvatarFile) {
         await fs.rm(savedAvatarFile.filePath, { force: true }).catch(() => undefined)
+      }
+      if (error instanceof TeamNameConflictError) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: error.message,
+          conflict: {
+            code: error.code,
+            slug: error.slug,
+            ...(error.conflictingBotId ? { conflictingBotId: error.conflictingBotId } : {}),
+            ...(error.conflictingBotName ? { conflictingBotName: error.conflictingBotName } : {}),
+            ...(error.conflictingBotSlug !== undefined ? { conflictingBotSlug: error.conflictingBotSlug } : {}),
+          },
+        }
       }
       const message = error instanceof Error ? error.message : String(error)
       return {
@@ -11929,7 +12133,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const initial = store.getBot(botId)
     if (!initial) throw new Error('That bot no longer exists.')
 
-    if (patch.name !== undefined) {
+    if (patch.name !== undefined && patch.name.trim() !== initial.name) {
       const nameError = botNameError(patch.name.trim())
       if (nameError) throw new Error(nameError)
     }
@@ -12054,69 +12258,89 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         : patch.mcpServers !== undefined
           ? normalizeBotMcpServerNames(patch.mcpServers)
           : undefined
-    const { updated, previous } = needsAgentsMdRewrite
-      ? await withAgentsMdLock(botId, async () => {
-          if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
-          if (closed || !db) throw new Error('Bots service has shut down.')
-          if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
-          const fresh = store.getBot(botId)
-          if (!fresh) throw new Error('That bot no longer exists.')
+    const runRewriteUpdate = () =>
+      withAgentsMdLock(botId, async () => {
+        if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
+        if (closed || !db) throw new Error('Bots service has shut down.')
+        if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
+        const fresh = store.getBot(botId)
+        if (!fresh) throw new Error('That bot no longer exists.')
 
-          const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
+        const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
+        if (patch.name !== undefined && nextName !== fresh.name) {
           const nameError = botNameError(nextName)
           if (nameError) throw new Error(nameError)
-
-          const nextAbout = patch.about !== undefined ? patch.about : fresh.about
-          const nextInstructions = nextInstructionsPatch !== undefined ? nextInstructionsPatch : fresh.instructions
-          const nextModel =
-            fresh.backend === 'cli-agent'
-              ? null
-              : patch.model !== undefined
-                ? normalizeModelRef(patch.model)
-                : fresh.model
-          const nextCliModel = nextCliModelPatch !== undefined ? nextCliModelPatch : fresh.cliModel
-          const nextCliEffort = nextCliEffortPatch !== undefined ? nextCliEffortPatch : fresh.cliReasoningEffort
-          const nextReasoning =
-            fresh.backend === 'cli-agent'
-              ? null
-              : patch.reasoningEffort !== undefined
-                ? patch.reasoningEffort === null
-                  ? null
-                  : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
-                : fresh.reasoningEffort
-          const nextSettings =
-            patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
-
-          // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
-          const agentsMd = renderAgentsMdForRecord(fresh, store, {
+          const teamId = fresh.parentBotId ?? fresh.id
+          const uniqueness = validateTeamMemberNameUniqueness({
             name: nextName,
-            about: nextAbout,
-            instructions: nextInstructions,
-            model: nextModel,
-            cliModel: nextCliModel,
-            cliReasoningEffort: nextCliEffort,
+            teamMembers: listTeamMembers(teamId, store.listBots()),
+            excludeBotId: fresh.id,
           })
-          await writeCanonicalAgentsMd(fresh.id, agentsMd)
-          if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
-          if (closed || !db) throw new Error('Bots service has shut down.')
-          const saved = store.updateBot(botId, {
-            name: nextName,
-            about: nextAbout,
-            ...(nextInstructionsPatch !== undefined ? { instructions: nextInstructions } : {}),
-            ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
-            ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
-            model: nextModel,
-            reasoningEffort: nextReasoning,
-            settings: nextSettings,
-            ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
-            ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
-            ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
-            ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
-            ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
-            updatedAt: now(),
-          })
-          return { updated: saved, previous: fresh }
+          if (!uniqueness.ok) {
+            throw new TeamNameConflictError(uniqueness)
+          }
+        }
+
+        const nextAbout = patch.about !== undefined ? patch.about : fresh.about
+        const nextInstructions = nextInstructionsPatch !== undefined ? nextInstructionsPatch : fresh.instructions
+        const nextModel =
+          fresh.backend === 'cli-agent'
+            ? null
+            : patch.model !== undefined
+              ? normalizeModelRef(patch.model)
+              : fresh.model
+        const nextCliModel = nextCliModelPatch !== undefined ? nextCliModelPatch : fresh.cliModel
+        const nextCliEffort = nextCliEffortPatch !== undefined ? nextCliEffortPatch : fresh.cliReasoningEffort
+        const nextReasoning =
+          fresh.backend === 'cli-agent'
+            ? null
+            : patch.reasoningEffort !== undefined
+              ? patch.reasoningEffort === null
+                ? null
+                : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
+              : fresh.reasoningEffort
+        const nextSettings =
+          patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
+
+        // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
+        const agentsMd = renderAgentsMdForRecord(fresh, store, {
+          name: nextName,
+          about: nextAbout,
+          instructions: nextInstructions,
+          model: nextModel,
+          cliModel: nextCliModel,
+          cliReasoningEffort: nextCliEffort,
         })
+        await writeCanonicalAgentsMd(fresh.id, agentsMd)
+        if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
+        if (closed || !db) throw new Error('Bots service has shut down.')
+        const saved = store.updateBot(botId, {
+          name: nextName,
+          about: nextAbout,
+          ...(nextInstructionsPatch !== undefined ? { instructions: nextInstructions } : {}),
+          ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
+          ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
+          model: nextModel,
+          reasoningEffort: nextReasoning,
+          settings: nextSettings,
+          ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
+          ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
+          ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
+          ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
+          ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
+          updatedAt: now(),
+        })
+        return { updated: saved, previous: fresh }
+      })
+
+    const initialTeamId = initial.parentBotId ?? initial.id
+    const { updated, previous } = needsAgentsMdRewrite
+      ? patch.name !== undefined
+        ? await locks.withLock(teamNameLockKey(initialTeamId), runRewriteUpdate, {
+            label: 'bots.team-name.update',
+            ...(internalOptions?.signal ? { signal: internalOptions.signal } : {}),
+          })
+        : await runRewriteUpdate()
       : (() => {
           if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
           const nextReasoning =
@@ -14407,6 +14631,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const queuedCounts = getDurableQueuedCountsByBot()
       const cursorsByBotId = new Map(store.listTeamCursors(teamId).map((c) => [c.botId, c.lastSeenSeq]))
 
+      const directMembers = allBots
+        .filter((b) => b.parentBotId === teamId)
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      const liveTeamMembers = [leader, ...directMembers]
+      const teamCollisionReport = findTeamNameCollisions(liveTeamMembers)
+
       const toParticipant = (record: BotRecord, role: 'leader' | 'member'): BotTeamParticipant => {
         const live = resolvedLive.get(record.id)
         const activeLive = live && !live.disposed ? live : null
@@ -14428,6 +14658,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ? 'active'
             : 'idle'
         const participantActiveTasks = activeTasksSummaryForBot(record.id)
+        const memberIssues = teamCollisionReport.issuesByBotId[record.id] ?? []
+        const derivedSlug = deriveBotNameSlug(record.name)
+        const slug =
+          memberIssues.length === 0 && derivedSlug && !isReservedTeamMemberSlug(derivedSlug)
+            ? derivedSlug
+            : null
+        const mention = slug ? `@${slug}` : null
+        const nameCollisionWarning =
+          memberIssues.length > 0 ? memberIssues.map((i) => i.message).join(' ') : null
         return {
           botId: record.id,
           name: record.name,
@@ -14442,14 +14681,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           avatarColor: record.avatarColor,
           avatarEmoji: record.avatarEmoji,
           avatarImageVersion: hasValidAvatarImage ? record.avatarImageVersion : null,
+          slug,
+          mention,
+          ...(nameCollisionWarning ? { nameCollisionWarning } : {}),
           highWaterMark: cursorsByBotId.get(record.id) ?? 0,
           leftAt: null,
         }
       }
 
-      const directMembers = allBots
-        .filter((b) => b.parentBotId === teamId)
-        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       const liveIds = new Set<string>([leader.id, ...directMembers.map((b) => b.id)])
       const participants: BotTeamParticipant[] = [
         toParticipant(leader, 'leader'),
@@ -14458,6 +14697,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       for (const left of store.listTeamLeftParticipants(teamId)) {
         if (liveIds.has(left.botId)) continue
+        const leftSlug = deriveBotNameSlug(left.name)
+        const validLeftSlug = leftSlug && !isReservedTeamMemberSlug(leftSlug) ? leftSlug : null
         participants.push({
           botId: left.botId,
           name: left.name,
@@ -14471,6 +14712,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           avatarColor: fallbackBotAvatarColor(left.botId),
           avatarEmoji: fallbackBotAvatarEmoji(left.botId),
           avatarImageVersion: null,
+          slug: validLeftSlug,
+          mention: validLeftSlug ? `@${validLeftSlug}` : null,
           highWaterMark: null,
           leftAt: left.leftAt,
         })
@@ -14488,6 +14731,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         teamId,
         leaderBotId: leader.id,
         participants,
+        ...(teamCollisionReport.hasCollisions ? { nameCollisions: teamCollisionReport.issues } : {}),
         events: page.events,
         hasMore: page.hasMore,
         oldestSeq: page.oldestSeq,

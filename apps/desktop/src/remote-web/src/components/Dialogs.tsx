@@ -16,11 +16,13 @@ import {
   BOT_AVATAR_EMOJIS,
   botNameError,
   cliBotHarnessDisplayName,
+  listTeamMembers,
   pickNextBotAvatarDefaults,
   validateBotAvatarEmoji,
   validateBotAvatarImageFile,
   validateCliBotModel,
   validateCliBotReasoningEffort,
+  validateTeamMemberNameUniqueness,
   type BotAvatarColorId,
   type BotAvatarKind,
   type BotBackendKind,
@@ -272,10 +274,26 @@ export function BotFormDialog({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
-    const validationErr = botNameError(name)
-    if (validationErr) {
-      setError(validationErr)
-      return
+    const trimmedName = name.trim()
+    const isRename = !bot || trimmedName !== bot.name.trim()
+    if (isRename) {
+      const validationErr = botNameError(trimmedName)
+      if (validationErr) {
+        setError(validationErr)
+        return
+      }
+      if (bot) {
+        const teamId = bot.parentBotId ?? bot.id
+        const uniqueness = validateTeamMemberNameUniqueness({
+          name: trimmedName,
+          teamMembers: listTeamMembers(teamId, existingBots),
+          excludeBotId: bot.id,
+        })
+        if (!uniqueness.ok) {
+          setError(uniqueness.reason)
+          return
+        }
+      }
     }
     if (emojiError) {
       setError(emojiError)

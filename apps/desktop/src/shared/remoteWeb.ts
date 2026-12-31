@@ -753,7 +753,18 @@ export function sanitizeBotTeamDetailForWeb(detail: BotTeamDetail): BotTeamDetai
       ...(p.activeTasks !== undefined
         ? { activeTasks: p.activeTasks ? sanitizeBotActiveTasksSummaryForWeb(p.activeTasks) : null }
         : {}),
+      ...(p.nameCollisionWarning !== undefined
+        ? { nameCollisionWarning: p.nameCollisionWarning ? stripLocalPathsFromText(p.nameCollisionWarning) : null }
+        : {}),
     })),
+    ...(detail.nameCollisions !== undefined
+      ? {
+          nameCollisions: detail.nameCollisions.map((issue) => ({
+            ...issue,
+            message: stripLocalPathsFromText(issue.message),
+          })),
+        }
+      : {}),
     events: detail.events.map(sanitizeBotTeamEventForWeb),
   }
 }

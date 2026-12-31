@@ -235,7 +235,7 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
             type: 'tool_call',
             id: `tc-${++seq}`,
             name: 'post_team_message',
-            args: { text: '@"Worker Sub" HOLD_CHANNEL_TASK: run checks' },
+            args: { text: '@worker-sub HOLD_CHANNEL_TASK: run checks' },
           }
         }
         return { type: 'text', text: 'Lead acknowledged.' }

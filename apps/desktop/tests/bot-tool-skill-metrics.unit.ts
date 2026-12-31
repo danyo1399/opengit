@@ -1701,7 +1701,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
         const allowedRes = await beforeToolCall({
           toolCallId: 'call-sub-postch',
           toolName: 'post_team_message',
-          input: { text: '@"Channel Owner" Status update via team' },
+          input: { text: '@channel-owner Status update via team' },
         })
         expect(allowedRes?.block).toBeFalsy()
         traceSink.recordToolCall?.({

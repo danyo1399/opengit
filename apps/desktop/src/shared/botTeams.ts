@@ -13,11 +13,12 @@
 import type { AgentAttachmentKind } from './agentChat'
 import {
   deriveBotNameSlug,
+  findTeamNameCollisions,
   formatBotHandle,
-  matchBotCandidatesByRef,
-  parseBotTargetInput,
+  isReservedTeamMemberSlug,
+  normalizeDisplayNameKey,
   resolveBotTarget,
-  type BotHandleNode,
+  type TeamNameCollisionIssue,
 } from './botHandles'
 import type { BotActiveTasksSummary } from './botTasks'
 
@@ -379,6 +380,12 @@ export interface BotTeamParticipant {
   avatarColor: string
   avatarEmoji: string
   avatarImageVersion: string | null
+  /** Derived unique team slug (`@<slug>` without `@`), or `null` if unsluggable/reserved/colliding. */
+  slug?: string | null
+  /** Team chat mention handle (`@<slug>`), or `null` when unavailable. */
+  mention?: string | null
+  /** Legacy name/slug collision or unsluggable warning for this participant, when applicable. */
+  nameCollisionWarning?: string | null
   /** High-water mark cursor for current members, or `null` if the bot has left/been deleted. */
   highWaterMark: number | null
   leftAt: number | null
@@ -389,6 +396,8 @@ export interface BotTeamDetail {
   teamId: string
   leaderBotId: string
   participants: BotTeamParticipant[]
+  /** Legacy team naming issues (duplicate names/slugs, unsluggable names, reserved slugs, or ID collisions). */
+  nameCollisions?: TeamNameCollisionIssue[]
   events: BotTeamEvent[]
   hasMore: boolean
   oldestSeq: number | null
@@ -635,16 +644,18 @@ function splitMarkdownCodeSegments(text: string): MarkdownTextSegment[] {
   return segments
 }
 
+const TEAM_SLUG_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
 /**
- * Resolve a single explicit team mention (e.g. `"@mottled-crab"`, `"@docs-worker"`,
- * `"@Docs Worker"`, `"@\"Docs Worker\""`, or bare ID/slug/name) against current team members.
- *
- * Precedence:
- * 1. Exact canonical bot ID match (case-insensitive)
- * 2. Current name slug match (`slug(name)`, case-insensitive + NFKD)
- * 3. Normalized display name match (preserving `@"Name With Spaces"` and case-insensitive names)
- *
- * Enforces no-self-mention, unknown-member, and ambiguity rules.
+ * Resolve a single explicit team mention against current team members using **slug-only**
+ * team-chat addressing:
+ * - Accepts only ASCII `@<name-slug>` tokens (case-insensitively normalized to lowercase,
+ *   e.g. `@QA-Bot` -> `qa-bot`), matching current team members' derived slugs.
+ * - Own-slug matching own canonical `botId` resolves normally.
+ * - Rejects `@<canonical-id>` (when `id !== slug`), `@<display name>`, and `@"Name With Spaces"`,
+ *   guiding senders to the target member's current `@<slug>` without ever suggesting canonical IDs.
+ * - Fails atomically with rename guidance for legacy duplicate, unsluggable, reserved, or
+ *   ID-colliding team members (no fallback to `@<id>`).
  */
 export function resolveExplicitTeamMention(input: {
   rawMention: string
@@ -656,7 +667,7 @@ export function resolveExplicitTeamMention(input: {
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: 'Provide a non-empty @<handle> or @<name> mention or target botId.',
+      reason: 'Provide a non-empty @<slug> mention.',
     }
   }
 
@@ -665,7 +676,7 @@ export function resolveExplicitTeamMention(input: {
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: 'Provide a non-empty @<handle> or @<name> mention.',
+      reason: 'Provide a non-empty @<slug> mention.',
     }
   }
 
@@ -678,7 +689,7 @@ export function resolveExplicitTeamMention(input: {
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: 'Provide a non-empty @<handle> or @<name> mention.',
+      reason: 'Provide a non-empty @<slug> mention.',
     }
   }
 
@@ -687,81 +698,223 @@ export function resolveExplicitTeamMention(input: {
       ok: false,
       code: 'multiple_recipients',
       reason:
-        'Only one recipient is allowed per explicit mention target (use inline @mentions in post_team_message text for multiple recipients).',
+        'Only one recipient is allowed per explicit mention target (use inline @<slug> mentions in post_team_message text for multiple recipients).',
     }
   }
 
-  const parsed = parseBotTargetInput(isQuoted ? unquoted : trimmed)
-  if (!parsed.ok) {
+  const collisions = findTeamNameCollisions(input.members)
+  const senderMember = input.members.find((m) => m.id === input.senderBotId)
+
+  const formatMemberSlugGuidance = (
+    member: Pick<BotTeamMemberRef, 'id' | 'name'>,
+    rawLabel: string,
+    kind: 'canonical_id' | 'quoted' | 'display_name',
+  ): ResolveTeamMentionResult => {
+    const memberName = member.name?.trim() || member.id
+    const memberSlug = deriveBotNameSlug(memberName)
+    const memberIssues = collisions.issuesByBotId[member.id] ?? []
+    if (memberIssues.length > 0 || !memberSlug || isReservedTeamMemberSlug(memberSlug)) {
+      const issueSummary =
+        memberIssues[0]?.message ??
+        `"${memberName}" does not have a valid unique ASCII @<slug> handle; rename it before mentioning it in team chat.`
+      return {
+        ok: false,
+        code: 'invalid_mention',
+        reason: `Team chat mentions accept @<slug> only. ${issueSummary}`,
+      }
+    }
+    if (kind === 'canonical_id') {
+      return {
+        ok: false,
+        code: 'invalid_mention',
+        reason: `Team chat mentions accept @<slug> only; "@${rawLabel}" is a canonical bot ID. Mention "${memberName}" as @${memberSlug} instead.`,
+      }
+    }
+    if (kind === 'quoted') {
+      return {
+        ok: false,
+        code: 'invalid_mention',
+        reason: `Team chat mentions accept @<slug> only (quoted names are not accepted). Mention "${memberName}" as @${memberSlug} instead.`,
+      }
+    }
     return {
       ok: false,
       code: 'invalid_mention',
-      reason: 'Provide a non-empty @<handle> or @<name> mention.',
+      reason: `Team chat mentions accept @<slug> only; "@${rawLabel}" is not a valid slug. Mention "${memberName}" as @${memberSlug} instead.`,
     }
   }
 
-  const senderMember = input.members.find((m) => m.id === input.senderBotId)
-  if (senderMember && senderMember.id.toLowerCase() === parsed.value.normalizedLower) {
+  const findMembersByLooseInput = (rawText: string): Array<Pick<BotTeamMemberRef, 'id' | 'name'>> => {
+    const lower = rawText.toLowerCase()
+    const normDisplay = normalizeDisplayNameKey(rawText)
+    const derivedInputSlug = deriveBotNameSlug(rawText)
+    const matches: Array<Pick<BotTeamMemberRef, 'id' | 'name'>> = []
+    const seen = new Set<string>()
+    for (const m of input.members) {
+      const mName = m.name?.trim() ?? ''
+      const mSlug = deriveBotNameSlug(mName)
+      if (
+        m.id.toLowerCase() === lower ||
+        (normDisplay && mName && normalizeDisplayNameKey(mName) === normDisplay) ||
+        (derivedInputSlug && mSlug && mSlug === derivedInputSlug)
+      ) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id)
+          matches.push(m)
+        }
+      }
+    }
+    return matches
+  }
+
+  // 1. Quoted display names (`@"Name With Spaces"`) are always rejected in slug-only team chat.
+  if (isQuoted) {
+    const looseMatches = findMembersByLooseInput(unquoted)
+    if (looseMatches.length === 1) {
+      const only = looseMatches[0]
+      if (only.id === input.senderBotId) {
+        const selfSlug = deriveBotNameSlug(only.name)
+        return {
+          ok: false,
+          code: 'self_mention',
+          reason: `Self-mention is not allowed: "${only.name || only.id}"${selfSlug ? ` (@${selfSlug})` : ''} cannot mention itself.`,
+        }
+      }
+      return formatMemberSlugGuidance(only, unquoted, 'quoted')
+    }
+    if (looseMatches.length > 1) {
+      const names = looseMatches.map((m) => `"${m.name || m.id}"`).join(', ')
+      return {
+        ok: false,
+        code: 'ambiguous_mention',
+        reason: `Team chat mentions accept @<slug> only, and "${unquoted}" matches multiple team members (${names}). Rename the conflicting members so each has a unique @<slug>.`,
+        candidates: looseMatches.map((m) => ({ botId: m.id, name: m.name || m.id })),
+      }
+    }
     return {
       ok: false,
-      code: 'self_mention',
-      reason: `Self-mention is not allowed: "${senderMember.name || senderMember.id}" (${formatBotHandle(senderMember.id)}) cannot mention itself.`,
+      code: 'invalid_mention',
+      reason: `Team chat mentions accept @<slug> only (quoted names like @"${unquoted}" are not accepted). Use list_bots (scope: "team") to see current team member @<slug> handles, or wrap literal @tokens in backticks.`,
+      unresolvedLabel: unquoted,
     }
   }
 
-  const nonSelfNodes: BotHandleNode[] = input.members
-    .filter((m) => m.id !== input.senderBotId)
-    .map((m) => ({
-      id: m.id,
-      name: m.name,
-      parentBotId: null,
-    }))
-  const matched = matchBotCandidatesByRef(parsed.value, nonSelfNodes, { allowDisplayName: true })
-
-  if (matched.status === 'matched') {
-    const target = matched.bot
-    return {
-      ok: true,
-      mention: { botId: target.id, nameAtSend: target.name || target.id },
-    }
-  }
-
-  if (matched.status === 'ambiguous') {
-    const candidates: MentionCandidate[] = matched.matches.map((m) => ({
-      botId: m.id,
-      name: m.name || m.id,
-      handle: formatBotHandle(m.id),
-    }))
-    const formatted = candidates.map((c) => `"${c.name}" (${c.handle})`).join(', ')
-    const exampleHandle = candidates[0]?.handle ?? '@<id>'
+  // 2. Reserved team broadcast token (`@all`) cannot be resolved as a single member mention.
+  if (isReservedTeamMemberSlug(unquoted)) {
     return {
       ok: false,
-      code: 'ambiguous_mention',
-      reason: `Ambiguous mention "@${unquoted}" matches multiple team members: ${formatted}. Disambiguate using a stable handle (e.g. ${exampleHandle}).`,
-      candidates,
+      code: 'invalid_mention',
+      reason: `"@${unquoted.toLowerCase()}" is reserved for team broadcasts and cannot be resolved as a single team member.`,
     }
   }
 
-  if (senderMember) {
-    const selfNode: BotHandleNode = {
-      id: senderMember.id,
-      name: senderMember.name,
-      parentBotId: null,
+  // 3. Valid ASCII slug token (`@<slug>`, case-insensitive).
+  const lowerCandidate = unquoted.toLowerCase()
+  if (TEAM_SLUG_TOKEN_PATTERN.test(lowerCandidate)) {
+    // 3a. Match against ALL current team members' derived slugs (including sender so legacy
+    //     leader-vs-member duplicates are caught atomically rather than silently bypassed).
+    const slugMatches = input.members.filter((m) => deriveBotNameSlug(m.name) === lowerCandidate)
+    if (slugMatches.length > 1) {
+      const names = slugMatches.map((m) => `"${m.name || m.id}"`).join(', ')
+      return {
+        ok: false,
+        code: 'ambiguous_mention',
+        reason: `Team handle "@${lowerCandidate}" is ambiguous because multiple team members share it (${names}). Rename one of the conflicting members before mentioning them in team chat.`,
+        candidates: slugMatches.map((m) => ({ botId: m.id, name: m.name || m.id })),
+      }
     }
-    const selfMatch = matchBotCandidatesByRef(parsed.value, [selfNode], { allowDisplayName: true })
-    if (selfMatch.status === 'matched') {
+    if (slugMatches.length === 1) {
+      const target = slugMatches[0]
+      if (target.id === input.senderBotId) {
+        return {
+          ok: false,
+          code: 'self_mention',
+          reason: `Self-mention is not allowed: "${target.name || target.id}" (@${lowerCandidate}) cannot mention itself.`,
+        }
+      }
+      // Check if this member's slug collides with ANOTHER team member's canonical botId (legacy state).
+      // Own slug === own canonical botId is explicitly allowed!
+      const idCollision = input.members.find(
+        (m) => m.id !== target.id && m.id.toLowerCase() === lowerCandidate,
+      )
+      if (idCollision) {
+        return {
+          ok: false,
+          code: 'ambiguous_mention',
+          reason: `Team handle "@${lowerCandidate}" for "${target.name || target.id}" collides with team member "${idCollision.name || idCollision.id}"’s canonical ID. Rename "${target.name || target.id}" before mentioning it in team chat.`,
+          candidates: [
+            { botId: target.id, name: target.name || target.id },
+            { botId: idCollision.id, name: idCollision.name || idCollision.id },
+          ],
+        }
+      }
+      return {
+        ok: true,
+        mention: { botId: target.id, nameAtSend: target.name || target.id },
+      }
+    }
+
+    // 3b. No member's slug matched — check if the token is a team member's canonical `botId`.
+    const idMatch = input.members.find((m) => m.id.toLowerCase() === lowerCandidate)
+    if (idMatch) {
+      if (idMatch.id === input.senderBotId) {
+        const selfSlug = deriveBotNameSlug(idMatch.name)
+        return {
+          ok: false,
+          code: 'self_mention',
+          reason: `Self-mention is not allowed: "${idMatch.name || idMatch.id}"${selfSlug ? ` (@${selfSlug})` : ''} cannot mention itself.`,
+        }
+      }
+      return formatMemberSlugGuidance(idMatch, unquoted, 'canonical_id')
+    }
+
+    // 3c. Valid slug token not matching any current team member.
+    return {
+      ok: false,
+      code: 'unknown_mention',
+      reason: `Unknown team member "@${unquoted}". Team chat mentions accept @<slug> only — use list_bots (scope: "team") to see current team member slugs, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
+      unresolvedLabel: unquoted,
+    }
+  }
+
+  // 4. Non-slug token (e.g. `@Display Name`, `@Docs/Wiki`, `@Café-Bot`, `@🔥`): reject with actionable `@<slug>` guidance.
+  const looseMatches = findMembersByLooseInput(unquoted)
+  if (looseMatches.length === 1) {
+    const only = looseMatches[0]
+    if (only.id === input.senderBotId) {
+      const selfSlug = deriveBotNameSlug(only.name)
       return {
         ok: false,
         code: 'self_mention',
-        reason: `Self-mention is not allowed: "${senderMember.name || senderMember.id}" (${formatBotHandle(senderMember.id)}) cannot mention itself.`,
+        reason: `Self-mention is not allowed: "${only.name || only.id}"${selfSlug ? ` (@${selfSlug})` : ''} cannot mention itself.`,
       }
+    }
+    return formatMemberSlugGuidance(only, unquoted, 'display_name')
+  }
+  if (looseMatches.length > 1) {
+    const names = looseMatches.map((m) => `"${m.name || m.id}"`).join(', ')
+    return {
+      ok: false,
+      code: 'ambiguous_mention',
+      reason: `Team chat mentions accept @<slug> only, and "@${unquoted}" matches multiple team members (${names}). Rename the conflicting members so each has a unique @<slug>.`,
+      candidates: looseMatches.map((m) => ({ botId: m.id, name: m.name || m.id })),
+    }
+  }
+
+  // Also check if sender matches loosely (redundant guard for clarity).
+  if (senderMember && senderMember.name && normalizeDisplayNameKey(senderMember.name) === normalizeDisplayNameKey(unquoted)) {
+    const selfSlug = deriveBotNameSlug(senderMember.name)
+    return {
+      ok: false,
+      code: 'self_mention',
+      reason: `Self-mention is not allowed: "${senderMember.name}"${selfSlug ? ` (@${selfSlug})` : ''} cannot mention itself.`,
     }
   }
 
   return {
     ok: false,
     code: 'unknown_mention',
-    reason: `Unknown team member "@${unquoted}". Use list_bots (scope: "team") to see current team members, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
+    reason: `Unknown team member "@${unquoted}". Team chat mentions accept @<slug> only — use list_bots (scope: "team") to see current team member slugs, or wrap literal @tokens in backticks (e.g. \`@${unquoted}\`).`,
     unresolvedLabel: unquoted,
   }
 }
@@ -771,9 +924,11 @@ export function resolveExplicitTeamMention(input: {
  *
  * - Skips Markdown inline code spans and fenced code blocks.
  * - Skips email-like patterns and double-`@` prefixes.
- * - Matches quoted `@"Name With Spaces"` and longest-first known member IDs, name slugs,
- *   and display names at boundaries (treating `-` as a non-boundary character so `@qa-helper`
- *   never partially matches `QA`), with single-token fallback for unknown mentions.
+ * - Captures quoted `@"Name With Spaces"` so the resolver can reject it with `@<slug>` guidance.
+ * - Captures multi-word member display names (longest-first at boundaries) ONLY when the first
+ *   token is not itself a valid member slug or reserved `@all`, so `@Docs Worker` is cleanly
+ *   rejected with an `@docs-worker` hint while valid `@qa review this` never false-matches `"QA Review"`.
+ * - Treats `-` as a non-boundary character so `@qa-helper` never partially matches `@qa`.
  */
 export function extractTeamMentionTokens(
   text: string,
@@ -781,22 +936,19 @@ export function extractTeamMentionTokens(
 ): string[] {
   if (!text.trim()) return []
 
-  const candidateTokensMap = new Map<string, string>()
+  const knownMemberSlugs = new Set<string>()
+  const multiWordDisplayNamesMap = new Map<string, string>()
   for (const m of members) {
-    const idTrimmed = m.id.trim()
-    if (idTrimmed) {
-      candidateTokensMap.set(idTrimmed.toLowerCase(), idTrimmed)
-    }
     const nameSlug = deriveBotNameSlug(m.name)
-    if (nameSlug) {
-      candidateTokensMap.set(nameSlug, nameSlug)
+    if (nameSlug && !isReservedTeamMemberSlug(nameSlug)) {
+      knownMemberSlugs.add(nameSlug)
     }
     const nameTrimmed = m.name.trim()
-    if (nameTrimmed) {
-      candidateTokensMap.set(normalizeNameKey(nameTrimmed), nameTrimmed)
+    if (nameTrimmed && /\s/.test(nameTrimmed)) {
+      multiWordDisplayNamesMap.set(normalizeNameKey(nameTrimmed), nameTrimmed)
     }
   }
-  const uniqueTokens = [...candidateTokensMap.values()].filter(Boolean).sort((a, b) => b.length - a.length)
+  const multiWordDisplayNames = [...multiWordDisplayNamesMap.values()].sort((a, b) => b.length - a.length)
 
   const foundLabels: string[] = []
   const segments = splitMarkdownCodeSegments(text)
@@ -828,22 +980,30 @@ export function extractTeamMentionTokens(
         }
       }
 
-      let matchedKnown: string | null = null
-      for (const candidateToken of uniqueTokens) {
-        const pattern = new RegExp(`^${escapeRegex(candidateToken)}(?=$|[\\s,.:;!?()\\[\\]{}<>"'])`, 'i')
-        const m = pattern.exec(after)
-        if (m) {
-          matchedKnown = candidateToken
-          idx = atPos + 1 + m[0].length
-          break
+      const tokenMatch = /^([^\s,.:;!?()[\]{}<>"']+)/.exec(after)
+      const firstTokenLower = tokenMatch ? tokenMatch[1].toLowerCase() : ''
+      const firstTokenIsValidSlugOrAll =
+        Boolean(firstTokenLower) &&
+        (isReservedTeamMemberSlug(firstTokenLower) ||
+          (TEAM_SLUG_TOKEN_PATTERN.test(firstTokenLower) && knownMemberSlugs.has(firstTokenLower)))
+
+      if (!firstTokenIsValidSlugOrAll && multiWordDisplayNames.length > 0) {
+        let matchedMultiWord: string | null = null
+        for (const displayName of multiWordDisplayNames) {
+          const pattern = new RegExp(`^${escapeRegex(displayName)}(?=$|[\\s,.:;!?()\\[\\]{}<>"'])`, 'i')
+          const m = pattern.exec(after)
+          if (m) {
+            matchedMultiWord = displayName
+            idx = atPos + 1 + m[0].length
+            break
+          }
+        }
+        if (matchedMultiWord) {
+          foundLabels.push(matchedMultiWord)
+          continue
         }
       }
-      if (matchedKnown) {
-        foundLabels.push(matchedKnown)
-        continue
-      }
 
-      const tokenMatch = /^([^\s,.:;!?()[\]{}<>"']+)/.exec(after)
       if (tokenMatch) {
         foundLabels.push(tokenMatch[1])
         idx = atPos + 1 + tokenMatch[0].length
@@ -927,6 +1087,20 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
   const seenCandidateIds = new Set<string>()
 
   for (const label of foundLabels) {
+    // Reserved `@all` broadcast token (unquoted, case-insensitive) expands to all other
+    // current team members using canonical bot IDs (coordination with #241).
+    if (!label.startsWith('"') && isReservedTeamMemberSlug(label)) {
+      for (const member of teamMembers) {
+        if (member.id === input.senderBotId) continue
+        if (!seenBotIds.has(member.id)) {
+          seenBotIds.add(member.id)
+          dedupedMentions.push({ botId: member.id, nameAtSend: member.name || member.id })
+          dedupedTargets.push(member)
+        }
+      }
+      continue
+    }
+
     const resolved = resolveExplicitTeamMention({
       rawMention: label,
       senderBotId: input.senderBotId,
@@ -942,7 +1116,10 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
       continue
     }
 
-    if (resolved.code === 'unknown_mention') {
+    if (
+      resolved.code === 'unknown_mention' ||
+      (resolved.code === 'invalid_mention' && resolved.unresolvedLabel)
+    ) {
       const scoped = resolveBotTarget({
         callerBotId: input.senderBotId,
         ref: resolved.unresolvedLabel ?? label,
@@ -954,7 +1131,10 @@ export function resolveTeamMessageMentions<T extends BotTeamMemberRef>(input: {
         errors.push({ code: 'access_denied', reason: scoped.reason })
         continue
       }
-      errors.push({ code: 'unknown_mention', reason: resolved.reason })
+      errors.push({
+        code: resolved.code === 'unknown_mention' ? 'unknown_mention' : 'invalid_args',
+        reason: resolved.reason,
+      })
       continue
     }
 
@@ -1022,7 +1202,7 @@ export function validateTeamPostArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `post_team_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address team members inline in text using @<handle> mentions and/or pass replyToSeq to reply to an existing team message.`,
+      reason: `post_team_message does not accept removed recipient parameter(s) (${removedRecipientKeys.join(', ')}). Address team members inline in text using @<slug> mentions and/or pass replyToSeq to reply to an existing team message.`,
     }
   }
 
@@ -1117,7 +1297,7 @@ export function validateRespondToTeamArgs(
     return {
       ok: false,
       code: 'invalid_args',
-      reason: `respond_to_team_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering team event seq (and addresses any inline @<handle> mentions in text). To reply to a different team event, use post_team_message.`,
+      reason: `respond_to_team_message does not accept ${disallowedKeys.join(', ')}. It automatically replies to the triggering team event seq (and addresses any inline @<slug> mentions in text). To reply to a different team event, use post_team_message.`,
     }
   }
 
@@ -1415,6 +1595,18 @@ export function resolveTeamMessageTarget<T extends BotTeamMemberRef>(input: {
   }
 }
 
+/** Projected read-time attribution for a team event participant or mention. */
+export interface ProjectedTeamMemberIdentity {
+  botId: string
+  displayName: string
+  /** Current derived team slug (or snapshot fallback slug when deleted), or `null` if unsluggable/reserved. */
+  slug: string | null
+  /** Primary team-chat attribution label: `@<slug>` when available, else display name or `@<botId>`. */
+  mention: string
+  /** True when `botId` is no longer present in `currentNameById` (deleted/left member). */
+  deleted: boolean
+}
+
 /**
  * Resolve the current display name for a stored mention or actor, falling back to the
  * immutable snapshot captured when the event was persisted (rename-safe and delete-safe).
@@ -1427,6 +1619,37 @@ export function resolveTeamDisplayName(
   const current = currentNameById.get(botId)?.trim()
   if (current) return current
   return nameAtSend.trim() || botId
+}
+
+/**
+ * Resolve the current derived team slug for a stored mention or actor, falling back to
+ * `deriveBotNameSlug(nameAtSend)` for deleted/left members, or `null` when unsluggable/reserved.
+ */
+export function resolveTeamMemberSlug(
+  botId: string,
+  nameAtSend: string,
+  currentNameById: ReadonlyMap<string, string>,
+): string | null {
+  const displayName = resolveTeamDisplayName(botId, nameAtSend, currentNameById)
+  const derived = deriveBotNameSlug(displayName)
+  if (derived && !isReservedTeamMemberSlug(derived)) return derived
+  return null
+}
+
+/**
+ * Project a team event participant/mention to its current `@<slug>` attribution (with
+ * snapshot fallback for deleted/left members and display-name/`@<botId>` fallback when unsluggable).
+ */
+export function resolveTeamMemberAttribution(
+  botId: string,
+  nameAtSend: string,
+  currentNameById: ReadonlyMap<string, string>,
+): ProjectedTeamMemberIdentity {
+  const deleted = !currentNameById.has(botId)
+  const displayName = resolveTeamDisplayName(botId, nameAtSend, currentNameById)
+  const slug = resolveTeamMemberSlug(botId, nameAtSend, currentNameById)
+  const mention = slug ? `@${slug}` : (displayName.trim() || formatBotHandle(botId))
+  return { botId, displayName, slug, mention, deleted }
 }
 
 /**
@@ -1456,13 +1679,16 @@ export function projectTeamMessageText(
     const canonicalIdLower = mention.botId.trim().toLowerCase()
     const oldSlug = deriveBotNameSlug(oldName)
     const newSlug = deriveBotNameSlug(displayName)
-    const slugReplacement = newSlug ? `@${newSlug}` : formatBotHandle(mention.botId)
+    const slugReplacement =
+      newSlug && !isReservedTeamMemberSlug(newSlug) ? `@${newSlug}` : formatBotHandle(mention.botId)
     const quotedReplacement = /\s/.test(displayName) ? `@"${displayName}"` : `@${displayName}`
 
     const quotedOldRe = new RegExp(`@"${escapeRegex(oldName)}"`, 'gi')
     const oldNameLower = oldName.toLowerCase()
     const oldNameEqualsId = oldNameLower === canonicalIdLower
     const oldSlugEqualsId = oldSlug !== null && oldSlug === canonicalIdLower
+    const oldSlugReserved = oldSlug !== null && isReservedTeamMemberSlug(oldSlug)
+    const oldNameReserved = isReservedTeamMemberSlug(oldNameLower)
     const oldSlugEqualsOldNameLower = oldSlug !== null && oldSlug === oldNameLower
 
     for (const seg of segments) {
@@ -1472,7 +1698,7 @@ export function projectTeamMessageText(
       chunk = chunk.replace(quotedOldRe, () => quotedReplacement)
 
       if (oldSlugEqualsOldNameLower) {
-        if (!oldNameEqualsId) {
+        if (!oldNameEqualsId && !oldNameReserved) {
           const singleTokenRe = new RegExp(
             `${prefixBoundary}@(${escapeRegex(oldName)})${boundaryLookahead}`,
             'giu',
@@ -1485,14 +1711,14 @@ export function projectTeamMessageText(
           })
         }
       } else {
-        if (!oldNameEqualsId) {
+        if (!oldNameEqualsId && !oldNameReserved) {
           const bareOldRe = new RegExp(
             `${prefixBoundary}@${escapeRegex(oldName)}${boundaryLookahead}`,
             'giu',
           )
           chunk = chunk.replace(bareOldRe, (_full, lead: string) => `${lead}@${displayName}`)
         }
-        if (oldSlug && !oldSlugEqualsId) {
+        if (oldSlug && !oldSlugEqualsId && !oldSlugReserved) {
           const slugOldRe = new RegExp(
             `${prefixBoundary}@${escapeRegex(oldSlug)}${boundaryLookahead}`,
             'giu',
@@ -1623,29 +1849,43 @@ export function formatTeamEventSummary(
 ): string {
   switch (event.type) {
     case 'team.created': {
-      const leader = resolveTeamDisplayName(event.payload.leaderBotId, event.payload.leaderName, currentNameById)
-      return `Team created by ${leader}`
+      const leader = resolveTeamMemberAttribution(
+        event.payload.leaderBotId,
+        event.payload.leaderName,
+        currentNameById,
+      )
+      return `Team created by ${leader.mention}`
     }
     case 'bot.joined': {
-      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botName, currentNameById)
-      return event.payload.role === 'leader' ? `${name} joined as team leader` : `${name} joined the team`
+      const member = resolveTeamMemberAttribution(event.payload.botId, event.payload.botName, currentNameById)
+      return event.payload.role === 'leader' ? `${member.mention} joined as team leader` : `${member.mention} joined the team`
     }
     case 'bot.left': {
-      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botName, currentNameById)
-      return `${name} left the team (${event.payload.reason})`
+      const member = resolveTeamMemberAttribution(event.payload.botId, event.payload.botName, currentNameById)
+      return `${member.mention} left the team (${event.payload.reason})`
     }
     case 'bot.renamed': {
-      return `${event.payload.previousName} renamed to ${event.payload.newName}`
+      const prevSlug = deriveBotNameSlug(event.payload.previousName)
+      const nextSlug = deriveBotNameSlug(event.payload.newName)
+      const prevLabel =
+        prevSlug && !isReservedTeamMemberSlug(prevSlug)
+          ? `${event.payload.previousName} (@${prevSlug})`
+          : event.payload.previousName
+      const nextLabel =
+        nextSlug && !isReservedTeamMemberSlug(nextSlug)
+          ? `${event.payload.newName} (@${nextSlug})`
+          : event.payload.newName
+      return `${prevLabel} renamed to ${nextLabel}`
     }
     case 'message.posted': {
-      const sender = resolveTeamDisplayName(
+      const sender = resolveTeamMemberAttribution(
         event.payload.senderBotId,
         event.payload.senderNameAtSend,
         currentNameById,
       )
       const displayMentions = resolveTeamEventMentionsForDisplay(event.payload)
       const mentionNames = displayMentions.map(
-        (m) => `@${resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById)}`,
+        (m) => resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById).mention,
       )
       const replyPrefix =
         typeof event.payload.replyToSeq === 'number' ? ` ↩ #${event.payload.replyToSeq}` : ''
@@ -1654,14 +1894,14 @@ export function formatTeamEventSummary(
         .replace(/\s+/g, ' ')
         .trim()
       const preview = body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body
-      return `${sender}${replyPrefix}${mentionPrefix}: ${preview || '(attachment)'}`
+      return `${sender.mention}${replyPrefix}${mentionPrefix}: ${preview || '(attachment)'}`
     }
     case 'bot.turn.settled': {
-      const name = resolveTeamDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+      const bot = resolveTeamMemberAttribution(event.payload.botId, event.payload.botNameAtSend, currentNameById)
       const body = (event.payload.summary || event.payload.error || '').replace(/\s+/g, ' ').trim()
       const preview = body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body
       const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
-      return preview ? `${name} ${verb}: ${preview}` : `${name} ${verb}`
+      return preview ? `${bot.mention} ${verb}: ${preview}` : `${bot.mention} ${verb}`
     }
   }
 }
@@ -1697,24 +1937,28 @@ export function formatTeamEventForReadTool(
       : undefined
 
   if (event.type === 'message.posted') {
-    const sender = resolveTeamDisplayName(
+    const sender = resolveTeamMemberAttribution(
       event.payload.senderBotId,
       event.payload.senderNameAtSend,
       currentNameById,
     )
+    const senderLabel = sender.slug
+      ? `${sender.mention} (${sender.displayName})`
+      : `${sender.displayName} (${formatBotHandle(event.payload.senderBotId)})`
     const displayMentions = resolveTeamEventMentionsForDisplay(event.payload)
-    const mentionList = displayMentions.map(
-      (m) => `@${resolveTeamDisplayName(m.botId, m.nameAtSend, currentNameById)} (${formatBotHandle(m.botId)})`,
-    )
+    const mentionList = displayMentions.map((m) => {
+      const attr = resolveTeamMemberAttribution(m.botId, m.nameAtSend, currentNameById)
+      return attr.slug ? attr.mention : `${attr.mention} (${formatBotHandle(m.botId)})`
+    })
     const replyPart =
       typeof event.payload.replyToSeq === 'number'
         ? (() => {
             const replyAuthor = event.payload.replyToAuthorBotId
-              ? resolveTeamDisplayName(
+              ? resolveTeamMemberAttribution(
                   event.payload.replyToAuthorBotId,
                   event.payload.replyToAuthorNameAtSend ?? event.payload.replyToAuthorBotId,
                   currentNameById,
-                )
+                ).mention
               : event.payload.replyToAuthorNameAtSend?.trim() || ''
             return replyAuthor
               ? ` (reply to #${event.payload.replyToSeq} by ${replyAuthor})`
@@ -1722,7 +1966,7 @@ export function formatTeamEventForReadTool(
           })()
         : ''
     const mentionPart = mentionList.length > 0 ? ` → ${mentionList.join(', ')}` : ''
-    const header = `#${event.seq} [message.posted] (${ts}) ${sender} (${formatBotHandle(event.payload.senderBotId)})${replyPart}${mentionPart}`
+    const header = `#${event.seq} [message.posted] (${ts}) ${senderLabel}${replyPart}${mentionPart}`
 
     const projectedText = projectTeamMessageText(event.payload.text, event.payload.mentions, currentNameById)
     const totalChars = projectedText.length
@@ -1767,7 +2011,10 @@ export function formatTeamEventForReadTool(
   }
 
   if (event.type === 'bot.turn.settled') {
-    const name = resolveTeamDisplayName(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+    const bot = resolveTeamMemberAttribution(event.payload.botId, event.payload.botNameAtSend, currentNameById)
+    const botLabel = bot.slug
+      ? `${bot.mention} (${bot.displayName})`
+      : `${bot.displayName} (${formatBotHandle(event.payload.botId)})`
     const verb = event.payload.status === 'error' ? 'ended with error' : 'settled'
     const outcomeTag = event.payload.responseOutcome ? ` [${event.payload.responseOutcome}]` : ''
     const respSeqTag =
@@ -1780,7 +2027,7 @@ export function formatTeamEventForReadTool(
     const hasMore = safeOffset + returnedContent.length < totalChars
     const truncated = safeOffset > 0 || hasMore
     const nextOffset = hasMore ? safeOffset + returnedContent.length : null
-    const header = `#${event.seq} [bot.turn.settled] (${ts}) ${name} (${formatBotHandle(event.payload.botId)}) ${verb}${outcomeTag}${respSeqTag}`
+    const header = `#${event.seq} [bot.turn.settled] (${ts}) ${botLabel} ${verb}${outcomeTag}${respSeqTag}`
     const lines = [returnedContent ? `${header}: ${returnedContent}` : header]
     if (hasMore && nextOffset !== null) {
       lines.push(

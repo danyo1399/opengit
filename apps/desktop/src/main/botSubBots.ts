@@ -20,10 +20,13 @@ import {
   computeBotHandleMetadata,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   deriveBotNameSlug,
+  findTeamNameCollisions,
   formatBotHandleDisplay,
+  isReservedTeamMemberSlug,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   listHandleScopeCandidates,
+  listTeamMembers,
   listVisibleBotsForCaller,
   resolveBotTeamId,
   resolveBotTarget,
@@ -40,6 +43,8 @@ import {
   type BotKind,
   type BotTargetCandidate,
   type ResolvedBotSection,
+  type TeamMemberNameValidationErrorCode,
+  type TeamNameCollisionIssue,
 } from '../shared/bots'
 
 export { BOT_UNGROUPED_SECTION_NAME, resolveEffectiveBotSection, type BotKind, type ResolvedBotSection }
@@ -86,6 +91,7 @@ export type BotOwnerTargetResult<T extends BotParentageNode = BotParentageNode> 
       code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 /**
@@ -361,11 +367,14 @@ export type ListBotsQueryMatch<T extends ListBotsQueryNode> = T & {
   sectionId: string | null
   aboutPreview: string
   aboutTruncated: boolean
+  slug: string | null
+  mention: string | null
   handle: string
   nameHandle: string | null
   handles: string[]
   nameHandleShadowed: boolean
   nameHandleAmbiguous: boolean
+  teamNameWarning?: string | null
 }
 
 export type QueryBotsForListResult<T extends ListBotsQueryNode> =
@@ -377,6 +386,7 @@ export type QueryBotsForListResult<T extends ListBotsQueryNode> =
       search?: string
       section?: string
       bots: Array<ListBotsQueryMatch<T>>
+      teamNameCollisions?: TeamNameCollisionIssue[]
     }
   | { ok: false; code: 'not_found' | 'invalid_args'; reason: string }
 
@@ -432,6 +442,10 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   const groupsById = new Map<string, Pick<BotGroup, 'id' | 'name'>>()
   for (const group of input.groups) groupsById.set(group.id, group)
   const handleScope = listHandleScopeCandidates(input.callerBotId, input.bots, input.scope)
+  const callerTeamId = resolveBotTeamId(caller.id, input.bots)
+  const teamMembers = callerTeamId ? listTeamMembers(callerTeamId, input.bots) : []
+  const teamCollisions = findTeamNameCollisions(teamMembers)
+  const isTeamScoped = input.scope === 'team' || input.scope === 'children' || input.scope === 'descendants'
 
   const matches: Array<ListBotsQueryMatch<T>> = []
   for (const bot of listed.bots) {
@@ -451,6 +465,26 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
     const handleMeta = computeBotHandleMetadata(bot, handleScope.candidates, {
       extraShadowIds: handleScope.extraShadowIds,
     })
+    const sameTeam = callerTeamId !== null && resolveBotTeamId(bot.id, input.bots) === callerTeamId
+    const memberIssues = sameTeam ? (teamCollisions.issuesByBotId[bot.id] ?? []) : []
+    const hasTeamIssue = memberIssues.length > 0
+    const effectiveNameHandle = hasTeamIssue ? null : handleMeta.nameHandle
+    const effectiveHandles = hasTeamIssue ? [handleMeta.handle] : handleMeta.handles
+    const effectiveShadowed =
+      handleMeta.nameHandleShadowed || memberIssues.some((i) => i.kind === 'collides_with_bot_id')
+    const effectiveAmbiguous =
+      handleMeta.nameHandleAmbiguous ||
+      memberIssues.some((i) => i.kind === 'duplicate_name' || i.kind === 'duplicate_slug')
+    const rawDerivedSlug = deriveBotNameSlug(bot.name)
+    const effectiveSlug = isTeamScoped
+      ? !hasTeamIssue && rawDerivedSlug && !isReservedTeamMemberSlug(rawDerivedSlug)
+        ? rawDerivedSlug
+        : null
+      : effectiveNameHandle
+        ? effectiveNameHandle.slice(1)
+        : null
+    const effectiveMention = effectiveSlug ? `@${effectiveSlug}` : null
+    const teamNameWarning = hasTeamIssue ? memberIssues.map((i) => i.message).join(' ') : null
     matches.push({
       ...bot,
       botKind: parentMeta.botKind,
@@ -460,11 +494,14 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
       sectionId: resolvedSection.sectionId,
       aboutPreview: preview.about,
       aboutTruncated: preview.aboutTruncated,
+      slug: effectiveSlug,
+      mention: effectiveMention,
       handle: handleMeta.handle,
-      nameHandle: handleMeta.nameHandle,
-      handles: handleMeta.handles,
-      nameHandleShadowed: handleMeta.nameHandleShadowed,
-      nameHandleAmbiguous: handleMeta.nameHandleAmbiguous,
+      nameHandle: effectiveNameHandle,
+      handles: effectiveHandles,
+      nameHandleShadowed: effectiveShadowed,
+      nameHandleAmbiguous: effectiveAmbiguous,
+      ...(teamNameWarning ? { teamNameWarning } : {}),
     })
   }
 
@@ -476,6 +513,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
     ...(filters.search ? { search: filters.search } : {}),
     ...(filters.section ? { section: filters.section } : {}),
     bots: matches,
+    ...(isTeamScoped && teamCollisions.hasCollisions ? { teamNameCollisions: teamCollisions.issues } : {}),
   }
 }
 
@@ -489,11 +527,14 @@ export type ResolvedBotForGet<T extends ListBotsQueryNode> = T & {
   section: string
   sectionId: string | null
   about: string
+  slug: string | null
+  mention: string | null
   handle: string
   nameHandle: string | null
   handles: string[]
   nameHandleShadowed: boolean
   nameHandleAmbiguous: boolean
+  teamNameWarning?: string | null
 }
 
 export type QueryBotForGetResult<T extends ListBotsQueryNode> =
@@ -506,6 +547,7 @@ export type QueryBotForGetResult<T extends ListBotsQueryNode> =
       code: 'invalid_args' | 'not_found' | 'ambiguous_target'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 /**
@@ -595,6 +637,30 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
   const handleMeta = computeBotHandleMetadata(target, handleScope.candidates, {
     extraShadowIds: handleScope.extraShadowIds,
   })
+  const callerTeamId = resolveBotTeamId(caller.id, input.bots)
+  const targetTeamId = resolveBotTeamId(target.id, input.bots)
+  const sameTeam = callerTeamId !== null && callerTeamId === targetTeamId
+  let slug: string | null
+  let mention: string | null
+  let teamNameWarning: string | null = null
+  if (sameTeam) {
+    const teamCollisions = findTeamNameCollisions(listTeamMembers(callerTeamId, input.bots))
+    const memberIssues = teamCollisions.issuesByBotId[target.id] ?? []
+    const derived = deriveBotNameSlug(target.name)
+    if (memberIssues.length > 0 || !derived || isReservedTeamMemberSlug(derived)) {
+      slug = null
+      mention = null
+      if (memberIssues.length > 0) {
+        teamNameWarning = memberIssues.map((i) => i.message).join(' ')
+      }
+    } else {
+      slug = derived
+      mention = `@${derived}`
+    }
+  } else {
+    slug = handleMeta.nameHandle ? handleMeta.nameHandle.slice(1) : null
+    mention = handleMeta.nameHandle
+  }
 
   return {
     ok: true,
@@ -607,11 +673,14 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
       section: resolvedSection.section,
       sectionId: resolvedSection.sectionId,
       about: normalizeBotFullAbout(target.about),
+      slug,
+      mention,
       handle: handleMeta.handle,
       nameHandle: handleMeta.nameHandle,
       handles: handleMeta.handles,
       nameHandleShadowed: handleMeta.nameHandleShadowed,
       nameHandleAmbiguous: handleMeta.nameHandleAmbiguous,
+      ...(teamNameWarning ? { teamNameWarning } : {}),
     },
   }
 }
@@ -1146,14 +1215,25 @@ export function parseCreateBotModelArg(raw: unknown): { ok: true; model: AiModel
   }
 }
 
+export interface TeamNameConflictDetails {
+  code: TeamMemberNameValidationErrorCode
+  slug: string | null
+  conflictingBotId?: string
+  conflictingBotName?: string
+  conflictingBotSlug?: string | null
+}
+
 export interface SubBotStatusSnapshot {
   id: string
   name: string
+  slug?: string | null
+  mention?: string | null
   handle?: string
   nameHandle?: string | null
   handles?: string[]
   nameHandleShadowed?: boolean
   nameHandleAmbiguous?: boolean
+  teamNameWarning?: string | null
   botKind: BotKind
   parentBotId: string | null
   parentBotName: string | null
@@ -1222,16 +1302,20 @@ export type CreateSubBotResult =
         | 'error'
       reason: string
       candidates?: Array<{ id: string; name: string }>
+      conflict?: TeamNameConflictDetails
     }
 
 export interface BotProfileSnapshot {
   id: string
   name: string
+  slug?: string | null
+  mention?: string | null
   handle?: string
   nameHandle?: string | null
   handles?: string[]
   nameHandleShadowed?: boolean
   nameHandleAmbiguous?: boolean
+  teamNameWarning?: string | null
   about: string
   botKind: BotKind
   parentBotId: string | null
@@ -1262,6 +1346,7 @@ export type GetBotResult =
       code: 'invalid_args' | 'not_found' | 'ambiguous_target'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 export type GetSubBotStatusResult =
@@ -1271,6 +1356,7 @@ export type GetSubBotStatusResult =
       code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 export type ListSubBotsResult =
@@ -1282,6 +1368,7 @@ export type ListSubBotsResult =
       scope?: ListBotsScope
       search?: string
       section?: string
+      teamNameCollisions?: TeamNameCollisionIssue[]
     }
   | { ok: false; code: 'not_found' | 'invalid_args'; reason: string }
 
@@ -1292,6 +1379,7 @@ export type StopSubBotResult =
       code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 export interface UpdateBotFromToolPatch {
@@ -1348,6 +1436,7 @@ export type UpdateBotFromToolResult =
       code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target' | 'aborted' | 'error'
       reason: string
       candidates?: BotTargetCandidate[]
+      conflict?: TeamNameConflictDetails
     }
 
 export interface CreateSubBotToolsOptions {
@@ -1521,7 +1610,8 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         },
         name: {
           type: 'string',
-          description: 'Display name for the new child bot (1–80 characters).',
+          description:
+            'Display name for the new child bot (1–80 characters; must include an ASCII letter/digit for its unique team @<slug>, must not use reserved "@all", and must be unique in this team).',
         },
         about: {
           type: 'string',
@@ -1615,6 +1705,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
             code: result.code,
             reason: redact(result.reason),
             ...(result.candidates ? { candidates: result.candidates } : {}),
+            ...(result.conflict ? { conflict: result.conflict } : {}),
           },
           isError: true,
         }
@@ -1694,15 +1785,21 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const handleMeta: Pick<BotHandleMetadata, 'handle' | 'nameHandle'> | undefined =
         s.handle !== undefined ? { handle: s.handle, nameHandle: s.nameHandle ?? null } : undefined
       const handleDisplay = formatBotHandleDisplay({ id: s.id, name: s.name }, handleMeta)
-      const handleNote = s.nameHandleShadowed
-        ? ` (name handle shadowed by another bot’s ID; use ${s.handle ?? `@${s.id}`})`
-        : s.nameHandleAmbiguous
-          ? ` (name handle ambiguous; use ${s.handle ?? `@${s.id}`})`
-          : ''
+      const handleNote = s.teamNameWarning
+        ? ` (WARNING: ${s.teamNameWarning})`
+        : s.nameHandleShadowed
+          ? ` (name handle shadowed by another bot’s ID; use ${s.handle ?? `@${s.id}`})`
+          : s.nameHandleAmbiguous
+            ? ` (name handle ambiguous; use ${s.handle ?? `@${s.id}`})`
+            : ''
+      const mentionDisplay = s.mention ?? (s.slug ? `@${s.slug}` : null)
       const lines = [
         `${roleLabel} "${s.name}" (${handleDisplay})`,
         `- ID: ${s.id}`,
+        ...(s.slug ? [`- Slug: ${s.slug}`] : []),
+        `- Team mention: ${mentionDisplay ?? 'unavailable (rename required)'}`,
         `- Handles: ${handleDisplay}${handleNote}`,
+        ...(s.teamNameWarning ? [`- Warning: ${s.teamNameWarning}`] : []),
         `- State: ${s.state}${s.compacting ? ' (compacting)' : ''}${s.waitingApproval ? ' (waiting for approval)' : ''}`,
         `- Parent: ${s.parentBotId ?? 'none'} (depth ${s.depth})`,
         `- Unread: ${s.unread}`,
@@ -1727,7 +1824,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'List or search team members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
     description:
-      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "team" (default: other members of this flat team — direct team members for the team leader, or team leader + fellow team members for a team member; message them via post_team_message for team communication, or message_bot directly between team leader and direct team members), "children" / "descendants" (direct team members of a top-level team leader; empty for team members), "peers" (other top-level bots for team leaders; team leader and all top-level peer bots for team members — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-team members plus external top-level peers; foreign team members are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the team leader for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. To create a new direct team member (top-level team leaders only), call list_bot_templates first and then create_bot with an assigned template. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "team" (default: other members of this flat team — direct team members for the team leader, or team leader + fellow team members for a team member; address them in team chat via post_team_message using `@<slug>` only, or message_bot directly between team leader and direct team members), "children" / "descendants" (direct team members of a top-level team leader; empty for team members), "peers" (other top-level bots for team leaders; team leader and all top-level peer bots for team members — matching message_bot permitted top-level targets), or "all" (all other visible bots: same-team members plus external top-level peers; foreign team members are never visible). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the team leader for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `slug` (derived non-empty unique slug, or null if legacy/collided/unsluggable), `mention` (`@<slug>` for team chat addressing), `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed within the requested operation scope, else null), `handles` (unambiguous resolvable handles for that scope), plus `teamNameCollisions` warnings if any legacy duplicate/unsluggable team members exist, name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. To create a new direct team member (top-level team leaders only), call list_bot_templates first and then create_bot with an assigned template. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
@@ -1851,9 +1948,19 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         } else {
           emptyText = 'This team leader has no team members.'
         }
+        const warningBlock =
+          result.teamNameCollisions && result.teamNameCollisions.length > 0
+            ? `\nWarning (team naming conflicts — rename affected members):\n${result.teamNameCollisions.map((c) => `- ${c.message}`).join('\n')}`
+            : ''
         return {
-          text: emptyText,
-          details: { scope, ...filterDetails, count: 0, bots: [] },
+          text: `${emptyText}${warningBlock}`,
+          details: {
+            scope,
+            ...filterDetails,
+            count: 0,
+            bots: [],
+            ...(result.teamNameCollisions?.length ? { teamNameCollisions: result.teamNameCollisions } : {}),
+          },
         }
       }
       const lines = result.bots.map((b) => {
@@ -1885,11 +1992,22 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
               })()
         const aboutInline = sanitizeInlineListText(b.about)
         const aboutSuffix = aboutInline ? `, about: "${aboutInline}"` : ''
-        return `- ${safeName} (${handleDisplay}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}`
+        const warningSuffix = b.teamNameWarning ? ` [WARNING: ${b.teamNameWarning}]` : ''
+        return `- ${safeName} (${handleDisplay}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}${warningSuffix}`
       })
+      const warningBanner =
+        result.teamNameCollisions && result.teamNameCollisions.length > 0
+          ? `\nWarning (team naming conflicts — rename affected members):\n${result.teamNameCollisions.map((c) => `- ${c.message}`).join('\n')}`
+          : ''
       return {
-        text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}`,
-        details: { scope, ...filterDetails, count: result.bots.length, bots: result.bots },
+        text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}${warningBanner}`,
+        details: {
+          scope,
+          ...filterDetails,
+          count: result.bots.length,
+          bots: result.bots,
+          ...(result.teamNameCollisions?.length ? { teamNameCollisions: result.teamNameCollisions } : {}),
+        },
       }
     },
   }
@@ -2009,7 +2127,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const lines = [
         `Bot "${safeName}" (${handleDisplay})`,
         `- ID: ${b.id}`,
+        ...(b.slug ? [`- Slug: ${b.slug}`] : []),
+        ...(b.mention ? [`- Mention: ${b.mention}`] : []),
         `- Handles: ${handleDisplay}${handleNote}`,
+        ...(b.teamNameWarning ? [`- Warning: ${b.teamNameWarning}`] : []),
         `- Kind: ${kindLine}`,
         `- Relationship: ${b.relationship}`,
         `- Section: ${sectionLine}`,
@@ -2117,7 +2238,8 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         },
         name: {
           type: 'string',
-          description: 'Updated display name (1–80 characters).',
+          description:
+            'Updated display name (1–80 characters; must include an ASCII letter/digit for its unique team @<slug>, must not use reserved "@all", and must be unique within the team).',
         },
         about: {
           type: 'string',
@@ -2491,6 +2613,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
             code: result.code,
             reason: redact(result.reason),
             ...(result.candidates ? { candidates: result.candidates } : {}),
+            ...(result.conflict ? { conflict: result.conflict } : {}),
           },
           isError: true,
         }
