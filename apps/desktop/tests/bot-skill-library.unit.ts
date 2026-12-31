@@ -2648,4 +2648,185 @@ describe('Removable per-bot Skill Library amendments (Issue #234)', () => {
     expect(degradedRemove.isError).toBe(true)
     expect(degradedRemove.text).toMatch(/degraded/i)
   })
+
+  it('rejects mismatched { id, name } pairs without mutating/deleting amendments and prevents non-included profile_skills enumeration or local ID shadowing', async () => {
+    const { svc, bots, toolCatalog } = await createTestBotsEnv()
+    const botA = await bots.create({ name: 'Bot Alpha', about: '' })
+    const botB = await bots.create({ name: 'Bot Beta', about: '' })
+
+    // Create library skill #1 (NOT included on Bot Alpha — secret/unrelated profile skill!) and #2 (included on Bot Alpha).
+    const secretLib = await bots.saveLibrarySkill({
+      name: 'secret-profile-runbook',
+      description: 'Private library skill not included in Bot Alpha',
+      content: '# Secret Runbook',
+    })
+    const includedLib = await bots.saveLibrarySkill({
+      name: 'included-runbook',
+      description: 'Included on Bot Alpha',
+      content: '# Included Runbook',
+    })
+    const secondIncludedLib = await bots.saveLibrarySkill({
+      name: 'second-runbook',
+      description: 'Second included skill on Bot Alpha',
+      content: '# Second Runbook',
+    })
+
+    // Include secretLib ONLY on Bot Beta and amend it there to verify Bot Alpha cannot enumerate or touch it.
+    await bots.setBotSkillInclusion(botB.id, { source: 'library', id: String(secretLib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(includedLib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(secondIncludedLib.skill.id) }, 'include')
+
+    // Create bot-local skill on Bot Alpha whose numeric localId collides with secretLib.skill.id (both = 1).
+    const localSkill = await bots.saveSkill(botA.id, {
+      name: 'alpha-local-one',
+      description: 'Local skill #1 on Bot Alpha',
+      content: '# Local #1',
+    })
+    expect(localSkill.id).toBe(secretLib.skill.id)
+
+    const testProfileIdentity = {
+      profileId: 'p1',
+      profileName: 'Default',
+      authorName: 'Test',
+      email: 'test@example.com',
+    }
+    const exec = (botId: string, toolName: string, args: Record<string, unknown>) =>
+      toolCatalog.executeTool(toolName, args, {
+        botId,
+        homeDir: svc.getBotContext(botId)!.homeDir,
+        profileIdentity: testProfileIdentity,
+        emit: () => undefined,
+      })
+
+    // Seed an amendment on secretLib for Bot Beta, and on includedLib for Bot Alpha.
+    expect(
+      (await exec(botB.id, 'amend_skill', { name: 'secret-profile-runbook', content: 'Beta note' })).isError,
+    ).toBeFalsy()
+    expect(
+      (await exec(botA.id, 'amend_skill', { name: 'included-runbook', summary: 'Keep me', content: 'Alpha note' })).isError,
+    ).toBeFalsy()
+
+    // 1. Mismatched { id, name } on amend_skill: valid included id + nonexistent name -> ambiguous (NOT false "not effectively included")!
+    const amendIdValidNameBad = await exec(botA.id, 'amend_skill', {
+      id: includedLib.skill.id,
+      name: 'nonexistent-slug',
+      content: 'Should not save',
+    })
+    expect(amendIdValidNameBad.isError).toBe(true)
+    expect(amendIdValidNameBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+    expect(amendIdValidNameBad.text).toMatch(/ambiguous/i)
+    expect(amendIdValidNameBad.text).not.toMatch(/not effectively included/i)
+
+    // Valid included name + nonexistent id -> ambiguous!
+    const amendNameValidIdBad = await exec(botA.id, 'amend_skill', {
+      id: 99999,
+      name: 'included-runbook',
+      content: 'Should not save',
+    })
+    expect(amendNameValidIdBad.isError).toBe(true)
+    expect(amendNameValidIdBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+
+    // Valid included id + different valid included name -> ambiguous!
+    const amendCrossMismatch = await exec(botA.id, 'amend_skill', {
+      id: `library:${includedLib.skill.id}`,
+      name: 'second-runbook',
+      content: 'Should not save',
+    })
+    expect(amendCrossMismatch.isError).toBe(true)
+    expect(amendCrossMismatch.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+
+    // Verify Alpha's amendment was untouched by any of the mismatched amend_skill attempts.
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)?.content).toBe('Alpha note')
+
+    // 2. Mismatched { id, name } on remove_skill_amendment MUST NOT delete the amendment!
+    const removeIdValidNameBad = await exec(botA.id, 'remove_skill_amendment', {
+      id: includedLib.skill.id,
+      name: 'wrong-name',
+    })
+    expect(removeIdValidNameBad.isError).toBe(true)
+    expect(removeIdValidNameBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)?.content).toBe('Alpha note')
+
+    const removeNameValidIdBad = await exec(botA.id, 'remove_skill_amendment', {
+      id: 99999,
+      name: 'included-runbook',
+    })
+    expect(removeNameValidIdBad.isError).toBe(true)
+    expect(removeNameValidIdBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)?.content).toBe('Alpha note')
+
+    // Exclude includedLib so Bot Alpha's amendment becomes inactive -> mismatched { id, name } still MUST NOT delete it!
+    await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(includedLib.skill.id) }, 'inherit')
+    const removeInactiveIdValidNameBad = await exec(botA.id, 'remove_skill_amendment', {
+      id: `library:${includedLib.skill.id}`,
+      name: 'wrong-name',
+    })
+    expect(removeInactiveIdValidNameBad.isError).toBe(true)
+    expect(removeInactiveIdValidNameBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)?.content).toBe('Alpha note')
+
+    const removeInactiveNameValidIdBad = await exec(botA.id, 'remove_skill_amendment', {
+      id: 99999,
+      name: 'included-runbook',
+    })
+    expect(removeInactiveNameValidIdBad.isError).toBe(true)
+    expect(removeInactiveNameValidIdBad.details).toMatchObject({ error: 'ambiguous-skill', ambiguous: true })
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)?.content).toBe('Alpha note')
+
+    // Matching { id, name } on own inactive amendment succeeds!
+    const removeInactiveMatching = await exec(botA.id, 'remove_skill_amendment', {
+      id: `library:${includedLib.skill.id}`,
+      name: 'included-runbook',
+    })
+    expect(removeInactiveMatching.isError).toBeFalsy()
+    expect(svc.getDb()!.skillLibrary.getAmendment(botA.id, includedLib.skill.id)).toBeNull()
+
+    // 3. Security / non-enumeration: Bot Alpha probing secretLib by handle, name, or bare id MUST NOT leak its name or ID!
+    const probeByHandle = await exec(botA.id, 'amend_skill', {
+      id: `library:${secretLib.skill.id}`,
+      content: 'Probe by handle',
+    })
+    expect(probeByHandle.isError).toBe(true)
+    expect(probeByHandle.text).not.toContain('secret-profile-runbook')
+    expect(probeByHandle.text).toContain(`library:${secretLib.skill.id}`)
+
+    const probeByName = await exec(botA.id, 'amend_skill', {
+      name: 'secret-profile-runbook',
+      content: 'Probe by name',
+    })
+    const probeNonExistentName = await exec(botA.id, 'amend_skill', {
+      name: 'totally-nonexistent-skill',
+      content: 'Probe nonexistent',
+    })
+    expect(probeByName.isError).toBe(true)
+    expect(probeByName.text).not.toContain(`library:${secretLib.skill.id}`)
+    expect(probeByName.details).toEqual(probeNonExistentName.details)
+
+    const removeProbeByHandle = await exec(botA.id, 'remove_skill_amendment', {
+      id: `library:${secretLib.skill.id}`,
+    })
+    expect(removeProbeByHandle.isError).toBe(true)
+    expect(removeProbeByHandle.text).not.toContain('secret-profile-runbook')
+    expect(svc.getDb()!.skillLibrary.getAmendment(botB.id, secretLib.skill.id)?.content).toBe('Beta note')
+
+    const removeProbeByName = await exec(botA.id, 'remove_skill_amendment', {
+      name: 'secret-profile-runbook',
+    })
+    expect(removeProbeByName.isError).toBe(true)
+    expect(removeProbeByName.text).not.toContain(`library:${secretLib.skill.id}`)
+
+    // 4. Bare numeric local ID is NOT shadowed by an unrelated non-included library skill sharing the same numeric ID!
+    const bareLocalNumeric = await exec(botA.id, 'amend_skill', {
+      id: localSkill.id,
+      content: 'Should recognize bot-local skill, not probe secret library skill #1',
+    })
+    expect(bareLocalNumeric.isError).toBe(true)
+    expect(bareLocalNumeric.details).toMatchObject({
+      error: 'local-skill-not-amendable',
+      skillSource: 'local',
+      skillRefId: String(localSkill.id),
+    })
+    expect(bareLocalNumeric.text).toContain('alpha-local-one')
+    expect(bareLocalNumeric.text).not.toContain('secret-profile-runbook')
+  })
 })

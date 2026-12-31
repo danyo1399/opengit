@@ -29,6 +29,7 @@ import {
   formatAttachmentBytes,
   formatLibraryAttachmentHandle,
   formatSkillHandle,
+  normalizeSkillNameKey,
   parseSkillHandle,
   resolveMemoryOutgoingLinks,
   skillContentError,
@@ -2941,6 +2942,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     }
 
     let explicitLibraryId: number | null = null
+    const isBareNumericId = hasIdArg && !parsedIdHandle
     if (parsedIdHandle?.source === 'library') {
       explicitLibraryId = Number(parsedIdHandle.id)
     } else if (hasIdArg) {
@@ -2959,7 +2961,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (explicitLibraryId !== null && explicitLibraryId !== nameLibId) {
         return {
           ok: false,
-          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
+          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same skill.`,
           details: { error: 'ambiguous-skill', ambiguous: true },
         }
       }
@@ -2968,106 +2970,164 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
     const { effective } = resolveEffectiveSkillsForBot(db, targetBotId)
     const slugName = parsedNameHandle ? '' : rawName
+    const slugNameKey = slugName ? normalizeSkillNameKey(slugName) : ''
+    const hasBothIdAndName = explicitLibraryId !== null && slugName !== ''
 
-    // Resolve by slug name when provided.
-    let byNameEntry = null
+    type ResolvedCandidate =
+      | {
+          kind: 'library'
+          profileSkill: NonNullable<ReturnType<BotsDb['skillLibrary']['getProfileSkill']>>
+          active: boolean
+        }
+      | { kind: 'local'; entry: Extract<(typeof effective)[number], { source: 'local' }> }
+      | { kind: 'external'; entry: Extract<(typeof effective)[number], { source: 'external' }> }
+
+    // Scope inactive-amendment lookup strictly to targetBotId's own saved amendments (never probe profile_skills globally).
+    const ownInactiveLibrarySkills: Array<NonNullable<ReturnType<BotsDb['skillLibrary']['getProfileSkill']>>> = []
+    if (opts.allowInactiveAmendment) {
+      const activeLibraryIds = new Set<number>()
+      for (const entry of effective) {
+        if (entry.source === 'library') activeLibraryIds.add(entry.libraryId)
+      }
+      for (const am of db.skillLibrary.listAmendmentsForBot(targetBotId)) {
+        if (activeLibraryIds.has(am.profileSkillId)) continue
+        const lib = db.skillLibrary.getProfileSkill(am.profileSkillId)
+        if (lib) ownInactiveLibrarySkills.push(lib)
+      }
+    }
+
+    // Resolve the id side strictly within targetBotId's effective skills (+ own inactive amendments when removing).
+    let idResolved: ResolvedCandidate | null = null
+    if (explicitLibraryId !== null) {
+      const byIdEffectiveLib = effective.find(
+        (e): e is Extract<(typeof effective)[number], { source: 'library' }> =>
+          e.source === 'library' && e.libraryId === explicitLibraryId,
+      )
+      if (byIdEffectiveLib) {
+        idResolved = { kind: 'library', profileSkill: byIdEffectiveLib.profileSkill, active: true }
+      } else {
+        const byIdInactive = ownInactiveLibrarySkills.find((lib) => lib.id === explicitLibraryId) ?? null
+        if (byIdInactive) {
+          idResolved = { kind: 'library', profileSkill: byIdInactive, active: false }
+        } else if (isBareNumericId) {
+          const localMatch = effective.find(
+            (e): e is Extract<(typeof effective)[number], { source: 'local' }> =>
+              e.source === 'local' && e.localId === explicitLibraryId,
+          )
+          if (localMatch) {
+            idResolved = { kind: 'local', entry: localMatch }
+          }
+        }
+      }
+    }
+
+    // Resolve the name side strictly within targetBotId's effective skills (+ own inactive amendments when removing).
+    let nameResolved: ResolvedCandidate | null = null
     if (slugName) {
       const effRes = resolveSingleEffectiveSkill(db, targetBotId, { name: slugName, touch: false })
       if (effRes.ok) {
-        byNameEntry = effRes.skill
-        if (byNameEntry.source === 'external') {
-          return {
-            ok: false,
-            text: `External skill "${byNameEntry.name}" (${byNameEntry.handle}) is read-only and cannot be amended. Only included managed Skill Library skills support per-bot amendments.`,
-            details: { error: 'external-skill-readonly', skillSource: 'external', skillRefId: byNameEntry.externalId },
-          }
+        if (effRes.skill.source === 'library') {
+          nameResolved = { kind: 'library', profileSkill: effRes.skill.profileSkill, active: true }
+        } else if (effRes.skill.source === 'external') {
+          nameResolved = { kind: 'external', entry: effRes.skill }
+        } else {
+          nameResolved = { kind: 'local', entry: effRes.skill }
         }
-        if (byNameEntry.source === 'local') {
-          return {
-            ok: false,
-            text: `Skill "${byNameEntry.name}" (${byNameEntry.handle}) is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
-            details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: String(byNameEntry.localId) },
-          }
+      } else if (opts.allowInactiveAmendment) {
+        const byNameInactive =
+          ownInactiveLibrarySkills.find(
+            (lib) => lib.name === slugName || (slugNameKey !== '' && lib.nameKey === slugNameKey),
+          ) ?? null
+        if (byNameInactive) {
+          nameResolved = { kind: 'library', profileSkill: byNameInactive, active: false }
         }
       }
     }
 
-    // Resolve by library id when provided.
-    const byIdEntry =
-      explicitLibraryId !== null
-        ? (effective.find(
-            (e): e is Extract<(typeof effective)[number], { source: 'library' }> =>
-              e.source === 'library' && e.libraryId === explicitLibraryId,
-          ) ?? null)
-        : null
-
-    if (byNameEntry && byNameEntry.source === 'library' && explicitLibraryId !== null) {
-      if (byNameEntry.libraryId !== explicitLibraryId) {
+    const rejectNonLibrary = (resolved: Exclude<ResolvedCandidate, { kind: 'library' }>) => {
+      if (resolved.kind === 'external') {
         return {
-          ok: false,
-          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
-          details: { error: 'ambiguous-skill', ambiguous: true },
-        }
-      }
-      return { ok: true, profileSkill: byNameEntry.profileSkill, active: true }
-    }
-
-    if (byNameEntry && byNameEntry.source === 'library') {
-      return { ok: true, profileSkill: byNameEntry.profileSkill, active: true }
-    }
-
-    if (byIdEntry && !slugName) {
-      return { ok: true, profileSkill: byIdEntry.profileSkill, active: true }
-    }
-
-    // If bare numeric id matched a local skill and not an included library skill, report clearly.
-    if (explicitLibraryId !== null && !parsedIdHandle && !slugName) {
-      const localMatch = effective.find((e) => e.source === 'local' && e.localId === explicitLibraryId)
-      if (localMatch && !db.skillLibrary.getProfileSkill(explicitLibraryId)) {
-        return {
-          ok: false,
-          text: `Skill "${localMatch.name}" (${localMatch.handle}) is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
-          details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: String(explicitLibraryId) },
-        }
-      }
-    }
-
-    // Fallback check against profile_skills (for non-included errors or inactive amendment removal).
-    const libById = explicitLibraryId !== null ? db.skillLibrary.getProfileSkill(explicitLibraryId) : null
-    const libByName = slugName ? db.skillLibrary.getProfileSkillByName(slugName) : null
-    const candidate = libById ?? libByName
-
-    if (candidate) {
-      if (libById && libByName && libById.id !== libByName.id) {
-        return {
-          ok: false,
-          text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same library skill.`,
-          details: { error: 'ambiguous-skill', ambiguous: true },
-        }
-      }
-      if (opts.allowInactiveAmendment) {
-        const existingAmendment = db.skillLibrary.getAmendment(targetBotId, candidate.id)
-        if (existingAmendment) {
-          return { ok: true, profileSkill: candidate, active: false }
+          ok: false as const,
+          text: `External skill "${resolved.entry.name}" (${resolved.entry.handle}) is read-only and cannot be amended. Only included managed Skill Library skills support per-bot amendments.`,
+          details: { error: 'external-skill-readonly', skillSource: 'external', skillRefId: resolved.entry.externalId },
         }
       }
       return {
-        ok: false,
-        text: `Skill Library skill "${candidate.name}" (${formatSkillHandle('library', candidate.id)}) is not effectively included${targetSuffix || ' for this bot'}. Only effectively included managed Skill Library skills can be amended.`,
+        ok: false as const,
+        text: `Skill "${resolved.entry.name}" (${resolved.entry.handle}) is a bot-local skill; edit it directly with add_skill instead of using skill amendments.`,
+        details: { error: 'local-skill-not-amendable', skillSource: 'local', skillRefId: String(resolved.entry.localId) },
+      }
+    }
+
+    const buildNotFoundOrNotIncluded = () => {
+      const hasExplicitLibraryHandle =
+        parsedIdHandle?.source === 'library' || parsedNameHandle?.source === 'library'
+      const callerLabel = hasBothIdAndName
+        ? `"${slugName}" (${rawIdStr})`
+        : hasExplicitLibraryHandle
+          ? `"${formatSkillHandle('library', explicitLibraryId!)}"`
+          : slugName
+            ? `"${slugName}"`
+            : rawIdStr || rawName
+
+      if (opts.allowInactiveAmendment) {
+        return {
+          ok: false as const,
+          text: `Managed Skill Library skill ${callerLabel} was not found or has no amendment${targetSuffix || ' for this bot'}.`,
+          details: {
+            error: 'skill-not-found',
+            ...(hasExplicitLibraryHandle
+              ? { skillSource: 'library', skillRefId: String(explicitLibraryId!) }
+              : {}),
+          },
+        }
+      }
+
+      return {
+        ok: false as const,
+        text: `Managed Skill Library skill ${callerLabel} is not effectively included${targetSuffix || ' for this bot'}. Only effectively included managed Skill Library skills can be amended.`,
         details: {
           error: 'skill-not-included',
-          skillSource: 'library',
-          skillRefId: String(candidate.id),
+          ...(hasExplicitLibraryHandle
+            ? { skillSource: 'library', skillRefId: String(explicitLibraryId!) }
+            : {}),
         },
       }
     }
 
-    const label = slugName ? `"${slugName}"` : rawIdStr || rawName
-    return {
-      ok: false,
-      text: `Managed Skill Library skill ${label} was not found${targetSuffix || ' for this bot'}.`,
-      details: { error: 'skill-not-found' },
+    if (hasBothIdAndName) {
+      if (!idResolved && !nameResolved) {
+        return buildNotFoundOrNotIncluded()
+      }
+      if (
+        idResolved?.kind === 'library' &&
+        nameResolved?.kind === 'library' &&
+        idResolved.profileSkill.id === nameResolved.profileSkill.id
+      ) {
+        return { ok: true, profileSkill: idResolved.profileSkill, active: idResolved.active }
+      }
+      if (
+        idResolved?.kind === 'local' &&
+        nameResolved?.kind === 'local' &&
+        idResolved.entry.localId === nameResolved.entry.localId
+      ) {
+        return rejectNonLibrary(idResolved)
+      }
+      return {
+        ok: false,
+        text: `Ambiguous skill reference: id "${rawIdStr}" and name "${rawName}" do not refer to the same skill.`,
+        details: { error: 'ambiguous-skill', ambiguous: true },
+      }
     }
+
+    const singleResolved = explicitLibraryId !== null ? idResolved : nameResolved
+    if (!singleResolved) {
+      return buildNotFoundOrNotIncluded()
+    }
+    if (singleResolved.kind !== 'library') {
+      return rejectNonLibrary(singleResolved)
+    }
+    return { ok: true, profileSkill: singleResolved.profileSkill, active: singleResolved.active }
   }
 
   const amendSkillTool: BotTool = {
