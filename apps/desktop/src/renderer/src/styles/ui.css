@@ -1559,6 +1559,7 @@
   align-items: center;
   gap: 5px;
   align-self: flex-start;
+  justify-self: start;
 }
 
 /* Pull request status pill shared across toolbar, worktrees, branches, and commit details. */

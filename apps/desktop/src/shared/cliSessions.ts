@@ -146,6 +146,7 @@ export function formatLaunchConfigText(agent: CliAgentRecord): string {
   lines.push('')
   lines.push('Launch configuration (frozen at creation):')
   lines.push(`  Model: ${cfg.model ? redactCliConfigText(cfg.model) : 'Agent default'}`)
+  if (cfg.reasoningEffort) lines.push(`  Reasoning effort: ${redactCliConfigText(cfg.reasoningEffort)}`)
   lines.push(`  Allow all tools: ${cfg.allowAllTools ? 'Yes' : 'No'}`)
   if (cfg.resumed) lines.push('  Launch mode: Resumed session')
   if (cfg.hooksKind) {

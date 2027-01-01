@@ -1318,13 +1318,25 @@ setInterval(() => {}, 1000)
 `
     await fs.writeFile(path.join(fixture.path('bin'), 'pi'), pi)
     await fs.chmod(path.join(fixture.path('bin'), 'pi'), 0o755)
+    const cursorAgent = `#!/usr/bin/env node
+if (process.argv.includes('--version')) process.stdout.write('1.0.0\\n')
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'cursor-agent'), cursorAgent)
+    await fs.chmod(path.join(fixture.path('bin'), 'cursor-agent'), 0o755)
 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await app.page.evaluate(() =>
       window.opengit.invoke('app.updateSettings', [
-        { agents: { configs: { pi: { allowAllTools: false, defaultModel: 'configured/pi' } } } },
+        {
+          agents: {
+            configs: {
+              pi: { allowAllTools: false, defaultModel: 'configured/pi' },
+              cursor: { allowAllTools: false, defaultModel: 'configured/cursor' },
+            },
+          },
+        },
       ]),
     )
     await showAgents(app.page)
@@ -1346,6 +1358,13 @@ setInterval(() => {}, 1000)
       'max',
     ])
 
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('cursor')
+    await expect.poll(() => model.inputValue()).toBe('configured/cursor')
+    await expect.poll(() => reasoning.count()).toBe(0)
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('pi')
+    await expect.poll(() => model.inputValue()).toBe('configured/pi')
+    await expect.poll(() => reasoning.count()).toBe(1)
+
     await model.fill('first/model')
     await reasoning.selectOption('low')
     await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
@@ -1359,17 +1378,30 @@ setInterval(() => {}, 1000)
     await reasoning.selectOption('high')
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
-    const readInvocations = async () =>
-      fs
-        .readFile(invocationsFile, 'utf8')
-        .then((text) => text.trim().split('\\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
-        .catch(() => [] as string[][])
+    const readInvocations = async () => {
+      const text = await fs.readFile(invocationsFile, 'utf8').catch(() => '')
+      return text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[])
+    }
     await waitFor(readInvocations, (calls) => calls.length === 1, 'pi to receive the launch arguments')
     const args = (await readInvocations())[0]
     expect(args).toContain('--model')
     expect(args[args.indexOf('--model') + 1]).toBe('openai/gpt-4o')
     expect(args).toContain('--thinking')
     expect(args[args.indexOf('--thinking') + 1]).toBe('high')
+
+    // A second invocation verifies that JSONL is split on real newlines, not literal backslash-n text.
+    await showAgents(app.page)
+    await app.page.getByTestId('start-agent-session').click()
+    const secondDialog = app.page.getByRole('dialog')
+    await secondDialog.getByLabel('Coding agent', { exact: true }).selectOption('pi')
+    await secondDialog.getByLabel('Model', { exact: true }).fill('second/model')
+    await secondDialog.getByLabel('Reasoning level', { exact: true }).selectOption('low')
+    await secondDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    await waitFor(readInvocations, (calls) => calls.length === 2, 'a second pi invocation')
+    const calls = await readInvocations()
+    expect(calls).toHaveLength(2)
+    expect(calls[1][calls[1].indexOf('--model') + 1]).toBe('second/model')
+    expect(calls[1][calls[1].indexOf('--thinking') + 1]).toBe('low')
   })
 })
 

@@ -632,6 +632,12 @@ describe('detail config formatting & transcript grouping', () => {
     expect(cfgText).toContain('Custom command: my-agent')
     expect(cfgText).toContain('Custom args: --fast')
     expect(cfgText).toContain('Launch command: my-agent --fast')
+
+    const withReasoning: CliAgentRecord = {
+      ...configured,
+      config: { ...configured.config!, reasoningEffort: 'high' },
+    }
+    expect(formatLaunchConfigText(withReasoning)).toContain('Reasoning effort: high')
   })
 
   it('groups turns, merges initial-task into turn 1, pairs tool calls/results by toolCallId, computes thinking metadata, and attaches turn completion markers', () => {

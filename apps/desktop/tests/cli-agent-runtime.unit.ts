@@ -311,6 +311,7 @@ async function createRuntimeHarness(options?: {
         ...currentAntigravityInfo,
       },
       { id: 'pi', name: 'pi', command: 'pi', available: installedSet.has('pi') },
+      { id: 'cursor', name: 'Cursor', command: 'cursor-agent', available: installedSet.has('cursor') },
     ],
     agentPlugins: async () => [
       { id: 'claude', name: 'Claude Code', agentInstalled: installedSet.has('claude'), supported: true, installed: installedPlugins.has('claude'), file: '/tmp/settings.json', note: '' },
@@ -654,6 +655,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
 
   it('applies owner model and reasoning overrides while preserving omitted and blank launch semantics', async () => {
     const h = await createRuntimeHarness({
+      installedAgents: ['claude', 'codex', 'cursor'],
       settingsPatch: {
         agents: {
           configs: {
@@ -698,8 +700,6 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         repoPath: h.repo.dir,
         worktreePath: h.repo.dir,
         template: template.id,
-        model: 'opus',
-        reasoningEffort: 'high',
       },
       owner,
     )
@@ -708,10 +708,36 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(templatedCommand).not.toContain('--effort')
     expect(templated.config?.model).toBe('sonnet')
     expect(templated.config?.reasoningEffort).toBeUndefined()
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          template: template.id,
+          model: 'opus',
+          reasoningEffort: 'high',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
 
     const terminalCount = h.terminal.sessions.size
     await expect(start({ reasoningEffort: 'extreme' })).rejects.toMatchObject({ code: 'invalid_input' })
     await expect(start({ model: 'bad\nmodel' })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(start({ model: 'x'.repeat(201) })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(start({ model: 42 as unknown as string })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(start({ reasoningEffort: false as unknown as string })).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          worktreePath: h.repo.dir,
+          agent: 'cursor',
+          reasoningEffort: 'high',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported_capability' })
     await expect(
       h.runtime.startSession(
         {
@@ -724,6 +750,22 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         owner,
       ),
     ).rejects.toMatchObject({ code: 'invalid_input' })
+
+    const rejectedBranch = 'rejected-launch-options'
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          agent: 'claude',
+          newWorktree: true,
+          newBranch: rejectedBranch,
+          reasoningEffort: 'extreme',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(gitSync(h.repo.dir, ['branch', '--list', rejectedBranch]).trim()).toBe('')
+    expect(existsSync(computeWorktreeFolder(h.repo.dir, rejectedBranch))).toBe(false)
     expect(h.terminal.sessions.size).toBe(terminalCount)
   })
 

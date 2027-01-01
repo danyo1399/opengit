@@ -9,6 +9,7 @@ import {
   AGENTS,
   CUSTOM_AGENT,
   findAgentById,
+  MAX_AGENT_MODEL_LENGTH,
   type AgentTemplateCapabilities,
 } from './agents'
 import {
@@ -21,7 +22,7 @@ import {
 
 export const MAX_CLI_AGENT_TEMPLATE_NAME_LENGTH = 80
 export const MAX_CLI_AGENT_TEMPLATE_ABOUT_LENGTH = 2_000
-export const MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH = 200
+export const MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH = MAX_AGENT_MODEL_LENGTH
 /** Maximum UTF-8 byte length for a template system-prompt addition (32 KiB). */
 export const MAX_CLI_AGENT_TEMPLATE_SYSTEM_PROMPT_BYTES = 32 * 1024
 

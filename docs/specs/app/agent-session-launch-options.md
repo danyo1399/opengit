@@ -30,12 +30,12 @@ The **Start an Agent Session** dialog lets a user choose a coding agent, prompt,
 - **FR-2** — For a known agent that supports reasoning configuration, the dialog must show a **Reasoning level** selector with an agent-default option and the agent's supported levels.
 - **FR-3** — Changing the selected agent must reset the model and reasoning fields to the newly selected agent's defaults and must hide reasoning configuration when the new agent does not support it. Custom-command agents must not show these known-agent options.
 - **FR-4** — Submitting the dialog must pass the chosen values to the managed launch, apply them to the agent command, and record them in the launch configuration snapshot. Omitting the values from other launch callers must continue to inherit the configured default model.
-- **FR-5** — The main process must reject invalid model or reasoning overrides before creating a worktree or terminal, including unsupported reasoning levels and overrides for custom-command agents. Bot callers must continue to be unable to supply raw harness or launch-configuration overrides.
+- **FR-5** — The main process must reject invalid model or reasoning overrides before creating a worktree or terminal, including unsupported reasoning levels, overrides for custom-command agents, and non-empty per-launch overrides on templated launches. Bot callers must continue to be unable to supply raw harness or launch-configuration overrides.
 - **FR-6** — Existing custom-command, quick-start, worktree, and session-entry-point behavior must remain unchanged when no per-session override is supplied.
 
 ## Technical requirements
 
-- **TR-1** — `StartCliAgentInput` must accept optional owner-supplied `model` and `reasoningEffort` values. The runtime must distinguish an explicitly blank model from an omitted model so blank means agent default while omission retains Preferences inheritance. Template-provided configuration remains authoritative.
+- **TR-1** — `StartCliAgentInput` must accept optional owner-supplied `model` and `reasoningEffort` values. The runtime must distinguish an explicitly blank model from an omitted model so blank means agent default while omission retains Preferences inheritance. Template-provided configuration remains authoritative; non-empty owner-supplied overrides on templated launches are rejected rather than silently ignored. Model identifiers are limited to 200 characters and validated by the same shared rules in the dialog and runtime.
 - **TR-2** — Launch values must use the existing harness command builders and frozen launch-configuration capture; no database schema change or new persistence format is required.
 - **TR-3** — Unit tests must cover override inheritance, validation, command construction, and launch snapshots; Electron coverage must verify the dialog controls, agent switching, and a launched agent receiving the selected values.
 
@@ -61,6 +61,6 @@ The **Start an Agent Session** dialog lets a user choose a coding agent, prompt,
 | FR-4 | Runtime unit tests and Electron launch test verifying command arguments and frozen configuration |
 | FR-5 | Runtime unit tests verifying invalid-input rejection before side effects and existing bot-override rejection |
 | FR-6 | Passing focused existing custom-command, worktree, branch, and dialog tests; runtime tests confirming omitted values retain Preferences inheritance |
-| TR-1 | Runtime unit tests distinguishing omitted, blank, and supplied values and checking template precedence |
+| TR-1 | Runtime unit tests distinguishing omitted, blank, and supplied values, checking template precedence, and rejecting conflicting template overrides |
 | TR-2 | Unit tests verifying existing command builders and launch snapshots without schema changes |
 | TR-3 | Passing focused desktop unit tests and the Electron agent-session launch test |

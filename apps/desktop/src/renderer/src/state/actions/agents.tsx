@@ -17,6 +17,7 @@ import {
   normalizeSessionName,
   sessionNameError,
   taskSlug,
+  validateAgentLaunchOverrides,
   validateSessionName,
   type SessionAttachment,
 } from '@shared/agents'
@@ -421,12 +422,12 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
     customBranch: string
     agent: string
     command: string
-    model: string
-    reasoningEffort: string
+    model?: string
+    reasoningEffort?: string
     meta: AgentSessionMeta
   }>({
     title: options.title ?? 'Start an Agent Session',
-    width: 'md',
+    width: 'lg',
     body: (form) => (
       <StartAgentSessionBody
         form={form}
@@ -515,22 +516,11 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       if (values.agent === CUSTOM_AGENT && !String(values.command).trim()) {
         return 'Enter the command that starts the agent.'
       }
-      const agentDef = findAgentById(String(values.agent))
-      const modelValue = String(values.model ?? '').trim()
-      const reasoningValue = String(values.reasoningEffort ?? '').trim()
-      if (!agentDef && (modelValue || reasoningValue)) {
-        return 'Model and reasoning options require a known coding agent.'
-      }
-      if (/[\0-\x1f\x7f]/.test(modelValue)) {
-        return 'Model must be a single line without control characters.'
-      }
-      const reasoningCaps = agentDef?.templateCapabilities.reasoningEffort
-      if (reasoningValue && !reasoningCaps?.supported) {
-        return `${agentDef?.name ?? 'This agent'} does not support reasoning level configuration.`
-      }
-      if (reasoningValue && reasoningCaps?.values && !reasoningCaps.values.includes(reasoningValue)) {
-        return `Invalid reasoning level "${reasoningValue}" for ${agentDef?.name}. Expected one of: ${reasoningCaps.values.join(', ')}.`
-      }
+      const launchOptions = validateAgentLaunchOverrides(String(values.agent), {
+        model: values.model,
+        reasoningEffort: values.reasoningEffort,
+      })
+      if (!launchOptions.ok) return launchOptions.error
       const nameError = sessionNameError(draftRef.current.sessionName)
       if (nameError) return nameError
       const customBranch = draftRef.current.newWorktree && local.length > 0 ? draftRef.current.newBranch.trim() : ''
@@ -568,6 +558,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       }
       if (manualSessionName) meta = { ...meta, sessionName: manualSessionName }
       if (customBranch) meta = { ...meta, branchName: customBranch }
+      const model = agent === CUSTOM_AGENT ? undefined : String(values.model ?? '').trim()
+      const reasoningEffort = String(values.reasoningEffort ?? '').trim() || undefined
       return {
         promptText: trimmedPrompt,
         attachments,
@@ -576,8 +568,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         customBranch,
         agent,
         command,
-        model: String(values.model ?? '').trim(),
-        reasoningEffort: String(values.reasoningEffort ?? '').trim(),
+        ...(model !== undefined ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         meta,
       }
     },

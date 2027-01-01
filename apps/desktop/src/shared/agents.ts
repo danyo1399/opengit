@@ -5,6 +5,10 @@
  */
 import { agentStatusArgs, type AgentHooks } from './agentStatus'
 import type { McpTransportType } from './mcp'
+
+/** Maximum length for a model identifier supplied to a CLI agent or template. */
+export const MAX_AGENT_MODEL_LENGTH = 200
+
 export interface SessionAttachment {
   path: string
   image: boolean
@@ -377,6 +381,79 @@ export function findAgentByName(name: string): AgentDef | undefined {
 /** Look up a known agent by its id. */
 export function findAgentById(id: string): AgentDef | undefined {
   return AGENTS.find((agent) => agent.id === id)
+}
+
+export interface AgentLaunchOverrideInput {
+  model?: unknown
+  reasoningEffort?: unknown
+}
+
+export interface ValidatedAgentLaunchOverrides {
+  /** Trimmed model value; an empty string is an explicit agent-default request. */
+  model: string
+  /** Trimmed reasoning effort; an empty string means the harness default. */
+  reasoningEffort: string
+}
+
+export type AgentLaunchOverrideValidationResult =
+  | { ok: true; value: ValidatedAgentLaunchOverrides }
+  | { ok: false; code: 'invalid_input' | 'unsupported_capability'; error: string }
+
+/**
+ * Validate owner-supplied per-launch model and reasoning values once for both
+ * the dialog and the main-process runtime. Capability checks can be deferred
+ * for template launches, where conflicting overrides are rejected separately.
+ */
+export function validateAgentLaunchOverrides(
+  agentId: string,
+  input: AgentLaunchOverrideInput = {},
+  options: { validateCapabilities?: boolean } = {},
+): AgentLaunchOverrideValidationResult {
+  const rawModel = input.model
+  const rawReasoningEffort = input.reasoningEffort
+  if (rawModel !== undefined && typeof rawModel !== 'string') {
+    return { ok: false, code: 'invalid_input', error: 'Model must be a string.' }
+  }
+  if (rawReasoningEffort !== undefined && typeof rawReasoningEffort !== 'string') {
+    return { ok: false, code: 'invalid_input', error: 'Reasoning effort must be a string.' }
+  }
+
+  const model = typeof rawModel === 'string' ? rawModel.trim() : ''
+  const reasoningEffort = typeof rawReasoningEffort === 'string' ? rawReasoningEffort.trim() : ''
+  const agent = findAgentById(agentId)
+  if ((model || reasoningEffort) && !agent) {
+    return { ok: false, code: 'invalid_input', error: 'Model and reasoning options require a known coding agent.' }
+  }
+  if (/[\0-\x1f\x7f]/.test(model)) {
+    return { ok: false, code: 'invalid_input', error: 'Model must be a single line without control characters.' }
+  }
+  if (model.length > MAX_AGENT_MODEL_LENGTH) {
+    return {
+      ok: false,
+      code: 'invalid_input',
+      error: `Model must be ${MAX_AGENT_MODEL_LENGTH} characters or fewer.`,
+    }
+  }
+
+  if (options.validateCapabilities !== false && reasoningEffort && agent) {
+    const reasoningCaps = agent.templateCapabilities.reasoningEffort
+    if (!reasoningCaps.supported) {
+      return {
+        ok: false,
+        code: 'unsupported_capability',
+        error: reasoningCaps.reason ?? `${agent.name} does not support reasoning effort configuration.`,
+      }
+    }
+    if (reasoningCaps.values && !reasoningCaps.values.includes(reasoningEffort)) {
+      return {
+        ok: false,
+        code: 'invalid_input',
+        error: `Invalid reasoning effort "${reasoningEffort}" for ${agent.name}. Expected one of: ${reasoningCaps.values.join(', ')}.`,
+      }
+    }
+  }
+
+  return { ok: true, value: { model, reasoningEffort } }
 }
 
 export interface SessionCommandSpec {
