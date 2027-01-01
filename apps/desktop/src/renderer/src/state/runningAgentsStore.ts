@@ -413,7 +413,7 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
         title: terminalAgentRunningTitle(agentName, sessionName),
         agentName,
         ...(sessionName ? { sessionName } : {}),
-        detail: terminalAgentRunningDetail(tab.agent.status, tab.agent.task),
+        detail: terminalAgentRunningDetail(tab.agent.status, tab.agent.task, tab.agent.startupState, tab.agent.pendingTurn),
         cwd,
         repoPath: canonicalRepoPath,
         context: repoContextLabel(repoPath, cwd),
@@ -424,7 +424,7 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
       if (isRunningAgentSession(tab)) {
         items.push({
           ...baseItem,
-          state: terminalAgentRunningState(tab.agent.status),
+          state: terminalAgentRunningState(tab.agent.status, tab.agent.startupState, tab.agent.pendingTurn),
         })
         continue
       }

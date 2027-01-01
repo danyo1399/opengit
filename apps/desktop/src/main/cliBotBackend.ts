@@ -51,8 +51,11 @@ import { normalizeAntigravityNativeToolCall } from '../shared/antigravityTools'
 import {
   MAX_PTY_SIGNAL_WINDOW_CHARS,
   detectAntigravityApprovalPrompt,
+  detectAntigravityPtySignals as detectSharedAntigravityPtySignals,
+  isAntigravityStartupLoadingScreen as isSharedAntigravityStartupLoadingScreen,
   normalizePtyChunkForSignals,
   stripAnsiSequences,
+  type AntigravityPtySignal,
 } from '../shared/antigravityPty'
 import {
   ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
@@ -442,16 +445,7 @@ export interface CliBotHookEvent {
   raw: Record<string, unknown>
 }
 
-export interface CliBotPtySignal {
-  type:
-    | 'ready'
-    | 'compaction_start'
-    | 'compaction_succeeded'
-    | 'compaction_failed'
-    | 'compaction_cancelled'
-    | 'server_restart_notice'
-  detail?: string
-}
+export type CliBotPtySignal = AntigravityPtySignal
 
 export interface CliBotHarnessAdapter {
   readonly id: BotCliHarnessId
@@ -993,137 +987,13 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
   }
 }
 
-const PTY_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›](?:\s|[│┃|]|$)/
-const PTY_BARE_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›]\s*[│┃|]?\s*$/
-const PTY_BUSY_CUE_RE = /\b(?:esc\s+to\s+(?:cancel|interrupt|stop)|ctrl\+c\s+to\s+(?:cancel|interrupt|stop))\b/i
-const PTY_READY_SHORTCUTS_CUE_RE = /\?\s+for\s+shortcuts\b/i
-const PTY_READY_MODE_CUE_RE = /\bauto\s+mode\b/i
-const PTY_STARTUP_LOADING_LINE_RE =
-  /(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]\s*\S|\b(?:starting|connecting\s+to|waiting\s+for|initializing|bootstrapping|warming\s+up)\s+(?:the\s+)?(?:language\s+server|antigravity|workspace|session|plugins?|hooks?|models?|experiments?|mcp|tools?)\b|\b(?:authenticating|signing\s+in|logging\s+in|waiting\s+for\s+(?:auth(?:entication)?|login|oauth|sign[- ]?in)|refreshing\s+(?:oauth|auth|credentials?|tokens?)|verifying\s+(?:auth|credentials?)|unlocking\s+keyring|oauth\s+(?:login|auth|flow))\b|^\s*(?:[│┃|]?\s*[❯>›]?\s*)?(?:loading|initializing|starting\s+up|connecting|authenticating|signing\s+in|logging\s+in|preparing|restoring\s+(?:session|conversation)|fetching\s+(?:models?|config))\b)/i
-
-function isAntigravityLoadingLine(line: string): boolean {
-  return PTY_STARTUP_LOADING_LINE_RE.test(line)
-}
-
-/**
- * Returns true when the trailing non-empty lines of a normalized PTY window
- * indicate an intermediate startup, loading, authentication, or busy screen
- * (and no interactive ready screen is present), suppressing premature short
- * `output_settle` readiness during slow cold-start or OAuth pauses.
- */
+/** Backwards-compatible wrappers for CLI-backed bot callers. */
 export function isAntigravityStartupLoadingScreen(normalizedWindow: string): boolean {
-  if (!normalizedWindow) return false
-  if (detectAntigravityPtySignals(normalizedWindow).some((s) => s.type === 'ready')) {
-    return false
-  }
-  const nonEmptyLines = normalizedWindow
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-  if (nonEmptyLines.length === 0) return false
-  const tailLines = nonEmptyLines.slice(-4)
-  return tailLines.some((line) => isAntigravityLoadingLine(line) || PTY_BUSY_CUE_RE.test(line))
+  return isSharedAntigravityStartupLoadingScreen(normalizedWindow)
 }
 
-/** Detect interactive TUI readiness, compaction progress/outcomes, and restart notices in normalized/ANSI-stripped PTY output. */
 export function detectAntigravityPtySignals(ansiStrippedChunk: string): CliBotPtySignal[] {
-  const signals: CliBotPtySignal[] = []
-  if (!ansiStrippedChunk) return signals
-  const text = ansiStrippedChunk.replace(/\r\n?/g, '\n')
-
-  if (/(?:^|\n)\s*compacting\s+(?:the\s+)?(?:conversation|context)\b/i.test(text)) {
-    signals.push({ type: 'compaction_start' })
-  }
-  if (
-    /(?:^|\n)\s*(?:conversation|context)\s+compacted\b/i.test(text) ||
-    /(?:^|\n)\s*compacted\s+(?:the\s+)?(?:conversation|context)\b/i.test(text) ||
-    /(?:^|\n)\s*compaction\s+complet(?:ed|e)\b/i.test(text)
-  ) {
-    signals.push({ type: 'compaction_succeeded' })
-  }
-  if (
-    /(?:^|\n)\s*compaction\s+cancell?ed\b/i.test(text) ||
-    /(?:^|\n)\s*cancell?ed\s+compaction\b/i.test(text)
-  ) {
-    signals.push({ type: 'compaction_cancelled' })
-  }
-  const failMatch = text.match(
-    /(?:^|\n)\s*(compaction\s+failed(?::\s*[^\n]+)?|failed\s+to\s+compact(?::\s*[^\n]+)?|nothing\s+to\s+compact[^\n]*|cannot\s+compact[^\n]*|error\s+compacting[^\n]*)/i,
-  )
-  if (failMatch) {
-    signals.push({ type: 'compaction_failed', detail: (failMatch[1] ?? failMatch[0]).trim() })
-  }
-  if (/stopped\s+due\s+to\s+(?:a\s+)?server\s+restart/i.test(text)) {
-    signals.push({ type: 'server_restart_notice', detail: 'Stopped due to server restart' })
-  }
-
-  const nonEmptyLines = text
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0)
-  if (nonEmptyLines.length > 0) {
-    const recentLines = nonEmptyLines.slice(-20)
-    const tailLines = recentLines.slice(-8)
-    const tailText = tailLines.join('\n')
-    const hasBusyCue = PTY_BUSY_CUE_RE.test(tailText)
-    const hasApprovalPrompt = detectAntigravityApprovalPrompt(text) !== null
-
-    if (!hasBusyCue && !hasApprovalPrompt) {
-      const lastLine = recentLines[recentLines.length - 1]
-      let readyMatched = false
-
-      // 1) Bare prompt glyph at the end of output (`❯ `, `> `, `› `, or boxed `│ > │`).
-      if (PTY_BARE_PROMPT_LINE_RE.test(lastLine)) {
-        readyMatched = true
-      }
-
-      // 2) Interactive ready screen (e.g. Antigravity 1.6.6): prompt line corroborated
-      //    by ready-screen footer/mode cues (`? for shortcuts` or `Auto mode`) without
-      //    intermediate loading/auth lines after the prompt line.
-      if (!readyMatched) {
-        let lastPromptIdx = -1
-        for (let i = recentLines.length - 1; i >= 0; i--) {
-          const line = recentLines[i]
-          if (PTY_PROMPT_LINE_RE.test(line) && !isAntigravityLoadingLine(line)) {
-            lastPromptIdx = i
-            break
-          }
-        }
-        if (lastPromptIdx >= 0) {
-          const linesAfterPrompt = recentLines.slice(lastPromptIdx + 1)
-          const hasLoadingAfterPrompt = linesAfterPrompt.some((line) => isAntigravityLoadingLine(line))
-          if (!hasLoadingAfterPrompt) {
-            const frameStart = Math.max(0, lastPromptIdx - 4)
-            const frameLines = recentLines.slice(frameStart)
-            const nonPromptFrameText = frameLines
-              .filter((_, idx) => frameStart + idx !== lastPromptIdx)
-              .join('\n')
-            const fullFrameText = frameLines.join('\n')
-            if (
-              PTY_READY_SHORTCUTS_CUE_RE.test(fullFrameText) ||
-              PTY_READY_MODE_CUE_RE.test(nonPromptFrameText)
-            ) {
-              readyMatched = true
-            }
-          }
-        }
-      }
-
-      // 3) Explicit `Antigravity ... ready` banner without trailing loading/auth lines.
-      if (!readyMatched) {
-        const recentText = recentLines.join('\n')
-        if (/\bAntigravity\b[^\n]*\bready\b/i.test(recentText) && !tailLines.slice(-2).some((line) => isAntigravityLoadingLine(line))) {
-          readyMatched = true
-        }
-      }
-
-      if (readyMatched) {
-        signals.push({ type: 'ready' })
-      }
-    }
-  }
-  return signals
+  return detectSharedAntigravityPtySignals(ansiStrippedChunk)
 }
 
 export function createAntigravityCliBotAdapter(
@@ -1682,6 +1552,8 @@ export async function createCliBotSessionHandle(
   let restartPromise: Promise<void> | null = null
   let activeReadyPromise: Promise<void> | null = null
   let ptyReady = false
+  let ptyUnverified = false
+  let unverifiedReadinessError: CliBotReadinessTimeoutError | null = null
   let ptyCols = 120
   let ptyRows = 36
   let intentionalKillInProgress = false
@@ -1864,9 +1736,11 @@ export async function createCliBotSessionHandle(
   }
 
   function setStatus(next: CliBotSessionStatus): void {
-    if (sessionStatus === next) return
-    sessionStatus = next
-    options.onStatusChange?.(next)
+    // Never let an idle/status refresh implicitly promote an unverified PTY.
+    const effectiveNext = next === 'idle' && ptyUnverified ? 'error' : next
+    if (sessionStatus === effectiveNext) return
+    sessionStatus = effectiveNext
+    options.onStatusChange?.(effectiveNext)
     emitTerminalState()
   }
 
@@ -2075,6 +1949,9 @@ export async function createCliBotSessionHandle(
   function markPtyReady(source: CliBotReadinessSource, detail: string, expectedAttempt?: number): void {
     if (ptyReady || disposed || !activePty?.isLive()) return
     if (expectedAttempt !== undefined && expectedAttempt !== currentLaunchAttempt) return
+    const wasUnverified = ptyUnverified
+    ptyUnverified = false
+    unverifiedReadinessError = null
     ptyReady = true
     ptySignalWindow = ''
     clearPreReadyPendingEcho()
@@ -2106,6 +1983,9 @@ export async function createCliBotSessionHandle(
     readyResolve = null
     readyReject = null
     activeReadyPromise = null
+    if (wasUnverified && !streaming && !compacting && !manualControlActive && !disposed) {
+      setStatus(currentModel ? 'idle' : 'error')
+    }
     resolve?.()
   }
 
@@ -3631,7 +3511,7 @@ export async function createCliBotSessionHandle(
           clearTimeout(readyOutputTimer)
           readyOutputTimer = null
         }
-      } else if (hasVisibleOutput || (readyOutputTimer !== null && chunk.length > 0)) {
+      } else if (!ptyUnverified && (hasVisibleOutput || (readyOutputTimer !== null && chunk.length > 0))) {
         // Only arm after at least one visible normalized chunk; reset on every subsequent chunk
         // while !ptyReady so ongoing startup output or spinner redraws extend the quiet window.
         if (readyOutputTimer) {
@@ -3692,6 +3572,8 @@ export async function createCliBotSessionHandle(
     if (activePty !== pty) return
     activePty = null
     ptyReady = false
+    ptyUnverified = false
+    unverifiedReadinessError = null
     ptySignalWindow = ''
     ptyAnsiCarry = ''
     clearPreReadyPendingEcho()
@@ -3907,6 +3789,8 @@ export async function createCliBotSessionHandle(
     // Detach immediately so concurrent callers never write to a terminating PTY.
     activePty = null
     ptyReady = false
+    ptyUnverified = false
+    unverifiedReadinessError = null
     ptySignalWindow = ''
     ptyAnsiCarry = ''
     clearPreReadyPendingEcho()
@@ -3988,27 +3872,42 @@ export async function createCliBotSessionHandle(
       observedChunkCount,
       sessionStartObserved,
     })
+    emitLifecycleDiagnostic({
+      type: 'terminal_failure',
+      launchAttempt: attemptNo,
+      turnId: corr.turnId,
+      requestId: corr.requestId,
+      pid: pty.isLive() ? pty.pid : null,
+      resumed: currentLaunchResumed,
+      conversationId,
+      failureKind: 'readiness_timeout',
+      reason: msg,
+      timeoutMs: readinessTimeoutMs,
+      elapsedMs,
+    })
 
-    // Capture and clear pending readiness resolver before terminating the hung PTY so
-    // stopLivePty() detaches and kills cleanly without emitting a generic stop error or
-    // duplicate process_exit failure, and callers wake up with no live orphaned PTY.
+    // Settle the readiness waiter without killing the interactive PTY. The
+    // process remains attachable and can recover on a later legitimate signal;
+    // automated prompt dispatch remains blocked while it is unverified.
     const reject = readyReject
     readyResolve = null
     readyReject = null
     activeReadyPromise = null
     clearReadyTimers()
-    await stopLivePty({ force: false, userInitiated: false })
+    ptySignalWindow = ''
+    ptyAnsiCarry = ''
+    clearPreReadyPendingEcho()
+    ptyUnverified = true
+    unverifiedReadinessError = timeoutErr
     resetManualControlState({ suppressStatusUpdate: true })
-    if (!disposed && !activePty?.isLive()) {
-      setStatus('error')
-    }
+    if (!disposed) setStatus('error')
     emitTerminalState()
     reject?.(timeoutErr)
   }
 
   async function ensureProcessRunning(
     size?: { cols?: number; rows?: number },
-    opts?: { skipRestartWait?: boolean },
+    opts?: { skipRestartWait?: boolean; allowUnverified?: boolean },
   ): Promise<HiddenPtySession> {
     if (disposed) throw new Error('CLI bot session has been disposed.')
     if (size?.cols) ptyCols = Math.max(20, Math.trunc(size.cols))
@@ -4051,6 +3950,12 @@ export async function createCliBotSessionHandle(
           continue
         }
         if (!ptyReady && !activeReadyPromise) {
+          // A timed-out interactive process remains alive and observable. Do
+          // not kill it or spin; automated dispatch still refuses to write.
+          if (ptyUnverified) {
+            if (opts?.allowUnverified) return activePty
+            throw unverifiedReadinessError ?? new Error('CLI bot startup readiness is unverified.')
+          }
           // Defensive guard: never spin in the while loop on a live-but-unready PTY with no readiness waiter.
           await stopLivePty({ force: false, userInitiated: false })
           continue
@@ -4091,6 +3996,8 @@ export async function createCliBotSessionHandle(
       currentLaunchMcpInitializeObserved = false
       currentLaunchMcpToolsListObserved = false
       currentLaunchMcpTimedOut = false
+      ptyUnverified = false
+      unverifiedReadinessError = null
       settleMcpReadinessWaiter('cancelled')
       ignoringStaleTurnDepth = 0
       ignoringStaleTranscriptTurn = false
@@ -4488,6 +4395,20 @@ export async function createCliBotSessionHandle(
         }
       }
 
+      if (!ptyReady && ptyUnverified) {
+        const msg =
+          unverifiedReadinessError?.message ??
+          `${cliBotHarnessDisplayName(options.harnessId)} startup readiness is unverified. The prompt was not sent.`
+        emitEvent({ type: 'message_end', error: msg, at: now() })
+        return {
+          aborted: false,
+          error: msg,
+          receivedConversationId: conversationId,
+          emittedAnyAssistantOutput: false,
+          promptNotSent: true,
+        }
+      }
+
       // Gate automated prompt dispatch on current-launch MCP readiness (started at launch_start
       // in parallel with PTY startup), degrading gracefully on timeout.
       const mcpWait = await waitForMcpReadiness(pty, currentLaunchAttempt, {
@@ -4594,7 +4515,9 @@ export async function createCliBotSessionHandle(
     }
 
     if (activePty !== pty || !pty.isLive() || !ptyReady) {
-      const msg = `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
+      const msg = ptyUnverified
+        ? `${cliBotHarnessDisplayName(options.harnessId)} startup readiness is unverified. The prompt was not sent.`
+        : `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
       emitLifecycleDiagnostic({
         type: 'terminal_failure',
         launchAttempt: currentLaunchAttempt,
@@ -5246,7 +5169,7 @@ export async function createCliBotSessionHandle(
         }
         if (!disposed) {
           if (!manualControlActive) {
-            setStatus(finalError && !activePty?.isLive() ? 'error' : 'idle')
+            setStatus(ptyUnverified || (finalError && !activePty?.isLive()) ? 'error' : 'idle')
           }
           emitEvent({ type: 'settled', aborted, at: now() })
           await maybeApplyPendingConfigRestart()
@@ -5480,7 +5403,10 @@ export async function createCliBotSessionHandle(
       }
       activeAttachmentIds.add(attachmentId)
       try {
-        const pty = await ensureProcessRunning(attachOpts)
+        const pty = await ensureProcessRunning(
+          { cols: attachOpts?.cols, rows: attachOpts?.rows },
+          { allowUnverified: true },
+        )
         if (cancelledAttachmentIds.delete(attachmentId) || !activeAttachmentIds.has(attachmentId) || disposed) {
           activeAttachmentIds.delete(attachmentId)
           emitTerminalState()

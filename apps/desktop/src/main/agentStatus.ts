@@ -9,7 +9,15 @@
  */
 import { closeSync, openSync, promises as fs, readSync, statSync, watch as watchFolder } from 'node:fs'
 import path from 'node:path'
-import { claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook, type AgentHooks, type AgentStatus } from '../shared/agentStatus'
+import {
+  claudeHookSettings,
+  promptFromHook,
+  sessionIdFromHook,
+  statusFromHook,
+  type AgentHooks,
+  type AgentStatus,
+  type CliAgentStartupState,
+} from '../shared/agentStatus'
 import { PI_EXTENSION_FILE, PI_NOTE_AGENT, PI_STATUS_EXTENSION } from '../shared/piStatusExtension'
 import { OPENCODE_NOTE_AGENT, OPENCODE_PLUGIN_FOLDER, OPENCODE_STATUS_PLUGIN } from '../shared/opencodeStatusPlugin'
 import { activeProfileDataDir } from './profiles'
@@ -73,15 +81,15 @@ interface WatchedSession {
 
 /** Per-terminal watch state, keyed by terminal id. */
 const watching = new Map<string, WatchedSession>()
-/** Optional main-process listener notified before broadcasting `agent:status`. */
-let statusListener: ((event: AgentStatusNoteEvent) => string | undefined | void) | null = null
+/** Optional main-process listener notified before broadcasting `agent:status`. Return `false` to suppress an uncommitted managed projection. */
+let statusListener: ((event: AgentStatusNoteEvent) => string | false | undefined | void) | null = null
 /** Optional main-process event bus publisher for `agent.status` domain facts. */
 let statusEventBus: EventPublisher | null = null
 /** One watcher on the folder serves every terminal: the file's name says whose it is. */
 let folderWatcher: { close: () => void } | null = null
 
 /** Connect a main-process listener that receives parsed hook notes (returning an optional `cliAgentId`). */
-export function setAgentStatusListener(fn: ((event: AgentStatusNoteEvent) => string | undefined | void) | null): void {
+export function setAgentStatusListener(fn: ((event: AgentStatusNoteEvent) => string | false | undefined | void) | null): void {
   statusListener = fn
 }
 
@@ -98,6 +106,8 @@ export function publishAgentStatus(payload: {
   sessionId?: string
   prompt?: string
   cliAgentId?: string
+  startupState?: CliAgentStartupState
+  pendingTurn?: boolean
 }): void {
   if (statusEventBus) {
     statusEventBus.publish('agent.status', payload)
@@ -178,7 +188,7 @@ async function ensureFile(file: string, wanted: string, mode = 0o644): Promise<s
 /** The note script, for hooks to run. */
 const ensureScript = (): Promise<string> => ensureFile(script(), NOTE_SCRIPT, 0o755)
 
-function dispatchParsedNote(id: string, note: unknown): void {
+export function dispatchParsedNote(id: string, note: unknown): void {
   if (!note || typeof note !== 'object' || Array.isArray(note)) return
   const rawNote = note as Record<string, unknown>
   const status = statusFromHook(rawNote, Date.now())
@@ -187,7 +197,7 @@ function dispatchParsedNote(id: string, note: unknown): void {
   const rawReason = rawNote.reason
   const reason = typeof rawReason === 'string' && rawReason.trim() ? rawReason.trim() : undefined
   const agent = agentOfNote(rawNote)
-  const cliAgentId = statusListener?.({
+  const listenerResult = statusListener?.({
     id,
     ...(status ? { status } : {}),
     agent,
@@ -196,6 +206,11 @@ function dispatchParsedNote(id: string, note: unknown): void {
     ...(reason ? { reason } : {}),
     rawNote,
   })
+  // A managed listener returns `false` when SQLite rejected the hook transition.
+  // The runtime will publish a coherent status only after a successful commit;
+  // never fall back to the raw, metadata-free projection in that case.
+  if (listenerResult === false) return
+  const cliAgentId = typeof listenerResult === 'string' ? listenerResult : undefined
   if (status || sessionId || prompt) {
     const payload = {
       id,

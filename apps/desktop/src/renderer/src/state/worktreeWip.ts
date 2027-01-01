@@ -82,9 +82,22 @@ function agentSessions(stores: Record<string, StoreApi<RepoState>>): Map<string,
       if (!tab.agent || tab.exitCode !== null) continue
       const folder = pathKey(tab.cwd ?? storePath)
       // The first one found stands for the checkout; one waiting for the user wins over one at work.
-      const waiting = tab.agent.status?.activity === 'waiting'
+      const startupState = tab.agent.startupState
+      const waiting =
+        startupState !== 'starting' && startupState !== 'booting' && startupState !== 'unverified' &&
+        tab.agent.status?.activity === 'waiting'
       if (sessions.has(folder) && !waiting) continue
-      sessions.set(folder, { store, terminalId: tab.id, status: tab.agent.status ? agentStatusText(tab.agent.status) : 'Agent running', waiting })
+      const status =
+        tab.agent.pendingTurn && tab.agent.status?.activity !== 'waiting'
+          ? 'Task in progress'
+          : startupState === 'unverified'
+            ? 'Startup unverified — readiness not confirmed'
+            : startupState === 'starting' || startupState === 'booting'
+              ? 'Starting agent…'
+              : tab.agent.status
+                ? agentStatusText(tab.agent.status)
+                : 'Agent running'
+      sessions.set(folder, { store, terminalId: tab.id, status, waiting })
     }
   }
   return sessions

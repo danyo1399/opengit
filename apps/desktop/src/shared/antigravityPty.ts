@@ -2,9 +2,8 @@
  * Shared pure ANSI-aware PTY normalization and Antigravity CLI approval prompt
  * detection helpers.
  *
- * Used by both managed CLI agent status detection (`cliAgents.ts`) and
- * CLI-backed bot PTY signal detection (`cliBotBackend.ts`). Must stay free of
- * Node and DOM APIs.
+ * Used by managed CLI agent startup/status detection and CLI-backed bot PTY
+ * signal detection. Must stay free of Node and DOM APIs.
  */
 
 export const MAX_PTY_SIGNAL_WINDOW_CHARS = 4_096
@@ -350,6 +349,191 @@ export function createAntigravityApprovalPromptDetector(options?: {
       if (!resetOptions?.preserveAnsiCarry) {
         ansiCarry = ''
       }
+    },
+  }
+}
+
+/** Normalized Antigravity PTY signals shared by managed terminals and CLI-backed bots. */
+export type AntigravityPtySignal = {
+  type:
+    | 'ready'
+    | 'compaction_start'
+    | 'compaction_succeeded'
+    | 'compaction_failed'
+    | 'compaction_cancelled'
+    | 'server_restart_notice'
+  detail?: string
+}
+
+export interface AntigravityPtySignalDetectionOptions {
+  /** Bare shell-like prompts are not sufficient for shell-wrapped managed terminals. */
+  allowBarePrompt?: boolean
+}
+
+const PTY_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›](?:\s|[│┃|]|$)/
+const PTY_BARE_PROMPT_LINE_RE = /^\s*[│┃|]?\s*[❯>›]\s*[│┃|]?\s*$/
+const PTY_BUSY_CUE_RE = /\b(?:esc\s+to\s+(?:cancel|interrupt|stop)|ctrl\+c\s+to\s+(?:cancel|interrupt|stop))\b/i
+const PTY_READY_SHORTCUTS_CUE_RE = /\?\s+for\s+shortcuts\b/i
+const PTY_READY_MODE_CUE_RE =
+  /\bauto\s+mode\b|\bauto\s+is\s+now\s+the\s+default\s+agent\s+mode\b|\bdefault\s+agent\s+mode\b/i
+const PTY_STARTUP_LOADING_LINE_RE =
+  /(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]\s*\S|\b(?:starting|connecting\s+to|waiting\s+for|initializing|bootstrapping|warming\s+up)\s+(?:the\s+)?(?:language\s+server|antigravity|workspace|session|plugins?|hooks?|models?|experiments?|mcp|tools?)\b|\b(?:authenticating|signing\s+in|logging\s+in|waiting\s+for\s+(?:auth(?:entication)?|login|oauth|sign[- ]?in)|refreshing\s+(?:oauth|auth|credentials?|tokens?)|verifying\s+(?:auth|credentials?)|unlocking\s+keyring|oauth\s+(?:login|auth|flow))\b|^\s*(?:[│┃|]?\s*[❯>›]?\s*)?(?:loading|initializing|starting\s+up|connecting|authenticating|signing\s+in|logging\s+in|preparing|restoring\s+(?:session|conversation)|fetching\s+(?:models?|config))\b)/i
+
+export function isAntigravityLoadingLine(line: string): boolean {
+  return PTY_STARTUP_LOADING_LINE_RE.test(line)
+}
+
+/** True when the trailing lines indicate startup/loading/authentication/busy output. */
+export function isAntigravityStartupLoadingScreen(
+  normalizedWindow: string,
+  options?: AntigravityPtySignalDetectionOptions,
+): boolean {
+  if (!normalizedWindow) return false
+  if (detectAntigravityPtySignals(normalizedWindow, options).some((signal) => signal.type === 'ready')) {
+    return false
+  }
+  const nonEmptyLines = normalizedWindow
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (nonEmptyLines.length === 0) return false
+  const tailLines = nonEmptyLines.slice(-4)
+  return tailLines.some((line) => isAntigravityLoadingLine(line) || PTY_BUSY_CUE_RE.test(line))
+}
+
+/** Detect interactive readiness and compaction/restart signals in an ANSI-stripped PTY window. */
+export function detectAntigravityPtySignals(
+  ansiStrippedChunk: string,
+  options?: AntigravityPtySignalDetectionOptions,
+): AntigravityPtySignal[] {
+  const signals: AntigravityPtySignal[] = []
+  if (!ansiStrippedChunk) return signals
+  const text = stripAnsiSequences(ansiStrippedChunk).replace(/\r\n?/g, '\n')
+
+  if (/(?:^|\n)\s*compacting\s+(?:the\s+)?(?:conversation|context)\b/i.test(text)) {
+    signals.push({ type: 'compaction_start' })
+  }
+  if (
+    /(?:^|\n)\s*(?:conversation|context)\s+compacted\b/i.test(text) ||
+    /(?:^|\n)\s*compacted\s+(?:the\s+)?(?:conversation|context)\b/i.test(text) ||
+    /(?:^|\n)\s*compaction\s+complet(?:ed|e)\b/i.test(text)
+  ) {
+    signals.push({ type: 'compaction_succeeded' })
+  }
+  if (
+    /(?:^|\n)\s*compaction\s+cancell?ed\b/i.test(text) ||
+    /(?:^|\n)\s*cancell?ed\s+compaction\b/i.test(text)
+  ) {
+    signals.push({ type: 'compaction_cancelled' })
+  }
+  const failMatch = text.match(
+    /(?:^|\n)\s*(compaction\s+failed(?::\s*[^\n]+)?|failed\s+to\s+compact(?::\s*[^\n]+)?|nothing\s+to\s+compact[^\n]*|cannot\s+compact[^\n]*|error\s+compacting[^\n]*)/i,
+  )
+  if (failMatch) {
+    signals.push({ type: 'compaction_failed', detail: (failMatch[1] ?? failMatch[0]).trim() })
+  }
+  if (/stopped\s+due\s+to\s+(?:a\s+)?server\s+restart/i.test(text)) {
+    signals.push({ type: 'server_restart_notice', detail: 'Stopped due to server restart' })
+  }
+
+  const nonEmptyLines = text
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+  if (nonEmptyLines.length === 0) return signals
+
+  const recentLines = nonEmptyLines.slice(-MAX_RECENT_SCREEN_LINES)
+  const tailLines = recentLines.slice(-8)
+  const tailText = tailLines.join('\n')
+  const hasBusyCue = PTY_BUSY_CUE_RE.test(tailText)
+  const hasApprovalPrompt = detectAntigravityApprovalPrompt(text) !== null
+
+  if (!hasBusyCue && !hasApprovalPrompt) {
+    const lastLine = recentLines[recentLines.length - 1]
+    let readyMatched = false
+
+    if (options?.allowBarePrompt !== false && PTY_BARE_PROMPT_LINE_RE.test(lastLine)) {
+      readyMatched = true
+    }
+
+    if (!readyMatched) {
+      let lastPromptIdx = -1
+      for (let i = recentLines.length - 1; i >= 0; i--) {
+        const line = recentLines[i]
+        if (PTY_PROMPT_LINE_RE.test(line) && !isAntigravityLoadingLine(line)) {
+          lastPromptIdx = i
+          break
+        }
+      }
+      if (lastPromptIdx >= 0) {
+        const linesAfterPrompt = recentLines.slice(lastPromptIdx + 1)
+        const hasLoadingAfterPrompt = linesAfterPrompt.some((line) => isAntigravityLoadingLine(line))
+        if (!hasLoadingAfterPrompt) {
+          const frameStart = Math.max(0, lastPromptIdx - 4)
+          const frameLines = recentLines.slice(frameStart)
+          const nonPromptFrameText = frameLines
+            .filter((_, idx) => frameStart + idx !== lastPromptIdx)
+            .join('\n')
+          const fullFrameText = frameLines.join('\n')
+          if (
+            PTY_READY_SHORTCUTS_CUE_RE.test(fullFrameText) ||
+            PTY_READY_MODE_CUE_RE.test(nonPromptFrameText)
+          ) {
+            readyMatched = true
+          }
+        }
+      }
+    }
+
+    if (!readyMatched) {
+      const recentText = recentLines.join('\n')
+      if (
+        /\bAntigravity\b[^\n]*\bready\b/i.test(recentText) &&
+        !tailLines.slice(-2).some((line) => isAntigravityLoadingLine(line))
+      ) {
+        readyMatched = true
+      }
+    }
+
+    if (readyMatched) signals.push({ type: 'ready' })
+  }
+  return signals
+}
+
+export interface AntigravityPtyReadinessDetector {
+  feed(chunk: string): AntigravityPtySignal[]
+  getWindow(): string
+  reset(): void
+}
+
+/** Stateful ANSI/chunk/normalization wrapper shared by managed Antigravity launches. */
+export function createAntigravityPtyReadinessDetector(options?: {
+  allowBarePrompt?: boolean
+  maxWindowChars?: number
+}): AntigravityPtyReadinessDetector {
+  const maxWindowChars = Math.max(512, options?.maxWindowChars ?? MAX_PTY_SIGNAL_WINDOW_CHARS)
+  let ansiCarry = ''
+  let window = ''
+  return {
+    feed(chunk: string): AntigravityPtySignal[] {
+      if (!chunk) return []
+      const normalized = normalizePtyChunkForSignals(chunk, ansiCarry)
+      ansiCarry = normalized.carry
+      if (normalized.clearedScreen) {
+        window = normalized.normalized.slice(-maxWindowChars)
+      } else if (normalized.normalized) {
+        window = `${window}${normalized.normalized}`.slice(-maxWindowChars)
+      }
+      if (!normalized.normalized && !normalized.clearedScreen) return []
+      return detectAntigravityPtySignals(window, { allowBarePrompt: options?.allowBarePrompt })
+    },
+    getWindow(): string {
+      return window
+    },
+    reset(): void {
+      ansiCarry = ''
+      window = ''
     },
   }
 }

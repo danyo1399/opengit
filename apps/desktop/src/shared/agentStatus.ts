@@ -8,6 +8,13 @@
 /** How sure the app is of what an agent is doing, from what it last told. */
 export type AgentActivity = 'ready' | 'working' | 'waiting' | 'done' | 'failed' | 'ended'
 
+/**
+ * Managed launch readiness, kept separate from the harness's activity enum.
+ * `unverified` means a bounded wait elapsed without positive readiness evidence;
+ * it is not an idle/ready state and must never authorize a prompt write.
+ */
+export type CliAgentStartupState = 'starting' | 'booting' | 'ready' | 'unverified'
+
 export interface AgentStatus {
   activity: AgentActivity
   /** What it is doing, what it waits for, or how it ended: a tool and what it is used on, a message, an error. */

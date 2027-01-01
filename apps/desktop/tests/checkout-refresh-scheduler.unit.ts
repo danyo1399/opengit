@@ -425,6 +425,29 @@ describe('hasWorkingAgentForRepo', () => {
     ).toBe(true)
   })
 
+  it('keeps unverified startup sessions in the working checkout poll until legitimate readiness', () => {
+    for (const activity of ['ready', 'done', 'failed', 'ended'] as const) {
+      expect(
+        hasWorkingAgentForRepo({
+          checkoutPaths,
+          sessions: {
+            '/repos/alpha': [
+              {
+                tab: {
+                  exitCode: null,
+                  agent: { startupState: 'unverified', status: { activity } },
+                },
+                repoPath: '/repos/alpha',
+                cwd: '/repos/alpha',
+              },
+            ],
+          },
+          runningChats: {},
+        }),
+      ).toBe(true)
+    }
+  })
+
   it('returns true for non-waiting agent chats in the repo and false when waiting approval', () => {
     expect(
       hasWorkingAgentForRepo({

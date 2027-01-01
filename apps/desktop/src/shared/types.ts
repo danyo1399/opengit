@@ -3,7 +3,7 @@
  * This module must stay free of Node and DOM APIs.
  */
 import type { GitProgress } from '@opengit/core'
-import type { AgentStatus } from './agentStatus'
+import type { AgentStatus, CliAgentStartupState } from './agentStatus'
 import type { AgentVersionStatus } from './antigravityVersion'
 import type { CliAgentLaunchEvent, EventBatch, WorktreeRemovedEvent } from './cliAgents'
 import type { CliAgentTemplatesChangedEvent } from './cliAgentTemplates'
@@ -1271,7 +1271,7 @@ export interface AppEvents {
   'terminal:exit': { id: string; exitCode: number }
   /** An agent in a terminal told what it is doing, reported its session id, or submitted a prompt. */
   /** `agent` names the agent where the note tells which it is: one started in a plain terminal is known by it. */
-  'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string; cliAgentId?: string }
+  'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string; cliAgentId?: string; startupState?: CliAgentStartupState; pendingTurn?: boolean }
   /** Committed event-stream batch appended to `opengit.sqlite`. */
   'events:batch': EventBatch
   /** Main-process runtime launched or resumed a managed CLI agent terminal for renderer adoption. */

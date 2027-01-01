@@ -2,7 +2,7 @@
  * Pure classification, badge, and attention helpers for worktrees.
  * Must stay free of Node and DOM APIs.
  */
-import type { AgentActivity } from './agentStatus'
+import type { AgentActivity, CliAgentStartupState } from './agentStatus'
 import type { CheckoutSummary } from './types'
 
 export const DEFAULT_IGNORED_ARTIFACT_PATTERNS: readonly string[] = [
@@ -213,7 +213,7 @@ export interface WorktreeStatusContext {
 
 export interface AgentSessionStatusLike {
   exitCode: number | null
-  agent?: { status?: { activity?: AgentActivity } }
+  agent?: { status?: { activity?: AgentActivity }; startupState?: CliAgentStartupState; pendingTurn?: boolean }
 }
 
 /**
@@ -224,6 +224,12 @@ export interface AgentSessionStatusLike {
 export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
+  // Pending work and unverified startup remain active even if a raw hook
+  // carries a terminal activity before its SQLite transition is known.
+  if (tab.agent.pendingTurn) return true
+  const startupState = tab.agent.startupState
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return true
+  if (activity === 'ended' || activity === 'done' || activity === 'failed') return false
   return activity === undefined || activity === 'working'
 }
 
@@ -234,15 +240,21 @@ export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
 export function isAttentionAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
+  const startupState = tab.agent.startupState
+  if (tab.agent.pendingTurn && activity !== 'waiting') return false
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return false
   return activity === 'waiting' || activity === 'ready'
 }
 
 /**
  * True when an open agent terminal session has stopped at `done` or `failed`
- * while its shell remains open.
+ * while its shell remains open. Pending or unverified startup states are not stopped.
  */
 export function isStoppedAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
+  if (tab.agent.pendingTurn) return false
+  const startupState = tab.agent.startupState
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return false
   const activity = tab.agent.status?.activity
   return activity === 'done' || activity === 'failed'
 }

@@ -621,6 +621,8 @@ export interface TerminalController {
   shutdown: () => void
   isLive: (id: string) => boolean
   runWhenReady: (id: string, command: string, options?: { fallbackMs?: number; settleMs?: number }) => RunWhenReadyHandle
+  /** Subscribe to raw PTY output without taking ownership of the terminal. */
+  onData?: (id: string, listener: (data: string) => void) => () => void
   writePrompt: (id: string, text: string, options?: { submitDelayMs?: number }) => Promise<boolean>
   closeWithReason: (id: string, reason?: string, options?: { broadcastExit?: boolean }) => boolean
 }
@@ -745,7 +747,17 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
     return true
   }
 
+  const onData = (id: string, listener: (data: string) => void): (() => void) => {
+    const session = sessions.get(id)
+    if (!session) return () => undefined
+    session.dataListeners.add(listener)
+    return () => {
+      session.dataListeners.delete(listener)
+    }
+  }
+
   return {
+    onData,
     api: {
       async open(cwd, size, agent): Promise<TerminalHandle> {
         if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {

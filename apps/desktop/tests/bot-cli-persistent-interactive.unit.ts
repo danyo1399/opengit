@@ -2876,7 +2876,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     expect(lifecycleEvents.some((e) => e.type === 'readiness_timeout')).toBe(false)
   }, 15_000)
 
-  it('2. fails silent/stuck startup at readinessTimeoutMs with zero prompt writes, full cleanup, non-sensitive diagnostics, and healthy subsequent launch (FR-1, FR-3)', async () => {
+  it('2. times out without killing the live PTY, emits no premature prompt write, and recovers on late readiness (FR-1, FR-3)', async () => {
     const dir = await makeTempDir('opengit-cli-silent-222-')
     const binDir = await makeTempDir('opengit-fake-agy-silent-222-')
     const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
@@ -2888,8 +2888,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     await fakeCli.setScript({
       conversationId: 'agy-silent-recovery-1',
       launches: [
-        { silentStartup: true }, // Launch 1: completely silent -> must hit readiness_timeout
-        { omitSessionStart: true, omitReadyPrompt: true, startupChunks: buildFakeAntigravity166ReadyChunks() }, // Launch 2: recovers cleanly
+        { startupDelayMs: 1_500 }, // Launch 1: silent past the timeout, then a legitimate late ready signal
       ],
       turns: [{ response: 'Recovered cleanly on launch 2.' }],
     })
@@ -2945,7 +2944,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       { timeout: 6_000 },
     )
 
-    // Zero prompt bytes written to launch 1, no unexpected-exit notice, no duplicate process_exit failure!
+    // Zero prompt bytes written before readiness, no unexpected-exit notice, and no process_exit failure!
     const turnsAfterSilent = await fakeCli.readTurns()
     expect(turnsAfterSilent).toHaveLength(0)
     const openAfterSilent = await svc.api.open(bot.id)
@@ -2996,7 +2995,15 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     expect(rawLifecycle).not.toContain(SECRET_ATTACHMENT)
     expect(rawLifecycle).not.toMatch(/Bearer\s+[A-Za-z0-9_-]{12,}/)
 
-    // Subsequent turn on the same bot must launch cleanly (attempt 2) and succeed!
+    // The timed-out PTY stays alive; a later legitimate ready signal recovers it,
+    // and the next turn uses that same process rather than killing/relaunching it.
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.cliSessionStatus).toBe('idle')
+      },
+      { timeout: 6_000 },
+    )
     await svc.api.prompt(bot.id, 'Second turn after readiness timeout')
     await vi.waitFor(
       async () => {
@@ -3013,11 +3020,10 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     )
 
     const procs = await fakeCli.readProcesses()
-    expect(procs).toHaveLength(2)
-    expect(procs[1].pid).not.toBe(procs[0].pid)
+    expect(procs).toHaveLength(1)
     const turnsAfterRecovery = await fakeCli.readTurns()
     expect(turnsAfterRecovery).toHaveLength(1)
-    expect(turnsAfterRecovery[0].pid).toBe(procs[1].pid)
+    expect(turnsAfterRecovery[0].pid).toBe(procs[0].pid)
 
     // Verify direct-response beforeSettle receives outcome: 'error' (no retry) and canResumeOnIdle stays true
     // when a turn fails before any prompt was sent.
@@ -3032,7 +3038,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     await f.handle.prompt('Silent direct request')
     expect(settleOutcome).toBe('error')
     expect(f.handle.cliSessionStatus).toBe('error')
-    expect(f.handle.isLiveProcess).toBe(false)
+    expect(f.handle.isLiveProcess).toBe(true)
     expect(f.handle.canResumeOnIdle).toBe(true)
     expect(f.spawned).toHaveLength(1)
     expect(f.spawned[0].promptWrites).toHaveLength(0)
@@ -3061,7 +3067,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     expect(timeoutEv?.observedOutputBytes).toBe(0)
     expect(timeoutEv?.observedChunkCount).toBe(0)
     expect(f.handle.cliSessionStatus).toBe('error')
-    expect(f.handle.isLiveProcess).toBe(false)
+    expect(f.handle.isLiveProcess).toBe(true)
   })
 
   it('4. resets output_settle timer on every startup chunk; continuous output past readinessTimeoutMs fails cleanly with observedOutput: true (FR-1, FR-3)', async () => {
@@ -3441,7 +3447,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(false)
     }
 
-    // (b) compact() hitting readiness_timeout -> rejects cleanly, zero /compact writes, status reset to error, PTY killed
+    // (b) compact() hitting readiness_timeout -> rejects cleanly, zero /compact writes, status reset to error, PTY stays live
     {
       const f = await createControlledSessionFixture({
         timings: { readinessTimeoutMs: 160, readyAfterOutputMs: 600 },
@@ -3450,7 +3456,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.spawned).toHaveLength(1)
       expect(f.spawned[0].promptWrites).toHaveLength(0)
       expect(f.handle.cliSessionStatus).toBe('error')
-      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.handle.isLiveProcess).toBe(true)
       expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(true)
     }
 
@@ -3464,7 +3470,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       )
       expect(f.handle.terminalAttached).toBe(false)
       expect(f.handle.cliSessionStatus).toBe('error')
-      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.handle.isLiveProcess).toBe(true)
     }
 
     // (d) restartProcessCleanly() (via updateCliConfig) hitting readiness_timeout -> status reset out of starting, no wedged activePty
@@ -3485,7 +3491,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
         () => {
           expect(f.diagnostics.some((d) => d.type === 'readiness_timeout' && d.launchAttempt === 2)).toBe(true)
           expect(f.handle.cliSessionStatus).toBe('error')
-          expect(f.handle.isLiveProcess).toBe(false)
+          expect(f.handle.isLiveProcess).toBe(true)
         },
         { timeout: 2_000 },
       )
@@ -3547,7 +3553,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
   it('9. excludes echoed pre-ready writeTerminal input from output evidence and resets manual/status state cleanly on readiness timeout and startup abort (FR-2, FR-3, FR-4)', async () => {
     // (a) Silent CLI + attachTerminal + writeTerminal('>', '❯', 'hello\r') echoed back ->
     //     must hit readiness_timeout with observedOutput: false, status: 'error', manualControlActive: false,
-    //     and subsequent prompt() must launch and succeed cleanly (never wedged in 'manual').
+    //     leave the PTY alive, and recover on a later legitimate ready signal.
     {
       const f = await createControlledSessionFixture({
         timings: { readinessTimeoutMs: 220, readyAfterOutputMs: 50, promptAcceptanceTimeoutMs: 600 },
@@ -3571,7 +3577,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.handle.terminalAttached).toBe(false)
       expect(f.handle.manualControlActive).toBe(false)
       expect(f.handle.isStreaming).toBe(false)
-      expect(f.handle.isLiveProcess).toBe(false)
+      expect(f.handle.isLiveProcess).toBe(true)
       expect(f.handle.cliSessionStatus).toBe('error')
 
       const timeoutEv = f.diagnostics.find((d) => d.type === 'readiness_timeout')
@@ -3581,15 +3587,16 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(timeoutEv?.observedChunkCount).toBe(0)
       expect(f.diagnostics.some((d) => d.type === 'readiness_resolved')).toBe(false)
 
-      // Subsequent prompt MUST NOT be rejected as 'manual' or 'already running a turn' — launches attempt 2 cleanly!
-      const turn2 = f.handle.prompt('Subsequent prompt after pre-ready writeTerminal timeout')
-      await vi.waitFor(() => expect(f.spawned).toHaveLength(2))
-      const pty2 = f.spawned[1]
+      // A later genuine ready screen recovers the same live process. The next
+      // prompt is then allowed without killing or relaunching the terminal.
       for (const chunk of buildFakeAntigravity166ReadyChunks()) {
-        pty2.emitData(chunk.data)
+        pty1.emitData(chunk.data)
       }
-      await vi.waitFor(() => expect(pty2.promptWrites).toHaveLength(1))
-      await pty2.appendHook({
+      await vi.waitFor(() => expect(f.handle.cliSessionStatus).toBe('idle'))
+      const turn2 = f.handle.prompt('Subsequent prompt after pre-ready writeTerminal timeout')
+      await vi.waitFor(() => expect(pty1.promptWrites).toHaveLength(1))
+      expect(f.spawned).toHaveLength(1)
+      await pty1.appendHook({
         hookEventName: 'Stop',
         terminationReason: 'NO_TOOL_CALL',
         fullyIdle: true,

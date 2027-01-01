@@ -5,7 +5,7 @@
  * Must stay free of Node, Electron, and DOM APIs.
  */
 import type { BotQueuedLineage } from './botMetrics'
-import type { AgentActivity } from './agentStatus'
+import type { AgentActivity, CliAgentStartupState } from './agentStatus'
 import {
   redactCliConfigText,
   type CliAgentStatus,
@@ -44,7 +44,7 @@ export type CliAgentWatchOutcome = 'completed' | 'waiting' | 'ended' | 'failed' 
 export interface CliAgentWatchBaseline {
   status: CliAgentStatus
   lifecycle: CliAgentWatchLifecycle
-  startupState: 'starting' | 'booting' | 'ready' | null
+  startupState: CliAgentStartupState | null
   pendingTurn: boolean
   activity: string | null
   liveActivity: AgentActivity | null

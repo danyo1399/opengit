@@ -5,6 +5,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createStore } from 'zustand'
 import { MAX_SESSION_NAME_LENGTH } from '../src/shared/agents'
+import { isTerminalAgentRunning, terminalAgentRunningState } from '../src/shared/runningAgents'
+import { isStoppedAgentSession } from '../src/shared/worktreeStatus'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import type { AppSettings, RepoInfo } from '../src/shared/types'
 import { createCliAgentsService } from '../src/main/cliAgents'
@@ -72,7 +74,7 @@ afterEach(async () => {
     }
   }
   for (const dir of tempDirs.splice(0)) {
-    await fs.rm(dir, { recursive: true, force: true })
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
 })
 
@@ -217,6 +219,14 @@ function createFakeTerminalController(
         opts,
       )
     },
+    onData(id: string, listener: (data: string) => void) {
+      const s = sessions.get(id)
+      if (!s) return () => undefined
+      s.dataListeners.add(listener)
+      return () => {
+        s.dataListeners.delete(listener)
+      }
+    },
     async writePrompt(id: string, text: string) {
       const s = sessions.get(id)
       if (!s) return false
@@ -256,6 +266,7 @@ async function createRuntimeHarness(options?: {
     promptSubmitDelayMs?: number
     resumeMessageReadyTimeoutMs?: number
     resumeMessageFallbackDelayMs?: number
+    startupReadinessTimeoutMs?: number
     teardownGraceMs?: number
   }
 }) {
@@ -407,6 +418,7 @@ async function createRuntimeHarness(options?: {
       promptSubmitDelayMs: options?.timings?.promptSubmitDelayMs ?? 0,
       resumeMessageReadyTimeoutMs: options?.timings?.resumeMessageReadyTimeoutMs ?? 100,
       resumeMessageFallbackDelayMs: options?.timings?.resumeMessageFallbackDelayMs ?? 20,
+      startupReadinessTimeoutMs: options?.timings?.startupReadinessTimeoutMs,
       ...(options?.timings?.teardownGraceMs !== undefined ? { teardownGraceMs: options.timings.teardownGraceMs } : {}),
     },
   })
@@ -635,6 +647,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         {
           repoPath: h.repo.dir,
           template: 'Claude Runtime Template',
+          task: 'Collision check',
           newBranch: 'feat/feature-x',
         },
         botCaller,
@@ -646,6 +659,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         {
           repoPath: h.repo.dir,
           template: 'Claude Runtime Template',
+          task: 'Invalid branch check',
           newBranch: 'bad..branch',
         },
         botCaller,
@@ -800,6 +814,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
           repoPath: h.repo.dir,
           worktreePath: outsideDir,
           template: 'Claude Runtime Template',
+          task: 'Outside path check',
         },
         botCaller,
       ),
@@ -814,6 +829,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
           worktreePath: h.repo.dir,
           baseBranch: 'other-branch',
           template: 'Claude Runtime Template',
+          task: 'Branch switch check',
         },
         botCaller,
       ),
@@ -826,6 +842,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
           repoPath: h.repo.dir,
           worktreePath: h.repo.dir,
           template: 'Pi Runtime Template',
+          task: 'Unavailable agent check',
         },
         botCaller,
       ),
@@ -841,6 +858,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         repoPath: h.repo.dir,
         worktreePath: h.repo.dir,
         template: 'Claude Runtime Template',
+        task: 'Concurrent task one',
       },
       botCap,
     )
@@ -849,6 +867,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
         repoPath: h.repo.dir,
         worktreePath: h.repo.dir,
         template: 'Codex Runtime Template',
+        task: 'Concurrent task two',
       },
       botCap,
     )
@@ -860,6 +879,7 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
           repoPath: h.repo.dir,
           worktreePath: h.repo.dir,
           template: 'Claude Runtime Template',
+          task: 'Concurrent task three',
         },
         botCap,
       ),
@@ -948,13 +968,25 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     const messagesBeforeResume = await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)
     expect(messagesBeforeResume.messages).toHaveLength(1)
 
-    const resumed = await h.runtime.resumeSession(
+    const resumePromise = h.runtime.resumeSession(
       {
         cliAgentId: started.cliAgentId,
         message: 'Please summarize what you changed',
       },
       botFlow,
     )
+    await waitUntil(() => {
+      const terminalId = h.cliAgents.getTerminalIdForAgent(started.cliAgentId)
+      return Boolean(terminalId && h.terminal.sessions.get(terminalId)?.startupCommands.length)
+    })
+    const resumeTerminalId = h.cliAgents.getTerminalIdForAgent(started.cliAgentId)!
+    h.cliAgents.handleHookNote(resumeTerminalId, {
+      status: { activity: 'ready', detail: 'Ready to resume', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-sess-123',
+      rawNote: { hook_event_name: 'SessionStart', source: 'resume', session_id: 'claude-sess-123' },
+    })
+    const resumed = await resumePromise
     expect(resumed.cliAgentId).toBe(started.cliAgentId)
     expect(resumed.previousCliAgentId).toBe(started.cliAgentId)
     expect(resumed.resumed).toBe(true)
@@ -1743,6 +1775,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(waitAtReady.timedOut).toBe(true)
     expect(waitAtReady.lifecycle).toBe('working')
     expect(waitAtReady.liveActivity).toBe('ready')
+    expect(waitAtReady.pendingTurn).toBe(true)
 
     // Now start waitSession while PreInvocation -> Stop happens asynchronously.
     setTimeout(() => {
@@ -1769,6 +1802,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(waitedDone.timedOut).toBe(false)
     expect(waitedDone.lifecycle).toBe('idle')
     expect(waitedDone.liveActivity).toBe('done')
+    expect(waitedDone.pendingTurn).toBe(false)
     expect(waitedDone.recentTurnCompletions.at(-1)?.status).toBe('done')
 
     // Subsequent wait on an already-idle completed session resolves immediately.
@@ -1790,6 +1824,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     })
     expect(followUpTimedOut.timedOut).toBe(true)
     expect(followUpTimedOut.lifecycle).toBe('working')
+    expect(followUpTimedOut.pendingTurn).toBe(true)
 
     setTimeout(() => {
       h.cliAgents.handleHookNote(started.terminalId, {
@@ -1806,6 +1841,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(followUpDone.timedOut).toBe(false)
     expect(followUpDone.lifecycle).toBe('idle')
     expect(followUpDone.liveActivity).toBe('done')
+    expect(followUpDone.pendingTurn).toBe(false)
 
     // 2. Startup/auth failure hook BEFORE working (e.g. oauth_org_not_allowed) resolves promptly!
     const authFail = await h.runtime.startSession(
@@ -1847,6 +1883,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(waitedAuthFail.timedOut).toBe(false)
     expect(waitedAuthFail.lifecycle).toBe('idle')
     expect(waitedAuthFail.liveActivity).toBe('failed')
+    expect(waitedAuthFail.pendingTurn).toBe(false)
     expect(waitedAuthFail.activity).toContain('oauth_org_not_allowed')
     expect(waitedAuthFail.recentTurnCompletions.at(-1)).toMatchObject({
       status: 'failed',
@@ -1874,12 +1911,14 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     expect(waitedCrash.lifecycle).toBe('ended')
     expect(waitedCrash.exitCode).toBe(1)
     expect(waitedCrash.exitReason).toBe('auth_failed')
+    expect(waitedCrash.pendingTurn).toBe(false)
   })
 
   it('handles interactive no-task launch, status_change startup wakeups, resume-with-message readiness gating, and non-hook transcript turn_completed', async () => {
     const h = await createRuntimeHarness({ installedAgents: ['claude', 'codex'] })
-    const botInteractive: CliAgentCaller = { kind: 'bot', botId: 'bot-interactive' }
-    const botResume: CliAgentCaller = { kind: 'bot', botId: 'bot-resume' }
+    // Interactive no-task launches are an owner/human contract; bots must provide a task.
+    const botInteractive: CliAgentCaller = { kind: 'owner' }
+    const botResume: CliAgentCaller = { kind: 'owner' }
 
     // 1. Interactive launch without a task: rejects sendMessage while booting, wakes status_change,
     // resolves idle_or_ended on SessionStart ready, and accepts sendMessage afterwards.
@@ -1887,7 +1926,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
       {
         repoPath: h.repo.dir,
         worktreePath: h.repo.dir,
-        template: 'Claude Runtime Template',
+        agent: 'claude',
       },
       botInteractive,
     )
@@ -1943,7 +1982,7 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
       {
         repoPath: hResume.repo.dir,
         worktreePath: hResume.repo.dir,
-        template: 'Claude Runtime Template',
+        agent: 'claude',
       },
       botResume,
     )
@@ -2099,6 +2138,556 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
   })
 })
 
+describe('managed Antigravity startup verification', () => {
+  const raw167ReadyScreen =
+    '\x1b[2J\x1b[1;1HAntigravity CLI 1.6.7\r\n' +
+    '│ Auto is now the default agent mode\r\n' +
+    '│ Press Shift+Tab to switch agent modes\r\n' +
+    '│ esc to dismiss\r\n\r\n› $'
+
+  it('times out non-destructively, rejects prompts while unverified, and recovers on late PTY readiness', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      timings: { startupReadinessTimeoutMs: 30, runWhenReadyFallbackMs: 5 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+      },
+      caller,
+    )
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ startupState: 'booting', live: true })
+
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ startupState: 'unverified', live: true })
+    expect(h.terminal.isLive(started.terminalId)).toBe(true)
+    const writesBefore = [...h.terminal.sessions.get(started.terminalId)!.writes]
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'must not be written', caller)).rejects.toMatchObject({
+      code: 'starting',
+      details: expect.objectContaining({ startupState: 'unverified', promptWritten: false }),
+    })
+    expect(h.terminal.sessions.get(started.terminalId)!.writes).toEqual(writesBefore)
+
+    h.terminal.emitOutput(started.terminalId, raw167ReadyScreen)
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'ready')
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ liveActivity: 'ready', live: true })
+    expect((await h.cliAgents.cliAgentsApi.get(started.cliAgentId))?.activity).toBe('Waiting for a task')
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'late legitimate prompt', caller)).resolves.toMatchObject({
+      accepted: true,
+    })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('resumes Antigravity with a message through PTY readiness without SessionStart', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      timings: {
+        resumeMessageReadyTimeoutMs: 500,
+        startupReadinessTimeoutMs: 500,
+        runWhenReadyFallbackMs: 5,
+      },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const base = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'antigravity' },
+      caller,
+    )
+    h.cliAgents.handleHookNote(base.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-resume-pty',
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'agy-resume-pty' },
+    })
+    await h.runtime.stopSession(base.cliAgentId, undefined, caller)
+
+    const hookSpy = vi.spyOn(h.cliAgents, 'handleHookNote')
+    const resumePromise = h.runtime.resumeSession(
+      { cliAgentId: base.cliAgentId, message: 'Resume follow-up' },
+      caller,
+    )
+    await waitUntil(() => {
+      const terminalId = h.cliAgents.getTerminalIdForAgent(base.cliAgentId)
+      return Boolean(terminalId && h.terminal.sessions.get(terminalId)?.startupCommands.length)
+    })
+    const terminalId = h.cliAgents.getTerminalIdForAgent(base.cliAgentId)!
+    // This is the observed interactive ready screen, not a SessionStart hook.
+    h.terminal.emitOutput(terminalId, raw167ReadyScreen)
+
+    const resumed = await resumePromise
+    expect(resumed).toMatchObject({ messageSent: true, startupState: 'ready', pendingTurn: true })
+    expect(h.terminal.sessions.get(terminalId)!.writes.some((write) => write.includes('Resume follow-up'))).toBe(true)
+    expect(
+      hookSpy.mock.calls.some(
+        ([, note]) => note.rawNote?.hook_event_name === 'SessionStart' || note.rawNote?.hookEventName === 'SessionStart',
+      ),
+    ).toBe(false)
+    hookSpy.mockRestore()
+    await h.runtime.stopSession(base.cliAgentId, undefined, caller)
+  })
+
+  it('applies the bounded unverified timeout to interactive launches without PTY promotion', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['claude'],
+      timings: { startupReadinessTimeoutMs: 30, runWhenReadyFallbackMs: 5 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'claude' },
+      caller,
+    )
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'unverified')
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ live: true, liveActivity: null })
+    expect(h.terminal.isLive(started.terminalId)).toBe(true)
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'not yet', caller)).rejects.toMatchObject({
+      code: 'starting',
+      details: expect.objectContaining({ startupState: 'unverified', promptWritten: false }),
+    })
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-generic-timeout',
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-generic-timeout' },
+    })
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'ready')
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('returns an unsent unverified resume result without a fallback prompt write', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['claude'],
+      timings: { resumeMessageReadyTimeoutMs: 30, runWhenReadyFallbackMs: 5 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const base = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'claude',
+        task: 'Create a resumable session',
+      },
+      caller,
+    )
+    h.cliAgents.handleHookNote(base.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-resume-timeout',
+    })
+    await h.runtime.stopSession(base.cliAgentId, undefined, caller)
+
+    const resumed = await h.runtime.resumeSession(
+      { cliAgentId: base.cliAgentId, message: 'Do not use the old fallback' },
+      caller,
+    )
+    expect(resumed).toMatchObject({ messageSent: false, startupState: 'unverified' })
+    expect(h.terminal.isLive(resumed.terminalId)).toBe(true)
+    const terminal = h.terminal.sessions.get(resumed.terminalId)!
+    expect(terminal.writes.some((write) => write.includes('Do not use the old fallback'))).toBe(false)
+
+    h.cliAgents.handleHookNote(resumed.terminalId, {
+      status: { activity: 'ready', detail: 'Ready after timeout', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-resume-timeout',
+      rawNote: { hook_event_name: 'SessionStart', source: 'resume', session_id: 'claude-resume-timeout' },
+    })
+    await waitUntil(() => h.runtime.getLiveInfo(base.cliAgentId).startupState === 'ready')
+    expect(terminal.writes.some((write) => write.includes('Do not use the old fallback'))).toBe(false)
+    await expect(h.runtime.sendMessage(base.cliAgentId, 'A new prompt after recovery', caller)).resolves.toMatchObject({
+      accepted: true,
+    })
+    await h.runtime.stopSession(base.cliAgentId, undefined, caller)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+
+  it('keeps prompt submission retryable when the SQLite working transition fails', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'claude' },
+      caller,
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-commit-retry',
+    })
+    const writesBefore = [...h.terminal.sessions.get(started.terminalId)!.writes]
+    const spy = vi.spyOn(h.cliAgents, 'markPromptSubmitted').mockReturnValue(null)
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'retry me', caller)).rejects.toMatchObject({
+      code: 'operation_failed',
+      details: expect.objectContaining({ promptWritten: false }),
+    })
+    expect(h.terminal.sessions.get(started.terminalId)!.writes).toEqual(writesBefore)
+    spy.mockRestore()
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'retry me', caller)).resolves.toMatchObject({ accepted: true })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('revalidates working and waiting hooks after a deferred messages read before writing a follow-up', async () => {
+    for (const activity of ['working', 'waiting'] as const) {
+      const h = await createRuntimeHarness({ installedAgents: ['claude'] })
+      const caller: CliAgentCaller = { kind: 'owner' }
+      const started = await h.runtime.startSession(
+        { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'claude' },
+        caller,
+      )
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: `claude-deferred-${activity}`,
+      })
+      await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'ready')
+
+      let releaseMessages = () => {}
+      let notifyMessagesStarted = () => {}
+      const messagesGate = new Promise<void>((resolve) => {
+        releaseMessages = resolve
+      })
+      const messagesStarted = new Promise<void>((resolve) => {
+        notifyMessagesStarted = resolve
+      })
+      const originalMessages = h.cliAgents.cliAgentsApi.messages
+      const messagesSpy = vi
+        .spyOn(h.cliAgents.cliAgentsApi, 'messages')
+        .mockImplementationOnce(async (agentId, queryOptions) => {
+          notifyMessagesStarted()
+          await messagesGate
+          return originalMessages(agentId, queryOptions)
+        })
+      const writeSpy = vi.spyOn(h.terminal, 'writePrompt')
+      const sendPromise = h.runtime.sendMessage(started.cliAgentId, `must not overwrite ${activity}`, caller)
+      await messagesStarted
+
+      // Simulate a real hook arriving while sendMessage is awaiting SQLite.
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: {
+          activity,
+          detail: activity === 'working' ? 'Working on another turn' : 'Needs permission',
+          at: Date.now(),
+        },
+        agentName: 'Claude Code',
+        sessionId: `claude-deferred-${activity}`,
+        rawNote: { hook_event_name: activity === 'working' ? 'PreToolUse' : 'Notification' },
+      })
+      const rejection = expect(sendPromise).rejects.toMatchObject({
+        code: activity === 'working' ? 'busy' : 'waiting',
+        details: expect.objectContaining({ promptWritten: false }),
+      })
+      releaseMessages()
+      await rejection
+
+      expect(writeSpy).not.toHaveBeenCalled()
+      expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({
+        liveActivity: activity,
+        pendingTurn: false,
+      })
+      messagesSpy.mockRestore()
+      writeSpy.mockRestore()
+      await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+    }
+  })
+
+  it('revalidates an ended session after a deferred messages read before writing a follow-up', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'claude' },
+      caller,
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-deferred-ended',
+    })
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'ready')
+
+    let releaseMessages = () => {}
+    let notifyMessagesStarted = () => {}
+    const messagesGate = new Promise<void>((resolve) => {
+      releaseMessages = resolve
+    })
+    const messagesStarted = new Promise<void>((resolve) => {
+      notifyMessagesStarted = resolve
+    })
+    const originalMessages = h.cliAgents.cliAgentsApi.messages
+    const messagesSpy = vi
+      .spyOn(h.cliAgents.cliAgentsApi, 'messages')
+      .mockImplementationOnce(async (agentId, queryOptions) => {
+        notifyMessagesStarted()
+        await messagesGate
+        return originalMessages(agentId, queryOptions)
+      })
+    const writeSpy = vi.spyOn(h.terminal, 'writePrompt')
+    const sendPromise = h.runtime.sendMessage(started.cliAgentId, 'must not write after ending', caller)
+    await messagesStarted
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+
+    const rejection = expect(sendPromise).rejects.toMatchObject({
+      code: 'ended',
+      details: expect.objectContaining({ promptWritten: false }),
+    })
+    releaseMessages()
+    await rejection
+    expect(writeSpy).not.toHaveBeenCalled()
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(false)
+    messagesSpy.mockRestore()
+    writeSpy.mockRestore()
+  })
+
+  it('leaves the one-shot PTY readiness transition retryable after a failed commit', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      timings: { startupReadinessTimeoutMs: 500 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'antigravity' },
+      caller,
+    )
+    const spy = vi.spyOn(h.cliAgents, 'handleHookNote').mockImplementationOnce(() => undefined)
+    h.terminal.emitOutput(started.terminalId, raw167ReadyScreen)
+    expect(h.runtime.getLiveInfo(started.cliAgentId).startupState).toBe('booting')
+    spy.mockRestore()
+    h.terminal.emitOutput(started.terminalId, raw167ReadyScreen)
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'ready')
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('publishes pending initial task state through boot-time SessionStart', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['antigravity'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const statuses: Array<{ cliAgentId?: string; startupState?: string; pendingTurn?: boolean }> = []
+    h.eventBus.subscribe('agent.status', (event) => {
+      statuses.push(event)
+    })
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'antigravity', task: 'Pending initial task' },
+      caller,
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-pending-renderer',
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'agy-pending-renderer' },
+    })
+    await waitUntil(() =>
+      statuses.some((event) => event.cliAgentId === started.cliAgentId && event.startupState === 'ready'),
+    )
+    expect(
+      statuses.find((event) => event.cliAgentId === started.cliAgentId && event.startupState === 'ready'),
+    ).toMatchObject({
+      startupState: 'ready',
+      pendingTurn: true,
+    })
+    expect(h.runtime.getLiveInfo(started.cliAgentId).pendingTurn).toBe(true)
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('rejects working and approval-waiting resume targets without writing the message', async () => {
+    for (const activity of ['working', 'waiting'] as const) {
+      const h = await createRuntimeHarness({
+        installedAgents: ['claude'],
+        timings: { resumeMessageReadyTimeoutMs: 500, runWhenReadyFallbackMs: 5 },
+      })
+      const caller: CliAgentCaller = { kind: 'owner' }
+      const base = await h.runtime.startSession(
+        { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'claude' },
+        caller,
+      )
+      h.cliAgents.handleHookNote(base.terminalId, {
+        status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: `claude-resume-${activity}`,
+      })
+      await h.runtime.stopSession(base.cliAgentId, undefined, caller)
+
+      const resumePromise = h.runtime.resumeSession(
+        { cliAgentId: base.cliAgentId, message: `must not write ${activity}` },
+        caller,
+      )
+      const rejection = expect(resumePromise).rejects.toMatchObject({
+        code: 'busy',
+        details: expect.objectContaining({ promptWritten: false }),
+      })
+      await waitUntil(() => {
+        const terminalId = h.cliAgents.getTerminalIdForAgent(base.cliAgentId)
+        return Boolean(terminalId && h.terminal.sessions.get(terminalId)?.startupCommands.length)
+      })
+      const terminalId = h.cliAgents.getTerminalIdForAgent(base.cliAgentId)!
+      h.cliAgents.handleHookNote(terminalId, {
+        status: { activity, detail: activity === 'working' ? 'Working on resumed task' : 'Needs permission', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: `claude-resume-${activity}`,
+        rawNote: { hook_event_name: activity === 'working' ? 'UserPromptSubmit' : 'Notification' },
+      })
+      await rejection
+      const terminal = h.terminal.sessions.get(terminalId)!
+      expect(terminal.writes.some((write) => write.includes(`must not write ${activity}`))).toBe(false)
+      await h.runtime.stopSession(base.cliAgentId, undefined, caller).catch(() => undefined)
+    }
+  })
+
+  it('does not publish turn completion when its SQLite commit fails and retries later', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['codex'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'codex', task: 'Run codex check' },
+      caller,
+    )
+    const transcriptPath = path.join(h.dataDir, 'codex-turn-retry.jsonl')
+    await fs.writeFile(
+      transcriptPath,
+      `${JSON.stringify({
+        timestamp: '2026-12-27T01:00:00Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run codex check' }] },
+      })}\n`,
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      agentName: 'Codex',
+      sessionId: 'codex-turn-retry',
+      rawNote: { transcript_path: transcriptPath, session_id: 'codex-turn-retry' },
+    })
+    await h.cliAgents.syncAgentTranscript(started.cliAgentId)
+    const spy = vi.spyOn(h.cliAgents, 'markTurnCompleted').mockReturnValue(null)
+    await fs.appendFile(
+      transcriptPath,
+      `${JSON.stringify({
+        timestamp: '2026-12-27T01:00:05Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Codex finished' }] },
+      })}\n${JSON.stringify({
+        timestamp: '2026-12-27T01:00:06Z',
+        type: 'event_msg',
+        payload: { type: 'task_complete', turn_id: 'codex-turn-retry-1' },
+      })}\n`,
+    )
+    await h.cliAgents.syncAgentTranscript(started.cliAgentId)
+    const failedSnapshot = await h.runtime.getSessionSnapshot(started.cliAgentId)
+    expect(failedSnapshot).toMatchObject({ pendingTurn: true })
+    expect(failedSnapshot?.record.status).toBe('working')
+    expect(failedSnapshot?.liveActivity).not.toBe('done')
+    spy.mockRestore()
+    const recoveredSnapshot = await h.runtime.getSessionSnapshot(started.cliAgentId)
+    expect(recoveredSnapshot).toMatchObject({ pendingTurn: false, lifecycle: 'idle', liveActivity: 'done' })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('times out placeholder-only custom interactive launches as unverified', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['claude'],
+      timings: { startupReadinessTimeoutMs: 30, runWhenReadyFallbackMs: 5 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'custom', command: '{task}' },
+      caller,
+    )
+    expect(started.startupState).toBe('booting')
+    expect(h.terminal.sessions.get(started.terminalId)!.startupCommands).toHaveLength(0)
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'unverified')
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ live: true })
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'not yet', caller)).rejects.toMatchObject({
+      code: 'starting',
+      details: expect.objectContaining({ startupState: 'unverified', promptWritten: false }),
+    })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('retains the owner custom-command ready transition only for a non-empty startup command', async () => {
+    const h = await createRuntimeHarness()
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'custom', command: 'printf ready' },
+      caller,
+    )
+    expect(started.startupState).toBe('ready')
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ startupState: 'ready', live: true })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('does not let a status-less harness hook authorize PTY promotion', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      timings: { startupReadinessTimeoutMs: 30, runWhenReadyFallbackMs: 5 },
+    })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'antigravity' },
+      caller,
+    )
+    h.cliAgents.handleHookNote(started.terminalId, {
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'agy-status-less-hook' },
+    })
+    h.terminal.emitOutput(started.terminalId, raw167ReadyScreen)
+    await waitUntil(() => h.runtime.getLiveInfo(started.cliAgentId).startupState === 'unverified')
+    expect(h.runtime.getLiveInfo(started.cliAgentId).startupState).not.toBe('ready')
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('does not use PTY readiness to complete a task-bearing launch', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['antigravity'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+        task: 'Initial task must wait for a real turn signal',
+      },
+      caller,
+    )
+    h.terminal.emitOutput(started.terminalId, raw167ReadyScreen)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(h.runtime.getLiveInfo(started.cliAgentId).startupState).not.toBe('ready')
+    expect(h.runtime.getLiveInfo(started.cliAgentId).pendingTurn).toBe(true)
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'working', detail: 'On: Initial task', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-task-1',
+      rawNote: { hook_event_name: 'PreInvocation', session_id: 'agy-task-1' },
+    })
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({ startupState: 'ready', liveActivity: 'working' })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+
+  it('does not promote cold Antigravity approval redraws or approval-exit working transitions to ready', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['antigravity'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const started = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'antigravity' },
+      caller,
+    )
+    expect(h.runtime.getLiveInfo(started.cliAgentId).startupState).toBe('booting')
+    const approval =
+      'Grant requested permission?\r\n  tool:update_steps\r\n❯ Allow once\r\n  Deny\r\n'
+
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, approval)
+    expect(await h.runtime.getSessionSnapshot(started.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      liveActivity: 'waiting',
+    })
+
+    // A bare prompt redraw exits the approval detector. It is not a ready screen.
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, '❯ \r\n')
+    expect(await h.runtime.getSessionSnapshot(started.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      liveActivity: 'working',
+    })
+
+    // A subsequent approval exit produces the same non-readiness working transition.
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, approval)
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, '\x1b[2J\x1b[1;1H')
+    expect(await h.runtime.getSessionSnapshot(started.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      liveActivity: 'working',
+    })
+    await h.runtime.stopSession(started.cliAgentId, undefined, caller)
+  })
+})
+
 describe('Renderer UI adoption of bot-launched sessions', () => {
   it('adopts into an open repo store or into adoptedTerminals when no repo tab is open, then migrates on adoptWorktreeTerminals', async () => {
     const prevWindow = (globalThis as Record<string, unknown>).window
@@ -2111,7 +2700,7 @@ describe('Renderer UI adoption of bot-launched sessions', () => {
     try {
       vi.resetModules()
       const { useApp } = await import('@renderer/state/appStore')
-      const { adoptCliAgentSession, adoptWorktreeTerminals } = await import('@renderer/state/actions/terminal')
+      const { adoptCliAgentSession, adoptWorktreeTerminals, agentStatusHeard } = await import('@renderer/state/actions/terminal')
 
       useApp.setState({ repoStores: {}, adoptedTerminals: [], tabs: [], activeTabId: null })
 
@@ -2130,10 +2719,13 @@ describe('Renderer UI adoption of bot-launched sessions', () => {
         origin: 'bot',
         launchedByBotId: 'bot-1',
         resumed: false,
+        startupState: 'unverified',
+        pendingTurn: true,
       })
       expect(adopted).toBe(true)
       expect(useApp.getState().adoptedTerminals).toHaveLength(1)
       expect(useApp.getState().adoptedTerminals[0].tab.id).toBe('bot-term-1')
+      expect(useApp.getState().adoptedTerminals[0].tab.agent?.startupState).toBe('unverified')
 
       // Idempotent duplicate adoption ignored.
       expect(
@@ -2170,10 +2762,282 @@ describe('Renderer UI adoption of bot-launched sessions', () => {
       expect(fakeStore.getState().terminals).toHaveLength(1)
       expect(fakeStore.getState().terminals[0].id).toBe('bot-term-1')
       expect(fakeStore.getState().terminals[0].agent?.cliAgentId).toBe('agent-1')
+      expect(fakeStore.getState().terminals[0].agent?.startupState).toBe('unverified')
+      expect(fakeStore.getState().terminals[0].agent?.pendingTurn).toBe(true)
+
+      // A duplicate result adoption refreshes readiness without allowing a
+      // stale booting snapshot to downgrade the existing unverified state.
+      expect(
+        adoptCliAgentSession(
+          {
+            terminalId: 'bot-term-1',
+            cliAgentId: 'agent-1',
+            shell: 'zsh',
+            cwd: '/repos/demo.worktrees/feat-a',
+            repoPath: '/repos/demo',
+            worktreePath: '/repos/demo.worktrees/feat-a',
+            branch: 'feat-a',
+            harnessId: 'claude',
+            agentName: 'Claude Code',
+            task: 'Build feature A',
+            origin: 'bot',
+            launchedByBotId: 'bot-1',
+            resumed: true,
+            startupState: 'booting',
+            pendingTurn: true,
+          },
+          { preferredStore: fakeStore },
+        ),
+      ).toBe(false)
+      expect(fakeStore.getState().terminals[0].agent?.startupState).toBe('unverified')
+
+      agentStatusHeard(
+        fakeStore,
+        'bot-term-1',
+        { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+        'Claude Code',
+        'session-1',
+        undefined,
+        'agent-1',
+        'unverified',
+        true,
+      )
+      expect(fakeStore.getState().terminals[0].agent?.startupState).toBe('unverified')
+      expect(isTerminalAgentRunning(fakeStore.getState().terminals[0])).toBe(true)
+      agentStatusHeard(
+        fakeStore,
+        'bot-term-1',
+        { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+        'Claude Code',
+        'session-1',
+        undefined,
+        'agent-1',
+        'ready',
+        true,
+      )
+      expect(fakeStore.getState().terminals[0].agent?.startupState).toBe('ready')
+      expect(fakeStore.getState().terminals[0].agent?.pendingTurn).toBe(true)
+      expect(isTerminalAgentRunning(fakeStore.getState().terminals[0])).toBe(true)
+      expect(
+        terminalAgentRunningState(
+          fakeStore.getState().terminals[0].agent?.status,
+          fakeStore.getState().terminals[0].agent?.startupState,
+          fakeStore.getState().terminals[0].agent?.pendingTurn,
+        ),
+      ).toBe('working')
+
+      // Raw hook payloads may omit managed metadata. A failed done/failed
+      // commit must not settle the preserved pending turn in renderer state.
+      for (const activity of ['done', 'failed'] as const) {
+        agentStatusHeard(
+          fakeStore,
+          'bot-term-1',
+          { activity, detail: `Uncommitted ${activity}`, at: Date.now() },
+          'Claude Code',
+          'session-1',
+          undefined,
+          'agent-1',
+        )
+        const tab = fakeStore.getState().terminals[0]
+        expect(tab.agent?.pendingTurn).toBe(true)
+        expect(isTerminalAgentRunning(tab)).toBe(true)
+        expect(isStoppedAgentSession(tab)).toBe(false)
+        expect(
+          terminalAgentRunningState(tab.agent?.status, tab.agent?.startupState, tab.agent?.pendingTurn),
+        ).toBe('working')
+      }
     } finally {
       if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
       else (globalThis as Record<string, unknown>).window = prevWindow
     }
+  })
+})
+
+describe('Adopted fallback binding completion', () => {
+  it('recovers renderer state after committed done, failed, and ended hooks', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = {
+      opengit: {
+        invoke: vi.fn(async () => undefined),
+        on: vi.fn(() => () => undefined),
+      },
+    }
+    try {
+      const { agentStatusHeard } = await import('@renderer/state/actions/terminal')
+      for (const activity of ['done', 'failed', 'ended'] as const) {
+        const h = await createRuntimeHarness({ installedAgents: ['claude'] })
+        const caller: CliAgentCaller = { kind: 'owner' }
+        const handle = await h.terminal.api.open(h.repo.dir)
+        const sessionId = `claude-adopted-${activity}`
+        const created = h.cliAgents.terminalHooks.createFromTerminal(handle.id, {
+          cwd: h.repo.dir,
+          repoPath: h.repo.dir,
+          worktreePath: null,
+          branch: 'main',
+          harnessId: 'claude',
+          harnessSessionId: sessionId,
+          initialStatus: 'idle',
+          activity: 'Ready',
+          origin: 'user',
+        })
+        expect(created).not.toBeNull()
+        const agentId = created!.id
+
+        // This terminal has a SQLite/terminal mapping but no runtime-owned
+        // launch binding, so sendMessage exercises the fallback path first.
+        await h.runtime.sendMessage(agentId, `Follow-up ${activity}`, caller)
+        expect(h.runtime.getLiveInfo(agentId)).toMatchObject({ pendingTurn: true })
+        // Hook-only adopted state must not be serialized as a launch event with
+        // synthetic paths, harness metadata, or readiness.
+        expect(h.runtime.listLive().some((event) => event.cliAgentId === agentId)).toBe(false)
+
+        const fakeStore = createStore<any>()(() => ({
+          path: h.repo.dir,
+          info: { path: h.repo.dir, mainWorktreePath: h.repo.dir, isLinkedWorktree: false } as RepoInfo,
+          worktrees: [],
+          terminals: [
+            {
+              id: handle.id,
+              title: 'Adopted agent',
+              exitCode: null,
+              cwd: h.repo.dir,
+              agent: {
+                id: 'claude',
+                name: 'Claude Code',
+                task: '',
+                cliAgentId: agentId,
+                sessionId,
+                origin: 'user',
+                startupState: 'ready',
+                pendingTurn: true,
+                status: { activity: 'working', detail: 'Working', at: Date.now() },
+              },
+            },
+          ],
+          activeTerminal: handle.id,
+          terminalOpen: true,
+        }))
+
+        // A raw hook without managed metadata must not settle the preserved
+        // pending turn. The committed runtime projection must do that instead.
+        agentStatusHeard(
+          fakeStore,
+          handle.id,
+          { activity, detail: `Raw ${activity}`, at: Date.now() },
+          'Claude Code',
+          sessionId,
+          undefined,
+          agentId,
+          'ready',
+        )
+        expect(fakeStore.getState().terminals[0].agent?.pendingTurn).toBe(true)
+
+        const statusEvents: Array<{
+          status?: import('../src/shared/agentStatus').AgentStatus
+          startupState?: import('../src/shared/agentStatus').CliAgentStartupState
+          pendingTurn?: boolean
+          cliAgentId?: string
+        }> = []
+        const unsubscribe = h.eventBus.subscribe('agent.status', (event) => {
+          if (event.cliAgentId === agentId) statusEvents.push(event)
+        })
+        expect(
+          h.cliAgents.handleHookNote(handle.id, {
+            status: { activity, detail: `Committed ${activity}`, at: Date.now() },
+            agentName: 'Claude Code',
+            sessionId,
+            rawNote: {
+              hook_event_name: activity === 'done' ? 'Stop' : activity === 'failed' ? 'ErrorOccurred' : 'SessionEnd',
+            },
+          }),
+        ).toBe(agentId)
+
+        await waitUntil(() => statusEvents.some((event) => event.status?.activity === activity))
+        const completion = statusEvents.find((event) => event.status?.activity === activity)
+        expect(completion).toMatchObject({ pendingTurn: false })
+        agentStatusHeard(
+          fakeStore,
+          handle.id,
+          completion!.status,
+          'Claude Code',
+          sessionId,
+          undefined,
+          agentId,
+          completion!.startupState,
+          completion!.pendingTurn,
+        )
+        const tab = fakeStore.getState().terminals[0]
+        expect(tab.agent?.pendingTurn).toBe(false)
+        expect(isTerminalAgentRunning(tab)).toBe(false)
+        if (activity === 'ended') {
+          expect(
+            terminalAgentRunningState(tab.agent?.status, tab.agent?.startupState, tab.agent?.pendingTurn),
+          ).toBe('stopped')
+        }
+
+        const persisted = await h.cliAgents.cliAgentsApi.get(agentId)
+        if (activity === 'ended') expect(persisted?.endedAt).not.toBeNull()
+        else expect(persisted?.status).toBe('idle')
+        unsubscribe()
+      }
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+      else (globalThis as Record<string, unknown>).window = prevWindow
+    }
+  })
+
+  it('uses persisted adopted-session paths for worktree guards without exposing fallback launch metadata', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude'] })
+    const caller: CliAgentCaller = { kind: 'owner' }
+    const target = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        agent: 'claude',
+        task: 'Target session',
+        newBranch: 'feat/adopted-guard',
+      },
+      caller,
+    )
+    const targetPath = target.worktreePath!
+    const adoptedHandle = await h.terminal.api.open(targetPath)
+    const adopted = h.cliAgents.terminalHooks.createFromTerminal(adoptedHandle.id, {
+      cwd: targetPath,
+      repoPath: h.repo.dir,
+      worktreePath: targetPath,
+      branch: 'feat/adopted-guard',
+      harnessId: 'claude',
+      harnessSessionId: 'claude-adopted-guard',
+      initialStatus: 'idle',
+      activity: 'Ready',
+      origin: 'user',
+    })
+    expect(adopted).not.toBeNull()
+    const adoptedId = adopted!.id
+    // Deliberately avoid sendMessage(), snapshots, waits, and stop calls before
+    // cleanup: guard evaluation must discover this adopted terminal itself.
+    const liveEvents = h.runtime.listLive()
+    expect(liveEvents.find((event) => event.cliAgentId === target.cliAgentId)).toMatchObject({
+      cwd: targetPath,
+      repoPath: h.repo.dir,
+      worktreePath: targetPath,
+      branch: 'feat/adopted-guard',
+      harnessId: 'claude',
+      agentName: 'Claude Code',
+      origin: 'user',
+    })
+    expect(liveEvents.some((event) => event.cliAgentId === adoptedId)).toBe(false)
+
+    const result = await h.runtime.stopSession(target.cliAgentId, { removeWorktree: true }, caller)
+    expect(result).toMatchObject({
+      refused: true,
+      stopped: false,
+      worktreeRemoved: false,
+      guard: { runningCliAgents: 1 },
+    })
+    expect(h.terminal.isLive(target.terminalId)).toBe(true)
+    expect(h.terminal.isLive(adoptedHandle.id)).toBe(true)
+    expect(existsSync(targetPath)).toBe(true)
+    expect(h.runtime.listLive().some((event) => event.cliAgentId === adoptedId)).toBe(false)
   })
 })
 
@@ -2773,6 +3637,7 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
         repoPath: h.repo.dir,
         worktreePath: h.repo.dir,
         template: 'Claude Runtime Template',
+        task: 'Option validation',
       },
       botVal,
     )

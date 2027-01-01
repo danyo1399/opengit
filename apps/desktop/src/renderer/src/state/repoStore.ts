@@ -28,7 +28,7 @@ import type {
   Worktree,
 } from '@opengit/core'
 import type { AiPromptFeatureKey, AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
-import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import type { AgentHooks, AgentStatus, CliAgentStartupState } from '@shared/agentStatus'
 import type { CliAgentLaunchOrigin } from '@shared/cliAgents'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { conflictPreventionFor, normalizeConflictRepoKey } from '@shared/settings'
@@ -151,6 +151,10 @@ export interface TerminalTab {
     origin?: CliAgentLaunchOrigin
     /** What it last told of what it is doing. */
     status?: AgentStatus
+    /** Managed readiness phase; unverified is not ready/idle for UI safety. */
+    startupState?: CliAgentStartupState
+    /** True while an initial or follow-up task has not completed. */
+    pendingTurn?: boolean
   }
 }
 

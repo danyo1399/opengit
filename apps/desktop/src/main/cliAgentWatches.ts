@@ -257,7 +257,10 @@ function parseBaselineJson(raw: unknown): CliAgentWatchBaseline | null {
           ? parsed.lifecycle
           : 'idle',
       startupState:
-        parsed.startupState === 'starting' || parsed.startupState === 'booting' || parsed.startupState === 'ready'
+        parsed.startupState === 'starting' ||
+        parsed.startupState === 'booting' ||
+        parsed.startupState === 'ready' ||
+        parsed.startupState === 'unverified'
           ? parsed.startupState
           : null,
       pendingTurn: Boolean(parsed.pendingTurn),
@@ -321,13 +324,15 @@ function baselineFromSnapshot(snap: CliAgentRuntimeSnapshot): CliAgentWatchBasel
 /**
  * Pure predicate matching #152 `wait_cli_agent` completion semantics:
  * - Ended/non-live session -> complete.
- * - Still `starting` or `booting` -> NOT complete.
+ * - Still `starting`, `booting`, or `unverified` -> NOT complete.
  * - Pending initial task or follow-up turn (including after boot-time `SessionStart`/`ready`) -> NOT complete.
  * - Live, ready, idle, and neither `working` nor `waiting` -> complete (covers `done`, `failed`, and interactive no-task `ready`).
  */
 export function isSnapshotTurnComplete(snap: CliAgentRuntimeSnapshot): boolean {
   if (snap.record.endedAt !== null || !snap.live) return true
-  if (snap.startupState === 'starting' || snap.startupState === 'booting') return false
+  if (snap.startupState === 'starting' || snap.startupState === 'booting' || snap.startupState === 'unverified') {
+    return false
+  }
   if (snap.pendingTurn) return false
   return snap.status === 'idle' && snap.liveActivity !== 'working' && snap.liveActivity !== 'waiting'
 }

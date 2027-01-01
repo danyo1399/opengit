@@ -44,6 +44,7 @@ import {
   CLI_AGENT_WATCH_READ_TOOL_NAMES,
   CLI_AGENT_WATCH_TOOL_NAMES,
   createCliAgentWatchService,
+  isSnapshotTurnComplete,
   type DeliverCliAgentWatchWakeOutcome,
 } from '../src/main/cliAgentWatches'
 import {
@@ -881,7 +882,7 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
         repoPath: h.repoDir,
         worktreePath: h.repoDir,
         template: 'Claude Watch Template',
-        task: '', // Interactive no-task launch
+        task: 'Initial task for immediate watch evaluation',
       },
       { kind: 'bot', botId: 'bot-alpha' },
     )
@@ -889,7 +890,7 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     // Interactive session reaches ready -> already idle for turn_complete.
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'ready', detail: 'Ready for input', at: h.now() },
-      rawNote: { hook_event_name: 'SessionStart' },
+      rawNote: { hook_event_name: 'Stop' },
     })
 
     const res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'turn_complete' })
@@ -989,6 +990,76 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     expect(h.deliveredWakes[2].items[0].until).toBe('ended')
     expect(h.deliveredWakes[2].items[0].lifecycle).toBe('ended')
     expect(h.deliveredWakes[2].items[0].exitCode).toBe(0)
+  })
+
+  it('keeps unverified watch baselines non-complete across restart deserialization', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession(
+      {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        template: 'Claude Watch Template',
+        task: 'Run migration',
+      },
+      { kind: 'bot', botId: 'bot-alpha' },
+    )
+    const registration = await h.exec('watch_cli_agent', {
+      cliAgentId: launched.cliAgentId,
+      until: 'turn_complete',
+    })
+    const watchId = (registration.details as { watchId: string }).watchId
+    const snapshot = await h.runtime.getSessionSnapshot(launched.cliAgentId)
+    expect(snapshot).not.toBeNull()
+    const unverifiedSnapshot = {
+      ...snapshot!,
+      status: 'idle' as const,
+      lifecycle: 'starting' as const,
+      startupState: 'unverified' as const,
+      pendingTurn: false,
+      liveActivity: 'ready' as const,
+    }
+    expect(isSnapshotTurnComplete(unverifiedSnapshot)).toBe(false)
+
+    const baseline = {
+      status: 'idle',
+      lifecycle: 'starting',
+      startupState: 'unverified',
+      pendingTurn: false,
+      activity: 'Startup unverified — readiness not confirmed',
+      liveActivity: 'ready',
+      live: true,
+      endedAt: null,
+      lastSeq: snapshot!.record.lastSeq,
+      latestTurnCompletedSeq: snapshot!.latestTurnCompletedSeq,
+      messageCount: snapshot!.record.messageCount,
+    }
+    h.sharedDb.getRawDb()!.prepare('UPDATE cli_agent_watches SET baseline_json = ? WHERE id = ?').run(
+      JSON.stringify(baseline),
+      watchId,
+    )
+
+    // Simulate a process restart: only the persisted baseline is available to
+    // the new watch service, not the old in-memory watch object.
+    h.watches.shutdown()
+    const rehydrated = createCliAgentWatchService({
+      sharedDb: h.sharedDb,
+      queues: h.queues,
+      cliAgents: h.cliAgents,
+      runtime: h.runtime,
+      getBotContext: (botId) => h.botsMap.get(botId) ?? null,
+      deliverWake: async () => ({ status: 'delivered' }),
+      now: h.now,
+      coalesceWindowMs: 0,
+      pruneIntervalMs: 0,
+      nonHookPollMs: 0,
+    })
+    try {
+      await rehydrated.start()
+      expect(rehydrated.getWatch(watchId)?.baseline?.startupState).toBe('unverified')
+      expect(rehydrated.getWatch(watchId)?.status).toBe('active')
+    } finally {
+      rehydrated.shutdown()
+    }
   })
 
   it('resolves non-hook harness turn_complete when transcript records agent_turn_completed', async () => {

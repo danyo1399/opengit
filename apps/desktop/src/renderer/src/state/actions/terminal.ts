@@ -3,7 +3,7 @@
  */
 import type { StoreApi } from 'zustand'
 import { cleanSessionTitle, findAgentByName } from '@shared/agents'
-import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import type { AgentHooks, AgentStatus, CliAgentStartupState } from '@shared/agentStatus'
 import type { TerminalAgentLaunchOptions } from '@shared/api'
 import {
   classifyAgentTerminalCategory,
@@ -266,6 +266,8 @@ export function agentStatusHeard(
   sessionId?: string,
   prompt?: string,
   cliAgentId?: string,
+  startupState?: CliAgentStartupState,
+  pendingTurn?: boolean,
 ): void {
   const before = store.getState().terminals.find((tab) => tab.id === id)
   const detected = agent ? findAgentByName(agent) : undefined
@@ -278,6 +280,8 @@ export function agentStatusHeard(
         const nextSessionId = sessionId ?? tab.agent.sessionId
         const nextStatus = status ?? tab.agent.status
         const nextCliAgentId = cliAgentId ?? tab.agent.cliAgentId
+        const nextStartupState = startupState ?? tab.agent.startupState
+        const nextPendingTurn = pendingTurn ?? tab.agent.pendingTurn
         const nextSavedAt = sessionId && sessionId !== tab.agent.sessionId ? Date.now() : tab.agent.savedAt
         if (
           nextId !== tab.agent.id ||
@@ -294,6 +298,8 @@ export function agentStatusHeard(
             ...(nextSessionId ? { sessionId: nextSessionId } : {}),
             ...(nextSavedAt !== undefined ? { savedAt: nextSavedAt } : {}),
             ...(nextCliAgentId ? { cliAgentId: nextCliAgentId } : {}),
+            ...(nextStartupState ? { startupState: nextStartupState } : {}),
+            ...(nextPendingTurn !== undefined ? { pendingTurn: nextPendingTurn } : {}),
             ...(nextStatus ? { status: nextStatus } : {}),
           },
         }
@@ -306,6 +312,8 @@ export function agentStatusHeard(
         task: '',
         ...(sessionId ? { sessionId, savedAt: Date.now() } : {}),
         ...(cliAgentId ? { cliAgentId } : {}),
+        ...(startupState ? { startupState } : {}),
+        ...(pendingTurn !== undefined ? { pendingTurn } : {}),
         ...(status ? { status } : {}),
       }
       return {
@@ -449,15 +457,82 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
   return true
 }
 
+const STARTUP_STATE_RANK: Record<CliAgentStartupState, number> = {
+  starting: 0,
+  booting: 1,
+  unverified: 2,
+  ready: 3,
+}
+
+/** Merge a duplicate launch snapshot without letting it overwrite newer live tab state. */
+function duplicateLaunchMetadata(
+  existing: TerminalTab['agent'],
+  launched: CliAgentLaunchEvent,
+): { status?: AgentStatus; startupState?: CliAgentStartupState; pendingTurn?: boolean } {
+  if (!existing) {
+    return { status: launched.status, startupState: launched.startupState, pendingTurn: launched.pendingTurn }
+  }
+  const currentStartupState =
+    existing.status?.activity === 'ready' && existing.startupState !== 'ready'
+      ? 'ready'
+      : existing.startupState
+  const nextStartupState =
+    !currentStartupState || !launched.startupState
+      ? currentStartupState ?? launched.startupState
+      : STARTUP_STATE_RANK[launched.startupState] >= STARTUP_STATE_RANK[currentStartupState]
+        ? launched.startupState
+        : currentStartupState
+  const incomingStatus = launched.status
+  const hasLiveState =
+    existing.status !== undefined || existing.pendingTurn === true || currentStartupState === 'ready'
+  // Equal/older timestamps are stale. Without an existing status timestamp, a
+  // duplicate cannot establish that a completion is newer than live ready/pending state.
+  const incomingStatusIsFresh =
+    incomingStatus !== undefined &&
+    (existing.status !== undefined ? incomingStatus.at > existing.status.at : !hasLiveState)
+  const isTerminalCompletion =
+    incomingStatus?.activity === 'done' ||
+    incomingStatus?.activity === 'failed' ||
+    incomingStatus?.activity === 'ended'
+  // A launch/result adoption is not a live status event. Only a fresh,
+  // committed terminal completion may replace an existing live status. In
+  // particular, a synthesized resumed-ready result must not clear a live
+  // pending turn merely because it was adopted later.
+  const canSettlePending =
+    launched.pendingTurn === false ||
+    (launched.pendingTurn === undefined && existing.pendingTurn !== true)
+  const appliesCommittedCompletion =
+    incomingStatusIsFresh && isTerminalCompletion && canSettlePending
+  const acceptIncoming = !hasLiveState || appliesCommittedCompletion
+  return {
+    status: acceptIncoming ? incomingStatus : undefined,
+    startupState: appliesCommittedCompletion ? 'ready' : nextStartupState,
+    pendingTurn: acceptIncoming ? launched.pendingTurn : existing.pendingTurn,
+  }
+}
+
 /** Adopt a terminal tab for a main-process-launched CLI agent session (bot or UI). */
 export function adoptCliAgentSession(
   launched: CliAgentLaunchEvent,
   options: { preferredStore?: StoreApi<RepoState>; activate?: boolean } = {},
 ): boolean {
   const app = useApp.getState()
-  // Idempotent: skip if already adopted in any open repo store or unattached adopted list.
+  // Idempotent for tab identity; duplicate adoptions may refresh readiness metadata.
   for (const store of Object.values(app.repoStores)) {
-    if (store.getState().terminals.some((tab) => tab.id === launched.terminalId)) {
+    const existingTab = store.getState().terminals.find((tab) => tab.id === launched.terminalId)
+    if (existingTab) {
+      const metadata = duplicateLaunchMetadata(existingTab.agent, launched)
+      agentStatusHeard(
+        store,
+        launched.terminalId,
+        metadata.status,
+        launched.agentName,
+        launched.harnessSessionId,
+        undefined,
+        launched.cliAgentId,
+        metadata.startupState,
+        metadata.pendingTurn,
+      )
       if (options.activate) {
         const state = store.getState()
         const existing = state.terminals.find((tab) => tab.id === launched.terminalId)
@@ -468,7 +543,18 @@ export function adoptCliAgentSession(
       return false
     }
   }
-  if ((app.adoptedTerminals ?? []).some((entry) => entry.tab.id === launched.terminalId)) {
+  const adopted = (app.adoptedTerminals ?? []).find((entry) => entry.tab.id === launched.terminalId)
+  if (adopted) {
+    const metadata = duplicateLaunchMetadata(adopted.tab.agent, launched)
+    adoptedAgentStatusHeard(
+      launched.terminalId,
+      metadata.status,
+      launched.agentName,
+      launched.harnessSessionId,
+      launched.cliAgentId,
+      metadata.startupState,
+      metadata.pendingTurn,
+    )
     return false
   }
 
@@ -481,6 +567,8 @@ export function adoptCliAgentSession(
     ...(launched.sessionName ? { sessionName: launched.sessionName } : {}),
     ...(launched.harnessSessionId ? { sessionId: launched.harnessSessionId, savedAt: Date.now() } : {}),
     ...(launched.status ? { status: launched.status } : {}),
+    ...(launched.startupState ? { startupState: launched.startupState } : {}),
+    ...(launched.pendingTurn !== undefined ? { pendingTurn: launched.pendingTurn } : {}),
     cliAgentId: launched.cliAgentId,
     origin: launched.origin,
     ...(launched.hooks && launched.agentStatusSettings
@@ -564,6 +652,8 @@ export function adoptedAgentStatusHeard(
   agent?: string,
   sessionId?: string,
   cliAgentId?: string,
+  startupState?: CliAgentStartupState,
+  pendingTurn?: boolean,
 ): void {
   const current = useApp.getState().adoptedTerminals.find((entry) => entry.tab.id === id)
   if (!current) return
@@ -576,6 +666,8 @@ export function adoptedAgentStatusHeard(
       const nextSessionId = sessionId ?? entry.tab.agent.sessionId
       const nextStatus = status ?? entry.tab.agent.status
       const nextCliAgentId = cliAgentId ?? entry.tab.agent.cliAgentId
+      const nextStartupState = startupState ?? entry.tab.agent.startupState
+      const nextPendingTurn = pendingTurn ?? entry.tab.agent.pendingTurn
       return {
         ...entry,
         tab: {
@@ -585,6 +677,8 @@ export function adoptedAgentStatusHeard(
             ...(nextId ? { id: nextId } : {}),
             ...(nextSessionId ? { sessionId: nextSessionId } : {}),
             ...(nextCliAgentId ? { cliAgentId: nextCliAgentId } : {}),
+            ...(nextStartupState ? { startupState: nextStartupState } : {}),
+            ...(nextPendingTurn !== undefined ? { pendingTurn: nextPendingTurn } : {}),
             ...(nextStatus ? { status: nextStatus } : {}),
           },
         },

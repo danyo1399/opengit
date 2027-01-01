@@ -208,7 +208,11 @@ async function adoptLaunchedResult(
       ...(result.harnessSessionId ? { harnessSessionId: result.harnessSessionId } : {}),
       ...(known?.hooks ? { hooks: known.hooks } : {}),
       ...(result.agentStatus?.settings ? { agentStatusSettings: result.agentStatus.settings } : {}),
-      ...(result.resumed ? { status: resumedAgentStatus() } : {}),
+      ...(result.startupState ? { startupState: result.startupState } : {}),
+      ...(result.pendingTurn !== undefined ? { pendingTurn: result.pendingTurn } : {}),
+      ...(result.resumed && result.startupState === 'ready' && !result.pendingTurn
+        ? { status: resumedAgentStatus() }
+        : {}),
       origin: result.origin,
       ...(result.launchedByBotId !== null ? { launchedByBotId: result.launchedByBotId } : {}),
       resumed: result.resumed,

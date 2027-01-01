@@ -211,6 +211,37 @@ describe('needsAttention and isSettled', () => {
     }
   })
 
+  it('keeps pending turns active instead of stopped when raw hook activity says done, failed, or ended', () => {
+    for (const activity of ['done', 'failed', 'ended'] as const) {
+      const tab = {
+        exitCode: null,
+        agent: {
+          pendingTurn: true,
+          startupState: 'unverified' as const,
+          status: { activity },
+        },
+      }
+      expect(isRunningAgentSession(tab)).toBe(true)
+      expect(isAttentionAgentSession(tab)).toBe(false)
+      expect(isStoppedAgentSession(tab)).toBe(false)
+    }
+  })
+
+  it('keeps unverified sessions running when stale activity says done, failed, or ended', () => {
+    for (const activity of ['done', 'failed', 'ended'] as const) {
+      const tab = {
+        exitCode: null,
+        agent: {
+          startupState: 'unverified' as const,
+          status: { activity },
+        },
+      }
+      expect(isRunningAgentSession(tab)).toBe(true)
+      expect(isAttentionAgentSession(tab)).toBe(false)
+      expect(isStoppedAgentSession(tab)).toBe(false)
+    }
+  })
+
   it('identifies stopped agent sessions and requires attention when stopped on unmerged/unchanged checkouts unless another session is running', () => {
     expect(isStoppedAgentSession({ exitCode: null })).toBe(false)
     expect(isStoppedAgentSession({ exitCode: 0, agent: { status: { activity: 'done' } } })).toBe(false)

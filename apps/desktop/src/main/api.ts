@@ -384,16 +384,21 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const databaseService = createDatabaseService({
     dataDir: () => activeProfileDataDir(),
   })
-  setAgentStatusListener((note) =>
-    cliAgentsService.handleHookNote(note.id, {
+  setAgentStatusListener((note) => {
+    const managed =
+      cliAgentsService.isManagedTerminal(note.id) || cliAgentsService.getAgentIdForTerminal(note.id) !== null
+    const cliAgentId = cliAgentsService.handleHookNote(note.id, {
       status: note.status,
       agentName: note.agent,
       sessionId: note.sessionId,
       prompt: note.prompt,
       reason: note.reason,
       rawNote: note.rawNote,
-    }),
-  )
+    })
+    // Managed terminals rely on the lifecycle observer's committed status
+    // projection. Do not publish the raw note when that transition failed.
+    return managed && !cliAgentId ? false : cliAgentId
+  })
   const terminal = createTerminalApi({ cliAgents: cliAgentsService.terminalHooks })
   const liveServer = createLiveServerApi({
     onChange: (servers) => events.publish('liveServer.changed', { servers }),

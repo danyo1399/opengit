@@ -4,6 +4,7 @@
  */
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import Ajv from 'ajv'
 import { execFileSync } from 'node:child_process'
 import { existsSync, promises as fs, statSync } from 'node:fs'
 import os from 'node:os'
@@ -1062,10 +1063,29 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })
     const listJson = (await listResp.json()) as {
-      result: { tools: Array<{ name: string; inputSchema: { required?: string[]; properties?: Record<string, unknown> } }> }
+      result: { tools: Array<{ name: string; inputSchema: { required?: string[]; anyOf?: unknown; properties?: Record<string, unknown> } }> }
     }
     const startSchema = listJson.result.tools.find((t) => t.name === 'start_cli_agent')!
     expect(startSchema.inputSchema.required).toEqual(['repoPath', 'template'])
+    expect(startSchema.inputSchema.anyOf).toEqual([
+      {
+        required: ['task'],
+        properties: { task: { type: 'string', minLength: 1, pattern: '\\S' } },
+      },
+      {
+        required: ['prompt'],
+        properties: { prompt: { type: 'string', minLength: 1, pattern: '\\S' } },
+      },
+    ])
+    const validateStartInput = new Ajv({ strict: false }).compile(startSchema.inputSchema)
+    expect(
+      validateStartInput({ repoPath: '/repo', template: 'Template', task: '   ', prompt: 'Valid prompt' }),
+    ).toBe(true)
+    expect(validateStartInput({ repoPath: '/repo', template: 'Template', prompt: 'Valid prompt' })).toBe(true)
+    expect(validateStartInput({ repoPath: '/repo', template: 'Template', task: 'Valid task' })).toBe(true)
+    expect(
+      validateStartInput({ repoPath: '/repo', template: 'Template', task: '   ', prompt: '   ' }),
+    ).toBe(false)
     expect(startSchema.inputSchema.properties?.agent).toBeUndefined()
     expect(listJson.result.tools.some((t) => t.name === 'list_cli_agent_templates')).toBe(true)
 
@@ -1922,7 +1942,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     if (piListTpl?.kind === 'custom' && piStartCli?.kind === 'custom') {
       expect(mcpListTpl?.description).toBe(piListTpl.tool.description)
       expect(mcpStartCli?.description).toBe(piStartCli.tool.description)
-      expect(mcpStartCli?.inputSchema).toEqual(piStartCli.tool.parameters)
+      expect(mcpStartCli?.inputSchema).toEqual(piStartCli.tool.botParameters ?? piStartCli.tool.parameters)
     }
   })
 })

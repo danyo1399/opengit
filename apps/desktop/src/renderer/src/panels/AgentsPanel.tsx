@@ -155,12 +155,24 @@ export function useAgentSessions(): Record<string, AgentSession[]> {
 /** An agent waits for the user somewhere: the Agents tab shows a dot. */
 export function useAgentWaiting(): boolean {
   const sessions = useAgentSessions()
-  return Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting'))
+  return Object.values(sessions).some((list) =>
+    list.some(({ tab }) => {
+      const startupState = tab.agent?.startupState
+      if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return false
+      return tab.exitCode === null && tab.agent?.status?.activity === 'waiting'
+    }),
+  )
 }
 
 /** What a card says of one agent session, as one line. */
 function sessionState(tab: TerminalTab): { text: string; activity: string } {
   if (tab.exitCode !== null) return { text: tab.exitCode === 0 ? 'Ended' : `Exited (${tab.exitCode})`, activity: 'ended' }
+  const startupState = tab.agent?.startupState
+  if (tab.agent?.pendingTurn && tab.agent.status?.activity !== 'waiting') {
+    return { text: 'Task in progress', activity: 'working' }
+  }
+  if (startupState === 'unverified') return { text: 'Startup unverified — readiness not confirmed', activity: 'unverified' }
+  if (startupState === 'starting' || startupState === 'booting') return { text: 'Starting agent…', activity: 'starting' }
   const status = tab.agent?.status
   if (!status) return { text: 'Running', activity: 'running' }
   if (status.activity === 'waiting') return { text: status.detail || 'Waiting for input', activity: 'waiting' }
@@ -189,7 +201,15 @@ function SessionRow({
       data-testid="agent-session"
       data-agent-id={resolveAgentIconId(tab.agent?.id, tab.agent?.name)}
       data-running={tab.exitCode === null}
-      data-activity={tab.exitCode === null ? (tab.agent?.status?.activity ?? 'unknown') : undefined}
+      data-activity={
+        tab.exitCode === null
+          ? tab.agent?.pendingTurn && tab.agent.status?.activity !== 'waiting'
+            ? 'working'
+            : tab.agent?.startupState && tab.agent.startupState !== 'ready'
+              ? tab.agent.startupState
+              : (tab.agent?.status?.activity ?? 'unknown')
+          : undefined
+      }
       data-tip={sessionTip(tab, folder)}
       onClick={(event) => {
         event.stopPropagation()

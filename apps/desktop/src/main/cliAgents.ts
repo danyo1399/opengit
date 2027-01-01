@@ -177,6 +177,8 @@ export interface CliAgentsService {
   getTerminalIdForAgent(agentId: string): string | null
   /** Return the active cliAgentId bound to `terminalId`, or `null` if none. */
   getAgentIdForTerminal(terminalId: string): string | null
+  /** Whether this terminal is owned by a managed CLI agent lifecycle. */
+  isManagedTerminal(terminalId: string): boolean
   /** Look up persisted CLI agent records matching `(harnessId, harnessSessionId)`, preferring latest ended rows first. */
   findByHarnessSession(harnessId: string, harnessSessionId: string): CliAgentRecord[]
   /** Return stored transcript sync state for `agentId` (without exposing secrets). */
@@ -1369,7 +1371,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         }
       } catch (error) {
         log.warn('failed to record cli agent hook event', { terminalId, agentId: current.id, error })
-        return current.id
+        return undefined
       }
     }
 
@@ -1634,6 +1636,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     getAgentIdForTerminal(terminalId: string) {
       return terminalToAgentId.get(terminalId) ?? null
     },
+    isManagedTerminal(terminalId: string) {
+      return managedTerminals.has(terminalId)
+    },
     findByHarnessSession(harnessId: string, harnessSessionId: string) {
       const store = tryEnsureDb()
       if (!store) return []
@@ -1673,6 +1678,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
           commitAndBroadcast(store, agentId, events, at)
         } catch (error) {
           log.warn('failed to mark cli agent startup issued', { agentId, error })
+          return null
         }
       }
       return store.getCliAgent(agentId)
@@ -1696,6 +1702,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
           commitAndBroadcast(store, agentId, events, at)
         } catch (error) {
           log.warn('failed to mark cli agent prompt submitted', { agentId, error })
+          return null
         }
       }
       return store.getCliAgent(agentId)
@@ -1719,6 +1726,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
           commitAndBroadcast(store, agentId, events, at)
         } catch (error) {
           log.warn('failed to mark cli agent turn completed', { agentId, error })
+          return null
         }
       }
       return store.getCliAgent(agentId)

@@ -4,7 +4,7 @@
  *
  * Must stay free of Node and DOM APIs.
  */
-import type { AgentActivity, AgentHooks } from './agentStatus'
+import type { AgentActivity, AgentHooks, CliAgentStartupState } from './agentStatus'
 import type { AgentVersionStatus } from './antigravityVersion'
 import { CUSTOM_AGENT, findAgentById, normalizeSessionName, type SessionAttachment } from './agents'
 import type { CliAgentTemplateProvenance } from './cliAgentTemplates'
@@ -827,6 +827,10 @@ export interface CliAgentLaunchEvent {
   hooks?: AgentHooks
   agentStatusSettings?: string
   status?: { activity: AgentActivity; detail: string; at: number }
+  /** Managed readiness phase at launch; renderer tabs retain this until a later status update. */
+  startupState?: CliAgentStartupState
+  /** True while the launch's initial or follow-up task has not completed. */
+  pendingTurn?: boolean
   origin: CliAgentLaunchOrigin
   launchedByBotId?: string | null
   resumed: boolean
@@ -857,7 +861,7 @@ export interface StartCliAgentInput {
   model?: string
   /** Per-launch reasoning/thinking effort; blank or omitted uses the harness default. Owner-only. */
   reasoningEffort?: string
-  /** Initial prompt/task (may be empty for interactive start). */
+  /** Initial prompt/task. Bots require a non-empty value; owner interactive starts may omit it. */
   task?: string
   /** Optional display name for the session. */
   sessionName?: string
@@ -925,6 +929,10 @@ export interface CliAgentLaunchResult {
   resumed: boolean
   previousCliAgentId?: string | null
   messageSent?: boolean
+  /** Readiness phase after launch/resume, including non-destructive `unverified` timeouts. */
+  startupState?: CliAgentStartupState | null
+  /** Whether the launch still has an initial or follow-up task awaiting completion. */
+  pendingTurn?: boolean
   config: CliAgentLaunchConfig | null
   /** Non-fatal notice, e.g. if a plugin auto-install succeeded or failed. */
   pluginNotice?: { status: 'installed' | 'failed'; pluginName: string; agentId: string; error?: string }

@@ -808,7 +808,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     promptSnippet:
       'Bounded long-poll (default 30s, max 600s / 10 minutes) for a CLI agent; prefer watch_cli_agent for longer-running sessions instead of polling in a loop',
     description:
-      'Bounded long-poll (default 30s, max 600s / 10 minutes) that blocks the current turn waiting for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Pass a timeout up to 600s (10 minutes) for tasks expected to finish within that window; for longer-running CLI agent sessions or routines, use watch_cli_agent instead of calling wait_cli_agent repeatedly in a loop so your turn ends immediately and you are woken automatically on completion/transition. Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
+      'Bounded long-poll (default 30s, max 600s / 10 minutes) that blocks the current turn waiting for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Pass a timeout up to 600s (10 minutes) for tasks expected to finish within that window; for longer-running CLI agent sessions or routines, use watch_cli_agent instead of calling wait_cli_agent repeatedly in a loop so your turn ends immediately and you are woken automatically on completion/transition. Returns current status, lifecycle, startupState, pendingTurn, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
     parameters: {
       type: 'object',
       properties: {
@@ -872,7 +872,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           ...(result.exitCode !== null || result.exitReason
             ? [`Exit: code=${result.exitCode ?? 'unknown'}${result.exitReason ? ` reason=${result.exitReason}` : ''}`]
             : []),
-          `Messages recorded: ${result.messageCount} | Resumable: ${result.resumable ? 'yes' : 'no'}`,
+          `Pending turn: ${result.pendingTurn ? 'yes' : 'no'} | Messages recorded: ${result.messageCount} | Resumable: ${result.resumable ? 'yes' : 'no'}`,
         ]
         if (!recordingEnabled && result.messageCount === 0) {
           lines.push('Note: conversation recording is currently disabled in Preferences.')
@@ -925,8 +925,11 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           type: 'string',
           description: 'Assigned CLI Agent Template ID (preferred) or unique name from list_cli_agent_templates.',
         },
-        task: { type: 'string', description: 'Optional initial task/prompt (omit or empty to start interactively).' },
-        prompt: { type: 'string', description: 'Alias for task.' },
+        task: {
+          type: 'string',
+          description: 'Initial task/prompt. Required and non-empty for bot callers; only owner interactive launches may omit it.',
+        },
+        prompt: { type: 'string', description: 'Alias for task; also required and non-empty for bot callers.' },
         sessionName: {
           type: 'string',
           maxLength: MAX_SESSION_NAME_LENGTH,
@@ -1009,7 +1012,16 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       }
 
       const command = caller.kind === 'owner' ? stringParam(params.command) : undefined
-      const task = typeof params.task === 'string' ? params.task : typeof params.prompt === 'string' ? params.prompt : undefined
+      const task =
+        typeof params.task === 'string' && params.task.trim()
+          ? params.task
+          : typeof params.prompt === 'string' && params.prompt.trim()
+            ? params.prompt
+            : typeof params.task === 'string'
+              ? params.task
+              : typeof params.prompt === 'string'
+                ? params.prompt
+                : undefined
       const sessionName = validatedSessionName.value
       const worktreePath = stringParam(params.worktreePath) ?? stringParam(params.cwd)
       const baseBranch = stringParam(params.baseBranch)
@@ -1071,6 +1083,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
             sessionName: result.sessionName,
             task: sanitizeNullableText(result.task),
             status: result.status,
+            startupState: result.startupState ?? null,
             origin: result.origin,
             launchedByBotId: result.launchedByBotId,
             config: sanitizedConfig,
@@ -1080,6 +1093,34 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         return runtimeErrorResult(error, repoPath)
       }
     },
+  }
+
+  // Bot sessions require an actual initial task. Keep the base schema
+  // owner-compatible for interactive desktop/workflow callers, while exposing
+  // the stricter contract through both bot tool sessions and the CLI MCP bridge.
+  startCliAgentTool.botParameters = {
+    ...startCliAgentTool.parameters,
+    properties: {
+      ...(startCliAgentTool.parameters.properties as Record<string, unknown>),
+      task: {
+        type: 'string',
+        description: 'Initial task/prompt; a blank value is allowed only when prompt is non-blank.',
+      },
+      prompt: {
+        type: 'string',
+        description: 'Alias for task; required and non-blank when task is blank or omitted.',
+      },
+    },
+    anyOf: [
+      {
+        required: ['task'],
+        properties: { task: { type: 'string', minLength: 1, pattern: '\\S' } },
+      },
+      {
+        required: ['prompt'],
+        properties: { prompt: { type: 'string', minLength: 1, pattern: '\\S' } },
+      },
+    ],
   }
 
   const sendCliAgentMessageTool: BotTool = {
@@ -1208,6 +1249,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
             sessionName: result.sessionName,
             harnessSessionId: result.harnessSessionId,
             status: result.status,
+            startupState: result.startupState ?? null,
             resumed: true,
             messageSent: Boolean(result.messageSent),
             origin: result.origin,

@@ -611,10 +611,23 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect((stopped.details as { stopped: boolean; resumable: boolean }).stopped).toBe(true)
 
     // 8. resume_cli_agent on stopped session -> reopens the SAME cliAgentId with no duplicate row!
-    const resumed = await h.exec('resume_cli_agent', {
+    const resumePromise = h.exec('resume_cli_agent', {
       cliAgentId: startDetails.cliAgentId,
       message: 'Verify status',
     })
+    let readyTerminalId = ''
+    for (let attempt = 0; attempt < 100; attempt++) {
+      readyTerminalId = h.cliAgents.getTerminalIdForAgent(startDetails.cliAgentId) ?? ''
+      if (readyTerminalId && (h.liveTerms.get(readyTerminalId)?.startupCommands.length ?? 0) > 0) break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    h.cliAgents.handleHookNote(readyTerminalId, {
+      status: { activity: 'ready', detail: 'Ready to resume', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-42',
+      rawNote: { hook_event_name: 'SessionStart', source: 'resume', session_id: 'claude-42' },
+    })
+    const resumed = await resumePromise
     expect(resumed.isError).toBeFalsy()
     const resumedDetails = resumed.details as { cliAgentId: string; previousCliAgentId: string }
     expect(resumedDetails.cliAgentId).toBe(startDetails.cliAgentId)
@@ -725,6 +738,30 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
 
     const searched = await h.exec('list_cli_agents', { search: 'alpha' })
     expect((searched.details as { agents: Array<{ cliAgentId: string }> }).agents.map((a) => a.cliAgentId)).toEqual([id1])
+  })
+
+  it('exposes pendingTurn from wait_cli_agent while the initial task is pending', async () => {
+    const h = await setupToolPlatform()
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      template: 'Claude Tool Template',
+      task: 'Keep this turn pending for the wait result',
+    })
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId } = started.details as { cliAgentId: string }
+
+    const waited = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 1 })
+
+    expect(waited.isError).toBeFalsy()
+    expect(waited.details).toMatchObject({
+      cliAgentId,
+      lifecycle: 'working',
+      pendingTurn: true,
+      timedOut: true,
+    })
+    expect(waited.text).toContain('Pending turn: yes')
+    await h.exec('stop_cli_agent', { cliAgentId })
   })
 
   it('never reports working in wait_cli_agent, get_cli_agent, or list_cli_agents text or details for a session stopped while working', async () => {
@@ -1197,7 +1234,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(gotResumed.text).toContain('Session name: Release Checklist #151')
     expect((gotResumed.details as { sessionName: string }).sessionName).toBe('Release Checklist #151')
 
-    // 6. Blank/control-only sessionName falls back to task-derived cleanSessionTitle, and omitted with empty task has null sessionName.
+    // 6. Blank/control-only sessionName falls back to task-derived cleanSessionTitle; bots must supply a task.
     const blankFallback = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       template: 'Claude Tool Template',
@@ -1214,9 +1251,19 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       template: 'Claude Tool Template',
       worktreePath: h.repoDir,
     })
-    expect(omittedNoTask.isError).toBeFalsy()
-    expect(omittedNoTask.text).not.toContain('Session name:')
-    expect((omittedNoTask.details as { sessionName: string | null }).sessionName).toBeNull()
+    expect(omittedNoTask.isError).toBe(true)
+    expect((omittedNoTask.details as { code?: string }).code).toBe('invalid_input')
+    expect(omittedNoTask.text).toContain('non-empty initial task')
+
+    const promptAlias = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      template: 'Claude Tool Template',
+      worktreePath: h.repoDir,
+      task: '   ',
+      prompt: 'Use the prompt alias when task is blank',
+    })
+    expect(promptAlias.isError).toBeFalsy()
+    expect((promptAlias.details as { task?: string }).task).toBe('Use the prompt alias when task is blank')
   })
 
   it('start_cli_agent waits for shell startup command write, surfaces startup exit errors, and wait_cli_agent/send_cli_agent_message handle SessionStart ready vs task completion coherently', async () => {

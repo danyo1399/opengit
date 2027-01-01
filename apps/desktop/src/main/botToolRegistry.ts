@@ -108,6 +108,8 @@ export interface BotTool {
   /** Optional concise prompt snippet shown in pi's tool list. */
   promptSnippet?: string
   parameters: JSONSchema
+  /** Optional caller-specific schema exposed to bot sessions (including the CLI MCP bridge). */
+  botParameters?: JSONSchema
   /** Optional compatibility shim normalizing legacy argument shapes before Pi schema validation. */
   prepareArguments?: (args: unknown) => unknown
   category: BotToolCategory

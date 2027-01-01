@@ -282,7 +282,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
             tools: eligible.map((entry) => ({
               name: entry.name,
               description: entry.tool.description,
-              inputSchema: toMcpInputSchema(entry.tool.parameters),
+              inputSchema: toMcpInputSchema(entry.tool.botParameters ?? entry.tool.parameters),
             })),
           },
         },

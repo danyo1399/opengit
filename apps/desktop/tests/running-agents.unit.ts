@@ -73,12 +73,62 @@ describe('runningAgents helpers', () => {
     expect(isTerminalAgentRunning({ exitCode: null, agent: { status: { activity: 'done', detail: 'Finished', at: 1 } } })).toBe(false)
     expect(isTerminalAgentRunning({ exitCode: null, agent: { status: { activity: 'failed', detail: 'Error', at: 1 } } })).toBe(false)
     expect(isTerminalAgentRunning({ exitCode: null, agent: { status: { activity: 'ended', detail: 'Ended', at: 1 } } })).toBe(false)
+    expect(
+      isTerminalAgentRunning({
+        exitCode: null,
+        agent: { startupState: 'unverified', status: { activity: 'ready', detail: 'stale', at: 1 } },
+      }),
+    ).toBe(true)
+  })
+
+  test('pending turns take precedence over raw done, failed, and ended activities', () => {
+    for (const activity of ['done', 'failed', 'ended'] as const) {
+      const tab = {
+        exitCode: null,
+        agent: {
+          pendingTurn: true,
+          startupState: 'unverified' as const,
+          status: { activity, detail: 'raw hook activity', at: 1 },
+        },
+      }
+      expect(isTerminalAgentRunning(tab)).toBe(true)
+      expect(isTerminalAgentInspectable(tab)).toBe(false)
+      expect(terminalAgentRunningState(tab.agent.status, tab.agent.startupState, true)).toBe('working')
+      expect(terminalAgentRunningDetail(tab.agent.status, '', tab.agent.startupState, true)).toBe('Task in progress')
+      expect(terminalAgentAttentionReason(tab, undefined)).toBeNull()
+    }
+    expect(
+      terminalAgentRunningState({ activity: 'waiting', detail: 'Needs approval', at: 1 }, undefined, true),
+    ).toBe('waiting')
+  })
+
+  test('unverified startup remains running despite stale terminal activities', () => {
+    for (const activity of ['done', 'failed', 'ended'] as const) {
+      const tab = {
+        exitCode: null,
+        agent: {
+          startupState: 'unverified' as const,
+          status: { activity, detail: 'stale activity', at: 1 },
+        },
+      }
+      expect(isTerminalAgentRunning(tab)).toBe(true)
+      expect(isTerminalAgentInspectable(tab)).toBe(false)
+      expect(terminalAgentRunningState(tab.agent.status, tab.agent.startupState, false)).toBe('running')
+      expect(terminalAgentRunningDetail(tab.agent.status, '', tab.agent.startupState, false)).toBe(
+        'Startup unverified — readiness not confirmed',
+      )
+      expect(terminalAgentAttentionReason(tab, undefined)).toBeNull()
+    }
   })
 
   test('terminalAgentRunningState and terminalAgentRunningDetail format hookless, working, and waiting states', () => {
     expect(terminalAgentRunningState(undefined)).toBe('running')
     expect(terminalAgentRunningState({ activity: 'working', detail: 'Bash: pnpm test', at: 1 })).toBe('working')
     expect(terminalAgentRunningState({ activity: 'waiting', detail: 'Needs approval', at: 1 })).toBe('waiting')
+    expect(terminalAgentRunningState({ activity: 'ready', detail: 'stale', at: 1 }, 'unverified')).toBe('running')
+    expect(terminalAgentRunningDetail({ activity: 'ready', detail: 'stale', at: 1 }, '', 'unverified')).toBe(
+      'Startup unverified — readiness not confirmed',
+    )
 
     expect(terminalAgentRunningDetail(undefined, 'Fix login bug\nMore details')).toBe('Fix login bug')
     expect(terminalAgentRunningDetail(undefined, '')).toBe('Running')
@@ -147,6 +197,7 @@ describe('runningAgents helpers', () => {
       makeItem({ id: 't2', repoPath: '/repos/alpha/', state: 'running' }),
       makeItem({ id: 'c1', repoPath: '/repos/beta', state: 'working' }),
     ]
+    expect(runningAgentCounts([makeItem({ state: 'running', detail: 'Startup unverified' })]).safeToQuit).toBe(false)
     expect(runningAgentCounts(workingOnly)).toEqual({
       total: 3,
       working: 3,
@@ -217,6 +268,12 @@ describe('runningAgents helpers', () => {
     expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'ready', detail: '', at: 1 } } })).toBe(true)
     expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'done', detail: '', at: 1 } } })).toBe(true)
     expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'failed', detail: '', at: 1 } } })).toBe(true)
+    expect(
+      isTerminalAgentInspectable({
+        exitCode: null,
+        agent: { startupState: 'unverified', status: { activity: 'ready', detail: '', at: 1 } },
+      }),
+    ).toBe(false)
 
     const clean = { trackedChanged: 0, untrackedChanged: 0, unpushed: 0, mergedIntoDefault: true }
     const waitingTab = { exitCode: null, agent: { status: { activity: 'waiting' as const, detail: '', at: 1 } } }

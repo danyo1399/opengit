@@ -1555,6 +1555,13 @@ describe('agent session persistence across restarts', () => {
     })
     const repoPath = await fs.realpath(fixture.dir)
     const invocationsFile = path.join(repoPath, 'agy-invocations.jsonl')
+    // Resume readiness must come from a genuine interactive screen, not a
+    // synthetic renderer status or a SessionStart hook.
+    const readyScreen =
+      '\x1b[2J\x1b[1;1HAntigravity CLI 1.6.7\r\n' +
+      '│ Auto is now the default agent mode\r\n' +
+      '│ Press Shift+Tab to switch agent modes\r\n' +
+      '│ esc to dismiss\r\n\r\n› $'
     await fs.mkdir(fixture.path('bin'), { recursive: true })
     await fs.mkdir(fixture.path('home'), { recursive: true })
     await fs.writeFile(
@@ -1564,6 +1571,7 @@ describe('agent session persistence across restarts', () => {
         "const fs = require('node:fs')",
         "if (process.argv.includes('--version')) { process.stdout.write('1.6.7\\n'); process.exit(0) }",
         `fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+        `setTimeout(() => process.stdout.write(${JSON.stringify(readyScreen)}), 50)`,
         'setInterval(() => {}, 1000)',
         '',
       ].join('\n'),

@@ -3,7 +3,7 @@
  * process and renderer. Must stay free of Node and DOM APIs.
  */
 import type { AgentChatEvent } from './agentChat'
-import type { AgentStatus } from './agentStatus'
+import type { AgentStatus, CliAgentStartupState } from './agentStatus'
 import { firstNonEmptyLine } from './notifications'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
 
@@ -45,11 +45,21 @@ export interface RunningAgentItem {
 /**
  * True when a terminal tab holds a coding agent whose turn/process is active
  * (either hookless/starting up, actively working, or waiting on user input/approval).
- * Exited shells and idle (`ready`/`done`/`failed`/`ended`) sessions do not count.
+ * Exited shells and idle (`ready`/`done`/`failed`/`ended`) sessions do not count;
+ * a pending turn remains active until its committed completion is known.
  */
-export function isTerminalAgentRunning(tab: { exitCode: number | null; agent?: { status?: AgentStatus } }): boolean {
+export function isTerminalAgentRunning(tab: {
+  exitCode: number | null
+  agent?: { status?: AgentStatus; startupState?: CliAgentStartupState; pendingTurn?: boolean }
+}): boolean {
   if (tab.exitCode !== null || !tab.agent) return false
   const activity = tab.agent.status?.activity
+  // A pending turn is authoritative for a still-open terminal. Raw or stale
+  // done/failed/ended activity must not settle it before the commit is known.
+  if (tab.agent.pendingTurn) return true
+  const startupState = tab.agent.startupState
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return true
+  if (activity === 'ended' || activity === 'done' || activity === 'failed') return false
   return activity === undefined || activity === 'working' || activity === 'waiting'
 }
 
@@ -57,9 +67,15 @@ export function isTerminalAgentRunning(tab: { exitCode: number | null; agent?: {
  * True when an open agent terminal is idle or stopped (`ready`, `done`, or `failed`)
  * and needs checkout git state to decide whether it requires user attention.
  */
-export function isTerminalAgentInspectable(tab: { exitCode: number | null; agent?: { status?: AgentStatus } }): boolean {
+export function isTerminalAgentInspectable(tab: {
+  exitCode: number | null
+  agent?: { status?: AgentStatus; startupState?: CliAgentStartupState; pendingTurn?: boolean }
+}): boolean {
   if (tab.exitCode !== null || !tab.agent) return false
   const activity = tab.agent.status?.activity
+  if (tab.agent.pendingTurn) return false
+  const startupState = tab.agent.startupState
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return false
   return activity === 'ready' || activity === 'done' || activity === 'failed'
 }
 
@@ -68,12 +84,15 @@ export function isTerminalAgentInspectable(tab: { exitCode: number | null; agent
  * Reuses `needsAttention` from `worktreeStatus` for `ready` and stopped (`done`/`failed`) sessions.
  */
 export function terminalAgentAttentionReason(
-  tab: { exitCode: number | null; agent?: { status?: AgentStatus } },
+  tab: { exitCode: number | null; agent?: { status?: AgentStatus; startupState?: CliAgentStartupState; pendingTurn?: boolean } },
   checkout: WorktreeStatusCheckout | undefined,
   context: Pick<WorktreeStatusContext, 'hasRunningAgent' | 'hasMergedPullRequest'> = {},
 ): AgentAttentionReason | null {
   if (tab.exitCode !== null || !tab.agent) return null
   const activity = tab.agent.status?.activity
+  const startupState = tab.agent.startupState
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return null
+  if (tab.agent.pendingTurn && activity !== 'waiting') return null
   if (activity === 'waiting') return 'waiting-approval'
   if (activity !== 'ready' && activity !== 'done' && activity !== 'failed') return null
   if (!checkout) return null
@@ -99,7 +118,14 @@ export function terminalAgentAttentionReason(
 }
 
 /** Map a running terminal agent's hook status to its global running state. */
-export function terminalAgentRunningState(status?: AgentStatus): RunningAgentState {
+export function terminalAgentRunningState(
+  status?: AgentStatus,
+  startupState?: CliAgentStartupState,
+  pendingTurn?: boolean,
+): RunningAgentState {
+  if (pendingTurn) return status?.activity === 'waiting' ? 'waiting' : 'working'
+  if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return 'running'
+  if (status?.activity === 'ended') return 'stopped'
   if (status?.activity === 'waiting') return 'waiting'
   if (status?.activity === 'working') return 'working'
   return 'running'
@@ -111,7 +137,15 @@ export function terminalAgentRunningTitle(agentName: string, sessionName?: strin
 }
 
 /** Concise one-line status detail for a running or attention-needing terminal agent. */
-export function terminalAgentRunningDetail(status?: AgentStatus, task?: string): string {
+export function terminalAgentRunningDetail(
+  status?: AgentStatus,
+  task?: string,
+  startupState?: CliAgentStartupState,
+  pendingTurn?: boolean,
+): string {
+  if (pendingTurn) return status?.activity === 'waiting' ? 'Waiting for input' : 'Task in progress'
+  if (startupState === 'unverified') return 'Startup unverified — readiness not confirmed'
+  if (startupState === 'starting' || startupState === 'booting') return 'Starting agent…'
   const fromStatus = status?.detail ? firstNonEmptyLine(status.detail) : ''
   if (fromStatus) return fromStatus
   if (status?.activity === 'waiting') return 'Waiting for input'

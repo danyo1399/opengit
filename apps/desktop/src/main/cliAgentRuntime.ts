@@ -28,7 +28,12 @@ import {
 } from '../shared/agents'
 import { generateWorkspaceName } from '../shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../shared/agentPluginAutoInstall'
-import { resumedAgentStatus, type AgentActivity, type AgentHooks } from '../shared/agentStatus'
+import { resumedAgentStatus, type AgentActivity, type AgentHooks, type CliAgentStartupState } from '../shared/agentStatus'
+import {
+  createAntigravityPtyReadinessDetector,
+  detectAntigravityPtySignals,
+  type AntigravityPtyReadinessDetector,
+} from '../shared/antigravityPty'
 import type { AgentVersionStatus } from '../shared/antigravityVersion'
 import type { AgentChatApi, AppApi, GitApi, TerminalAgentOpenOptions } from '../shared/api'
 import {
@@ -198,7 +203,7 @@ const BOT_START_FORBIDDEN_OVERRIDE_KEYS: readonly string[] = [
   'allowAllTools',
 ]
 
-export type CliAgentStartupState = 'starting' | 'booting' | 'ready'
+export type { CliAgentStartupState } from '../shared/agentStatus'
 
 export type CliAgentRuntimeLifecycle = 'starting' | 'working' | 'idle' | 'ended'
 
@@ -242,6 +247,8 @@ export interface LiveCliAgentBinding {
    * - `'ready'`: harness has reported readiness/activity or settled past startup.
    */
   startupState: CliAgentStartupState
+  /** True once the managed startup/resume command was written to the PTY. */
+  startupCommandIssued: boolean
   /** True when launched with an initial task whose first turn has not yet reached a terminal outcome. */
   pendingInitialTask: boolean
   /** True once the pending initial task has demonstrably entered execution (`working`/`waiting`). */
@@ -252,6 +259,8 @@ export interface LiveCliAgentBinding {
   followUpTurnStarted: boolean
   /** True once any status hook note has been observed on this live terminal binding. */
   hasSeenHook: boolean
+  /** True for any real harness hook, including one without an activity status. */
+  hasSeenAnyHook: boolean
   /** True once a genuine harness `ready` or `done` hook has been observed on this live terminal binding. */
   hasSeenReadyHook: boolean
   /** Event sequence watermark of the latest `agent_turn_completed` before the current launch/turn began. */
@@ -273,6 +282,7 @@ export interface WaitCliAgentResult {
   status: CliAgentRecord['status']
   lifecycle: CliAgentRuntimeLifecycle
   startupState: CliAgentStartupState | null
+  pendingTurn: boolean
   activity: string | null
   liveActivity: AgentActivity | null
   live: boolean
@@ -311,7 +321,7 @@ export interface CliAgentRuntimeDeps {
   cliAgents: CliAgentsService
   terminal: Pick<
     TerminalController,
-    'api' | 'isLive' | 'runWhenReady' | 'writePrompt' | 'closeWithReason'
+    'api' | 'isLive' | 'runWhenReady' | 'writePrompt' | 'closeWithReason' | 'onData'
   >
   repos: Pick<RepoManager, 'inspect' | 'resolve' | 'watchedPaths'>
   git: Pick<
@@ -366,6 +376,8 @@ export interface CliAgentRuntimeDeps {
     promptSubmitDelayMs?: number
     resumeMessageReadyTimeoutMs?: number
     resumeMessageFallbackDelayMs?: number
+    /** Bounded managed Antigravity startup wait; timeout is non-destructive. */
+    startupReadinessTimeoutMs?: number
     teardownGraceMs?: number
   }
 }
@@ -516,12 +528,14 @@ function toLaunchEvent(binding: LiveCliAgentBinding): CliAgentLaunchEvent {
             at: binding.liveUpdatedAt,
           },
         }
-      : binding.resumed
+      : binding.resumed && binding.startupState === 'ready'
         ? { status: resumedAgentStatus(binding.liveUpdatedAt) }
         : {}),
     origin: binding.origin,
     ...(binding.launchedByBotId !== null ? { launchedByBotId: binding.launchedByBotId } : {}),
     resumed: binding.resumed,
+    startupState: binding.startupState,
+    pendingTurn: binding.pendingInitialTask || binding.pendingFollowUpTurn,
   }
 }
 
@@ -617,6 +631,20 @@ export function deriveRuntimeSessionState(
     }
   }
 
+  if (startupState === 'unverified' && !pendingTurn) {
+    return {
+      record,
+      status: 'idle',
+      lifecycle: 'starting',
+      startupState,
+      pendingTurn: false,
+      activity: activity ?? 'Startup unverified — readiness not confirmed',
+      liveActivity,
+      liveDetail,
+      live: true,
+    }
+  }
+
   if (pendingTurn) {
     return {
       record,
@@ -656,11 +684,33 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
   const liveByAgentId = new Map<string, LiveCliAgentBinding>()
   const liveByTerminalId = new Map<string, LiveCliAgentBinding>()
+  // Adopted terminals can have hook state without a runtime-owned launch.
+  // Keep that state out of launch/worktree collections, which require complete
+  // persisted launch metadata.
+  const fallbackByAgentId = new Map<string, LiveCliAgentBinding>()
+  const fallbackByTerminalId = new Map<string, LiveCliAgentBinding>()
   const sendingLocks = new Set<string>()
   const suppressedSaveTerminals = new Set<string>()
   const pluginInFlight = new Map<string, Promise<AutoInstallPluginResult>>()
   const pluginAttemptedThisSession = new Set<string>()
   const waiters = new Set<(event: { agentId: string; kind: 'updated' | 'exited' }) => void>()
+
+  interface ManagedPtyReadinessState {
+    binding: LiveCliAgentBinding
+    detector: AntigravityPtyReadinessDetector
+    unsubscribe: () => void
+    acceptReady: boolean
+    transitionPending: boolean
+    transitionCommitted: boolean
+    timeoutTimer: ReturnType<typeof setTimeout> | null
+  }
+
+  const ptyReadinessByTerminalId = new Map<string, ManagedPtyReadinessState>()
+  const startupTimeoutByTerminalId = new Map<
+    string,
+    { binding: LiveCliAgentBinding; timer: ReturnType<typeof setTimeout> }
+  >()
+  const defaultStartupReadinessTimeoutMs = 30_000
 
   function notifyWaiters(agentId: string, kind: 'updated' | 'exited'): void {
     for (const notify of [...waiters]) {
@@ -670,6 +720,236 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         // Ignore waiter errors.
       }
     }
+  }
+
+  function publishBindingStatus(binding: LiveCliAgentBinding): void {
+    deps.eventBus?.publish('agent.status', {
+      id: binding.terminalId,
+      ...(binding.liveActivity
+        ? {
+            status: {
+              activity: binding.liveActivity,
+              detail: binding.liveDetail ?? '',
+              at: binding.liveUpdatedAt,
+            },
+          }
+        : {}),
+      agent: binding.agentName,
+      ...(binding.harnessSessionId ? { sessionId: binding.harnessSessionId } : {}),
+      cliAgentId: binding.cliAgentId,
+      startupState: binding.startupState,
+      pendingTurn: binding.pendingInitialTask || binding.pendingFollowUpTurn,
+    })
+  }
+
+  function clearPtyReadinessTimeout(state: ManagedPtyReadinessState): void {
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = null
+    }
+  }
+
+  function clearStartupTimeout(terminalId: string): void {
+    const state = startupTimeoutByTerminalId.get(terminalId)
+    if (!state) return
+    clearTimeout(state.timer)
+    startupTimeoutByTerminalId.delete(terminalId)
+  }
+
+  function cleanupPtyReadiness(terminalId: string): void {
+    clearStartupTimeout(terminalId)
+    const state = ptyReadinessByTerminalId.get(terminalId)
+    if (!state) return
+    clearPtyReadinessTimeout(state)
+    state.unsubscribe()
+    state.detector.reset()
+    ptyReadinessByTerminalId.delete(terminalId)
+  }
+
+  function armStartupTimeout(binding: LiveCliAgentBinding): void {
+    const emptyInteractiveLaunch =
+      !binding.startupCommandIssued &&
+      !binding.pendingInitialTask &&
+      !binding.pendingFollowUpTurn &&
+      binding.startupState === 'booting'
+    if (
+      liveByTerminalId.get(binding.terminalId) !== binding ||
+      liveByAgentId.get(binding.cliAgentId) !== binding ||
+      ptyReadinessByTerminalId.has(binding.terminalId) ||
+      (!binding.startupCommandIssued && !emptyInteractiveLaunch) ||
+      binding.pendingInitialTask ||
+      binding.pendingFollowUpTurn ||
+      binding.hasSeenReadyHook ||
+      binding.startupState === 'ready' ||
+      binding.startupState === 'unverified'
+    ) {
+      return
+    }
+    const timeoutMs = deps.timings?.startupReadinessTimeoutMs ?? defaultStartupReadinessTimeoutMs
+    if (timeoutMs <= 0) return
+    clearStartupTimeout(binding.terminalId)
+    const timer = setTimeout(() => {
+      startupTimeoutByTerminalId.delete(binding.terminalId)
+      const current = liveByTerminalId.get(binding.terminalId)
+      if (
+        current === binding &&
+        (binding.startupState === 'starting' || binding.startupState === 'booting') &&
+        deps.terminal.isLive(binding.terminalId)
+      ) {
+        markBindingUnverified(binding)
+      }
+    }, timeoutMs)
+    timer.unref?.()
+    startupTimeoutByTerminalId.set(binding.terminalId, { binding, timer })
+  }
+
+  function disarmPtyReadiness(binding: LiveCliAgentBinding): void {
+    cleanupPtyReadiness(binding.terminalId)
+  }
+
+  function isPtyReadinessEligible(binding: LiveCliAgentBinding): boolean {
+    return (
+      binding.harnessId === 'antigravity' &&
+      deps.terminal.isLive(binding.terminalId) &&
+      binding.startupCommandIssued &&
+      (binding.startupState === 'starting' || binding.startupState === 'booting' || binding.startupState === 'unverified') &&
+      !binding.pendingInitialTask &&
+      !binding.pendingFollowUpTurn &&
+      !binding.hasSeenAnyHook &&
+      !binding.hasSeenReadyHook &&
+      binding.liveActivity !== 'working' &&
+      binding.liveActivity !== 'waiting'
+    )
+  }
+
+  function transitionPtyReadiness(state: ManagedPtyReadinessState): void {
+    if (
+      state.transitionPending ||
+      state.transitionCommitted ||
+      !state.acceptReady ||
+      liveByTerminalId.get(state.binding.terminalId) !== state.binding
+    ) {
+      return
+    }
+    const binding = state.binding
+    if (!isPtyReadinessEligible(binding)) {
+      cleanupPtyReadiness(binding.terminalId)
+      return
+    }
+    const ready = detectAntigravityPtySignals(state.detector.getWindow(), { allowBarePrompt: false }).some(
+      (signal) => signal.type === 'ready',
+    )
+    if (!ready) return
+
+    // Keep the detector armed until the SQLite transition and lifecycle observer
+    // both succeed. A failed commit must be retryable by a later PTY chunk.
+    state.transitionPending = true
+    let transitioned = false
+    try {
+      transitioned = Boolean(
+        deps.cliAgents.handleHookNote(binding.terminalId, {
+          status: { activity: 'ready', detail: 'Waiting for a task', at: now() },
+          agentName: 'Antigravity CLI',
+          source: 'pty',
+        }),
+      )
+    } catch {
+      // Keep the one-shot detector armed so a later chunk can retry after a
+      // transient persistence/observer failure.
+      transitioned = false
+    } finally {
+      state.transitionPending = false
+    }
+    if (!transitioned) return
+    state.transitionCommitted = true
+    cleanupPtyReadiness(binding.terminalId)
+  }
+
+  function armPtyReadinessTimeout(state: ManagedPtyReadinessState): void {
+    clearPtyReadinessTimeout(state)
+    const timeoutMs = deps.timings?.startupReadinessTimeoutMs ?? defaultStartupReadinessTimeoutMs
+    if (timeoutMs <= 0 || state.transitionCommitted) return
+    state.timeoutTimer = setTimeout(() => {
+      state.timeoutTimer = null
+      const binding = liveByTerminalId.get(state.binding.terminalId)
+      if (binding !== state.binding || !isPtyReadinessEligible(binding)) return
+      markBindingUnverified(binding)
+    }, timeoutMs)
+    state.timeoutTimer.unref?.()
+  }
+
+  function activatePtyReadiness(state: ManagedPtyReadinessState): void {
+    if (state.transitionCommitted || liveByTerminalId.get(state.binding.terminalId) !== state.binding) return
+    state.acceptReady = isPtyReadinessEligible(state.binding)
+    if (!state.acceptReady) return
+    transitionPtyReadiness(state)
+    if (!state.transitionCommitted && ptyReadinessByTerminalId.get(state.binding.terminalId) === state) {
+      armPtyReadinessTimeout(state)
+    }
+  }
+
+  function preparePtyReadiness(binding: LiveCliAgentBinding, allowReadiness: boolean): void {
+    cleanupPtyReadiness(binding.terminalId)
+    if (!allowReadiness || binding.harnessId !== 'antigravity' || !deps.terminal.onData) return
+    const state: ManagedPtyReadinessState = {
+      binding,
+      detector: createAntigravityPtyReadinessDetector({ allowBarePrompt: false }),
+      unsubscribe: () => undefined,
+      acceptReady: false,
+      transitionPending: false,
+      transitionCommitted: false,
+      timeoutTimer: null,
+    }
+    state.unsubscribe = deps.terminal.onData(binding.terminalId, (chunk) => {
+      if (liveByTerminalId.get(binding.terminalId) !== binding) return
+      const signals = state.detector.feed(chunk)
+      if (signals.some((signal) => signal.type === 'ready')) transitionPtyReadiness(state)
+    })
+    ptyReadinessByTerminalId.set(binding.terminalId, state)
+  }
+
+  function markBindingUnverified(binding: LiveCliAgentBinding): boolean {
+    if (
+      liveByTerminalId.get(binding.terminalId) !== binding ||
+      liveByAgentId.get(binding.cliAgentId) !== binding ||
+      !deps.terminal.isLive(binding.terminalId) ||
+      binding.pendingInitialTask ||
+      binding.pendingFollowUpTurn ||
+      binding.hasSeenReadyHook ||
+      binding.liveActivity === 'working' ||
+      binding.liveActivity === 'waiting'
+    ) {
+      return false
+    }
+    if (binding.startupState === 'unverified') return true
+    clearStartupTimeout(binding.terminalId)
+    const ptyState = ptyReadinessByTerminalId.get(binding.terminalId)
+    if (ptyState) clearPtyReadinessTimeout(ptyState)
+    let marked = false
+    try {
+      marked = Boolean(
+        deps.cliAgents.markStartupIssued(binding.cliAgentId, {
+          working: false,
+          detail: 'Startup unverified — readiness not confirmed',
+        }),
+      )
+    } catch {
+      marked = false
+    }
+    if (!marked) {
+      // A failed persistence attempt must not permanently disarm the bounded
+      // startup wait; a later chunk or timeout can retry the transition.
+      if (ptyState) armPtyReadinessTimeout(ptyState)
+      else armStartupTimeout(binding)
+      return false
+    }
+    binding.startupState = 'unverified'
+    binding.liveActivity = null
+    binding.liveDetail = 'Startup unverified — readiness not confirmed'
+    binding.liveUpdatedAt = now()
+    publishBindingStatus(binding)
+    notifyWaiters(binding.cliAgentId, 'updated')
+    return true
   }
 
   function persistPausedSessionIfResumable(agent: CliAgentRecord, terminalId: string): void {
@@ -700,16 +980,41 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
   ): boolean {
     if (turn.eventSeq <= binding.turnBaselineSeq) return false
     if (turn.eventSeq <= binding.latestTurnCompletedSeq) return false
+    const previousStartupState = binding.startupState
+    const previousActivity = binding.liveActivity
+    const previousPendingTurn = binding.pendingInitialTask || binding.pendingFollowUpTurn
+    const shouldPersist = !binding.hasSeenHook
+    const detail = formatTurnCompletedDetail(turn.status, turn.error)
+    if (shouldPersist) {
+      let marked = false
+      try {
+        marked = Boolean(deps.cliAgents.markTurnCompleted(binding.cliAgentId, detail))
+      } catch {
+        marked = false
+      }
+      if (!marked) {
+        // Keep the pending turn and its watermark unchanged. A later snapshot
+        // or transcript event can retry the same completion without publishing
+        // a done/ready state that SQLite does not contain.
+        return false
+      }
+    }
     binding.latestTurnCompletedSeq = turn.eventSeq
     binding.pendingInitialTask = false
     binding.pendingFollowUpTurn = false
+    disarmPtyReadiness(binding)
     binding.startupState = 'ready'
-    if (!binding.hasSeenHook) {
-      const detail = formatTurnCompletedDetail(turn.status, turn.error)
+    if (shouldPersist) {
       binding.liveActivity = turn.status === 'failed' ? 'failed' : 'done'
       binding.liveDetail = detail
       binding.liveUpdatedAt = turn.at || now()
-      deps.cliAgents.markTurnCompleted(binding.cliAgentId, detail)
+    }
+    if (
+      previousStartupState !== binding.startupState ||
+      previousActivity !== binding.liveActivity ||
+      previousPendingTurn !== (binding.pendingInitialTask || binding.pendingFollowUpTurn)
+    ) {
+      publishBindingStatus(binding)
     }
     return true
   }
@@ -723,14 +1028,35 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
   deps.cliAgents.setLifecycleObserver({
     onSessionUpdated(agent: CliAgentRecord, terminalId: string, note: HookNoteInput) {
-      const binding = liveByAgentId.get(agent.id) ?? liveByTerminalId.get(terminalId)
+      const binding =
+        liveByAgentId.get(agent.id) ??
+        liveByTerminalId.get(terminalId) ??
+        fallbackByAgentId.get(agent.id) ??
+        fallbackByTerminalId.get(terminalId)
       if (binding) {
+        const previousStartupState = binding.startupState
+        const previousActivity = binding.liveActivity
+        const previousPendingTurn = binding.pendingInitialTask || binding.pendingFollowUpTurn
+        const hookEventName = note.rawNote?.hook_event_name ?? note.rawNote?.hookEventName
+        const hasHookEvent = typeof hookEventName === 'string' && hookEventName.trim().length > 0
+        if (note.source !== 'pty' && (note.status || hasHookEvent)) {
+          // Any real harness hook disqualifies PTY-only promotion, even when
+          // it carries no activity status. Metadata-only transcript notes do
+          // not count: non-hook harnesses still use transcript completion to
+          // settle pending turns. Without a status, keep a bounded unverified
+          // fallback rather than waiting forever.
+          binding.hasSeenAnyHook = true
+          if (note.status) binding.hasSeenHook = true
+          disarmPtyReadiness(binding)
+          if (!note.status) armStartupTimeout(binding)
+        }
         if (note.status) {
           const activity = note.status.activity
-          if (note.source !== 'pty') {
-            binding.hasSeenHook = true
-          }
-          binding.startupState = 'ready'
+          const ptyNonReadinessTransition = note.source === 'pty' && activity !== 'ready'
+          // A real harness activity signal or an explicit PTY ready screen can
+          // establish readiness. Approval enter/exit and PTY working redraws are
+          // activity transitions, never proof that a cold launch is ready.
+          if (!ptyNonReadinessTransition) binding.startupState = 'ready'
           binding.liveActivity = activity
           binding.liveDetail = note.status.detail || null
           binding.liveUpdatedAt = note.status.at || now()
@@ -755,14 +1081,27 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         if (agent.harnessSessionId) binding.harnessSessionId = agent.harnessSessionId
         if (agent.sessionName) binding.sessionName = agent.sessionName
         if (agent.task && !binding.task) binding.task = agent.task
+        if (
+          previousStartupState !== binding.startupState ||
+          previousActivity !== binding.liveActivity ||
+          previousPendingTurn !== (binding.pendingInitialTask || binding.pendingFollowUpTurn) ||
+          note.source === 'pty'
+        ) {
+          publishBindingStatus(binding)
+        }
       }
       notifyWaiters(agent.id, 'updated')
     },
     onSessionExited(agent: CliAgentRecord, terminalId: string) {
+      cleanupPtyReadiness(terminalId)
       if (liveByAgentId.get(agent.id)?.terminalId === terminalId) {
         liveByAgentId.delete(agent.id)
       }
       liveByTerminalId.delete(terminalId)
+      if (fallbackByAgentId.get(agent.id)?.terminalId === terminalId) {
+        fallbackByAgentId.delete(agent.id)
+      }
+      fallbackByTerminalId.delete(terminalId)
       if (deps.profileDataDir) {
         cleanupSessionRuntimeDir(deps.profileDataDir(), agent.id)
       }
@@ -779,7 +1118,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       const seen = new Set<string>()
       for (const ev of batch.events) {
         if (ev.type === 'agent_turn_completed') {
-          const binding = liveByAgentId.get(ev.streamId)
+          const binding = liveByAgentId.get(ev.streamId) ?? fallbackByAgentId.get(ev.streamId)
           if (binding) {
             const payload = (ev.payload ?? {}) as Record<string, unknown>
             const turnStatus: CliAgentTurnStatus =
@@ -800,43 +1139,103 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     })
   }
 
+  function withPersistedMetadata(
+    binding: LiveCliAgentBinding,
+    record: CliAgentRecord,
+  ): LiveCliAgentBinding {
+    const knownAgent = findAgentById(record.harnessId)
+    return {
+      ...binding,
+      harnessId: record.harnessId,
+      agentName: record.config?.agentName || knownAgent?.name || binding.agentName,
+      repoPath: record.repoPath,
+      worktreePath: record.worktreePath,
+      cwd: record.cwd,
+      branch: record.branch,
+      task: record.task ?? '',
+      ...(record.sessionName ? { sessionName: record.sessionName } : {}),
+      ...(record.harnessSessionId ? { harnessSessionId: record.harnessSessionId } : {}),
+      origin: record.config?.origin ?? 'user',
+      launchedByBotId: record.config?.launchedByBotId ?? null,
+      resumed: record.config?.resumed ?? false,
+      ...(record.config?.hooksKind ? { hooks: record.config.hooksKind } : {}),
+    }
+  }
+
+  function registerFallbackBinding(
+    agentId: string,
+    terminalId: string,
+    record?: CliAgentRecord,
+  ): LiveCliAgentBinding {
+    const existing = fallbackByAgentId.get(agentId)
+    if (existing?.terminalId === terminalId && deps.terminal.isLive(terminalId)) {
+      if (record) Object.assign(existing, withPersistedMetadata(existing, record))
+      return existing
+    }
+    if (existing) {
+      cleanupPtyReadiness(existing.terminalId)
+      fallbackByAgentId.delete(agentId)
+      fallbackByTerminalId.delete(existing.terminalId)
+    }
+    const fallbackBinding: LiveCliAgentBinding = {
+      cliAgentId: agentId,
+      terminalId,
+      shell: 'sh',
+      harnessId: 'custom',
+      agentName: 'Agent',
+      repoPath: '',
+      worktreePath: null,
+      cwd: '',
+      branch: null,
+      task: '',
+      origin: 'user',
+      launchedByBotId: null,
+      resumed: false,
+      liveActivity: null,
+      liveDetail: null,
+      liveUpdatedAt: now(),
+      startupState: 'ready',
+      startupCommandIssued: true,
+      pendingInitialTask: false,
+      initialTaskStarted: false,
+      pendingFollowUpTurn: false,
+      followUpTurnStarted: false,
+      hasSeenHook: false,
+      hasSeenAnyHook: false,
+      hasSeenReadyHook: false,
+      turnBaselineSeq: 0,
+      latestTurnCompletedSeq: 0,
+    }
+    // Adopted terminals may not have a runtime-owned launch binding (for
+    // example after a main-process restart). Keep the fallback in hook-only
+    // maps so it can receive completion hooks without being serialized as a
+    // launch event or treated as a fully hydrated worktree binding.
+    fallbackByAgentId.set(agentId, fallbackBinding)
+    fallbackByTerminalId.set(terminalId, fallbackBinding)
+    if (record) Object.assign(fallbackBinding, withPersistedMetadata(fallbackBinding, record))
+    return fallbackBinding
+  }
+
   function isLiveTerminal(agentId: string): LiveCliAgentBinding | null {
     const binding = liveByAgentId.get(agentId)
     if (binding) {
       if (deps.terminal.isLive(binding.terminalId)) return binding
+      cleanupPtyReadiness(binding.terminalId)
       liveByAgentId.delete(agentId)
       liveByTerminalId.delete(binding.terminalId)
       return null
     }
+    const fallback = fallbackByAgentId.get(agentId)
+    if (fallback) {
+      if (deps.terminal.isLive(fallback.terminalId)) return fallback
+      cleanupPtyReadiness(fallback.terminalId)
+      fallbackByAgentId.delete(agentId)
+      fallbackByTerminalId.delete(fallback.terminalId)
+      return null
+    }
     const tid = deps.cliAgents.getTerminalIdForAgent(agentId)
     if (tid && deps.terminal.isLive(tid)) {
-      return {
-        cliAgentId: agentId,
-        terminalId: tid,
-        shell: 'sh',
-        harnessId: 'custom',
-        agentName: 'Agent',
-        repoPath: '',
-        worktreePath: null,
-        cwd: '',
-        branch: null,
-        task: '',
-        origin: 'user',
-        launchedByBotId: null,
-        resumed: false,
-        liveActivity: null,
-        liveDetail: null,
-        liveUpdatedAt: now(),
-        startupState: 'ready',
-        pendingInitialTask: false,
-        initialTaskStarted: false,
-        pendingFollowUpTurn: false,
-        followUpTurnStarted: false,
-        hasSeenHook: false,
-        hasSeenReadyHook: false,
-        turnBaselineSeq: 0,
-        latestTurnCompletedSeq: 0,
-      }
+      return registerFallbackBinding(agentId, tid)
     }
     return null
   }
@@ -846,6 +1245,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     let totalBots = 0
     for (const [agentId, binding] of [...liveByAgentId.entries()]) {
       if (!deps.terminal.isLive(binding.terminalId)) {
+        cleanupPtyReadiness(binding.terminalId)
         liveByAgentId.delete(agentId)
         liveByTerminalId.delete(binding.terminalId)
         continue
@@ -1221,7 +1621,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const checkedIds = new Set<string>()
 
     // 1. Check all currently live sessions bound to this worktree.
-    const liveMatches = listLiveAgentsInWorktree(targetWorktreePath)
+    const liveMatches = await listLiveAgentsInWorktree(targetWorktreePath)
     for (const binding of liveMatches) {
       checkedIds.add(binding.cliAgentId)
       let rec: CliAgentRecord | null
@@ -1330,7 +1730,6 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (origin === 'bot' && !launchedByBotId) {
       throw new CliAgentRuntimeError('access_denied', 'Trusted bot identity is required.')
     }
-
     // Reject raw harness or per-call config overrides from bot callers before any side effects.
     if (caller.kind === 'bot') {
       const rawInput = input as unknown as Record<string, unknown>
@@ -1366,6 +1765,13 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         throw new CliAgentRuntimeError(resolvedSelector.code, resolvedSelector.message, {
           ...(resolvedSelector.candidates ? { candidates: resolvedSelector.candidates } : {}),
         })
+      }
+      if (!(typeof input.task === 'string' && input.task.trim())) {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          'Bots must provide a non-empty initial task when starting a managed CLI agent. Interactive no-task launches are for human terminal users only.',
+          { parameter: 'task', reason: 'initial_task_required' },
+        )
       }
       const templatesService = requireTemplatesService()
       const revision = templatesService.getCurrentRevision(resolvedSelector.template.id)
@@ -1779,9 +2185,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const hasStartupCommand = Boolean(startupCommand.trim())
     const initialStartupState: CliAgentStartupState = hasStartupCommand
       ? 'starting'
-      : hasInitialTask || agentSelection.harnessId !== CUSTOM_AGENT
-        ? 'booting'
-        : 'ready'
+      : 'booting'
 
     const binding: LiveCliAgentBinding = {
       cliAgentId,
@@ -1801,20 +2205,25 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       launchedByBotId,
       resumed: false,
       liveActivity: null,
-      liveDetail: hasStartupCommand ? 'Starting shell…' : hasInitialTask ? 'Starting agent…' : 'Waiting for a task',
+      liveDetail: hasStartupCommand ? 'Starting shell…' : 'Starting agent…',
       liveUpdatedAt: now(),
       startupState: initialStartupState,
+      startupCommandIssued: false,
       pendingInitialTask: hasInitialTask,
       initialTaskStarted: false,
       pendingFollowUpTurn: false,
       followUpTurnStarted: false,
       hasSeenHook: false,
+      hasSeenAnyHook: false,
       hasSeenReadyHook: false,
       turnBaselineSeq: 0,
       latestTurnCompletedSeq: 0,
     }
     liveByAgentId.set(cliAgentId, binding)
     liveByTerminalId.set(handle.id, binding)
+    // Buffer early Antigravity output, but only promote a no-task launch after
+    // the managed startup command has actually been written.
+    preparePtyReadiness(binding, !hasInitialTask && hasStartupCommand)
 
     if (hasStartupCommand) {
       const runHandle = deps.terminal.runWhenReady(handle.id, startupCommand, {
@@ -1834,6 +2243,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           liveByAgentId.delete(cliAgentId)
         }
         liveByTerminalId.delete(handle.id)
+        cleanupPtyReadiness(handle.id)
         const failedRecord = await deps.cliAgents.cliAgentsApi.get(cliAgentId).catch(() => null)
         const reasonText = error instanceof Error ? error.message : String(error)
         const exitParts: string[] = []
@@ -1858,35 +2268,50 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           },
         )
       }
+      binding.startupCommandIssued = true
     }
 
-    if (liveByAgentId.get(cliAgentId) === binding && binding.startupState === 'starting') {
-      const isCustomInteractive = !hasInitialTask && agentSelection.harnessId === CUSTOM_AGENT
-      binding.startupState = isCustomInteractive ? 'ready' : 'booting'
-      binding.liveDetail = isCustomInteractive ? 'Waiting for a task' : 'Starting agent…'
-      binding.liveUpdatedAt = now()
-      deps.cliAgents.markStartupIssued(cliAgentId, {
-        working: hasInitialTask,
-        detail: binding.liveDetail,
-      })
-      notifyWaiters(cliAgentId, 'updated')
-    } else if (!hasStartupCommand && hasInitialTask && liveByAgentId.get(cliAgentId) === binding && !binding.hasSeenHook) {
-      deps.cliAgents.markStartupIssued(cliAgentId, {
-        working: true,
-        detail: 'Starting agent…',
-      })
+    if (liveByAgentId.get(cliAgentId) === binding && binding.startupCommandIssued) {
+      if (binding.startupState === 'starting') {
+        const marked = deps.cliAgents.markStartupIssued(cliAgentId, {
+          working: hasInitialTask,
+          detail: 'Starting agent…',
+        })
+        if (marked) {
+          // Owner-controlled custom commands have no harness readiness hook.
+          // Once their non-empty startup command is written, retain the
+          // interactive Running state; placeholder-only empty commands never
+          // enter this branch and still use the bounded unverified fallback.
+          const isCustomInteractive = !hasInitialTask && agentSelection.harnessId === CUSTOM_AGENT
+          binding.startupState = isCustomInteractive ? 'ready' : 'booting'
+          binding.liveDetail = isCustomInteractive ? 'Waiting for a task' : 'Starting agent…'
+          binding.liveUpdatedAt = now()
+          notifyWaiters(cliAgentId, 'updated')
+        }
+      } else if (!hasStartupCommand && hasInitialTask && !binding.hasSeenHook) {
+        deps.cliAgents.markStartupIssued(cliAgentId, {
+          working: true,
+          detail: 'Starting agent…',
+        })
+      }
+      const ptyState = ptyReadinessByTerminalId.get(handle.id)
+      if (ptyState) activatePtyReadiness(ptyState)
     }
+    // Empty placeholder-only interactive commands have no write to await, but
+    // still need the same bounded unverified fallback as other launches.
+    armStartupTimeout(binding)
 
     deps.eventBus?.publish('cliAgent.launched', toLaunchEvent(binding))
 
     const record = await deps.cliAgents.cliAgentsApi.get(cliAgentId)
+    const stillLive = isLiveTerminal(cliAgentId) !== null
     const derived = record
       ? deriveRuntimeSessionState(record, {
-          live: isLiveTerminal(cliAgentId) !== null,
-          liveActivity: binding.liveActivity,
-          liveDetail: binding.liveDetail,
-          startupState: binding.startupState,
-          pendingTurn: binding.pendingInitialTask || binding.pendingFollowUpTurn,
+          live: stillLive,
+          liveActivity: stillLive ? binding.liveActivity : null,
+          liveDetail: stillLive ? binding.liveDetail : null,
+          startupState: stillLive ? binding.startupState : null,
+          pendingTurn: stillLive ? (binding.pendingInitialTask || binding.pendingFollowUpTurn) : false,
         })
       : null
     return {
@@ -1904,12 +2329,93 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       harnessSessionId: record?.harnessSessionId ?? null,
       status: derived ? derived.status : hasInitialTask ? 'working' : 'idle',
       activity: derived ? derived.activity : record?.activity ?? null,
+      startupState: stillLive ? binding.startupState : null,
+      pendingTurn: stillLive ? (binding.pendingInitialTask || binding.pendingFollowUpTurn) : false,
       origin,
       launchedByBotId,
       resumed: false,
       config: record?.config ?? null,
       ...(pluginNotice ? { pluginNotice } : {}),
       ...(handle.agentStatus ? { agentStatus: handle.agentStatus } : {}),
+    }
+  }
+
+  function assertSendMessageIdle(
+    binding: LiveCliAgentBinding,
+    currentRecord: CliAgentRecord,
+    resumableInfo: { resumable: boolean; reason?: string },
+    includeSendingLock = false,
+  ): void {
+    const pendingTurn = binding.pendingInitialTask || binding.pendingFollowUpTurn
+    if (
+      binding.startupState === 'starting' ||
+      binding.startupState === 'unverified' ||
+      (binding.startupState === 'booting' && !pendingTurn)
+    ) {
+      const unverified = binding.startupState === 'unverified'
+      throw new CliAgentRuntimeError(
+        'starting',
+        unverified
+          ? `CLI agent session "${binding.cliAgentId}" has unverified startup readiness; no prompt was written. Wait for a legitimate ready/working signal before sending a message.`
+          : `CLI agent session "${binding.cliAgentId}" is still starting and not ready for input yet (${binding.liveDetail ?? currentRecord.activity ?? binding.startupState}). Wait for it to become ready with wait_cli_agent before sending a message.`,
+        {
+          cliAgentId: binding.cliAgentId,
+          status: currentRecord.status,
+          lifecycle: 'starting',
+          startupState: binding.startupState,
+          ...(unverified ? { reason: 'startup_unverified', promptWritten: false } : {}),
+          live: true,
+          liveActivity: binding.liveActivity,
+          activity: binding.liveDetail ?? currentRecord.activity,
+          resumable: resumableInfo.resumable,
+          ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
+        },
+      )
+    }
+
+    if (binding.liveActivity === 'waiting') {
+      throw new CliAgentRuntimeError(
+        'waiting',
+        `CLI agent session "${binding.cliAgentId}" is waiting for interactive user approval (${binding.liveDetail ?? currentRecord.activity ?? 'waiting'}). Follow-up prompts cannot be sent while waiting on interactive approval.`,
+        {
+          cliAgentId: binding.cliAgentId,
+          status: 'working',
+          lifecycle: 'working',
+          startupState: binding.startupState,
+          live: true,
+          liveActivity: 'waiting',
+          promptWritten: false,
+          activity: binding.liveDetail ?? currentRecord.activity,
+          resumable: resumableInfo.resumable,
+        },
+      )
+    }
+
+    if (
+      pendingTurn ||
+      currentRecord.status === 'working' ||
+      binding.liveActivity === 'working' ||
+      (includeSendingLock && sendingLocks.has(binding.cliAgentId))
+    ) {
+      const reasonDetail = binding.pendingInitialTask
+        ? binding.liveDetail ?? currentRecord.activity ?? 'initial task pending'
+        : binding.liveDetail ?? currentRecord.activity ?? 'busy'
+      throw new CliAgentRuntimeError(
+        'busy',
+        `CLI agent session "${binding.cliAgentId}" is currently working (${reasonDetail}). Wait for it to become idle with wait_cli_agent before sending another message.`,
+        {
+          cliAgentId: binding.cliAgentId,
+          status: 'working',
+          lifecycle: 'working',
+          startupState: binding.startupState,
+          pendingInitialTask: binding.pendingInitialTask,
+          live: true,
+          promptWritten: false,
+          liveActivity: binding.liveActivity ?? 'working',
+          activity: binding.liveDetail ?? currentRecord.activity,
+          resumable: resumableInfo.resumable,
+        },
+      )
     }
   }
 
@@ -1938,7 +2444,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
     assertBotAuthorizedForRecord(record, caller, 'send messages to')
 
-    const binding = isLiveTerminal(trimmedId)
+    let binding = isLiveTerminal(trimmedId)
     const resumableInfo = isResumable(record)
     if (record.endedAt !== null || !binding) {
       throw new CliAgentRuntimeError(
@@ -1964,86 +2470,70 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     const currentRecord = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
-    const pendingTurn = binding.pendingInitialTask || binding.pendingFollowUpTurn
-
-    if (binding.startupState === 'starting' || (binding.startupState === 'booting' && !pendingTurn)) {
-      throw new CliAgentRuntimeError(
-        'starting',
-        `CLI agent session "${trimmedId}" is still starting and not ready for input yet (${binding.liveDetail ?? currentRecord.activity ?? binding.startupState}). Wait for it to become ready with wait_cli_agent before sending a message.`,
-        {
-          cliAgentId: trimmedId,
-          status: currentRecord.status,
-          lifecycle: 'starting',
-          startupState: binding.startupState,
-          live: true,
-          liveActivity: binding.liveActivity,
-          activity: binding.liveDetail ?? currentRecord.activity,
-          resumable: resumableInfo.resumable,
-          ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
-        },
-      )
-    }
-
-    if (binding.liveActivity === 'waiting') {
-      throw new CliAgentRuntimeError(
-        'waiting',
-        `CLI agent session "${trimmedId}" is waiting for interactive user approval (${binding.liveDetail ?? currentRecord.activity ?? 'waiting'}). Follow-up prompts cannot be sent while waiting on interactive approval.`,
-        {
-          cliAgentId: trimmedId,
-          status: 'working',
-          lifecycle: 'working',
-          startupState: binding.startupState,
-          live: true,
-          liveActivity: 'waiting',
-          activity: binding.liveDetail ?? currentRecord.activity,
-          resumable: resumableInfo.resumable,
-        },
-      )
-    }
-
-    if (
-      pendingTurn ||
-      currentRecord.status === 'working' ||
-      binding.liveActivity === 'working' ||
-      sendingLocks.has(trimmedId)
-    ) {
-      const reasonDetail = binding.pendingInitialTask
-        ? binding.liveDetail ?? currentRecord.activity ?? 'initial task pending'
-        : binding.liveDetail ?? currentRecord.activity ?? 'busy'
-      throw new CliAgentRuntimeError(
-        'busy',
-        `CLI agent session "${trimmedId}" is currently working (${reasonDetail}). Wait for it to become idle with wait_cli_agent before sending another message.`,
-        {
-          cliAgentId: trimmedId,
-          status: 'working',
-          lifecycle: 'working',
-          startupState: binding.startupState,
-          pendingInitialTask: binding.pendingInitialTask,
-          live: true,
-          liveActivity: binding.liveActivity ?? 'working',
-          activity: binding.liveDetail ?? currentRecord.activity,
-          resumable: resumableInfo.resumable,
-        },
-      )
-    }
+    assertSendMessageIdle(binding, currentRecord, resumableInfo, true)
 
     sendingLocks.add(trimmedId)
     try {
       const latestTurn = await latestTurnCompletionOf(trimmedId)
+      const latestRecord = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+      const currentBinding = isLiveTerminal(trimmedId)
+      if (!latestRecord) {
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          `Could not revalidate CLI agent "${trimmedId}" before writing the prompt; no prompt was written.`,
+          { cliAgentId: trimmedId, promptWritten: false },
+        )
+      }
+      if (
+        latestRecord.endedAt !== null ||
+        !currentBinding ||
+        currentBinding.terminalId !== binding.terminalId ||
+        !deps.terminal.isLive(binding.terminalId)
+      ) {
+        throw new CliAgentRuntimeError(
+          'ended',
+          `CLI agent session "${trimmedId}" ended or is no longer live before the prompt could be written.`,
+          {
+            cliAgentId: trimmedId,
+            status: 'ended',
+            lifecycle: 'ended',
+            live: false,
+            resumable: resumableInfo.resumable,
+            promptWritten: false,
+            ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
+          },
+        )
+      }
+      // A hook may have changed the binding or persisted record while the
+      // transcript read was awaiting. Re-run every idle guard before the
+      // working transition and, critically, before any PTY bytes are written.
+      // Adopted bindings can be recreated by lookup, so terminal identity is
+      // the binding-identity check; use the latest binding's state below.
+      binding = currentBinding
+      assertSendMessageIdle(binding, latestRecord, resumableInfo)
+      // Commit the working transition before changing memory or writing a
+      // prompt. A failed SQLite commit leaves the launch retryable and writes
+      // zero prompt bytes. No await occurs between this final guard and write.
+      const marked = deps.cliAgents.markPromptSubmitted(trimmedId, 'Prompt submitted')
+      if (!marked) {
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          `Could not record the prompt transition for CLI agent "${trimmedId}"; no prompt was written.`,
+          { cliAgentId: trimmedId, startupState: binding.startupState, promptWritten: false },
+        )
+      }
       if (latestTurn && latestTurn.eventSeq > binding.turnBaselineSeq) {
         binding.turnBaselineSeq = latestTurn.eventSeq
       }
       if (binding.latestTurnCompletedSeq > binding.turnBaselineSeq) {
         binding.turnBaselineSeq = binding.latestTurnCompletedSeq
       }
-      // Mark working BEFORE writing to PTY so a fast harness reply cannot race
-      // ahead of markPromptSubmitted and so an immediate wait_cli_agent always waits.
       binding.pendingFollowUpTurn = true
       binding.followUpTurnStarted = false
       binding.liveActivity = 'working'
       binding.liveDetail = 'Prompt submitted'
       binding.liveUpdatedAt = now()
-      const marked = deps.cliAgents.markPromptSubmitted(trimmedId, 'Prompt submitted')
+      publishBindingStatus(binding)
       notifyWaiters(trimmedId, 'updated')
       const written = await deps.terminal.writePrompt(binding.terminalId, rawText, {
         submitDelayMs: deps.timings?.promptSubmitDelayMs,
@@ -2080,12 +2570,61 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function waitForResumeReady(agentId: string, timeoutMs: number, fallbackMs: number): Promise<void> {
+  function isResumePromptIdle(binding: LiveCliAgentBinding): boolean {
+    return (
+      binding.startupState === 'ready' &&
+      !binding.pendingInitialTask &&
+      !binding.pendingFollowUpTurn &&
+      (binding.liveActivity === 'ready' || binding.liveActivity === 'done' || binding.liveActivity === 'failed')
+    )
+  }
+
+  function isResumePromptBusy(binding: LiveCliAgentBinding): boolean {
+    return (
+      binding.pendingInitialTask ||
+      binding.pendingFollowUpTurn ||
+      binding.liveActivity === 'working' ||
+      binding.liveActivity === 'waiting'
+    )
+  }
+
+  function resumePromptBusyError(binding: LiveCliAgentBinding, message?: string): CliAgentRuntimeError {
+    return new CliAgentRuntimeError(
+      'busy',
+      message ?? `CLI agent session "${binding.cliAgentId}" is working or waiting for input; the resumed prompt was not written.`,
+      {
+        cliAgentId: binding.cliAgentId,
+        status: 'working',
+        lifecycle: 'working',
+        startupState: binding.startupState,
+        liveActivity: binding.liveActivity,
+        pendingInitialTask: binding.pendingInitialTask,
+        pendingFollowUpTurn: binding.pendingFollowUpTurn,
+        promptWritten: false,
+      },
+    )
+  }
+
+  function assertResumePromptIdle(binding: LiveCliAgentBinding): void {
+    if (isResumePromptIdle(binding)) return
+    if (isResumePromptBusy(binding)) throw resumePromptBusyError(binding)
+    throw new CliAgentRuntimeError(
+      'starting',
+      `CLI agent session "${binding.cliAgentId}" is not idle and ready for a resumed prompt; no prompt was written.`,
+      {
+        cliAgentId: binding.cliAgentId,
+        startupState: binding.startupState,
+        liveActivity: binding.liveActivity,
+        promptWritten: false,
+      },
+    )
+  }
+
+  async function waitForResumeReady(agentId: string, timeoutMs: number): Promise<void> {
     const binding = liveByAgentId.get(agentId)
     if (!binding) return
-    if (binding.hasSeenReadyHook) return
+    if (binding.startupState === 'ready') return
 
-    const effectiveTimeoutMs = binding.harnessId === CUSTOM_AGENT ? Math.min(timeoutMs, fallbackMs) : timeoutMs
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = () => {
@@ -2098,12 +2637,21 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       const onEvent = (event: { agentId: string; kind: 'updated' | 'exited' }) => {
         if (event.agentId !== agentId) return
         const current = liveByAgentId.get(agentId)
-        if (event.kind === 'exited' || !current || current.hasSeenReadyHook) {
+        if (event.kind === 'exited' || !current) {
+          finish()
+          return
+        }
+        if (
+          current.startupState === 'ready' &&
+          (isResumePromptIdle(current) || isResumePromptBusy(current))
+        ) {
+          // Wake for either a genuinely idle prompt target or a busy outcome;
+          // the resume branch rejects the busy outcome before any write.
           finish()
         }
       }
       waiters.add(onEvent)
-      const hardTimer = setTimeout(finish, Math.max(0, effectiveTimeoutMs))
+      const hardTimer = setTimeout(finish, Math.max(0, timeoutMs))
     })
   }
 
@@ -2412,6 +2960,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       throw new CliAgentRuntimeError('not_resumable', `Could not construct resume command for "${known.name}".`)
     }
 
+    const initialMessage = typeof input.message === 'string' ? input.message.trim() : ''
     const binding: LiveCliAgentBinding = {
       cliAgentId,
       terminalId: handle.id,
@@ -2434,21 +2983,29 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       liveDetail: 'Starting shell…',
       liveUpdatedAt: now(),
       startupState: 'starting',
+      startupCommandIssued: false,
       pendingInitialTask: false,
       initialTaskStarted: false,
       pendingFollowUpTurn: false,
       followUpTurnStarted: false,
       hasSeenHook: false,
+      hasSeenAnyHook: false,
       hasSeenReadyHook: false,
       turnBaselineSeq: baselineTurnSeq,
       latestTurnCompletedSeq: baselineTurnSeq,
     }
     const priorBinding = liveByAgentId.get(cliAgentId)
     if (priorBinding && priorBinding.terminalId !== handle.id) {
+      cleanupPtyReadiness(priorBinding.terminalId)
       liveByTerminalId.delete(priorBinding.terminalId)
     }
     liveByAgentId.set(cliAgentId, binding)
     liveByTerminalId.set(handle.id, binding)
+    // A cold `--conversation` resume can reach its interactive prompt without
+    // SessionStart, even when an optional follow-up message will be written
+    // after readiness. The resumed binding has no pending task yet; real
+    // working/waiting hooks and the final idle guards still disarm/reject it.
+    preparePtyReadiness(binding, true)
 
     const runHandle = deps.terminal.runWhenReady(handle.id, resumeCommand, {
       fallbackMs: deps.timings?.runWhenReadyFallbackMs,
@@ -2467,6 +3024,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         liveByAgentId.delete(cliAgentId)
       }
       liveByTerminalId.delete(handle.id)
+      cleanupPtyReadiness(handle.id)
       const failedRecord = await deps.cliAgents.cliAgentsApi.get(cliAgentId).catch(() => null)
       const reasonText = error instanceof Error ? error.message : String(error)
       const exitParts: string[] = []
@@ -2492,16 +3050,22 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       )
     }
 
+    binding.startupCommandIssued = true
     if (liveByAgentId.get(cliAgentId) === binding && binding.startupState === 'starting') {
-      binding.startupState = 'booting'
-      binding.liveDetail = 'Resuming session…'
-      binding.liveUpdatedAt = now()
-      deps.cliAgents.markStartupIssued(cliAgentId, {
+      const marked = deps.cliAgents.markStartupIssued(cliAgentId, {
         working: false,
         detail: 'Resuming session…',
       })
-      notifyWaiters(cliAgentId, 'updated')
+      if (marked) {
+        binding.startupState = 'booting'
+        binding.liveDetail = 'Resuming session…'
+        binding.liveUpdatedAt = now()
+        notifyWaiters(cliAgentId, 'updated')
+      }
     }
+    const ptyState = ptyReadinessByTerminalId.get(handle.id)
+    if (ptyState) activatePtyReadiness(ptyState)
+    armStartupTimeout(binding)
 
     // Remove paused entry now that a live terminal owns (cwd, agentId, sessionId).
     await deps.savedSessions.removeByIdentity(cwd, known.id, harnessSessionId).catch(() => undefined)
@@ -2512,39 +3076,74 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     deps.eventBus?.publish('cliAgent.launched', toLaunchEvent(binding))
 
     let messageSent = false
-    const initialMessage = typeof input.message === 'string' ? input.message.trim() : ''
     if (initialMessage) {
-      await waitForResumeReady(
-        cliAgentId,
-        deps.timings?.resumeMessageReadyTimeoutMs ?? 5_000,
-        deps.timings?.resumeMessageFallbackDelayMs ?? 400,
-      )
-      if (deps.terminal.isLive(handle.id)) {
-        const latestTurn = await latestTurnCompletionOf(cliAgentId)
-        if (latestTurn && latestTurn.eventSeq > binding.turnBaselineSeq) {
-          binding.turnBaselineSeq = latestTurn.eventSeq
+      if (sendingLocks.has(cliAgentId)) {
+        throw resumePromptBusyError(binding, `CLI agent session "${cliAgentId}" already has a prompt submission in progress; no resumed prompt was written.`)
+      }
+      sendingLocks.add(cliAgentId)
+      try {
+        await waitForResumeReady(cliAgentId, deps.timings?.resumeMessageReadyTimeoutMs ?? 5_000)
+        if (deps.terminal.isLive(handle.id) && binding.startupState !== 'ready') {
+          // A transcript completion is legitimate readiness evidence even when
+          // it arrived at the timeout boundary.
+          const latestTurn = await latestTurnCompletionOf(cliAgentId)
+          if (latestTurn) applyTurnCompletionToBinding(binding, latestTurn)
         }
-        if (binding.latestTurnCompletedSeq > binding.turnBaselineSeq) {
-          binding.turnBaselineSeq = binding.latestTurnCompletedSeq
+        if (deps.terminal.isLive(handle.id) && binding.startupState === 'ready') {
+          // `ready` also covers working/waiting hooks. Require a genuinely
+          // idle target before recording or writing the resumed prompt.
+          assertResumePromptIdle(binding)
+          const latestTurn = await latestTurnCompletionOf(cliAgentId)
+          const currentRecord = await deps.cliAgents.cliAgentsApi.get(cliAgentId)
+          if (!currentRecord || currentRecord.endedAt !== null) {
+            throw new CliAgentRuntimeError('ended', `CLI agent session "${cliAgentId}" ended before the resumed prompt could be written.`, {
+              cliAgentId,
+              promptWritten: false,
+            })
+          }
+          if (currentRecord.status === 'working') {
+            throw resumePromptBusyError(binding, `CLI agent session "${cliAgentId}" is working; the resumed prompt was not written.`)
+          }
+          // Re-check after awaiting SQLite; another hook or caller may have
+          // changed the session while the readiness wait was in progress.
+          assertResumePromptIdle(binding)
+          const marked = deps.cliAgents.markPromptSubmitted(cliAgentId, 'Prompt submitted')
+          if (!marked) {
+            throw new CliAgentRuntimeError(
+              'operation_failed',
+              `Could not record the resumed prompt transition for "${cliAgentId}"; no prompt was written.`,
+              { cliAgentId, startupState: binding.startupState, promptWritten: false },
+            )
+          }
+          if (latestTurn && latestTurn.eventSeq > binding.turnBaselineSeq) {
+            binding.turnBaselineSeq = latestTurn.eventSeq
+          }
+          if (binding.latestTurnCompletedSeq > binding.turnBaselineSeq) {
+            binding.turnBaselineSeq = binding.latestTurnCompletedSeq
+          }
+          binding.pendingFollowUpTurn = true
+          binding.followUpTurnStarted = false
+          binding.liveActivity = 'working'
+          binding.liveDetail = 'Prompt submitted'
+          binding.liveUpdatedAt = now()
+          publishBindingStatus(binding)
+          notifyWaiters(cliAgentId, 'updated')
+          // No await occurs between the final idle guard and this write.
+          messageSent = await deps.terminal.writePrompt(handle.id, input.message!, {
+            submitDelayMs: deps.timings?.promptSubmitDelayMs,
+          })
+          if (!messageSent) {
+            binding.pendingFollowUpTurn = false
+            binding.liveDetail = 'Prompt write failed'
+            publishBindingStatus(binding)
+          }
+        } else if (deps.terminal.isLive(handle.id)) {
+          // Timeout is non-destructive: leave the PTY alive and never fall back
+          // to writing the initial message into an unverified shell.
+          markBindingUnverified(binding)
         }
-        if (binding.startupState !== 'ready') {
-          binding.startupState = 'ready'
-        }
-        // Mark working BEFORE writing to PTY so a fast harness reply cannot race
-        // ahead of markPromptSubmitted and so an immediate wait_cli_agent always waits.
-        binding.pendingFollowUpTurn = true
-        binding.followUpTurnStarted = false
-        binding.liveActivity = 'working'
-        binding.liveDetail = 'Prompt submitted'
-        binding.liveUpdatedAt = now()
-        deps.cliAgents.markPromptSubmitted(cliAgentId, 'Prompt submitted')
-        notifyWaiters(cliAgentId, 'updated')
-        messageSent = await deps.terminal.writePrompt(handle.id, input.message!, {
-          submitDelayMs: deps.timings?.promptSubmitDelayMs,
-        })
-        if (!messageSent) {
-          binding.pendingFollowUpTurn = false
-        }
+      } finally {
+        sendingLocks.delete(cliAgentId)
       }
     }
 
@@ -2579,6 +3178,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       resumed: true,
       previousCliAgentId,
       messageSent,
+      startupState: stillLive ? binding.startupState : null,
+      pendingTurn: stillLive ? (binding.pendingInitialTask || binding.pendingFollowUpTurn) : false,
       config: record?.config ?? null,
       ...(pluginNotice ? { pluginNotice } : {}),
       ...(handle.agentStatus ? { agentStatus: handle.agentStatus } : {}),
@@ -2638,6 +3239,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         suppressedSaveTerminals.add(binding.terminalId)
       }
       deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
+      cleanupPtyReadiness(binding.terminalId)
       if (deps.profileDataDir) {
         cleanupSessionRuntimeDir(deps.profileDataDir(), trimmedId)
       }
@@ -2645,6 +3247,10 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         liveByAgentId.delete(trimmedId)
       }
       liveByTerminalId.delete(binding.terminalId)
+      if (fallbackByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
+        fallbackByAgentId.delete(trimmedId)
+      }
+      fallbackByTerminalId.delete(binding.terminalId)
       const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
       return { wasLive: true, terminalId: binding.terminalId, after }
     }
@@ -2940,7 +3546,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const initialState = await snapshotOf()
     const isIdleOrEnded = (snap: WaitSnapshot): boolean => {
       if (snap.record.endedAt !== null || !snap.live) return true
-      if (snap.startupState === 'starting' || snap.startupState === 'booting') return false
+      if (snap.startupState === 'starting' || snap.startupState === 'booting' || snap.startupState === 'unverified') {
+        return false
+      }
       if (snap.pendingTurn) return false
       return snap.status === 'idle' && snap.liveActivity !== 'working' && snap.liveActivity !== 'waiting'
     }
@@ -3115,6 +3723,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       status: finalSnap.status,
       lifecycle: finalSnap.lifecycle,
       startupState: finalSnap.startupState,
+      pendingTurn: finalSnap.pendingTurn,
       activity: finalSnap.activity,
       liveActivity: finalSnap.liveActivity,
       live: finalSnap.live,
@@ -3149,18 +3758,76 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     refused: boolean
   }
 
-  function listLiveAgentsInWorktree(
+  async function listLiveAgentsInWorktree(
     targetPath: string,
     excludeCliAgentIds?: ReadonlySet<string>,
-  ): LiveCliAgentBinding[] {
+  ): Promise<LiveCliAgentBinding[]> {
+    const recordsById = new Map<string, CliAgentRecord>()
+    try {
+      const snapshot = await deps.cliAgents.cliAgentsApi.snapshot()
+      if (snapshot.degraded) {
+        throw new CliAgentRuntimeError(
+          'degraded',
+          'Cannot discover adopted CLI agent sessions because the CLI agent database is degraded.',
+          { worktreePath: targetPath },
+        )
+      }
+      for (const record of snapshot.agents) recordsById.set(record.id, record)
+    } catch (error) {
+      if (error instanceof CliAgentRuntimeError) throw error
+      throw new CliAgentRuntimeError(
+        'degraded',
+        'Cannot discover adopted CLI agent sessions before worktree cleanup.',
+        { worktreePath: targetPath },
+      )
+    }
+
     const matches: LiveCliAgentBinding[] = []
     for (const [agentId, binding] of [...liveByAgentId.entries()]) {
       if (!deps.terminal.isLive(binding.terminalId)) {
+        cleanupPtyReadiness(binding.terminalId)
         liveByAgentId.delete(agentId)
         liveByTerminalId.delete(binding.terminalId)
         continue
       }
       if (excludeCliAgentIds?.has(agentId)) continue
+      if (isSameOrSubpathCanonical(binding.cwd, targetPath)) {
+        matches.push(binding)
+      }
+    }
+
+    // Discover adopted terminals from persisted records and their terminal
+    // bindings before evaluating guards. A fallback may not have been created
+    // by sendMessage(), a snapshot, wait, or stop yet.
+    for (const record of recordsById.values()) {
+      if (record.endedAt !== null || excludeCliAgentIds?.has(record.id)) continue
+      const terminalId = deps.cliAgents.getTerminalIdForAgent(record.id)
+      if (!terminalId || !deps.terminal.isLive(terminalId)) continue
+      if (liveByAgentId.has(record.id) || liveByTerminalId.has(terminalId)) continue
+      const existingFallback = fallbackByAgentId.get(record.id)
+      if (existingFallback?.terminalId === terminalId || fallbackByTerminalId.has(terminalId)) continue
+      registerFallbackBinding(record.id, terminalId, record)
+    }
+
+    for (const [agentId, binding] of [...fallbackByAgentId.entries()]) {
+      if (!deps.terminal.isLive(binding.terminalId)) {
+        cleanupPtyReadiness(binding.terminalId)
+        fallbackByAgentId.delete(agentId)
+        fallbackByTerminalId.delete(binding.terminalId)
+        continue
+      }
+      if (excludeCliAgentIds?.has(agentId)) continue
+      const record = recordsById.get(agentId)
+      if (!record) {
+        throw new CliAgentRuntimeError(
+          'degraded',
+          `Cannot verify adopted CLI agent session "${agentId}" because its persisted record is unavailable.`,
+          { cliAgentId: agentId, worktreePath: targetPath },
+        )
+      }
+      // Hook-only fallback metadata is not a launch record. Hydrate it from
+      // SQLite for cleanup matching instead of trusting synthetic paths.
+      Object.assign(binding, withPersistedMetadata(binding, record))
       if (isSameOrSubpathCanonical(binding.cwd, targetPath)) {
         matches.push(binding)
       }
@@ -3244,7 +3911,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     // Detect live CLI agents (excluding any target session being stopped) and running built-in chats.
-    const liveAgentsInWorktree = listLiveAgentsInWorktree(targetPath, params.excludeCliAgentIds)
+    const liveAgentsInWorktree = await listLiveAgentsInWorktree(targetPath, params.excludeCliAgentIds)
 
     let runningAgentChats = 0
     if (deps.chat?.listRunning) {
@@ -3375,17 +4042,22 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const partialFailures: Array<{ step: string; target: string; error: string }> = []
 
     // 1. Close any remaining live CLI agent terminals under this worktree (preserving history rows as ended, not re-saving paused sessions).
-    const liveAgentsToClose = listLiveAgentsInWorktree(targetPath)
+    const liveAgentsToClose = await listLiveAgentsInWorktree(targetPath)
     const closedCliAgentIds: string[] = []
     const closedTerminalIds: string[] = []
     for (const binding of liveAgentsToClose) {
       suppressedSaveTerminals.add(binding.terminalId)
       deps.terminal.closeWithReason(binding.terminalId, 'worktree_removed', { broadcastExit: true })
+      cleanupPtyReadiness(binding.terminalId)
       if (deps.profileDataDir) {
         cleanupSessionRuntimeDir(deps.profileDataDir(), binding.cliAgentId)
       }
       liveByAgentId.delete(binding.cliAgentId)
       liveByTerminalId.delete(binding.terminalId)
+      if (fallbackByAgentId.get(binding.cliAgentId)?.terminalId === binding.terminalId) {
+        fallbackByAgentId.delete(binding.cliAgentId)
+      }
+      fallbackByTerminalId.delete(binding.terminalId)
       closedCliAgentIds.push(binding.cliAgentId)
       closedTerminalIds.push(binding.terminalId)
     }
@@ -3638,12 +4310,18 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     authorizeSessionForCaller,
     sweepOrphanedSessionArtifacts() {
       if (!deps.profileDataDir) return { removed: [], failed: [] }
-      return sweepOrphanedSessionRuntimeDirs(deps.profileDataDir(), new Set(liveByAgentId.keys()))
+      return sweepOrphanedSessionRuntimeDirs(
+        deps.profileDataDir(),
+        new Set([...liveByAgentId.keys(), ...fallbackByAgentId.keys()]),
+      )
     },
     listLive(): CliAgentLaunchEvent[] {
       const out: CliAgentLaunchEvent[] = []
+      // Hook-only adopted fallbacks live in separate maps and are not launch
+      // records; serializing them would expose synthetic metadata/readiness.
       for (const [agentId, binding] of [...liveByAgentId.entries()]) {
         if (!deps.terminal.isLive(binding.terminalId)) {
+          cleanupPtyReadiness(binding.terminalId)
           liveByAgentId.delete(agentId)
           liveByTerminalId.delete(binding.terminalId)
           continue
@@ -3677,8 +4355,16 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       waiters.clear()
       liveByAgentId.clear()
       liveByTerminalId.clear()
+      fallbackByAgentId.clear()
+      fallbackByTerminalId.clear()
       sendingLocks.clear()
       suppressedSaveTerminals.clear()
+      for (const terminalId of new Set([
+        ...ptyReadinessByTerminalId.keys(),
+        ...startupTimeoutByTerminalId.keys(),
+      ])) {
+        cleanupPtyReadiness(terminalId)
+      }
     },
   }
 }

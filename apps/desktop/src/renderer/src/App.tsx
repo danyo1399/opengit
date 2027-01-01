@@ -436,12 +436,14 @@ function App() {
       adoptedTerminalExited(id, exitCode)
     }
   })
-  useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt, cliAgentId }) => {
+  useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt, cliAgentId, startupState, pendingTurn }) => {
     const stores = terminalsOf(id)
     if (stores.length > 0) {
-      for (const store of stores) agentStatusHeard(store, id, status, agent, sessionId, prompt, cliAgentId)
+      for (const store of stores) {
+        agentStatusHeard(store, id, status, agent, sessionId, prompt, cliAgentId, startupState, pendingTurn)
+      }
     } else {
-      adoptedAgentStatusHeard(id, status, agent, sessionId, cliAgentId)
+      adoptedAgentStatusHeard(id, status, agent, sessionId, cliAgentId, startupState, pendingTurn)
     }
   })
   useAppEvent('cli_agent:launched', (launched) => {

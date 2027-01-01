@@ -4,6 +4,15 @@ import type { TerminalTab } from '@renderer/state/repoStore'
 export function sessionTip(tab: Pick<TerminalTab, 'exitCode' | 'agent'>, folder: string): string {
   const name = tab.agent?.name ?? 'Agent'
   const label = tab.agent?.sessionName ? `${tab.agent.sessionName} (${name})` : name
+  if (tab.agent?.pendingTurn && tab.agent.status?.activity !== 'waiting') {
+    return `${label}: Task in progress`
+  }
+  if (tab.agent?.startupState === 'unverified') {
+    return `${label}: Startup unverified — readiness not confirmed`
+  }
+  if (tab.agent?.startupState === 'starting' || tab.agent?.startupState === 'booting') {
+    return `${label}: Starting agent…`
+  }
   if (tab.agent?.status?.detail) {
     return `${label}: ${tab.agent.status.detail}`
   }
