@@ -1852,6 +1852,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   ): AiExchangeTraceSink {
     return {
       isEnabled: () => !closed && (botsSettings.recordAiExchanges || botsSettings.recordAiMetrics),
+      isFullCaptureEnabled: () => !closed && botsSettings.recordAiExchanges,
       getActiveOrigin: () => getActiveOrigin?.(),
       getActiveLineage: () => getActiveLineage?.() ?? null,
       recordToolCall(capture) {
@@ -1902,6 +1903,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               completedAt: capture.completedAt,
               durationMs: capture.durationMs,
               httpStatuses: capture.httpStatuses,
+              httpHeaders: capture.httpHeaders ?? null,
               canonicalContext: capture.canonicalContext,
               providerPayload: capture.providerPayload,
               response: capture.response,

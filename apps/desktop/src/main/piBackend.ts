@@ -65,7 +65,7 @@ import type {
   RefreshModelCatalogOptions,
   SessionMcpConfig,
 } from './aiBackend'
-import type { BotAiExchangeAttempt, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
+import type { BotAiExchangeAttempt, BotAiExchangeHttpDiagnostics, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
 import {
   extractOfferedToolNamesFromPayload,
   normalizeOfferedToolNames,
@@ -77,6 +77,17 @@ import { logger } from './log'
 import { createMcpCliAdapter } from './mcpCli'
 import { createFileModelsStore } from './piModelsStore'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
+import {
+  BotAiHttpCaptureRecorder,
+  createSessionModelRuntime,
+  isCacheWarmingExecution,
+  shouldObserveHttpFetch,
+  type BotAiHttpCaptureTarget,
+  type SessionContext,
+  type SessionModel,
+  type SessionRequestCapture,
+  type SessionStreamOptions,
+} from './botAiHeaders'
 
 const log = logger('ai-backend')
 
@@ -351,6 +362,14 @@ function safeTraceClone(value: unknown): unknown {
     } catch {
       return value
     }
+  }
+}
+
+function isFullCaptureEnabled(sink: AiExchangeTraceSink | undefined): boolean {
+  try {
+    return sink?.isFullCaptureEnabled?.() === true
+  } catch {
+    return false
   }
 }
 
@@ -1465,7 +1484,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const userContent = req.images?.length
       ? [{ type: 'text' as const, text: req.prompt }, ...req.images]
       : req.prompt
-    const trace = req.trace && req.trace.sink.isEnabled?.() !== false ? req.trace : undefined
+    const trace = (() => {
+      if (!req.trace) return undefined
+      try {
+        return req.trace.sink.isEnabled?.() !== false ? req.trace : undefined
+      } catch {
+        return undefined
+      }
+    })()
     const completeModelPricing = extractModelPricing(rawModel)
     const completeActiveLineage = trace?.sink.getActiveLineage?.() ?? null
     const canonicalContext = trace
@@ -1476,6 +1502,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       : null
     let providerPayload: unknown | null = null
     const httpStatuses: BotAiExchangeAttempt[] = []
+    const httpCaptureTarget: BotAiHttpCaptureTarget = { httpStatuses, httpHeaders: null }
+    const captureHttpHeaders = Boolean(trace && isFullCaptureEnabled(trace.sink))
+    const httpCapture = trace
+      ? new BotAiHttpCaptureRecorder(httpCaptureTarget, () => isFullCaptureEnabled(trace.sink))
+      : null
+    const observingFetch =
+      httpCapture && shouldObserveHttpFetch(rawModel.api, captureHttpHeaders)
+        ? httpCapture.wrapFetch(globalThis.fetch)
+        : undefined
     let assistant: unknown = null
     let thrownError: unknown = null
 
@@ -1491,6 +1526,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           maxRetries: 0,
           ...(reasoning ? { reasoning } : {}),
           ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
+          ...(observingFetch ? { fetch: observingFetch } : {}),
           ...(trace
             ? {
                 onPayload: (payload: unknown) => {
@@ -1501,16 +1537,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
                   }
                   return undefined
                 },
-                onResponse: (response: { status?: unknown }) => {
-                  try {
-                    httpStatuses.push({
-                      attempt: httpStatuses.length + 1,
-                      status: typeof response?.status === 'number' ? response.status : null,
-                      at: Date.now(),
-                    })
-                  } catch {
-                    // Read-only capture must never interfere with the response.
-                  }
+                onResponse: (response: { status?: unknown; headers?: unknown }) => {
+                  httpCapture?.onResponse(response)
                 },
               }
             : {}),
@@ -1532,6 +1560,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           completedAt,
           durationMs: Math.max(0, completedAt - startedAt),
           httpStatuses,
+          httpHeaders: trace && isFullCaptureEnabled(trace.sink) ? httpCaptureTarget.httpHeaders : null,
           canonicalContext,
           providerPayload,
           response: null,
@@ -1561,6 +1590,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           completedAt,
           durationMs: Math.max(0, completedAt - startedAt),
           httpStatuses,
+          httpHeaders: trace && isFullCaptureEnabled(trace.sink) ? httpCaptureTarget.httpHeaders : null,
           canonicalContext,
           providerPayload,
           response: safeTraceClone(assistant),
@@ -1588,6 +1618,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           completedAt,
           durationMs: Math.max(0, completedAt - startedAt),
           httpStatuses,
+          httpHeaders: trace && isFullCaptureEnabled(trace.sink) ? httpCaptureTarget.httpHeaders : null,
           canonicalContext,
           providerPayload,
           response: safeTraceClone(assistant),
@@ -1649,10 +1680,19 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     const gitTool = createReadOnlyGitTool(req.cwd, sdk.truncateHead)
     const thinkingLevel = resolveReasoningForModel(rawModel, req.reasoningEffort)
+    const temperature = req.temperature
+    const sessionRuntime = createSessionModelRuntime(runtime, {
+      transformRequest: (_model, _context, options) => ({
+        options:
+          temperature !== undefined && !rawModel.reasoning
+            ? { ...options, temperature }
+            : options,
+      }),
+    })
     const { session: agent } = await sdk.createAgentSession({
       cwd: req.cwd,
       agentDir: options.agentDir(),
-      modelRuntime: runtime,
+      modelRuntime: sessionRuntime,
       model: rawModel as never,
       thinkingLevel,
       tools: [...READ_ONLY_TASK_TOOLS],
@@ -1661,13 +1701,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       resourceLoader,
       sessionManager: sdk.SessionManager.inMemory(req.cwd),
     })
-
-    const temperature = req.temperature
-    if (temperature !== undefined && !rawModel.reasoning) {
-      const baseStreamFn = agent.agent.streamFunction
-      agent.agent.streamFunction = (model, context, streamOptions) =>
-        baseStreamFn(model, context, { ...streamOptions, temperature })
-    }
 
     const timer = setTimeout(() => {
       timedOut = true
@@ -1844,6 +1877,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       canonicalContext: unknown | null
       providerPayload: unknown | null
       httpStatuses: BotAiExchangeAttempt[]
+      httpHeaders: BotAiExchangeHttpDiagnostics | null
       provider: string | null
       model: string | null
       api: string | null
@@ -1887,7 +1921,40 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     } = () => ({ provider: null, model: null, api: null, reasoningLevel: null, sessionId: sessionOptions.sessionId ?? null, modelPricing: null })
     let readCurrentActiveToolNames: () => string[] = () => []
 
-    const traceEnabled = (): boolean => Boolean(traceSink && traceSink.isEnabled?.() !== false)
+    const traceEnabled = (): boolean => {
+      if (isCacheWarmingExecution()) return false
+      try {
+        return Boolean(traceSink && traceSink.isEnabled?.() !== false)
+      } catch {
+        return false
+      }
+    }
+    const httpRecorders = new WeakMap<PendingTraceExchange, { fullCapture: boolean; recorder: BotAiHttpCaptureRecorder }>()
+    const recorderFor = (exchange: PendingTraceExchange): BotAiHttpCaptureRecorder => {
+      const fullCapture = isFullCaptureEnabled(traceSink)
+      const existing = httpRecorders.get(exchange)
+      if (existing && existing.fullCapture === fullCapture) return existing.recorder
+      if (!fullCapture) {
+        existing?.recorder.deactivate()
+        exchange.httpHeaders = null
+      }
+      const recorder = new BotAiHttpCaptureRecorder(exchange, () => isFullCaptureEnabled(traceSink))
+      httpRecorders.set(exchange, { fullCapture, recorder })
+      return recorder
+    }
+    const withHttpCapture = (
+      exchange: PendingTraceExchange,
+      options: SessionStreamOptions,
+      api?: string | null,
+    ): SessionStreamOptions => {
+      const recorder = recorderFor(exchange)
+      const next: Record<string, unknown> = { ...(options ?? {}) }
+      if (shouldObserveHttpFetch(api, recorder.fullCapture)) {
+        next.fetch = recorder.wrapFetch(options?.fetch ?? globalThis.fetch)
+      }
+      next.onResponse = recorder.wrapOnResponse(options?.onResponse)
+      return next as SessionStreamOptions
+    }
 
     const flushExchange = (
       exchange: PendingTraceExchange,
@@ -1916,6 +1983,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         completedAt,
         durationMs: Math.max(0, completedAt - exchange.startedAt),
         httpStatuses: exchange.httpStatuses.map((item) => ({ ...item })),
+        httpHeaders: isFullCaptureEnabled(traceSink) && exchange.httpHeaders
+          ? (safeTraceClone(exchange.httpHeaders) as BotAiExchangeHttpDiagnostics)
+          : null,
         canonicalContext: exchange.canonicalContext,
         providerPayload: exchange.providerPayload,
         response,
@@ -1974,6 +2044,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         canonicalContext,
         providerPayload: null,
         httpStatuses: [],
+        httpHeaders: null,
         provider: meta.provider,
         model: meta.model,
         api: meta.api,
@@ -2013,22 +2084,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
               }
             } catch (error) {
               log.debug('bot trace before_provider_request capture failed', { error })
-            }
-            return undefined
-          })
-          agentExt.on('after_provider_response', (event) => {
-            if (!traceEnabled()) return undefined
-            try {
-              const target = pendingChatExchange
-              if (!target) return undefined
-              // Strictly record HTTP status only; never inspect or store response headers.
-              target.httpStatuses.push({
-                attempt: target.httpStatuses.length + 1,
-                status: typeof event.status === 'number' ? event.status : null,
-                at: Date.now(),
-              })
-            } catch (error) {
-              log.debug('bot trace after_provider_response capture failed', { error })
             }
             return undefined
           })
@@ -2156,12 +2211,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionOptions.reasoningEffort || !hasExistingHistory
         ? (initialModel ? clampReasoningEffort(desiredReasoningEffort, supportedReasoningLevels(initialModel)) : ('off' as const))
         : undefined
+    const sessionRuntime = createSessionModelRuntime(runtime, {
+      transformRequest: prepareBotSessionRequest,
+    })
     let agent: Awaited<ReturnType<typeof sdk.createAgentSession>>['session']
     try {
       ;({ session: agent } = await sdk.createAgentSession({
         cwd: sessionOptions.cwd,
         agentDir,
-        modelRuntime: runtime,
+        modelRuntime: traceSink ? sessionRuntime : runtime,
         ...(customTools.length > 0 ? { customTools } : {}),
         settingsManager,
         resourceLoader,
@@ -2362,18 +2420,26 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       })
 
-      // Wrap agent.agent.streamFunction read-only to capture compaction summarization calls
-      // (which call streamFunction directly without running Agent's context_with_system / onPayload hooks).
-      const baseStreamFn = agent.agent.streamFunction
-      agent.agent.streamFunction = (model, context, streamOptions) => {
+    }
+
+      // Compaction calls streamFunction directly without the Agent context hooks.
+      // The per-session runtime Proxy observes those calls without replacing the
+      // SDK-marked stream function or its credential-resolution semantics.
+      function prepareBotSessionRequest(
+        model: SessionModel,
+        context: SessionContext,
+        streamOptions: SessionStreamOptions,
+      ): SessionRequestCapture {
+        const modelLike = model as unknown as RawModelLike | undefined
         const isCompactionCall =
           agent.isCompacting ||
           (streamOptions?.cacheRetention === 'none' && !streamOptions?.onPayload)
-        if (!isCompactionCall || !traceEnabled()) {
-          return baseStreamFn(model, context, streamOptions)
+        if (!isCompactionCall) {
+          if (!traceEnabled()) return { options: streamOptions }
+          const exchange = pendingChatExchange ?? startPendingChatExchange(null)
+          return { options: withHttpCapture(exchange, streamOptions, modelLike?.api) }
         }
-
-        const modelLike = model as unknown as RawModelLike | undefined
+        if (!traceEnabled()) return { options: streamOptions }
         const clonedContext = safeTraceClone(context)
         const promptFingerprint = (() => {
           try {
@@ -2405,6 +2471,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             canonicalContext: clonedContext,
             providerPayload: null,
             httpStatuses: [],
+            httpHeaders: null,
             provider: modelLike?.provider ?? null,
             model: modelLike?.id ?? null,
             api: modelLike?.api ?? null,
@@ -2418,93 +2485,59 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
 
         const origOnPayload = streamOptions?.onPayload
-        const origOnResponse = streamOptions?.onResponse
-        const wrappedOptions = {
-          ...streamOptions,
-          onPayload: async (payload: unknown, m: never) => {
-            try {
-              exchange.providerPayload = safeTraceClone(payload)
-            } catch {
-              // Read-only capture must never interfere.
-            }
-            return origOnPayload ? await origOnPayload(payload, m) : undefined
-          },
-          onResponse: async (response: { status?: unknown; headers?: unknown }, m: never) => {
-            try {
-              exchange.httpStatuses.push({
-                attempt: exchange.httpStatuses.length + 1,
-                status: typeof response?.status === 'number' ? response.status : null,
-                at: Date.now(),
-              })
-            } catch {
-              // Read-only capture must never interfere.
-            }
-            if (origOnResponse) await origOnResponse(response as never, m)
-          },
-        }
-
-        const observeStream = (stream: Awaited<ReturnType<typeof baseStreamFn>>) => {
-          try {
-            void stream
-              .result()
-              .then((finalMsg) => {
-                try {
-                  const completedAt = Date.now()
-                  const msgLike = finalMsg as unknown as (AssistantMessageLike & Record<string, unknown>) | null
-                  const { status, error } = statusFromAssistantMessage(msgLike)
-                  if (status === 'error' && agent.isCompacting) {
-                    if (error && exchange.httpStatuses.length > 0) {
-                      const last = exchange.httpStatuses[exchange.httpStatuses.length - 1]
-                      if (last && !last.error) last.error = error
-                    }
-                    pendingCompactionCandidate = {
-                      exchange,
-                      response: safeTraceClone(finalMsg),
-                      completedAt,
-                      status,
-                      error,
-                    }
-                  } else {
-                    flushExchange(exchange, safeTraceClone(finalMsg), status, error, completedAt)
-                  }
-                } catch (err) {
-                  log.debug('bot trace compaction result capture failed', { error: err })
-                }
-              })
-              .catch((err) => {
-                try {
-                  const completedAt = Date.now()
-                  const { status, error } = statusFromAssistantMessage(null, err)
-                  flushExchange(exchange, null, status, error, completedAt)
-                } catch {
-                  // Ignore capture failures.
-                }
-              })
-          } catch {
-            // Ignore capture failures.
-          }
-          return stream
-        }
-
-        const maybePromise = baseStreamFn(model, context, wrappedOptions as never)
-        if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-          return (maybePromise as Promise<Awaited<ReturnType<typeof baseStreamFn>>>).then(
-            (stream) => observeStream(stream),
-            (err) => {
+        const wrappedOptions = withHttpCapture(
+          exchange,
+          {
+            ...streamOptions,
+            onPayload: async (payload: unknown, m: never) => {
               try {
-                const completedAt = Date.now()
-                const { status, error } = statusFromAssistantMessage(null, err)
-                flushExchange(exchange, null, status, error, completedAt)
+                exchange.providerPayload = safeTraceClone(payload)
               } catch {
-                // Ignore capture failures.
+                // Read-only capture must never interfere.
               }
-              throw err
+              return origOnPayload ? await origOnPayload(payload, m) : undefined
             },
-          ) as ReturnType<typeof baseStreamFn>
+          } as SessionStreamOptions,
+          modelLike?.api,
+        )
+
+        return {
+          options: wrappedOptions,
+          onResult: (finalMsg: unknown): void => {
+            try {
+              const completedAt = Date.now()
+              const msgLike = finalMsg as unknown as (AssistantMessageLike & Record<string, unknown>) | null
+              const { status, error } = statusFromAssistantMessage(msgLike)
+              if (status === 'error' && agent.isCompacting) {
+                if (error && exchange.httpStatuses.length > 0) {
+                  const last = exchange.httpStatuses[exchange.httpStatuses.length - 1]
+                  if (last && !last.error) last.error = error
+                }
+                pendingCompactionCandidate = {
+                  exchange,
+                  response: safeTraceClone(finalMsg),
+                  completedAt,
+                  status,
+                  error,
+                }
+              } else {
+                flushExchange(exchange, safeTraceClone(finalMsg), status, error, completedAt)
+              }
+            } catch (err) {
+              log.debug('bot trace compaction result capture failed', { error: err })
+            }
+          },
+          onError: (err: unknown): void => {
+            try {
+              const completedAt = Date.now()
+              const { status, error } = statusFromAssistantMessage(null, err)
+              flushExchange(exchange, null, status, error, completedAt)
+            } catch {
+              // Ignore capture failures.
+            }
+          },
         }
-        return observeStream(maybePromise as Awaited<ReturnType<typeof baseStreamFn>>)
       }
-    }
 
     const readToolMetadata = (toolName: string): AgentToolMetadata | undefined => {
       const def = agent.getToolDefinition(toolName)

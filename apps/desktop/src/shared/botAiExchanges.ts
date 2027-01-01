@@ -23,6 +23,27 @@ export interface BotAiExchangeAttempt {
   error?: string
 }
 
+/** Maximum serialized HTTP attempt diagnostics retained for one exchange. */
+export const BOT_AI_EXCHANGE_MAX_HTTP_ATTEMPTS = 20
+/** Maximum retained characters for one allowlisted header value. */
+export const BOT_AI_EXCHANGE_MAX_HEADER_VALUE_CHARS = 512
+
+/** Sanitized wire headers for one actual HTTP attempt. Null means unavailable, not empty. */
+export interface BotAiExchangeHttpAttemptDiagnostics {
+  attempt: number
+  requestHeaders: Record<string, string> | null
+  responseHeaders: Record<string, string> | null
+  transport?: 'fetch' | 'onResponse' | 'unavailable'
+}
+
+/** Lazy-detail-only HTTP diagnostics. Null means the exchange predates header capture. */
+export interface BotAiExchangeHttpDiagnostics {
+  version: 1
+  attempts: BotAiExchangeHttpAttemptDiagnostics[]
+  /** True when no usable HTTP transport observation was available. */
+  unavailable?: boolean
+}
+
 /** Replacement metadata stored in place of base64 image payloads. */
 export interface BotAiExchangeElidedImage {
   type: 'image_elided'
@@ -153,6 +174,8 @@ export interface BotAiExchangeDetail extends BotAiExchangeSummary {
   response: unknown | null
   /** Persisted trigger & delta metadata (null/undefined on legacy pre-v21 rows; inspector derives fallback). */
   trigger?: BotAiExchangeTrigger | null
+  /** Sanitized per-attempt wire headers; absent/null on legacy rows. Never part of summaries. */
+  httpHeaders?: BotAiExchangeHttpDiagnostics | null
 }
 
 /** Conservative chars/4 token estimate consistent across Bots. */
@@ -1717,6 +1740,7 @@ export function buildExchangeDownloadJson(detail: BotAiExchangeDetail): string {
       completedAt: detail.completedAt,
       durationMs: detail.durationMs,
       httpStatuses: detail.httpStatuses,
+      httpHeaders: detail.httpHeaders ?? null,
       error: detail.error,
       trigger: detail.trigger ?? null,
       counts: {

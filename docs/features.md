@@ -345,10 +345,12 @@ retries, errors/aborts, compaction summaries, and helper `image_description`
 completions) is also captured read-only and persisted locally in
 `bot_ai_exchanges` (schema v15, extended in schema v21 with nullable
 `trigger_json` persisting deterministic capture-time trigger and new-message
-delta metadata with graceful fallback for legacy rows; bounded per bot to the
-newest 200 exchanges or 7 days, eliding base64 images to
-`{ mimeType, bytes, sha256, label? }`, excluding HTTP headers/auth/cookies,
-redacting error strings, and degrading silently if `bots.sqlite` is
+delta metadata with graceful fallback for legacy rows; schema v39 adds nullable
+`http_headers_json` for closed-allowlist redacted wire diagnostics while legacy
+rows remain `NULL`; bounded per bot to the newest 200 exchanges or 7 days,
+eliding base64 images to `{ mimeType, bytes, sha256, label? }`, excluding
+raw/non-allowlisted HTTP headers/auth/cookies, redacting error strings, and
+degrading silently if `bots.sqlite` is
 unavailable); lightweight summary rows surface in the Activity log's **Bots**
 scope (hydrating across restarts deduplicated by `aiExchangeId` and clearing
 persisted rows when the Bots log is cleared), click to open the lazy-loaded

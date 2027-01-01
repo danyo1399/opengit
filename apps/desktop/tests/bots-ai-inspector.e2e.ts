@@ -19,6 +19,32 @@ interface StandInTurn {
   stream?: boolean
 }
 
+const INSPECTOR_RESPONSE_REQUEST_ID = 'E2E_INSPECTOR_RESPONSE_ID'
+const INSPECTOR_FORBIDDEN_COOKIE = 'E2E_FORBIDDEN_COOKIE=do-not-store'
+const INSPECTOR_FORBIDDEN_AUTHORIZATION = 'E2E_FORBIDDEN_AUTHORIZATION'
+
+async function expandCapturedHttpHeaders(page: LaunchedApp['page']): Promise<string> {
+  const card = page.getByTestId('ai-inspector-http-headers')
+  await card.waitFor()
+  await expect.poll(() => card.getAttribute('data-state')).toBe('captured')
+  const toggle = card.locator('.og-ai-inspector__card-toggle')
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click()
+  await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('true')
+  const attempt = card.locator('[data-testid^="ai-inspector-http-attempt-"]').first()
+  await attempt.waitFor()
+  const requestText = await attempt.locator('pre').nth(0).innerText()
+  const responseText = await attempt.locator('pre').nth(1).innerText()
+  expect(requestText).toContain('content-type')
+  expect(responseText).toContain('x-request-id')
+  expect(responseText).toContain(INSPECTOR_RESPONSE_REQUEST_ID)
+  const text = await card.innerText()
+  expect(text).not.toContain('set-cookie')
+  expect(text).not.toContain('authorization')
+  expect(text).not.toContain(INSPECTOR_FORBIDDEN_COOKIE)
+  expect(text).not.toContain(INSPECTOR_FORBIDDEN_AUTHORIZATION)
+  return text
+}
+
 async function startInspectorStandInAi() {
   let requestCount = 0
   const longResponseTail = `E2E_LONG_BODY_${'Z'.repeat(2400)}_E2E_FULL_RESPONSE_END`
@@ -41,7 +67,12 @@ async function startInspectorStandInAi() {
       const lastUserText = JSON.stringify(lastUser?.content ?? '')
       const hasToolResult = messages.some((m) => m.role === 'tool')
 
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'x-request-id': INSPECTOR_RESPONSE_REQUEST_ID,
+        'set-cookie': INSPECTOR_FORBIDDEN_COOKIE,
+        authorization: INSPECTOR_FORBIDDEN_AUTHORIZATION,
+      })
 
       // Handle compaction summarization helper calls
       if (serializedAll.includes('<conversation>') || serializedAll.includes('context summarization assistant')) {
@@ -170,13 +201,26 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     const ai = await startInspectorStandInAi()
     cleanups.push(() => ai.close())
 
+    const consoleErrors: string[] = []
+    const cspViolations: string[] = []
+    const captureDiagnostics = (targetPage: LaunchedApp['page']) => {
+      targetPage.on('console', (message) => {
+        if (message.type() !== 'error') return
+        consoleErrors.push(message.text())
+        if (/content security policy|\bcsp\b/i.test(message.text())) cspViolations.push(message.text())
+      })
+      targetPage.on('pageerror', (error) => consoleErrors.push(error.message))
+    }
+
     app = await launchApp({ userDataDir })
     let { page } = app
+    captureDiagnostics(page)
     await page.getByTestId('welcome-view').waitFor()
     await configureAi(page, ai.url, 'stand-in', 'openai', '', { reasoning: true })
 
     // Create a bot with a unique profile marker
     const botsPage = await openBotsWindow(app, { trigger: 'welcome' })
+    captureDiagnostics(botsPage)
     await botsPage.getByTestId('bots-new').click()
     const dialog = botsPage.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
@@ -223,6 +267,9 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     // Click first exchange row -> opens inspector showing Triggered by (user prompt), New in this request, help legend, Request + Response
     await aiRows.first().click()
     await page.getByTestId('ai-exchange-inspector').waitFor()
+    const initialExchangeId = await aiRows.first().getAttribute('data-ai-exchange-id')
+    expect(initialExchangeId).toBeTruthy()
+    const initialHeaderText = await expandCapturedHttpHeaders(page)
 
     const overviewText = await page.getByTestId('ai-inspector-overview').innerText()
     expect(overviewText).toContain('Trace Bot')
@@ -403,6 +450,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
 
     app = await launchApp({ userDataDir })
     page = app.page
+    captureDiagnostics(page)
     await page.getByTestId('welcome-view').waitFor()
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
@@ -410,6 +458,14 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
 
     const persistedRows = page.locator('[data-testid="activity-entry"][data-ai-exchange-id]')
     await expect.poll(() => persistedRows.count()).toBe(3)
+
+    const persistedRow = page.locator(`[data-testid="activity-entry"][data-ai-exchange-id="${initialExchangeId!}"]`)
+    await persistedRow.click()
+    await page.getByTestId('ai-exchange-inspector').waitFor()
+    const persistedHeaderText = await expandCapturedHttpHeaders(page)
+    expect(persistedHeaderText).toBe(initialHeaderText)
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.getByTestId('ai-exchange-inspector').count()).toBe(0)
 
     await persistedRows.nth(1).click()
     await page.getByTestId('ai-exchange-inspector').waitFor()
@@ -429,5 +485,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     }
     expect(remainingPersisted.ok).toBe(true)
     expect(remainingPersisted.value).toEqual([])
+    expect(cspViolations).toEqual([])
+    expect(consoleErrors).toEqual([])
   }, 90_000)
 })

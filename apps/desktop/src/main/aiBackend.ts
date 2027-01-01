@@ -13,6 +13,7 @@ import type {
 } from '../shared/agentChat'
 import type {
   BotAiExchangeAttempt,
+  BotAiExchangeHttpDiagnostics,
   BotAiExchangeSource,
   BotAiExchangeStatus,
 } from '../shared/botAiExchanges'
@@ -34,6 +35,8 @@ export interface AiExchangeCaptureRecord {
   completedAt: number
   durationMs: number
   httpStatuses: BotAiExchangeAttempt[]
+  /** Lazy-detail-only sanitized wire diagnostics; never included in summaries. */
+  httpHeaders?: BotAiExchangeHttpDiagnostics | null
   canonicalContext: unknown | null
   providerPayload: unknown | null
   response: unknown | null
@@ -74,6 +77,8 @@ export interface AiToolCallCaptureRecord {
 export interface AiExchangeTraceSink {
   /** Return false to skip capturing new exchanges (e.g. when both full capture and metrics are disabled). */
   isEnabled?: () => boolean
+  /** True only when full exchange persistence (and therefore wire headers) is enabled. */
+  isFullCaptureEnabled?: () => boolean
   /** Snapshot the active turn origin when a chat request begins. */
   getActiveOrigin?: () => MessageOrigin | undefined
   /** Snapshot the active turn lineage when a chat or helper request begins. */

@@ -735,7 +735,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
   })
 
   it('upgrades a real v37 bots.sqlite database cleanly to v38', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(38)
+    expect(BOTS_SCHEMA_VERSION).toBe(39)
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'v37.sqlite')
 
@@ -758,7 +758,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
     const upgraded = openBotsDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(38)
+    expect(upgraded.getSchemaVersion()).toBe(39)
     expect(upgraded.getBot('existing-leader')?.name).toBe('Existing Leader')
 
     const svc = createBotTeamCardsService({ getDb: () => upgraded })

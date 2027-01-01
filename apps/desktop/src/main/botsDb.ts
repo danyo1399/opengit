@@ -38,6 +38,7 @@ import {
   parseStoredExchangeTrigger,
   type BotAiExchangeAttempt,
   type BotAiExchangeDetail,
+  type BotAiExchangeHttpDiagnostics,
   type BotAiExchangeSource,
   type BotAiExchangeStatus,
   type BotAiExchangeSummary,
@@ -160,6 +161,7 @@ import {
   type BotTemplateLocalSkill,
   type BotTemplateProvenance,
 } from '../shared/botTemplates'
+import { sanitizeHttpDiagnostics } from './botAiHeaders'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
 import { createBotTemplatesDb, type BotTemplatesDb } from './botTemplatesDb'
 import { createBotTeamCardsDb, type BotTeamCardsDb } from './botTeamCardsDb'
@@ -412,6 +414,7 @@ export interface InsertBotAiExchangeInput {
   completedAt: number
   durationMs: number
   httpStatuses: readonly BotAiExchangeAttempt[]
+  httpHeadersJson?: string | null
   canonicalContextJson: string | null
   providerPayloadJson: string | null
   responseJson: string | null
@@ -427,7 +430,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 38
+export const BOTS_SCHEMA_VERSION = 39
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -862,6 +865,15 @@ function parseHttpStatusesJson(raw: unknown): BotAiExchangeAttempt[] {
   }
 }
 
+function parseHttpHeadersJson(raw: unknown): BotAiExchangeHttpDiagnostics | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    return sanitizeHttpDiagnostics(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
 function parseNullableJson(raw: unknown): unknown | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   try {
@@ -914,6 +926,7 @@ function rowToAiExchangeDetail(row: Record<string, unknown>): BotAiExchangeDetai
     providerPayload: parseNullableJson(row.provider_payload_json),
     response: parseNullableJson(row.response_json),
     trigger: parseStoredExchangeTrigger(row.trigger_json),
+    httpHeaders: parseHttpHeadersJson(row.http_headers_json),
   }
 }
 
@@ -4155,6 +4168,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 39,
+    description: 'Add nullable redacted HTTP wire diagnostics to bot AI exchanges',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_ai_exchanges', 'http_headers_json')) {
+        db.exec('ALTER TABLE bot_ai_exchanges ADD COLUMN http_headers_json TEXT;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -5146,11 +5168,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertAiExchange = db.prepare(`
     INSERT INTO bot_ai_exchanges (
       id, bot_id, bot_name, session_id, source, provider, model, api, reasoning_level,
-      status, created_at, completed_at, duration_ms, http_statuses_json,
+      status, created_at, completed_at, duration_ms, http_statuses_json, http_headers_json,
       canonical_context_json, provider_payload_json, response_json, error,
       message_count, tool_count, request_chars, response_chars,
       request_est_tokens, response_est_tokens, trigger_json, trace_id, turn_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetAiExchange = db.prepare(`
     SELECT
@@ -8027,6 +8049,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           Math.floor(input.completedAt),
           Math.max(0, Math.round(input.durationMs)),
           JSON.stringify(input.httpStatuses),
+          input.httpHeadersJson ?? null,
           input.canonicalContextJson,
           input.providerPayloadJson,
           input.responseJson,

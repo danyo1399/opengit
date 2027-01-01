@@ -6,7 +6,7 @@
  * - Never truncates request/response text, system prompts, tool declarations,
  *   tool arguments, or tool results.
  * - Replaces base64 image bytes with `{ type: 'image_elided', mimeType, bytes, sha256, label? }`.
- * - Never retains HTTP headers, authorization values, API keys, or cookies.
+ * - Never retains raw/non-allowlisted HTTP headers, authorization values, API keys, or cookies.
  * - Redacts error/status strings through `redact()`.
  * - Never throws on circular structures, BigInts, or unexpected values.
  */
@@ -16,13 +16,16 @@ import {
   deriveBotAiExchangeTrigger,
   parseExchangeMessages,
   type BotAiExchangeAttempt,
+  BOT_AI_EXCHANGE_MAX_HTTP_ATTEMPTS,
   type BotAiExchangeElidedImage,
+  type BotAiExchangeHttpDiagnostics,
   type BotAiExchangeSource,
   type BotAiExchangeStatus,
   type BotAiExchangeTrigger,
 } from '../shared/botAiExchanges'
 import type { MessageOrigin } from '../shared/agentChat'
 import { redact } from './logFile'
+import { sanitizeHttpDiagnostics } from './botAiHeaders'
 
 const DATA_IMAGE_URI_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n\s]+)$/
 
@@ -41,6 +44,7 @@ export interface PreparedBotAiExchangeInsert {
   completedAt: number
   durationMs: number
   httpStatuses: BotAiExchangeAttempt[]
+  httpHeadersJson: string | null
   canonicalContextJson: string | null
   providerPayloadJson: string | null
   responseJson: string | null
@@ -69,6 +73,7 @@ export interface BuildBotAiExchangeInput {
   completedAt: number
   durationMs?: number
   httpStatuses?: readonly BotAiExchangeAttempt[]
+  httpHeaders?: BotAiExchangeHttpDiagnostics | null
   canonicalContext?: unknown | null
   providerPayload?: unknown | null
   response?: unknown | null
@@ -307,12 +312,13 @@ export function elideBase64Images(
 /** Sanitize HTTP attempts: strictly keep only attempt index, numeric status (or null), timestamp, and redacted error. */
 export function sanitizeHttpAttempts(attempts?: readonly BotAiExchangeAttempt[]): BotAiExchangeAttempt[] {
   if (!attempts || attempts.length === 0) return []
-  return attempts.map((item, idx) => {
-    const status = typeof item.status === 'number' && Number.isFinite(item.status) ? Math.floor(item.status) : null
-    const at = typeof item.at === 'number' && Number.isFinite(item.at) ? Math.floor(item.at) : Date.now()
-    const error = typeof item.error === 'string' && item.error.trim() ? redact(item.error.trim()) : undefined
+  return attempts.slice(0, BOT_AI_EXCHANGE_MAX_HTTP_ATTEMPTS).map((item, idx) => {
+    const record = item && typeof item === 'object' ? item : ({} as BotAiExchangeAttempt)
+    const status = typeof record.status === 'number' && Number.isFinite(record.status) ? Math.floor(record.status) : null
+    const at = typeof record.at === 'number' && Number.isFinite(record.at) ? Math.floor(record.at) : Date.now()
+    const error = typeof record.error === 'string' && record.error.trim() ? redact(record.error.trim()) : undefined
     return {
-      attempt: typeof item.attempt === 'number' && item.attempt > 0 ? Math.floor(item.attempt) : idx + 1,
+      attempt: typeof record.attempt === 'number' && record.attempt > 0 ? Math.floor(record.attempt) : idx + 1,
       status,
       at,
       ...(error ? { error } : {}),
@@ -415,6 +421,7 @@ export function prepareBotAiExchangeInsert(input: BuildBotAiExchangeInput): Prep
     completedAt,
     durationMs,
     httpStatuses: sanitizeHttpAttempts(input.httpStatuses),
+    httpHeadersJson: safeJsonStringify(sanitizeHttpDiagnostics(input.httpHeaders)),
     canonicalContextJson: safeJsonStringify(elidedCanonical),
     providerPayloadJson: safeJsonStringify(elidedProviderPayload),
     responseJson: safeJsonStringify(elidedResponse),

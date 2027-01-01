@@ -222,6 +222,94 @@ function CollapsibleCard({
   )
 }
 
+type BotAiHttpHeadersState = 'legacy' | 'unavailable' | 'captured'
+
+function botAiHttpHeadersState(detail: BotAiExchangeDetail): BotAiHttpHeadersState {
+  const diagnostics = detail.httpHeaders
+  if (!diagnostics) return 'legacy'
+  const unavailable =
+    diagnostics.attempts.length === 0
+      ? diagnostics.unavailable === true
+      : diagnostics.attempts.every(
+          (attempt) =>
+            attempt.transport === 'unavailable' ||
+            (attempt.requestHeaders === null && attempt.responseHeaders === null),
+        )
+  return unavailable ? 'unavailable' : 'captured'
+}
+
+function botAiHttpHeadersNote(state: BotAiHttpHeadersState): string {
+  if (state === 'legacy') return 'Not captured (legacy exchange)'
+  if (state === 'unavailable') return 'Unavailable for this transport'
+  return ''
+}
+
+function botAiHttpHeadersSearchText(detail: BotAiExchangeDetail): string {
+  const state = botAiHttpHeadersState(detail)
+  return `HTTP headers (redacted) ${botAiHttpHeadersNote(state)} ${safeFormatJson(detail.httpHeaders ?? null, 2)}`
+}
+
+interface BotAiExchangeHttpHeadersProps {
+  detail: BotAiExchangeDetail
+  queryLower: string
+  open: boolean
+  onToggle: (id: string) => void
+  onCopy: (text: string, label: string) => void
+}
+
+function BotAiExchangeHttpHeaders({
+  detail,
+  queryLower,
+  open,
+  onToggle,
+  onCopy,
+}: BotAiExchangeHttpHeadersProps) {
+  const state = botAiHttpHeadersState(detail)
+  const note = botAiHttpHeadersNote(state)
+  const copyValue = detail.httpHeaders ? safeFormatJson(detail.httpHeaders, 2) : note
+  return (
+    <CollapsibleCard
+      id="http-headers"
+      title={renderHighlightedText('HTTP headers (redacted)', queryLower)}
+      copyValue={copyValue}
+      copyLabel="HTTP headers"
+      open={open}
+      onToggle={onToggle}
+      onCopy={onCopy}
+      testId="ai-inspector-http-headers"
+      dataAttributes={{ 'data-state': state }}
+    >
+      {state !== 'captured' ? (
+        <span>{renderHighlightedText(note, queryLower)}</span>
+      ) : (
+        detail.httpHeaders?.attempts.map((attempt) => {
+          const requestText = attempt.requestHeaders === null ? 'Unavailable' : safeFormatJson(attempt.requestHeaders, 2)
+          const responseText = attempt.responseHeaders === null ? 'Unavailable' : safeFormatJson(attempt.responseHeaders, 2)
+          return (
+            <div key={attempt.attempt} className="og-ai-inspector__group" data-testid={`ai-inspector-http-attempt-${attempt.attempt}`}>
+              <span className="og-ai-inspector__stat-label">
+                {renderHighlightedText(`Attempt #${attempt.attempt}`, queryLower)}
+              </span>
+              <div>
+                <span className="og-ai-inspector__stat-label">{renderHighlightedText('Request', queryLower)}</span>
+                <pre className="og-ai-inspector__code selectable">
+                  {renderHighlightedText(requestText, queryLower)}
+                </pre>
+              </div>
+              <div>
+                <span className="og-ai-inspector__stat-label">{renderHighlightedText('Response', queryLower)}</span>
+                <pre className="og-ai-inspector__code selectable">
+                  {renderHighlightedText(responseText, queryLower)}
+                </pre>
+              </div>
+            </div>
+          )
+        })
+      )}
+    </CollapsibleCard>
+  )
+}
+
 export interface BotAiExchangeInspectorContentProps {
   detail: BotAiExchangeDetail
   cacheDiagnosis?: BotExchangeCacheDiagnosisDetail | null
@@ -347,6 +435,7 @@ export function BotAiExchangeInspectorContent({
   const rawCanonicalJson = useMemo(() => safeFormatJson(detail.canonicalContext, 2), [detail.canonicalContext])
   const rawResponseJson = useMemo(() => safeFormatJson(detail.response, 2), [detail.response])
   const downloadJson = useMemo(() => buildExchangeDownloadJson(detail), [detail])
+  const httpHeadersSearchText = useMemo(() => botAiHttpHeadersSearchText(detail), [detail])
 
   const isChatSource = detail.source === 'chat'
   const splitMessages = isChatSource && trigger.earlierMessageCount > 0
@@ -383,6 +472,7 @@ export function BotAiExchangeInspectorContent({
   }, [pendingScrollMsgIdx, tab, earlierContextExpanded])
 
   const queryLower = search.trim().toLowerCase()
+  const httpHeaderMatches = countOccurrences(httpHeadersSearchText, queryLower)
 
   const messageMatches = (msg: InspectorMessage): boolean =>
     !queryLower ||
@@ -394,11 +484,12 @@ export function BotAiExchangeInspectorContent({
   const searchSummary = useMemo(() => {
     if (!queryLower) return { total: 0, newMsgMatches: 0, earlierMsgMatches: 0 }
     if (tab === 'cache') {
-      return { total: 0, newMsgMatches: 0, earlierMsgMatches: 0 }
+      return { total: httpHeaderMatches, newMsgMatches: 0, earlierMsgMatches: 0 }
     }
     if (tab === 'raw') {
       return {
         total:
+          httpHeaderMatches +
           countOccurrences(rawProviderJson, queryLower) +
           countOccurrences(rawCanonicalJson, queryLower) +
           countOccurrences(rawResponseJson, queryLower),
@@ -407,7 +498,7 @@ export function BotAiExchangeInspectorContent({
       }
     }
     if (tab === 'response') {
-      let total = 0
+      let total = httpHeaderMatches
       for (const b of parsed.response.thinkingBlocks) total += countOccurrences(b.text, queryLower)
       for (const b of parsed.response.textBlocks) total += countOccurrences(b.text, queryLower)
       for (const tc of parsed.response.toolCalls) {
@@ -417,7 +508,7 @@ export function BotAiExchangeInspectorContent({
       for (const tr of parsed.transcriptToolResults) total += countOccurrences(tr.rawText, queryLower)
       return { total, newMsgMatches: 0, earlierMsgMatches: 0 }
     }
-    let total = 0
+    let total = httpHeaderMatches
     let newMsgMatches = 0
     let earlierMsgMatches = 0
     for (const sec of parsed.systemSections) {
@@ -442,7 +533,7 @@ export function BotAiExchangeInspectorContent({
       }
     }
     return { total, newMsgMatches, earlierMsgMatches }
-  }, [tab, queryLower, parsed, rawProviderJson, rawCanonicalJson, rawResponseJson, splitMessages, trigger.newMessageStartIndex])
+  }, [tab, queryLower, parsed, rawProviderJson, rawCanonicalJson, rawResponseJson, splitMessages, trigger.newMessageStartIndex, httpHeaderMatches])
 
   const searchMatches = searchSummary.total
 
@@ -999,6 +1090,13 @@ export function BotAiExchangeInspectorContent({
       </div>
 
       <div className="og-ai-inspector__body" ref={bodyRef} onScroll={handleBodyScroll} data-testid="ai-inspector-body">
+        <BotAiExchangeHttpHeaders
+          detail={detail}
+          queryLower={queryLower}
+          open={isOpen('http-headers', httpHeaderMatches > 0)}
+          onToggle={toggleCard}
+          onCopy={handleCopy}
+        />
         {tab === 'request' && (
           <div className="og-ai-inspector__section-stack" data-testid="ai-inspector-request">
             {GROUP_META.map(({ group, title, testId }) => {

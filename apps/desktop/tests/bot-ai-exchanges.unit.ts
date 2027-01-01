@@ -305,6 +305,9 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     expect('headers' in attempts[0]).toBe(false)
     expect(attempts[0].error).not.toContain('ghp_1234567890abcdef')
     expect(attempts[0].status).toBe(401)
+    expect(
+      sanitizeHttpAttempts(Array.from({ length: 25 }, (_, index) => ({ attempt: index + 1, status: 200, at: index }))),
+    ).toHaveLength(20)
   })
 
   it('migrates bots.sqlite from v14 to v15, supports cascade delete, 200-count and 7-day retention pruning, and scoped clearing', async () => {
@@ -326,7 +329,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(38)
+    expect(BOTS_SCHEMA_VERSION).toBe(39)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -659,8 +662,11 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
       expect(canonicalImgBlock.image.sha256).toMatch(/^[0-9a-f]{64}$/)
       expect(canonicalImgBlock.image.label).toBe('sample.png')
     }
-    // Headers/auth/cookies NEVER stored!
+    // Raw credentials and non-allowlisted headers are NEVER stored!
     const serializedStep1 = JSON.stringify(step1)
+    expect(step1!.httpHeaders).toBeDefined()
+    expect(step1!.httpHeaders?.attempts).toHaveLength(step1!.httpStatuses.length)
+    expect(JSON.stringify(step1!.httpHeaders)).toContain('content-type')
     expect(serializedStep1).not.toContain('sk-topsecret-header-key-99999')
     expect(serializedStep1).not.toContain('do-not-store-me')
     expect(serializedStep1).not.toContain('session=supersecret')
@@ -692,6 +698,7 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
     const imgExDetail = await manager.api.getAiExchange(imgExSummary!.id)
     expect(imgExDetail).not.toBeNull()
     expect(imgExDetail!.trigger?.kind).toBe('image_description')
+    expect(imgExDetail!.httpHeaders?.attempts).toHaveLength(imgExDetail!.httpStatuses.length)
     expect(imgExDetail!.trigger?.triggerMessageIndices).toEqual([])
     expect(imgExDetail!.trigger?.noMessageNote).toContain('No user chat prompt')
     expect(imgExDetail!.trigger?.preview).toContain('sample.png')
@@ -717,6 +724,7 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
     const compactDetail = await manager.api.getAiExchange(compactSummary!.id)
     expect(compactDetail).not.toBeNull()
     expect(compactDetail!.trigger?.kind).toBe('compaction')
+    expect(compactDetail!.httpHeaders?.attempts).toHaveLength(compactDetail!.httpStatuses.length)
     expect(compactDetail!.trigger?.triggerMessageIndices).toEqual([])
     expect(compactDetail!.trigger?.noMessageNote).toContain('No user chat prompt')
     expect(compactDetail!.trigger?.preview).toContain('Focus on architecture.')
@@ -1100,6 +1108,63 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(exchangeDownloadFilename(sampleDetail)).toMatch(/^bot-ai-exchange-bot-ui-chat-.*\.json$/)
   })
 
+  it('renders legacy, unavailable, and captured HTTP header diagnostics with sanitized downloads', () => {
+    const legacyHtml = renderToStaticMarkup(createElement(BotAiExchangeInspectorContent, { detail: sampleDetail }))
+    expect(legacyHtml).toContain('data-state="legacy"')
+    expect(legacyHtml).toContain('Not captured (legacy exchange)')
+
+    const unavailableHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: { ...sampleDetail, httpHeaders: { version: 1, attempts: [], unavailable: true } },
+      }),
+    )
+    expect(unavailableHtml).toContain('data-state="unavailable"')
+    expect(unavailableHtml).toContain('Unavailable for this transport')
+
+    const capturedDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      httpHeaders: {
+        version: 1,
+        attempts: [
+          {
+            attempt: 1,
+            requestHeaders: { 'x-session-id': 'session-1' },
+            responseHeaders: { 'x-request-id': 'request-1' },
+            transport: 'fetch',
+          },
+        ],
+      },
+    }
+    const capturedHtml = renderToStaticMarkup(createElement(BotAiExchangeInspectorContent, { detail: capturedDetail }))
+    expect(capturedHtml).toContain('data-state="captured"')
+    expect(capturedHtml).toContain('x-session-id')
+    expect(capturedHtml).toContain('x-request-id')
+    expect(capturedHtml).toContain('Copy HTTP headers')
+    expect(capturedHtml).not.toContain('og-ai-inspector__http-attempt')
+    expect(capturedHtml).not.toContain('style=')
+
+    const overviewIndex = capturedHtml.indexOf('data-testid="ai-inspector-overview"')
+    const triggerIndex = capturedHtml.indexOf('data-testid="ai-inspector-triggered-by"')
+    const bodyIndex = capturedHtml.indexOf('data-testid="ai-inspector-body"')
+    const headerIndex = capturedHtml.indexOf('data-testid="ai-inspector-http-headers"')
+    expect(overviewIndex).toBeLessThan(triggerIndex)
+    expect(triggerIndex).toBeLessThan(bodyIndex)
+    expect(bodyIndex).toBeLessThan(headerIndex)
+
+    const searchedHeadersHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: capturedDetail,
+        initialSearch: 'session-1',
+      }),
+    )
+    expect(searchedHeadersHtml).toContain('<mark class="og-ai-inspector__mark">session-1</mark>')
+
+    const download = buildExchangeDownloadJson(capturedDetail)
+    expect(download).toContain('"httpHeaders"')
+    expect(download).toContain('session-1')
+    expect(download).toContain('request-1')
+  })
+
   it('renders structured Request view, Response view, Raw JSON view, and search highlighting', () => {
     const requestHtml = renderToStaticMarkup(
       createElement(BotAiExchangeInspectorContent, {
@@ -1478,6 +1543,68 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(legacyParsed.trigger.newMessageStartIndex).toBe(2)
     expect(legacyParsed.trigger.earlierMessageCount).toBe(2)
     expect(resolveBotAiExchangeTrigger(legacyDetail, legacyParsed.messages).toolResults?.[0]?.toolName).toBe('git_status')
+  })
+
+  it('adds v39 HTTP diagnostics without changing legacy rows or summaries', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'bots.sqlite')
+    const rawDb = openSqliteConnection(dbPath)
+    configureSqliteConnection(rawDb)
+    migrateDatabase(rawDb, {
+      name: 'bots',
+      filePath: dbPath,
+      migrations: BOTS_MIGRATIONS.filter((migration) => migration.version <= 38),
+      maxKnownVersion: 38,
+    })
+    rawDb
+      .prepare(
+        `INSERT INTO bots (id, name, created_at, updated_at, about, settings, greeted, unread)
+         VALUES (?, ?, ?, ?, ?, '{}', 0, 0)`,
+      )
+      .run('bot-v38', 'V38 Bot', 1000, 1000, 'About')
+    rawDb
+      .prepare(
+        `INSERT INTO bot_ai_exchanges (id, bot_id, source, status, created_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run('legacy-v38', 'bot-v38', 'chat', 'ok', 1000, 1000)
+    rawDb.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(39)
+    expect(db.getAiExchange('legacy-v38')?.httpHeaders).toBeNull()
+    expect('httpHeaders' in db.listAiExchangeSummaries()[0]).toBe(false)
+
+    db.insertAiExchange(
+      prepareBotAiExchangeInsert({
+        id: 'captured-v39',
+        botId: 'bot-v38',
+        botName: 'V38 Bot',
+        source: 'chat',
+        status: 'ok',
+        createdAt: 2000,
+        completedAt: 2000,
+        httpStatuses: [{ attempt: 1, status: 200, at: 2000 }],
+        httpHeaders: {
+          version: 1,
+          attempts: [
+            {
+              attempt: 1,
+              requestHeaders: { 'X-Session-Id': 'session-1', Authorization: 'secret' },
+              responseHeaders: { 'X-Request-Id': 'request-1', 'Set-Cookie': 'secret' },
+              transport: 'fetch',
+            },
+          ],
+        },
+      }),
+    )
+    const captured = db.getAiExchange('captured-v39')
+    expect(captured?.httpHeaders?.attempts[0]).toMatchObject({
+      requestHeaders: { 'x-session-id': 'session-1' },
+      responseHeaders: { 'x-request-id': 'request-1' },
+    })
+    expect(JSON.stringify(captured)).not.toContain('secret')
   })
 
   it('migrates bots.sqlite v20 to v21 preserving legacy rows with null trigger_json and persisting trigger metadata for new rows', async () => {
