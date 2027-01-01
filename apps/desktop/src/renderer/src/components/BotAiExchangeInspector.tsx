@@ -36,6 +36,7 @@ import {
   exchangeDownloadFilename,
   parseExchangeForInspector,
   safeFormatJson,
+  type BotAiExchangeAffinityDiagnostics,
   type BotAiExchangeDetail,
   type BotAiExchangeElidedImage,
   type BotAiExchangeTrigger,
@@ -244,9 +245,75 @@ function botAiHttpHeadersNote(state: BotAiHttpHeadersState): string {
   return ''
 }
 
+function formatAffinityStatusLabel(affinity: BotAiExchangeAffinityDiagnostics): string {
+  switch (affinity.status) {
+    case 'sent':
+      return 'Sent'
+    case 'fallback_succeeded':
+      return 'Fallback retry succeeded'
+    case 'fallback_failed':
+      return 'Fallback retry failed'
+    case 'suppressed':
+      return 'Suppressed (learned)'
+    case 'disabled':
+      return 'Off'
+    case 'omitted':
+      return 'Omitted'
+    case 'unsupported':
+      return 'Not applicable'
+  }
+}
+
+function formatAffinityReasonText(affinity: BotAiExchangeAffinityDiagnostics): string {
+  switch (affinity.reason) {
+    case 'configured_off':
+      return 'Disabled in provider settings'
+    case 'learned_suppression':
+      return affinity.matchedToken && affinity.rejectedStatus
+        ? `Skipped automatically after prior HTTP ${affinity.rejectedStatus} (${affinity.matchedToken})`
+        : 'Skipped automatically via learned compatibility suppression'
+    case 'rejected_400':
+    case 'rejected_422':
+      return affinity.matchedToken && affinity.rejectedStatus
+        ? `Retried once without affinity after HTTP ${affinity.rejectedStatus} (${affinity.matchedToken})`
+        : `Retried once without affinity after HTTP ${affinity.rejectedStatus ?? (affinity.reason === 'rejected_422' ? 422 : 400)}`
+    case 'compaction':
+      return 'Omitted for compaction request'
+    case 'no_session':
+      return 'Omitted (no active session)'
+    case 'auto_inactive':
+      return 'Auto (not sent for built-in default)'
+    case 'unsupported_api':
+      return 'Unsupported API protocol'
+    default:
+      return ''
+  }
+}
+
+function formatAffinityOverviewSummary(affinity: BotAiExchangeAffinityDiagnostics): string {
+  const label = formatAffinityStatusLabel(affinity)
+  if (affinity.status === 'sent' && affinity.format) {
+    return `${label} (${affinity.format})`
+  }
+  if ((affinity.status === 'fallback_succeeded' || affinity.status === 'fallback_failed' || affinity.status === 'suppressed') && affinity.matchedToken) {
+    return `${label} · ${affinity.matchedToken}`
+  }
+  if (affinity.status === 'omitted' && affinity.reason === 'compaction') {
+    return `${label} (compaction)`
+  }
+  if (affinity.status === 'omitted' && affinity.reason === 'no_session') {
+    return `${label} (no session)`
+  }
+  return label
+}
+
 function botAiHttpHeadersSearchText(detail: BotAiExchangeDetail): string {
   const state = botAiHttpHeadersState(detail)
-  return `HTTP headers (redacted) ${botAiHttpHeadersNote(state)} ${safeFormatJson(detail.httpHeaders ?? null, 2)}`
+  const affinity = detail.httpHeaders?.affinity
+  const affinityText = affinity
+    ? `Prompt-cache affinity ${formatAffinityStatusLabel(affinity)} ${formatAffinityReasonText(affinity)}`
+    : ''
+  return `HTTP headers (redacted) ${botAiHttpHeadersNote(state)} ${affinityText} ${safeFormatJson(detail.httpHeaders ?? null, 2)}`
 }
 
 interface BotAiExchangeHttpHeadersProps {
@@ -266,6 +333,9 @@ function BotAiExchangeHttpHeaders({
 }: BotAiExchangeHttpHeadersProps) {
   const state = botAiHttpHeadersState(detail)
   const note = botAiHttpHeadersNote(state)
+  const affinity = detail.httpHeaders?.affinity
+  const affinityStatusLabel = affinity ? formatAffinityStatusLabel(affinity) : ''
+  const affinityReasonText = affinity ? formatAffinityReasonText(affinity) : ''
   const copyValue = detail.httpHeaders ? safeFormatJson(detail.httpHeaders, 2) : note
   return (
     <CollapsibleCard
@@ -279,6 +349,55 @@ function BotAiExchangeHttpHeaders({
       testId="ai-inspector-http-headers"
       dataAttributes={{ 'data-state': state }}
     >
+      {affinity && (
+        <div
+          className="og-ai-inspector__group"
+          data-testid="ai-inspector-affinity"
+          data-affinity-status={affinity.status}
+        >
+          <span className="og-ai-inspector__stat-label">
+            {renderHighlightedText('Prompt-cache affinity', queryLower)}
+          </span>
+          <div className="og-ai-inspector__trigger-chips">
+            <span className="og-ai-inspector__trigger-chip">
+              {renderHighlightedText(affinityStatusLabel, queryLower)}
+            </span>
+            <span className="og-ai-inspector__trigger-chip mono">
+              {renderHighlightedText(`mode: ${affinity.mode}`, queryLower)}
+            </span>
+            {affinity.format && (
+              <span className="og-ai-inspector__trigger-chip mono">
+                {renderHighlightedText(`format: ${affinity.format}`, queryLower)}
+              </span>
+            )}
+            {affinity.promptCacheKeySent && (
+              <span className="og-ai-inspector__trigger-chip mono">
+                {renderHighlightedText('body: prompt_cache_key', queryLower)}
+              </span>
+            )}
+            {affinity.affinityHeadersSent && affinity.affinityHeadersSent.length > 0 && (
+              <span className="og-ai-inspector__trigger-chip mono">
+                {renderHighlightedText(`headers: ${affinity.affinityHeadersSent.join(', ')}`, queryLower)}
+              </span>
+            )}
+            {affinity.retriedWithoutAffinity && (
+              <span className="og-ai-inspector__trigger-chip">
+                {renderHighlightedText('Retried once without affinity', queryLower)}
+              </span>
+            )}
+            {affinity.learnedSuppression && (
+              <span className="og-ai-inspector__trigger-chip">
+                {renderHighlightedText('Learned suppression active', queryLower)}
+              </span>
+            )}
+          </div>
+          {affinityReasonText && (
+            <span className="og-ai-inspector__trigger-subnote">
+              {renderHighlightedText(affinityReasonText, queryLower)}
+            </span>
+          )}
+        </div>
+      )}
       {state !== 'captured' ? (
         <span>{renderHighlightedText(note, queryLower)}</span>
       ) : (
@@ -895,6 +1014,18 @@ export function BotAiExchangeInspectorContent({
             {formatSizeBadge(detail.responseChars, detail.responseEstTokens)}
           </span>
         </div>
+        {detail.httpHeaders?.affinity && (
+          <div className="og-ai-inspector__stat" data-testid="ai-inspector-affinity-stat">
+            <span className="og-ai-inspector__stat-label">Prompt-cache affinity</span>
+            <span
+              className="og-ai-inspector__stat-value mono"
+              data-testid="ai-inspector-affinity-status"
+              data-affinity-status={detail.httpHeaders.affinity.status}
+            >
+              {formatAffinityOverviewSummary(detail.httpHeaders.affinity)}
+            </span>
+          </div>
+        )}
       </div>
 
       <div

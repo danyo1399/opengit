@@ -156,6 +156,9 @@ export interface AiCustomModel {
   maxTokens?: number
 }
 
+/** Prompt-cache session affinity routing mode for OpenAI-compatible provider APIs. */
+export type AiPromptCacheAffinity = 'auto' | 'openai' | 'openrouter' | 'off'
+
 /** An AI provider configured inside opengit: either a built-in catalog provider or a custom endpoint. */
 export interface AiProviderConfig {
   /** Unique provider identifier (built-in catalog id, or custom slug). */
@@ -172,6 +175,8 @@ export interface AiProviderConfig {
   apiKey: string
   /** Optional extra HTTP headers sent with requests. */
   headers?: Record<string, string>
+  /** Optional prompt-cache session affinity mode (`'auto'` default, `'openai'`, `'openrouter'`, or `'off'`). */
+  promptCacheAffinity?: AiPromptCacheAffinity
   /** Custom models (required for custom endpoints; optional additions for built-in providers). */
   models: AiCustomModel[]
 }
@@ -181,6 +186,8 @@ export interface AiCatalogProvider {
   id: string
   name: string
   defaultBaseUrl?: string
+  /** True when at least one model on this built-in provider uses an OpenAI-compatible API supporting prompt-cache affinity. */
+  supportsPromptCacheAffinity?: boolean
   models: AgentModelInfo[]
 }
 

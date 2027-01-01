@@ -16,8 +16,10 @@ import {
   DEFAULT_AI_REASONING_EFFORT,
   effectiveAiReasoningEffort,
   effectivePiShellTool,
+  effectivePromptCacheAffinity,
   isChatModelDisabled,
   isExplicitModelRef,
+  isPromptCacheAffinityApi,
   isProviderUsable,
   modelReasoningLevels,
   modelRefKey,
@@ -25,6 +27,7 @@ import {
   parseModelRefKey,
   slugifyProviderId,
   validChatReasoningEffortSetting,
+  validPromptCacheAffinity,
   validReasoningEffort,
   validWindowsShellTool,
 } from '@shared/settings'
@@ -34,6 +37,7 @@ import type {
   AiCatalogRefreshStatus,
   AiCustomModel,
   AiModelRef,
+  AiPromptCacheAffinity,
   AiPromptOverrideKey,
   AiPromptOverrides,
   AiProviderConfig,
@@ -55,6 +59,24 @@ const PROTOCOL_OPTIONS: { value: AiApiProtocol; label: string; placeholderUrl: s
   { value: 'openai-responses', label: 'OpenAI Responses', placeholderUrl: 'https://api.openai.com/v1', placeholderModel: 'gpt-5' },
   { value: 'anthropic-messages', label: 'Anthropic', placeholderUrl: 'https://api.anthropic.com', placeholderModel: 'claude-sonnet-4-5' },
 ]
+
+const AFFINITY_OPTIONS: { value: AiPromptCacheAffinity; label: string }[] = [
+  { value: 'auto', label: 'Auto (recommended)' },
+  { value: 'openai', label: 'OpenAI-compatible' },
+  { value: 'openrouter', label: 'OpenRouter' },
+  { value: 'off', label: 'Off' },
+]
+
+/** Whether Preferences should show the prompt-cache affinity setting for this provider. */
+export function providerSupportsPromptCacheAffinity(
+  provider: Pick<AiProviderConfig, 'kind' | 'api'>,
+  catalog?: Pick<AiCatalogProvider, 'supportsPromptCacheAffinity'>,
+): boolean {
+  if (provider.kind === 'custom') {
+    return isPromptCacheAffinityApi(provider.api ?? 'openai-completions')
+  }
+  return Boolean(catalog?.supportsPromptCacheAffinity)
+}
 
 function protocolLabel(api: AiApiProtocol | undefined): string {
   return PROTOCOL_OPTIONS.find((item) => item.value === api)?.label ?? 'OpenAI-compatible'
@@ -245,7 +267,7 @@ function modelMatchesFilter(model: AiCustomModel, query: string): boolean {
   return model.id.toLowerCase().includes(needle) || (model.name ?? '').toLowerCase().includes(needle)
 }
 
-function ProviderCard({
+export function ProviderCard({
   provider,
   catalog,
   expanded,
@@ -272,6 +294,7 @@ function ProviderCard({
   }, [provider.headers])
 
   const usable = isProviderUsable(provider)
+  const showPromptCacheAffinity = providerSupportsPromptCacheAffinity(provider, catalog)
   const protocolMeta = PROTOCOL_OPTIONS.find((item) => item.value === (provider.api ?? 'openai-completions')) ?? PROTOCOL_OPTIONS[0]
   const builtinModelCount = catalog?.models.length ?? 0
   const customCount = provider.models.filter((m) => m.id.trim().length > 0).length
@@ -427,7 +450,15 @@ function ProviderCard({
                   <Select
                     aria-label="API protocol"
                     value={provider.api ?? 'openai-completions'}
-                    onChange={(event) => onChange({ ...provider, api: event.target.value as AiApiProtocol })}
+                    onChange={(event) => {
+                      const nextApi = event.target.value as AiApiProtocol
+                      if (isPromptCacheAffinityApi(nextApi)) {
+                        onChange({ ...provider, api: nextApi })
+                      } else {
+                        const { promptCacheAffinity: _cleared, ...rest } = provider
+                        onChange({ ...rest, api: nextApi })
+                      }
+                    }}
                     options={PROTOCOL_OPTIONS.map((item) => ({ value: item.value, label: item.label }))}
                   />
                 </div>
@@ -473,6 +504,30 @@ function ProviderCard({
               />
             </div>
           </div>
+
+          {showPromptCacheAffinity && (
+            <div className="og-pref__row" data-testid={`ai-affinity-row-${provider.id}`}>
+              <div className="og-pref__label">
+                <div>Prompt-cache affinity</div>
+                <div className="og-hint">
+                  Sends session affinity metadata to improve prompt-cache hits on compatible endpoints, with automatic fallback if rejected.
+                </div>
+              </div>
+              <div className="og-pref__control">
+                <Select
+                  aria-label="Prompt-cache affinity"
+                  data-testid={`ai-affinity-${provider.id}`}
+                  value={effectivePromptCacheAffinity(provider)}
+                  onChange={(event) => {
+                    const next = validPromptCacheAffinity(event.target.value)
+                    const { promptCacheAffinity: _previous, ...rest } = provider
+                    onChange(next && next !== 'auto' ? { ...rest, promptCacheAffinity: next } : rest)
+                  }}
+                  options={AFFINITY_OPTIONS}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="og-ai-card__section">
             <div className="og-ai-card__section-head">

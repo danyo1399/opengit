@@ -26,6 +26,7 @@ import {
 import type { MessageOrigin } from '../shared/agentChat'
 import { redact } from './logFile'
 import { sanitizeHttpDiagnostics } from './botAiHeaders'
+import { containsAffinityToken, sanitizeNonLazyAffinityError } from './promptCacheAffinity'
 
 const DATA_IMAGE_URI_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n\s]+)$/
 
@@ -309,14 +310,16 @@ export function elideBase64Images(
   return walk(value, new WeakSet<object>(), null)
 }
 
-/** Sanitize HTTP attempts: strictly keep only attempt index, numeric status (or null), timestamp, and redacted error. */
+/** Sanitize HTTP attempts: strictly keep only attempt index, numeric status (or null), timestamp, and redacted non-affinity error. */
 export function sanitizeHttpAttempts(attempts?: readonly BotAiExchangeAttempt[]): BotAiExchangeAttempt[] {
   if (!attempts || attempts.length === 0) return []
   return attempts.slice(0, BOT_AI_EXCHANGE_MAX_HTTP_ATTEMPTS).map((item, idx) => {
     const record = item && typeof item === 'object' ? item : ({} as BotAiExchangeAttempt)
     const status = typeof record.status === 'number' && Number.isFinite(record.status) ? Math.floor(record.status) : null
     const at = typeof record.at === 'number' && Number.isFinite(record.at) ? Math.floor(record.at) : Date.now()
-    const error = typeof record.error === 'string' && record.error.trim() ? redact(record.error.trim()) : undefined
+    const rawError = typeof record.error === 'string' && record.error.trim() ? redact(record.error.trim()) : undefined
+    // Never retain affinity field/header rejection text in summary-visible httpStatuses[].error.
+    const error = rawError && !containsAffinityToken(rawError) ? rawError : undefined
     return {
       attempt: typeof record.attempt === 'number' && record.attempt > 0 ? Math.floor(record.attempt) : idx + 1,
       status,
@@ -375,7 +378,9 @@ export function prepareBotAiExchangeInsert(input: BuildBotAiExchangeInput): Prep
       : Math.max(0, completedAt - createdAt)
 
   const redactedError =
-    typeof input.error === 'string' && input.error.trim() ? redact(input.error.trim()) : null
+    typeof input.error === 'string' && input.error.trim()
+      ? sanitizeNonLazyAffinityError(redact(input.error.trim()))
+      : null
 
   let triggerJson: string | null = null
   try {

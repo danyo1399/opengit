@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   addLiveServerRoot,
+  AI_PROMPT_CACHE_AFFINITY_MODES,
   AUTO_FETCH_INTERVALS,
+  DEFAULT_AI_PROMPT_CACHE_AFFINITY,
   DEFAULT_AI_WINDOWS_SHELL_TOOL,
   DEFAULT_BOTS_SETTINGS,
   DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
@@ -9,7 +11,9 @@ import {
   DEFAULT_USER_CONTEXT_SETTINGS,
   DEFAULT_USER_CONTEXT_TIMEZONE,
   effectivePiShellTool,
+  effectivePromptCacheAffinity,
   findLiveServerRoots,
+  isPromptCacheAffinityApi,
   listIanaTimezones,
   LIVE_SERVER_PREFERRED_PORT,
   liveServerInstanceKey,
@@ -29,6 +33,7 @@ import {
   USER_CONTEXT_ABOUT_MAX_CHARS,
   USER_CONTEXT_NAME_MAX_CHARS,
   validAutoFetchInterval,
+  validPromptCacheAffinity,
   validWindowsShellTool,
 } from '@shared/settings'
 
@@ -661,5 +666,110 @@ describe('notification category settings', () => {
       routineSuccess: false,
       automatedCompletions: true,
     })
+  })
+})
+
+describe('AI provider promptCacheAffinity settings', () => {
+  it('validates allowed affinity modes, API eligibility, and default fallback to auto', () => {
+    expect(DEFAULT_AI_PROMPT_CACHE_AFFINITY).toBe('auto')
+    expect(AI_PROMPT_CACHE_AFFINITY_MODES).toEqual(['auto', 'openai', 'openrouter', 'off'])
+
+    for (const mode of AI_PROMPT_CACHE_AFFINITY_MODES) {
+      expect(validPromptCacheAffinity(mode)).toBe(mode)
+    }
+    expect(validPromptCacheAffinity('anthropic')).toBeUndefined()
+    expect(validPromptCacheAffinity('')).toBeUndefined()
+    expect(validPromptCacheAffinity(null)).toBeUndefined()
+    expect(validPromptCacheAffinity(123)).toBeUndefined()
+
+    expect(effectivePromptCacheAffinity(undefined)).toBe('auto')
+    expect(effectivePromptCacheAffinity({})).toBe('auto')
+    expect(effectivePromptCacheAffinity({ promptCacheAffinity: 'openai' })).toBe('openai')
+    expect(effectivePromptCacheAffinity({ promptCacheAffinity: 'openrouter' })).toBe('openrouter')
+    expect(effectivePromptCacheAffinity({ promptCacheAffinity: 'off' })).toBe('off')
+    expect(effectivePromptCacheAffinity({ promptCacheAffinity: 'invalid' as never })).toBe('auto')
+
+    expect(isPromptCacheAffinityApi('openai-completions')).toBe(true)
+    expect(isPromptCacheAffinityApi('openai-responses')).toBe(true)
+    expect(isPromptCacheAffinityApi('anthropic-messages')).toBe(false)
+    expect(isPromptCacheAffinityApi('google-generative-ai')).toBe(false)
+    expect(isPromptCacheAffinityApi('bedrock-converse-stream')).toBe(false)
+    expect(isPromptCacheAffinityApi('mistral-conversations')).toBe(false)
+    expect(isPromptCacheAffinityApi(undefined)).toBe(false)
+  })
+
+  it('normalizes and merges promptCacheAffinity across built-in and custom providers', () => {
+    const normalized = normalizeAiSettings({
+      providers: [
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-test',
+          promptCacheAffinity: 'off',
+          models: [],
+        },
+        {
+          id: 'proxy',
+          name: 'Proxy',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:4000/v1',
+          apiKey: '',
+          promptCacheAffinity: 'openrouter',
+          models: [{ id: 'm1' }],
+        },
+        {
+          id: 'bad',
+          name: 'Bad',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:4001/v1',
+          apiKey: '',
+          promptCacheAffinity: 'bogus',
+          models: [{ id: 'm2' }],
+        },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    })
+
+    expect(normalized.providers[0]?.promptCacheAffinity).toBe('off')
+    expect(normalized.providers[1]?.promptCacheAffinity).toBe('openrouter')
+    expect(normalized.providers[2]?.promptCacheAffinity).toBeUndefined()
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, {
+      ai: {
+        providers: [
+          {
+            id: 'proxy',
+            name: 'Proxy',
+            kind: 'custom',
+            enabled: true,
+            api: 'openai-completions',
+            baseUrl: 'http://127.0.0.1:4000/v1',
+            apiKey: '',
+            promptCacheAffinity: 'openai',
+            models: [{ id: 'm1' }],
+          },
+          {
+            id: 'invalid',
+            name: 'Invalid',
+            kind: 'custom',
+            enabled: true,
+            api: 'openai-completions',
+            baseUrl: 'http://127.0.0.1:4002/v1',
+            apiKey: '',
+            promptCacheAffinity: 'not-a-mode' as never,
+            models: [{ id: 'm2' }],
+          },
+        ],
+      },
+    })
+    expect(merged.ai.providers[0]?.promptCacheAffinity).toBe('openai')
+    expect(merged.ai.providers[1]?.promptCacheAffinity).toBeUndefined()
   })
 })

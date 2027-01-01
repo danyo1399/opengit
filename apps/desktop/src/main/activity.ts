@@ -7,6 +7,7 @@ import path from 'node:path'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
 import { aiExchangeSummaryToActivityEntry, type BotAiExchangeSummary } from '../shared/botAiExchanges'
 import { redact } from './logFile'
+import { containsAffinityToken, REDACTED_AFFINITY_ERROR_TEXT, sanitizeNonLazyAffinityError } from './promptCacheAffinity'
 
 /** How many lines are kept of each log. */
 const MAX = 1000
@@ -45,6 +46,17 @@ export function setExtendedActivityLog(value: boolean): void {
 
 export const isExtendedActivityLog = (): boolean => extended
 
+function sanitizeActivityError(raw: string | undefined): string {
+  if (!raw) return ''
+  return sanitizeNonLazyAffinityError(redact(raw)) ?? ''
+}
+
+function sanitizeActivityText(raw: string | undefined): string {
+  if (!raw) return ''
+  const redacted = redact(raw)
+  return containsAffinityToken(redacted) ? REDACTED_AFFINITY_ERROR_TEXT : redacted
+}
+
 function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
   if (entry.scope === 'bot') {
     const normalizedRepo = normalizeRepo(entry.repoPath)
@@ -57,7 +69,9 @@ function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
       repoPath: normalizedRepo,
       ...(botId ? { botId } : {}),
       ...(aiExchangeId ? { aiExchangeId } : {}),
-      error: entry.error ? redact(entry.error) : '',
+      label: sanitizeActivityText(entry.label),
+      detail: sanitizeActivityText(entry.detail),
+      error: sanitizeActivityError(entry.error),
       id: nextId++,
     }
     bots.push(line)
@@ -71,7 +85,9 @@ function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
     ...entry,
     scope,
     repoPath: normalizedRepo,
-    error: entry.error ? redact(entry.error) : '',
+    label: sanitizeActivityText(entry.label),
+    detail: sanitizeActivityText(entry.detail),
+    error: sanitizeActivityError(entry.error),
     id: nextId++,
   }
   const log = scope === 'application' ? application : repositories.get(normalizedRepo!) ?? []
@@ -174,7 +190,13 @@ export function hydrateBotActivityEntries(
   for (const summary of persistedSummaries) {
     if (!summary.id || liveExchangeIds.has(summary.id) || seenHydratedIds.has(summary.id)) continue
     seenHydratedIds.add(summary.id)
-    hydrated.push(aiExchangeSummaryToActivityEntry(summary, syntheticHydratedEntryId(summary.id)))
+    const entry = aiExchangeSummaryToActivityEntry(summary, syntheticHydratedEntryId(summary.id))
+    hydrated.push({
+      ...entry,
+      label: sanitizeActivityText(entry.label),
+      detail: sanitizeActivityText(entry.detail),
+      error: sanitizeActivityError(entry.error),
+    })
   }
   if (hydrated.length === 0) return [...liveEntries]
   return [...hydrated, ...liveEntries]

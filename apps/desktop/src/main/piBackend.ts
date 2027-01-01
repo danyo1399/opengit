@@ -31,8 +31,10 @@ import {
   DEFAULT_AI_SETTINGS,
   effectiveAiReasoningEffort,
   effectivePiShellTool,
+  effectivePromptCacheAffinity,
   isChatModelDisabled,
   isExplicitModelRef,
+  isPromptCacheAffinityApi,
   isProviderUsable,
   supportedReasoningLevels,
 } from '../shared/settings'
@@ -43,6 +45,7 @@ import type {
   AiCatalogRefreshStatus,
   AiCustomModel,
   AiModelRef,
+  AiPromptCacheAffinity,
   AiReasoningEffort,
   AiSettings,
   AiWindowsShellTool,
@@ -65,7 +68,13 @@ import type {
   RefreshModelCatalogOptions,
   SessionMcpConfig,
 } from './aiBackend'
-import type { BotAiExchangeAttempt, BotAiExchangeHttpDiagnostics, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
+import type {
+  BotAiExchangeAffinityDiagnostics,
+  BotAiExchangeAttempt,
+  BotAiExchangeHttpDiagnostics,
+  BotAiExchangeSource,
+  BotAiExchangeStatus,
+} from '../shared/botAiExchanges'
 import {
   extractOfferedToolNamesFromPayload,
   normalizeOfferedToolNames,
@@ -88,6 +97,17 @@ import {
   type SessionRequestCapture,
   type SessionStreamOptions,
 } from './botAiHeaders'
+import {
+  AFFINITY_SUPPRESSION_FILENAME,
+  containsAffinityToken,
+  createAffinitySuppressionStore,
+  mergePromptCacheAffinityCompat,
+  planRequestAffinity,
+  REDACTED_AFFINITY_ERROR_TEXT,
+  sanitizeNonLazyAffinityError,
+  withAffinityDisabledModel,
+  withAffinityDisabledOptions,
+} from './promptCacheAffinity'
 
 const log = logger('ai-backend')
 
@@ -223,7 +243,7 @@ const EXCLUDED_CATALOG_PROVIDERS: ReadonlySet<string> = new Set(['faux', 'radius
 
 /** Escape a literal header value so pi's config resolver never expands `$ENV` or executes `!cmd`. */
 function escapeLiteralConfigValue(value: string): string {
-  const escapedDollars = value.replace(/\$/g, '$$')
+  const escapedDollars = value.split('$').join('$$')
   return escapedDollars.startsWith('!') ? `$!${escapedDollars.slice(1)}` : escapedDollars
 }
 
@@ -279,6 +299,11 @@ interface RawModelLike {
   reasoning?: boolean
   thinkingLevelMap?: Partial<Record<AiReasoningEffort, string | null>>
   compat?: unknown
+  headers?: Record<string, string>
+  promptCache?: unknown
+  inputLimits?: unknown
+  samplingParams?: unknown
+  samplingParamsByThinkingLevel?: unknown
   api?: string
   baseUrl?: string
   contextWindow?: number
@@ -302,11 +327,25 @@ function toModelInfo(model: RawModelLike | undefined | null, providerNames: Read
 
 function customModelConfig(
   model: AiCustomModel,
-  defaults: { api?: string; baseUrl?: string },
+  defaults: {
+    providerKind: 'builtin' | 'custom'
+    api?: string
+    baseUrl?: string
+    affinityMode: AiPromptCacheAffinity
+  },
 ): NonNullable<ProviderConfig['models']>[number] {
   const reasoning = model.reasoning ?? false
   const thinkingLevelMap = reasoning ? customModelThinkingLevelMap(model) : undefined
   const hasExtendedEffort = Boolean(thinkingLevelMap?.xhigh || thinkingLevelMap?.max)
+  const existingCompat =
+    defaults.api === 'anthropic-messages' && hasExtendedEffort ? { forceAdaptiveThinking: true } : undefined
+  const compat = mergePromptCacheAffinityCompat({
+    providerKind: defaults.providerKind,
+    api: defaults.api,
+    mode: defaults.affinityMode,
+    baseUrl: defaults.baseUrl,
+    existingCompat,
+  })
   return {
     id: model.id.trim(),
     name: model.name?.trim() || model.id.trim(),
@@ -315,25 +354,42 @@ function customModelConfig(
     input: model.images ? ['text', 'image'] : ['text'],
     reasoning,
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-    ...(defaults.api === 'anthropic-messages' && hasExtendedEffort
-      ? { compat: { forceAdaptiveThinking: true } as never }
-      : {}),
+    ...(compat ? { compat: compat as never } : {}),
     contextWindow: model.contextWindow ?? 128_000,
     maxTokens: model.maxTokens ?? 16_384,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
 }
 
-function builtinModelToConfig(model: RawModelLike, baseUrl?: string): NonNullable<ProviderConfig['models']>[number] {
+function builtinModelToConfig(
+  model: RawModelLike,
+  options: { baseUrl?: string; affinityMode: AiPromptCacheAffinity },
+): NonNullable<ProviderConfig['models']>[number] {
+  const effectiveBaseUrl = options.baseUrl ?? model.baseUrl
+  const headers = escapeHeaders(model.headers)
+  const compat = mergePromptCacheAffinityCompat({
+    providerKind: 'builtin',
+    api: model.api,
+    mode: options.affinityMode,
+    baseUrl: effectiveBaseUrl,
+    existingCompat: model.compat,
+  })
   return {
     id: model.id,
     name: model.name || model.id,
     api: model.api as never,
-    baseUrl: baseUrl ?? model.baseUrl,
+    baseUrl: effectiveBaseUrl,
     input: (model.input?.includes('image') ? ['text', 'image'] : ['text']) as ('text' | 'image')[],
     reasoning: Boolean(model.reasoning),
     ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
-    ...(model.compat ? { compat: model.compat as never } : {}),
+    ...(compat ? { compat: compat as never } : {}),
+    ...(headers ? { headers } : {}),
+    ...(model.promptCache !== undefined ? { promptCache: model.promptCache as never } : {}),
+    ...(model.inputLimits !== undefined ? { inputLimits: model.inputLimits as never } : {}),
+    ...(model.samplingParams !== undefined ? { samplingParams: model.samplingParams as never } : {}),
+    ...(model.samplingParamsByThinkingLevel !== undefined
+      ? { samplingParamsByThinkingLevel: model.samplingParamsByThinkingLevel as never }
+      : {}),
     contextWindow: model.contextWindow ?? 128_000,
     maxTokens: model.maxTokens ?? 16_384,
     cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -432,11 +488,29 @@ function formatCompletionError(error: unknown): Error {
   if (error instanceof Error) {
     const cause = error.cause
     if (error.message === 'fetch failed' && cause instanceof Error) {
-      return new Error(`The AI endpoint could not be reached: ${cause.message}`)
+      const sanitizedCause = sanitizeNonLazyAffinityError(cause.message) ?? cause.message
+      return new Error(`The AI endpoint could not be reached: ${sanitizedCause}`)
+    }
+    const hasAffinityInName = typeof error.name === 'string' && containsAffinityToken(error.name)
+    const hasAffinityInMessage = typeof error.message === 'string' && containsAffinityToken(error.message)
+    const hasAffinityInStack = typeof error.stack === 'string' && containsAffinityToken(error.stack)
+    const hasAffinityInCause =
+      cause instanceof Error
+        ? containsAffinityToken(cause.message) || containsAffinityToken(cause.name)
+        : typeof cause === 'string' && containsAffinityToken(cause)
+    if (hasAffinityInName || hasAffinityInMessage || hasAffinityInStack || hasAffinityInCause) {
+      const safeMessage =
+        sanitizeNonLazyAffinityError(error.message) ?? REDACTED_AFFINITY_ERROR_TEXT
+      const sanitized = new Error(safeMessage)
+      if (!hasAffinityInName && error.name && error.name !== 'Error') {
+        sanitized.name = error.name
+      }
+      return sanitized
     }
     return error
   }
-  return new Error(String(error))
+  const raw = String(error)
+  return new Error(sanitizeNonLazyAffinityError(raw) ?? 'The AI request failed.')
 }
 
 interface AssistantMessageLike {
@@ -459,7 +533,7 @@ function extractAssistantResult(
   if (assistant.stopReason === 'error') {
     const detail = assistant.errorMessage?.trim() || 'The AI request failed.'
     if (detail === 'fetch failed') throw new Error('The AI endpoint could not be reached.')
-    throw new Error(detail)
+    throw new Error(sanitizeNonLazyAffinityError(detail) ?? 'The AI request failed.')
   }
 
   const text = assistant.content
@@ -753,10 +827,14 @@ export interface CreatePiBackendOptions {
 export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const runtimePlatform = options.platform ?? process.platform
   const modelsStore = createFileModelsStore(() => path.join(options.agentDir(), 'models-store.json'))
+  const affinitySuppressionStore = createAffinitySuppressionStore(() =>
+    path.join(options.agentDir(), AFFINITY_SUPPRESSION_FILENAME),
+  )
   let sdkPromise: Promise<PiSdk> | null = null
   let runtimePromise: Promise<ModelRuntime> | null = null
   let activeRuntime: ModelRuntime | null = null
   let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
+  let previousAppliedSettings: AiSettings | null = null
   let syncQueue: Promise<void> = Promise.resolve()
   let shutDown = false
   /** Monotonic counter incremented whenever `applySettingsToRuntime` mutates/refreshes the runtime. */
@@ -818,10 +896,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       const models = builtinCatalogModels.get(id) ?? []
       if (!meta.selectable || models.length === 0) continue
       const defaultBaseUrl = meta.defaultBaseUrl || models[0]?.baseUrl
+      const supportsPromptCacheAffinity = models.some((m) => isPromptCacheAffinityApi(m.api))
       catalog.push({
         id,
         name: meta.name,
         ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
+        supportsPromptCacheAffinity,
         models: models.map((m) => toModelInfo(m, builtinDisplayNames)!),
       })
     }
@@ -934,6 +1014,10 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     // from OpenGit's profile `agent-runtime/models-store.json`) before applying user overrides.
     captureBuiltinCatalog(runtime)
 
+    await affinitySuppressionStore.ensureLoaded().catch((error) => {
+      log.debug('failed to preload affinity suppression store', { error })
+    })
+
     await applySettingsToRuntime(runtime, currentSettings)
     if (shutDown) {
       if (activeRuntime === runtime) activeRuntime = null
@@ -990,20 +1074,35 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         const baseUrl = provider.baseUrl?.trim().replace(/\/+$/, '') || undefined
         const headers = escapeHeaders(provider.headers)
         const extraModels = provider.models.filter((m) => m.id.trim().length > 0)
+        const affinityMode = effectivePromptCacheAffinity(provider)
+        const hasAffinityOverride =
+          affinityMode !== 'auto' && baseModels.some((m) => isPromptCacheAffinityApi(m.api))
 
-        if (baseUrl || headers || extraModels.length > 0) {
+        if (baseUrl || headers || extraModels.length > 0 || hasAffinityOverride) {
           const config: ProviderConfig = {
             ...(baseUrl ? { baseUrl } : {}),
             ...(headers ? { headers } : {}),
           }
-          if (extraModels.length > 0) {
+          if (extraModels.length > 0 || hasAffinityOverride) {
             // `registerProvider` replaces the model list when `models` is provided,
             // so preserve the built-in catalog and merge user-added models on top.
             const defaultApi = baseModels[0]?.api
             const defaultBaseUrl = baseUrl ?? baseModels[0]?.baseUrl
             const merged = new Map<string, NonNullable<ProviderConfig['models']>[number]>()
-            for (const m of baseModels) merged.set(m.id, builtinModelToConfig(m, baseUrl))
-            for (const m of extraModels) merged.set(m.id.trim(), customModelConfig(m, { api: defaultApi, baseUrl: defaultBaseUrl }))
+            for (const m of baseModels) {
+              merged.set(m.id, builtinModelToConfig(m, { baseUrl, affinityMode }))
+            }
+            for (const m of extraModels) {
+              merged.set(
+                m.id.trim(),
+                customModelConfig(m, {
+                  providerKind: 'builtin',
+                  api: defaultApi,
+                  baseUrl: defaultBaseUrl,
+                  affinityMode,
+                }),
+              )
+            }
             config.models = [...merged.values()]
           }
           try {
@@ -1023,6 +1122,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         const models = provider.models.filter((m) => m.id.trim().length > 0)
         if (!baseUrl || models.length === 0) continue
         const api = provider.api ?? 'openai-completions'
+        const affinityMode = effectivePromptCacheAffinity(provider)
         // Keyless local servers (Ollama, LM Studio, etc.) still need a non-empty placeholder for SDK clients.
         nextKeys.set(provider.id, provider.apiKey.trim() || 'unused')
         const headers = escapeHeaders(provider.headers)
@@ -1032,7 +1132,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             baseUrl,
             api,
             ...(headers ? { headers } : {}),
-            models: models.map((m) => customModelConfig(m, { api, baseUrl })),
+            models: models.map((m) =>
+              customModelConfig(m, {
+                providerKind: 'custom',
+                api,
+                baseUrl,
+                affinityMode,
+              }),
+            ),
           })
           nextRegistered.add(provider.id)
           nextActive.add(provider.id)
@@ -1049,6 +1156,27 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     credentialStore.replace(nextKeys)
     await runtime.refresh({ allowNetwork: false })
+
+    const builtinDefaultBaseUrls = new Map<string, string>()
+    const builtinModelApis = new Map<string, Map<string, string>>()
+    for (const [providerId, meta] of builtinProviderMeta) {
+      if (meta.defaultBaseUrl) builtinDefaultBaseUrls.set(providerId, meta.defaultBaseUrl)
+      const apiMap = new Map<string, string>()
+      for (const m of builtinCatalogModels.get(providerId) ?? []) {
+        if (m.api) apiMap.set(m.id, m.api)
+      }
+      builtinModelApis.set(providerId, apiMap)
+    }
+    await affinitySuppressionStore
+      .reconcileWithSettings(ai, previousAppliedSettings, {
+        defaultBaseUrls: builtinDefaultBaseUrls,
+        modelApis: builtinModelApis,
+      })
+      .catch((error) => {
+        log.debug('failed to reconcile affinity suppression store', { error })
+      })
+    previousAppliedSettings = ai
+
     appliedProvidersFingerprint = providersConfigFingerprint(ai.providers)
     runtimeSyncSeq++
   }
@@ -1474,6 +1602,142 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return rawModel
   }
 
+  function prepareSessionAffinityCapture(params: {
+    model: SessionModel
+    options: SessionStreamOptions
+    isCompaction: boolean
+    wrapBaseOptions?: (opts: SessionStreamOptions) => SessionStreamOptions
+    onAffinityDiagnostics?: (diagnostics: BotAiExchangeAffinityDiagnostics) => void
+  }): SessionRequestCapture {
+    const modelLike = params.model as unknown as RawModelLike | undefined
+    const providerConfig = modelLike?.provider
+      ? currentSettings.providers.find((p) => p.id === modelLike.provider)
+      : undefined
+    const mode = effectivePromptCacheAffinity(providerConfig)
+    const suppressionKey =
+      modelLike?.provider && modelLike?.id && isPromptCacheAffinityApi(modelLike.api)
+        ? {
+            providerId: modelLike.provider,
+            baseUrl: modelLike.baseUrl ?? '',
+            api: modelLike.api,
+            modelId: modelLike.id,
+          }
+        : null
+    const suppression = suppressionKey ? affinitySuppressionStore.lookup(suppressionKey, mode) : null
+    const plan = planRequestAffinity({
+      model: modelLike,
+      provider: providerConfig,
+      options: params.options,
+      isCompaction: params.isCompaction,
+      suppression,
+    })
+
+    const diagnostics: BotAiExchangeAffinityDiagnostics = {
+      ...plan.diagnostics,
+      ...(plan.diagnostics.affinityHeadersSent
+        ? { affinityHeadersSent: [...plan.diagnostics.affinityHeadersSent] }
+        : {}),
+    }
+    const publishDiagnostics = (): void => {
+      try {
+        params.onAffinityDiagnostics?.({
+          ...diagnostics,
+          ...(diagnostics.affinityHeadersSent ? { affinityHeadersSent: [...diagnostics.affinityHeadersSent] } : {}),
+        })
+      } catch {
+        // Diagnostics must never interfere with requests.
+      }
+    }
+    publishDiagnostics()
+
+    const wrapBase = params.wrapBaseOptions ?? ((opts: SessionStreamOptions) => opts)
+
+    if (plan.suppressRequest) {
+      return {
+        model: withAffinityDisabledModel(params.model as unknown as { api?: string; compat?: unknown }) as SessionModel,
+        options: wrapBase(withAffinityDisabledOptions(params.options)),
+      }
+    }
+
+    if (!plan.willSendAffinity) {
+      return {
+        model: params.model,
+        options: wrapBase(params.options),
+      }
+    }
+
+    // Wrap base transport options once per logical request so BotAiHttpCaptureRecorder
+    // records Attempt 1 and Attempt 2 cleanly on the same exchange without double-wrapping.
+    const baseWrappedOptions = wrapBase(params.options)
+    let attempt1HttpStatus: number | null = null
+    const recordAttempt1Status = (value: unknown): void => {
+      try {
+        const status =
+          value && typeof value === 'object' && 'status' in value
+            ? (value as { status?: unknown }).status
+            : null
+        if (typeof status === 'number' && Number.isFinite(status)) {
+          attempt1HttpStatus = Math.floor(status)
+        }
+      } catch {
+        // Best-effort status observation.
+      }
+    }
+
+    const baseFetch = baseWrappedOptions?.fetch ?? globalThis.fetch
+    const spyFetch: typeof fetch = function (this: unknown, input: unknown, init?: unknown) {
+      const result = Reflect.apply(baseFetch, this, [input, init]) as ReturnType<typeof fetch>
+      return Promise.resolve(result).then((response) => {
+        recordAttempt1Status(response)
+        return response
+      })
+    } as typeof fetch
+    const origOnResponse = baseWrappedOptions?.onResponse
+    const spyOnResponse = function (this: unknown, response: unknown, ...args: unknown[]) {
+      recordAttempt1Status(response)
+      return origOnResponse ? Reflect.apply(origOnResponse, this, [response, ...args]) : undefined
+    }
+
+    const attempt1Options: SessionStreamOptions = {
+      ...(baseWrappedOptions ?? {}),
+      fetch: spyFetch,
+      onResponse: spyOnResponse as NonNullable<SessionStreamOptions>['onResponse'],
+    }
+
+    return {
+      model: params.model,
+      options: attempt1Options,
+      fallback: {
+        getAttempt1HttpStatus: () => attempt1HttpStatus,
+        prepareRetry: (origModel) => ({
+          model: withAffinityDisabledModel(origModel as unknown as { api?: string; compat?: unknown }) as SessionModel,
+          options: withAffinityDisabledOptions(baseWrappedOptions),
+        }),
+        onFallbackTriggered: (match) => {
+          diagnostics.reason = match.httpStatus === 422 ? 'rejected_422' : 'rejected_400'
+          diagnostics.matchedToken = match.matchedToken
+          diagnostics.rejectedStatus = match.httpStatus
+          diagnostics.retriedWithoutAffinity = true
+          diagnostics.learnedSuppression = true
+          diagnostics.status = 'fallback_failed'
+          publishDiagnostics()
+          if (plan.key) {
+            void affinitySuppressionStore.record({
+              ...plan.key,
+              mode: plan.mode,
+              httpStatus: match.httpStatus,
+              matchedToken: match.matchedToken,
+            })
+          }
+        },
+        onFallbackSettled: (succeeded) => {
+          diagnostics.status = succeeded ? 'fallback_succeeded' : 'fallback_failed'
+          publishDiagnostics()
+        },
+      },
+    }
+  }
+
   async function complete(req: AiCompleteOptions): Promise<AiCompleteResult> {
     const runtime = await ensureRuntime()
     const rawModel = requireRawModel(runtime, req.model)
@@ -1507,6 +1771,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const httpCapture = trace
       ? new BotAiHttpCaptureRecorder(httpCaptureTarget, () => isFullCaptureEnabled(trace.sink))
       : null
+    if (httpCapture && captureHttpHeaders) {
+      const providerConfig = currentSettings.providers.find((p) => p.id === rawModel.provider)
+      const completeAffinityPlan = planRequestAffinity({
+        model: rawModel,
+        provider: providerConfig,
+        options: {},
+        isCompaction: false,
+      })
+      httpCapture.setAffinity(completeAffinityPlan.diagnostics)
+    }
     const observingFetch =
       httpCapture && shouldObserveHttpFetch(rawModel.api, captureHttpHeaders)
         ? httpCapture.wrapFetch(globalThis.fetch)
@@ -1514,35 +1788,43 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     let assistant: unknown = null
     let thrownError: unknown = null
 
+    const completeModel = isPromptCacheAffinityApi(rawModel.api)
+      ? withAffinityDisabledModel(rawModel as RawModelLike & { headers?: Record<string, string | null> })
+      : rawModel
+    const completeBaseOptions: SessionStreamOptions = {
+      signal: AbortSignal.timeout(timeoutMs),
+      maxRetries: 0,
+      ...(reasoning ? { reasoning } : {}),
+      ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
+      ...(observingFetch ? { fetch: observingFetch } : {}),
+      ...(trace
+        ? {
+            onPayload: (payload: unknown) => {
+              try {
+                providerPayload = safeTraceClone(payload)
+              } catch {
+                // Read-only capture must never interfere with the request.
+              }
+              return undefined
+            },
+            onResponse: (response: { status?: unknown; headers?: unknown }) => {
+              httpCapture?.onResponse(response)
+            },
+          }
+        : {}),
+    }
+    const completeOptions = isPromptCacheAffinityApi(rawModel.api)
+      ? withAffinityDisabledOptions(completeBaseOptions)
+      : completeBaseOptions
+
     try {
       assistant = await runtime.completeSimple(
-        rawModel as never,
+        completeModel as never,
         {
           systemPrompt: req.system,
           messages: [{ role: 'user', content: userContent, timestamp: startedAt }],
         },
-        {
-          signal: AbortSignal.timeout(timeoutMs),
-          maxRetries: 0,
-          ...(reasoning ? { reasoning } : {}),
-          ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
-          ...(observingFetch ? { fetch: observingFetch } : {}),
-          ...(trace
-            ? {
-                onPayload: (payload: unknown) => {
-                  try {
-                    providerPayload = safeTraceClone(payload)
-                  } catch {
-                    // Read-only capture must never interfere with the request.
-                  }
-                  return undefined
-                },
-                onResponse: (response: { status?: unknown; headers?: unknown }) => {
-                  httpCapture?.onResponse(response)
-                },
-              }
-            : {}),
-        },
+        completeOptions,
       )
     } catch (error) {
       thrownError = formatCompletionError(error)
@@ -1682,12 +1964,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const thinkingLevel = resolveReasoningForModel(rawModel, req.reasoningEffort)
     const temperature = req.temperature
     const sessionRuntime = createSessionModelRuntime(runtime, {
-      transformRequest: (_model, _context, options) => ({
-        options:
-          temperature !== undefined && !rawModel.reasoning
-            ? { ...options, temperature }
-            : options,
-      }),
+      transformRequest: (model, _context, streamOptions) =>
+        prepareSessionAffinityCapture({
+          model,
+          options:
+            temperature !== undefined && !rawModel.reasoning
+              ? { ...streamOptions, temperature }
+              : streamOptions,
+          isCompaction: false,
+        }),
     })
     const { session: agent } = await sdk.createAgentSession({
       cwd: req.cwd,
@@ -2214,12 +2499,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const sessionRuntime = createSessionModelRuntime(runtime, {
       transformRequest: prepareBotSessionRequest,
     })
+    let liveAgent: Awaited<ReturnType<typeof sdk.createAgentSession>>['session'] | undefined
     let agent: Awaited<ReturnType<typeof sdk.createAgentSession>>['session']
     try {
       ;({ session: agent } = await sdk.createAgentSession({
         cwd: sessionOptions.cwd,
         agentDir,
-        modelRuntime: traceSink ? sessionRuntime : runtime,
+        modelRuntime: sessionRuntime,
         ...(customTools.length > 0 ? { customTools } : {}),
         settingsManager,
         resourceLoader,
@@ -2227,6 +2513,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         ...(explicitInitialThinking !== undefined ? { thinkingLevel: explicitInitialThinking } : {}),
         sessionManager,
       }))
+      liveAgent = agent
     } catch (error) {
       if (forkSource) {
         const forkedFile = sessionManager.getSessionFile()
@@ -2423,8 +2710,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
 
       // Compaction calls streamFunction directly without the Agent context hooks.
-      // The per-session runtime Proxy observes those calls without replacing the
-      // SDK-marked stream function or its credential-resolution semantics.
+      // The per-session runtime Proxy enforces prompt-cache affinity policy,
+      // strict fallback, compaction omission, and (for bot sessions) read-only trace capture.
       function prepareBotSessionRequest(
         model: SessionModel,
         context: SessionContext,
@@ -2432,14 +2719,33 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       ): SessionRequestCapture {
         const modelLike = model as unknown as RawModelLike | undefined
         const isCompactionCall =
-          agent.isCompacting ||
+          Boolean(liveAgent?.isCompacting) ||
           (streamOptions?.cacheRetention === 'none' && !streamOptions?.onPayload)
         if (!isCompactionCall) {
-          if (!traceEnabled()) return { options: streamOptions }
+          if (!traceEnabled()) {
+            return prepareSessionAffinityCapture({
+              model,
+              options: streamOptions,
+              isCompaction: false,
+            })
+          }
           const exchange = pendingChatExchange ?? startPendingChatExchange(null)
-          return { options: withHttpCapture(exchange, streamOptions, modelLike?.api) }
+          const recorder = recorderFor(exchange)
+          return prepareSessionAffinityCapture({
+            model,
+            options: streamOptions,
+            isCompaction: false,
+            wrapBaseOptions: (opts) => withHttpCapture(exchange, opts, modelLike?.api),
+            onAffinityDiagnostics: (affinity) => recorder.setAffinity(affinity),
+          })
         }
-        if (!traceEnabled()) return { options: streamOptions }
+        if (!traceEnabled()) {
+          return prepareSessionAffinityCapture({
+            model,
+            options: streamOptions,
+            isCompaction: true,
+          })
+        }
         const clonedContext = safeTraceClone(context)
         const promptFingerprint = (() => {
           try {
@@ -2477,17 +2783,18 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             api: modelLike?.api ?? null,
             reasoningLevel:
               (typeof streamOptions?.reasoning === 'string' ? streamOptions.reasoning : null) ??
-              ((agent.thinkingLevel as string | undefined) ?? null),
+              ((liveAgent?.thinkingLevel as string | undefined) ?? null),
             promptFingerprint,
             activeLineage,
             modelPricing: extractModelPricing(modelLike),
           }
         }
 
+        const recorder = recorderFor(exchange)
         const origOnPayload = streamOptions?.onPayload
-        const wrappedOptions = withHttpCapture(
-          exchange,
-          {
+        const compactionCapture = prepareSessionAffinityCapture({
+          model,
+          options: {
             ...streamOptions,
             onPayload: async (payload: unknown, m: never) => {
               try {
@@ -2498,17 +2805,19 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
               return origOnPayload ? await origOnPayload(payload, m) : undefined
             },
           } as SessionStreamOptions,
-          modelLike?.api,
-        )
+          isCompaction: true,
+          wrapBaseOptions: (opts) => withHttpCapture(exchange, opts, modelLike?.api),
+          onAffinityDiagnostics: (affinity) => recorder.setAffinity(affinity),
+        })
 
         return {
-          options: wrappedOptions,
+          ...compactionCapture,
           onResult: (finalMsg: unknown): void => {
             try {
               const completedAt = Date.now()
               const msgLike = finalMsg as unknown as (AssistantMessageLike & Record<string, unknown>) | null
               const { status, error } = statusFromAssistantMessage(msgLike)
-              if (status === 'error' && agent.isCompacting) {
+              if (status === 'error' && liveAgent?.isCompacting) {
                 if (error && exchange.httpStatuses.length > 0) {
                   const last = exchange.httpStatuses[exchange.httpStatuses.length - 1]
                   if (last && !last.error) last.error = error
@@ -2677,13 +2986,21 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (!activeModel()) {
           throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
         }
-        await agent.prompt(message, images ? { images } : undefined)
+        try {
+          await agent.prompt(message, images ? { images } : undefined)
+        } catch (error) {
+          throw formatCompletionError(error)
+        }
       },
       async steer(message, images) {
         if (!activeModel()) {
           throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
         }
-        await agent.steer(message, images)
+        try {
+          await agent.steer(message, images)
+        } catch (error) {
+          throw formatCompletionError(error)
+        }
       },
       clearQueue() {
         clearingQueue = true
@@ -2753,6 +3070,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             tokensBefore: result.tokensBefore,
             ...(result.estimatedTokensAfter !== undefined ? { estimatedTokensAfter: result.estimatedTokensAfter } : {}),
           }
+        } catch (error) {
+          throw formatCompletionError(error)
         } finally {
           if (adjusted) {
             settingsManager.applyOverrides({ compaction: effective })

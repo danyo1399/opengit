@@ -43,6 +43,29 @@ export function timestamp(date: Date): string {
 /** Names of fields whose values are never written down. */
 const SECRET_KEY = /(token|password|passwd|secret|passphrase|api[-_]?key|authorization|credential|cookie|private[-_]?key|p256dh|vapid[-_]?private|push[-_]?endpoint|subscription[-_]?json|^auth$|^pat$|^key$)/i
 
+/** Prompt-cache affinity field/header names that must never appear in diagnostic logs. */
+const AFFINITY_LOG_KEY_RE =
+  /prompt_cache_key|x-session-affinity|x-client-request-id|x-session-id|(?<![a-z0-9_-])session[_-]id(?![a-z0-9_-])/i
+
+function scrubLogText(text: string): string {
+  const redacted = redact(text)
+  return AFFINITY_LOG_KEY_RE.test(redacted) ? '[redacted-affinity]' : redacted
+}
+
+function scrubLogStack(stack: string, forceHeaderScrub = false): string {
+  const redacted = redact(stack)
+  if (!forceHeaderScrub && !AFFINITY_LOG_KEY_RE.test(redacted)) return redacted
+  const lines = redacted.split('\n')
+  const firstFrameIdx = lines.findIndex((line) => /^\s+at\s+/.test(line))
+  if (firstFrameIdx > 0) {
+    const cleanFrames = lines
+      .slice(firstFrameIdx)
+      .map((line) => (AFFINITY_LOG_KEY_RE.test(line) ? '[redacted-affinity]' : line))
+    return ['[redacted-affinity]', ...cleanFrames].join('\n')
+  }
+  return '[redacted-affinity]'
+}
+
 /** Patterns of secrets in free text, each with what stands in for it. */
 const SECRET_TEXT: readonly [RegExp, string][] = [
   // https://user:token@host and https://token@host
@@ -96,30 +119,50 @@ export function summarize(value: unknown, limits: Partial<SummarizeLimits> = {})
     if (item === null || item === undefined) return item
     switch (typeof item) {
       case 'string':
-        return cut(redact(item), max.maxString)
+        return cut(scrubLogText(item), max.maxString)
       case 'number':
       case 'boolean':
         return item
       case 'bigint':
         return `${item}n`
-      case 'function':
-        return `[function ${(item as { name?: string }).name || 'anonymous'}]`
-      case 'symbol':
-        return item.toString()
+      case 'function': {
+        const rawName = (item as { name?: unknown }).name
+        const safeName =
+          typeof rawName === 'string' && rawName
+            ? cut(scrubLogText(rawName), max.maxString)
+            : 'anonymous'
+        return `[function ${safeName}]`
+      }
+      case 'symbol': {
+        const desc = item.description
+        return desc === undefined ? 'Symbol()' : `Symbol(${cut(scrubLogText(desc), max.maxString)})`
+      }
     }
     const object = item as object
     if (seen.has(object)) return '[circular]'
     if (depth >= max.maxDepth) return Array.isArray(object) ? `[array(${object.length})]` : '[object]'
     seen.add(object)
     if (object instanceof Error) {
-      const fields: Record<string, unknown> = { name: object.name, message: walk(object.message, depth + 1) }
+      const hasAffinityError =
+        (typeof object.name === 'string' && AFFINITY_LOG_KEY_RE.test(object.name)) ||
+        (typeof object.message === 'string' && AFFINITY_LOG_KEY_RE.test(object.message))
+      const fields: Record<string, unknown> = {
+        name: walk(object.name, depth + 1),
+        message: hasAffinityError ? '[redacted-affinity]' : walk(object.message, depth + 1),
+      }
       const json = (object as Error & { toJSON?: () => unknown }).toJSON?.()
       const own = json && typeof json === 'object' ? (json as Record<string, unknown>) : (object as unknown as Record<string, unknown>)
       for (const key of Object.keys(own)) {
         if (key === 'name' || key === 'message' || key === 'stack') continue
-        fields[key] = SECRET_KEY.test(key) ? '[redacted]' : walk(own[key], depth + 1)
+        const isAffinityKey = AFFINITY_LOG_KEY_RE.test(key)
+        const safeKey = isAffinityKey ? '[redacted-affinity]' : key
+        fields[safeKey] = SECRET_KEY.test(key) || isAffinityKey ? '[redacted]' : walk(own[key], depth + 1)
       }
-      if (object.stack) fields.stack = cut(redact(object.stack), 4000)
+      if (typeof object.stack === 'string' && object.stack) {
+        fields.stack = cut(scrubLogStack(object.stack, hasAffinityError), 4000)
+      } else if (object.stack !== undefined && typeof object.stack !== 'string') {
+        fields.stack = walk(object.stack, depth + 1)
+      }
       if (object.cause !== undefined) fields.cause = walk(object.cause, depth + 1)
       return fields
     }
@@ -136,7 +179,17 @@ export function summarize(value: unknown, limits: Partial<SummarizeLimits> = {})
     const keys = Object.keys(object)
     for (const key of keys.slice(0, max.maxKeys)) {
       const entry = (object as Record<string, unknown>)[key]
-      out[key] = SECRET_KEY.test(key) && entry !== '' && entry !== undefined && entry !== null && typeof entry !== 'boolean' && typeof entry !== 'number' ? '[redacted]' : walk(entry, depth + 1)
+      const isAffinityKey = AFFINITY_LOG_KEY_RE.test(key)
+      const safeKey = isAffinityKey ? '[redacted-affinity]' : key
+      out[safeKey] =
+        (SECRET_KEY.test(key) || isAffinityKey) &&
+        entry !== '' &&
+        entry !== undefined &&
+        entry !== null &&
+        typeof entry !== 'boolean' &&
+        typeof entry !== 'number'
+          ? '[redacted]'
+          : walk(entry, depth + 1)
     }
     if (keys.length > max.maxKeys) out['…'] = `+${keys.length - max.maxKeys} keys`
     return out
@@ -162,16 +215,23 @@ export function shapeOf(value: unknown): string {
  * in the message are written `\n`, and the context is JSON.
  */
 export function formatLine(date: Date, level: LogLevel, scope: string, message: string, context?: unknown): string {
-  const text = redact(message).replace(/\r?\n/g, '\\n')
+  const safeScope = scrubLogText(scope).replace(/\r?\n/g, '\\n')
+  const text = scrubLogText(message).replace(/\r?\n/g, '\\n')
   let tail = ''
   if (context !== undefined) {
     try {
       tail = ` ${JSON.stringify(summarize(context))}`
     } catch (error) {
-      tail = ` {"logError":${JSON.stringify(String(error))}}`
+      let errText: string
+      try {
+        errText = cut(scrubLogText(String(error)), DEFAULT_LIMITS.maxString)
+      } catch {
+        errText = '[unserializable error]'
+      }
+      tail = ` {"logError":${JSON.stringify(errText)}}`
     }
   }
-  return `${timestamp(date)} ${level.toUpperCase().padEnd(5)} [${scope}] ${text}${tail}\n`
+  return `${timestamp(date)} ${level.toUpperCase().padEnd(5)} [${safeScope}] ${text}${tail}\n`
 }
 
 // ---------------------------------------------------------------------------

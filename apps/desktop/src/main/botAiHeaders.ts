@@ -7,11 +7,23 @@ import type { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import {
   BOT_AI_EXCHANGE_MAX_HEADER_VALUE_CHARS,
   BOT_AI_EXCHANGE_MAX_HTTP_ATTEMPTS,
+  type BotAiExchangeAffinityDiagnostics,
+  type BotAiExchangeAffinityFormat,
+  type BotAiExchangeAffinityMode,
+  type BotAiExchangeAffinityReason,
+  type BotAiExchangeAffinityStatus,
   type BotAiExchangeAttempt,
   type BotAiExchangeHttpAttemptDiagnostics,
   type BotAiExchangeHttpDiagnostics,
 } from '../shared/botAiExchanges'
 import { redact } from './logFile'
+import {
+  AFFINITY_HEADER_NAMES,
+  AFFINITY_REJECTION_TOKENS,
+  createAffinityFallbackStream,
+  type AffinityRejectionMatch,
+  type AssistantStreamLike,
+} from './promptCacheAffinity'
 
 const REQUEST_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
   'session_id',
@@ -157,6 +169,81 @@ export function sanitizeHttpHeaders(input: unknown, kind: 'request' | 'response'
   return sanitized
 }
 
+const VALID_AFFINITY_STATUSES: ReadonlySet<string> = new Set([
+  'sent',
+  'omitted',
+  'disabled',
+  'suppressed',
+  'fallback_succeeded',
+  'fallback_failed',
+  'unsupported',
+])
+
+const VALID_AFFINITY_MODES: ReadonlySet<string> = new Set(['auto', 'openai', 'openrouter', 'off'])
+const VALID_AFFINITY_FORMATS: ReadonlySet<string> = new Set(['openai', 'openai-nosession', 'openrouter'])
+const VALID_AFFINITY_REASONS: ReadonlySet<string> = new Set([
+  'configured_off',
+  'learned_suppression',
+  'unsupported_api',
+  'no_session',
+  'compaction',
+  'auto_inactive',
+  'rejected_400',
+  'rejected_422',
+])
+
+/** Strictly sanitize persisted/emitted affinity diagnostics against closed enums and allowlists. */
+export function sanitizeAffinityDiagnostics(input: unknown): BotAiExchangeAffinityDiagnostics | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const rec = input as Record<string, unknown>
+  const status = typeof rec.status === 'string' && VALID_AFFINITY_STATUSES.has(rec.status)
+    ? (rec.status as BotAiExchangeAffinityStatus)
+    : null
+  const mode = typeof rec.mode === 'string' && VALID_AFFINITY_MODES.has(rec.mode)
+    ? (rec.mode as BotAiExchangeAffinityMode)
+    : null
+  if (!status || !mode) return undefined
+
+  const format = typeof rec.format === 'string' && VALID_AFFINITY_FORMATS.has(rec.format)
+    ? (rec.format as BotAiExchangeAffinityFormat)
+    : undefined
+  const reason = typeof rec.reason === 'string' && VALID_AFFINITY_REASONS.has(rec.reason)
+    ? (rec.reason as BotAiExchangeAffinityReason)
+    : undefined
+  const matchedToken =
+    typeof rec.matchedToken === 'string' && AFFINITY_REJECTION_TOKENS.has(rec.matchedToken.trim().toLowerCase())
+      ? rec.matchedToken.trim().toLowerCase()
+      : undefined
+  const rejectedStatus = rec.rejectedStatus === 400 || rec.rejectedStatus === 422 ? rec.rejectedStatus : undefined
+
+  let affinityHeadersSent: string[] | undefined
+  if (Array.isArray(rec.affinityHeadersSent)) {
+    const seen = new Set<string>()
+    const cleaned: string[] = []
+    for (const item of rec.affinityHeadersSent) {
+      if (typeof item !== 'string') continue
+      const lower = item.trim().toLowerCase()
+      if (!AFFINITY_HEADER_NAMES.has(lower) || seen.has(lower)) continue
+      seen.add(lower)
+      cleaned.push(lower)
+    }
+    affinityHeadersSent = cleaned
+  }
+
+  return {
+    status,
+    mode,
+    ...(format ? { format } : {}),
+    ...(typeof rec.promptCacheKeySent === 'boolean' ? { promptCacheKeySent: rec.promptCacheKeySent } : {}),
+    ...(affinityHeadersSent !== undefined ? { affinityHeadersSent } : {}),
+    ...(reason ? { reason } : {}),
+    ...(matchedToken ? { matchedToken } : {}),
+    ...(rejectedStatus !== undefined ? { rejectedStatus } : {}),
+    ...(typeof rec.retriedWithoutAffinity === 'boolean' ? { retriedWithoutAffinity: rec.retriedWithoutAffinity } : {}),
+    ...(typeof rec.learnedSuppression === 'boolean' ? { learnedSuppression: rec.learnedSuppression } : {}),
+  }
+}
+
 /** Validate persisted diagnostics before returning them through lazy detail IPC. */
 export function sanitizeHttpDiagnostics(input: unknown): BotAiExchangeHttpDiagnostics | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
@@ -175,10 +262,12 @@ export function sanitizeHttpDiagnostics(input: unknown): BotAiExchangeHttpDiagno
         ...(transport === 'fetch' || transport === 'onResponse' || transport === 'unavailable' ? { transport } : {}),
       }
     })
+    const affinity = sanitizeAffinityDiagnostics(record.affinity)
     return {
       version: 1,
       attempts,
       ...(record.unavailable === true || attempts.length === 0 ? { unavailable: true } : {}),
+      ...(affinity ? { affinity } : {}),
     }
   } catch {
     return null
@@ -372,6 +461,17 @@ export class BotAiHttpCaptureRecorder {
     this.active = false
   }
 
+  setAffinity(affinity: BotAiExchangeAffinityDiagnostics | undefined): void {
+    if (!this.captureEnabled() || !this.active) return
+    const sanitized = sanitizeAffinityDiagnostics(affinity)
+    if (!sanitized) return
+    if (!this.target.httpHeaders) {
+      this.target.httpHeaders = { version: 1, attempts: [], unavailable: true, affinity: sanitized }
+    } else {
+      this.target.httpHeaders.affinity = sanitized
+    }
+  }
+
   markUnavailable(): void {
     if (!this.captureEnabled() || !this.active) return
     if (!this.target.httpHeaders) {
@@ -437,8 +537,20 @@ function isCacheWarmingRequest(options: SessionStreamOptions | undefined): boole
   return candidate?.disableContinuation === true && candidate.maxTokens === 1
 }
 
+export interface SessionAffinityFallbackHooks {
+  prepareRetry: (
+    model: SessionModel,
+    options: SessionStreamOptions,
+  ) => { model: SessionModel; options: SessionStreamOptions }
+  getAttempt1HttpStatus: () => number | null
+  onFallbackTriggered?: (match: AffinityRejectionMatch, errorMessage: string) => void
+  onFallbackSettled?: (succeeded: boolean) => void
+}
+
 export interface SessionRequestCapture {
+  model?: SessionModel
   options?: SessionStreamOptions
+  fallback?: SessionAffinityFallbackHooks
   onResult?: (message: unknown) => void
   onError?: (error: unknown) => void
 }
@@ -484,11 +596,29 @@ export function createSessionModelRuntime(
       return cacheWarmingExecution.run(true, () => runtime.streamSimple(model, context, options))
     }
     const capture = transform(model, context, options)
+    const nextModel = capture?.model ?? model
     const nextOptions = capture?.options ?? options
+    if (capture?.fallback) {
+      const fallback = capture.fallback
+      return createAffinityFallbackStream({
+        signal: nextOptions?.signal,
+        startAttempt1: () =>
+          runtime.streamSimple(nextModel, context, nextOptions) as unknown as AssistantStreamLike | Promise<AssistantStreamLike>,
+        startAttempt2: () => {
+          const retry = fallback.prepareRetry(model, options)
+          return runtime.streamSimple(retry.model, context, retry.options) as unknown as AssistantStreamLike | Promise<AssistantStreamLike>
+        },
+        getAttempt1HttpStatus: fallback.getAttempt1HttpStatus,
+        onFallbackTriggered: fallback.onFallbackTriggered,
+        onFallbackSettled: fallback.onFallbackSettled,
+        onComplete: capture.onResult ? (message) => notify(capture.onResult, message) : undefined,
+        onError: capture.onError ? (error) => notify(capture.onError, error) : undefined,
+      }) as unknown as ReturnType<ModelRuntime['streamSimple']>
+    }
     let result: ReturnType<ModelRuntime['streamSimple']>
     try {
       // Bind to the target, not the Proxy, to guard recursive streamSimple calls.
-      result = runtime.streamSimple(model, context, nextOptions)
+      result = runtime.streamSimple(nextModel, context, nextOptions)
     } catch (error) {
       notify(capture?.onError, error)
       throw error
@@ -519,10 +649,29 @@ export function createSessionModelRuntime(
       return cacheWarmingExecution.run(true, () => runtime.completeSimple(model, context, options))
     }
     const capture = transform(model, context, options)
+    const nextModel = capture?.model ?? model
     const nextOptions = capture?.options ?? options
+    if (capture?.fallback) {
+      const fallback = capture.fallback
+      const fallbackStream = createAffinityFallbackStream({
+        signal: nextOptions?.signal,
+        startAttempt1: () =>
+          runtime.streamSimple(nextModel, context, nextOptions) as unknown as AssistantStreamLike | Promise<AssistantStreamLike>,
+        startAttempt2: () => {
+          const retry = fallback.prepareRetry(model, options)
+          return runtime.streamSimple(retry.model, context, retry.options) as unknown as AssistantStreamLike | Promise<AssistantStreamLike>
+        },
+        getAttempt1HttpStatus: fallback.getAttempt1HttpStatus,
+        onFallbackTriggered: fallback.onFallbackTriggered,
+        onFallbackSettled: fallback.onFallbackSettled,
+        onComplete: capture.onResult ? (message) => notify(capture.onResult, message) : undefined,
+        onError: capture.onError ? (error) => notify(capture.onError, error) : undefined,
+      })
+      return fallbackStream.result() as ReturnType<ModelRuntime['completeSimple']>
+    }
     let result: ReturnType<ModelRuntime['completeSimple']>
     try {
-      result = runtime.completeSimple(model, context, nextOptions)
+      result = runtime.completeSimple(nextModel, context, nextOptions)
     } catch (error) {
       notify(capture?.onError, error)
       throw error

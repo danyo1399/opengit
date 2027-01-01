@@ -6,6 +6,7 @@ import type {
   AiChatReasoningEffortSetting,
   AiCustomModel,
   AiModelRef,
+  AiPromptCacheAffinity,
   AiProviderConfig,
   AiReasoningEffort,
   AiSettings,
@@ -122,14 +123,19 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   if (windowsShellTool) ai.windowsShellTool = windowsShellTool
   else delete ai.windowsShellTool
   if (patch.ai?.providers !== undefined) {
-    ai.providers = ai.providers.map((provider) => ({
-      ...provider,
-      models: provider.models.map((model) => {
-        const reasoningLevels = normalizeCustomModelReasoningLevels(model.reasoning, model.reasoningLevels)
-        const { reasoningLevels: _previous, ...rest } = model
-        return reasoningLevels ? { ...rest, reasoningLevels } : rest
-      }),
-    }))
+    ai.providers = ai.providers.map((provider) => {
+      const promptCacheAffinity = validPromptCacheAffinity(provider.promptCacheAffinity)
+      const { promptCacheAffinity: _previousAffinity, ...providerRest } = provider
+      return {
+        ...providerRest,
+        ...(promptCacheAffinity ? { promptCacheAffinity } : {}),
+        models: provider.models.map((model) => {
+          const reasoningLevels = normalizeCustomModelReasoningLevels(model.reasoning, model.reasoningLevels)
+          const { reasoningLevels: _previous, ...rest } = model
+          return reasoningLevels ? { ...rest, reasoningLevels } : rest
+        }),
+      }
+    })
   }
   const agents: AgentSettings = {
     ...current.agents,
@@ -295,6 +301,36 @@ export function effectiveChatReasoningEffort(
   ai: Pick<AiSettings, 'reasoningEffort' | 'chatReasoningEffort'> | undefined,
 ): AiReasoningEffort {
   return validReasoningEffort(ai?.chatReasoningEffort) ?? effectiveAiReasoningEffort(ai)
+}
+
+/** Supported prompt-cache session affinity modes for OpenAI-compatible provider APIs. */
+export const AI_PROMPT_CACHE_AFFINITY_MODES: readonly AiPromptCacheAffinity[] = ['auto', 'openai', 'openrouter', 'off']
+
+/** Default prompt-cache session affinity mode when omitted or invalid. */
+export const DEFAULT_AI_PROMPT_CACHE_AFFINITY: AiPromptCacheAffinity = 'auto'
+
+const VALID_PROMPT_CACHE_AFFINITIES: ReadonlySet<string> = new Set(AI_PROMPT_CACHE_AFFINITY_MODES)
+
+/** OpenAI-compatible APIs that support prompt-cache session affinity settings. */
+const PROMPT_CACHE_AFFINITY_APIS: ReadonlySet<string> = new Set(['openai-completions', 'openai-responses'])
+
+/** Return a validated prompt-cache affinity mode, or undefined for missing/invalid values. */
+export function validPromptCacheAffinity(value: unknown): AiPromptCacheAffinity | undefined {
+  return typeof value === 'string' && VALID_PROMPT_CACHE_AFFINITIES.has(value)
+    ? (value as AiPromptCacheAffinity)
+    : undefined
+}
+
+/** Resolve the effective prompt-cache affinity mode for a provider, defaulting to `'auto'`. */
+export function effectivePromptCacheAffinity(
+  provider: Pick<AiProviderConfig, 'promptCacheAffinity'> | undefined,
+): AiPromptCacheAffinity {
+  return validPromptCacheAffinity(provider?.promptCacheAffinity) ?? DEFAULT_AI_PROMPT_CACHE_AFFINITY
+}
+
+/** Whether a Pi model API supports OpenAI prompt-cache session affinity configuration. */
+export function isPromptCacheAffinityApi(api: string | null | undefined): api is 'openai-completions' | 'openai-responses' {
+  return typeof api === 'string' && PROMPT_CACHE_AFFINITY_APIS.has(api)
 }
 
 /** Supported Pi SDK coding shell tool choices on Windows. */
@@ -597,6 +633,7 @@ function normalizeProvider(raw: unknown, decryptedKeys?: Record<string, string>)
   const apiKey = decryptedKeys?.[id] ?? (typeof item.apiKey === 'string' ? item.apiKey : '')
   const models = Array.isArray(item.models) ? item.models.map(normalizeCustomModel).filter((m): m is AiCustomModel => m !== null) : []
   const headers = normalizeHeaders(item.headers)
+  const promptCacheAffinity = validPromptCacheAffinity(item.promptCacheAffinity)
   return {
     id,
     name,
@@ -606,6 +643,7 @@ function normalizeProvider(raw: unknown, decryptedKeys?: Record<string, string>)
     ...(baseUrl ? { baseUrl } : {}),
     apiKey,
     ...(headers ? { headers } : {}),
+    ...(promptCacheAffinity ? { promptCacheAffinity } : {}),
     models,
   }
 }

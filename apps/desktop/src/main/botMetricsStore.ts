@@ -76,6 +76,7 @@ import {
 } from './botToolSkillMetricsStore'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 import { redact } from './logFile'
+import { sanitizeNonLazyAffinityError } from './promptCacheAffinity'
 
 export type {
   KnownBotToolDescriptor,
@@ -239,7 +240,9 @@ export interface BotMetricsStore {
 
 function sanitizeErrorMessage(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
-  const cleaned = redact(raw)
+  const scrubbed = sanitizeNonLazyAffinityError(redact(raw))
+  if (!scrubbed) return null
+  const cleaned = scrubbed
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -916,7 +919,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       messageCount: num(row.message_count),
       toolCount: num(row.tool_count),
       errorCategory: nullableStr(row.error_category),
-      errorMessage: nullableStr(row.error_message),
+      errorMessage: sanitizeErrorMessage(nullableStr(row.error_message)),
       inputTokens: inTok,
       outputTokens: num(row.output_tokens),
       cacheReadTokens: crTok,
@@ -3276,7 +3279,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           exchangeCount: exList.length,
           errorCount: dir?.errorCount ?? num(row.error_count),
           errorCategory: nullableStr(row.error_category),
-          errorMessage: nullableStr(row.error_message),
+          errorMessage: sanitizeErrorMessage(nullableStr(row.error_message)),
           directTokens: dir?.tokens ?? 0,
           directInputTokens: dir?.inTok ?? 0,
           directOutputTokens: dir?.outTok ?? 0,

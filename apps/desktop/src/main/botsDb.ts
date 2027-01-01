@@ -162,6 +162,8 @@ import {
   type BotTemplateProvenance,
 } from '../shared/botTemplates'
 import { sanitizeHttpDiagnostics } from './botAiHeaders'
+import { redact } from './logFile'
+import { containsAffinityToken, sanitizeNonLazyAffinityError } from './promptCacheAffinity'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
 import { createBotTemplatesDb, type BotTemplatesDb } from './botTemplatesDb'
 import { createBotTeamCardsDb, type BotTeamCardsDb } from './botTeamCardsDb'
@@ -854,12 +856,16 @@ function parseHttpStatusesJson(raw: unknown): BotAiExchangeAttempt[] {
     if (!Array.isArray(parsed)) return []
     return parsed
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
-      .map((item, idx) => ({
-        attempt: typeof item.attempt === 'number' && item.attempt > 0 ? Math.floor(item.attempt) : idx + 1,
-        status: typeof item.status === 'number' && Number.isFinite(item.status) ? Math.floor(item.status) : null,
-        at: typeof item.at === 'number' && Number.isFinite(item.at) ? Math.floor(item.at) : 0,
-        ...(typeof item.error === 'string' && item.error.trim() ? { error: item.error } : {}),
-      }))
+      .map((item, idx) => {
+        const rawError = typeof item.error === 'string' && item.error.trim() ? redact(item.error.trim()) : undefined
+        const error = rawError && !containsAffinityToken(rawError) ? rawError : undefined
+        return {
+          attempt: typeof item.attempt === 'number' && item.attempt > 0 ? Math.floor(item.attempt) : idx + 1,
+          status: typeof item.status === 'number' && Number.isFinite(item.status) ? Math.floor(item.status) : null,
+          at: typeof item.at === 'number' && Number.isFinite(item.at) ? Math.floor(item.at) : 0,
+          ...(error ? { error } : {}),
+        }
+      })
   } catch {
     return []
   }
@@ -909,7 +915,7 @@ function rowToAiExchangeSummary(row: Record<string, unknown>): BotAiExchangeSumm
     completedAt: Number(row.completed_at),
     durationMs: Math.max(0, Number(row.duration_ms ?? 0) || 0),
     httpStatuses: parseHttpStatusesJson(row.http_statuses_json),
-    error: typeof row.error === 'string' && row.error.length > 0 ? row.error : null,
+    error: typeof row.error === 'string' && row.error.length > 0 ? sanitizeNonLazyAffinityError(redact(row.error)) : null,
     messageCount: Math.max(0, Number(row.message_count ?? 0) || 0),
     toolCount: Math.max(0, Number(row.tool_count ?? 0) || 0),
     requestChars: Math.max(0, Number(row.request_chars ?? 0) || 0),
@@ -8034,6 +8040,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     },
     insertAiExchange(input, retention = {}) {
       return withTransaction(db, () => {
+        const sanitizedHttpStatuses = parseHttpStatusesJson(JSON.stringify(input.httpStatuses))
+        const sanitizedError =
+          typeof input.error === 'string' && input.error.length > 0
+            ? sanitizeNonLazyAffinityError(redact(input.error))
+            : null
         stmtInsertAiExchange.run(
           input.id,
           input.botId,
@@ -8048,12 +8059,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           Math.floor(input.createdAt),
           Math.floor(input.completedAt),
           Math.max(0, Math.round(input.durationMs)),
-          JSON.stringify(input.httpStatuses),
+          JSON.stringify(sanitizedHttpStatuses),
           input.httpHeadersJson ?? null,
           input.canonicalContextJson,
           input.providerPayloadJson,
           input.responseJson,
-          input.error,
+          sanitizedError,
           Math.max(0, Math.floor(input.messageCount)),
           Math.max(0, Math.floor(input.toolCount)),
           Math.max(0, Math.floor(input.requestChars)),
@@ -8086,8 +8097,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           createdAt: Math.floor(input.createdAt),
           completedAt: Math.floor(input.completedAt),
           durationMs: Math.max(0, Math.round(input.durationMs)),
-          httpStatuses: [...input.httpStatuses],
-          error: input.error,
+          httpStatuses: sanitizedHttpStatuses,
+          error: sanitizedError,
           messageCount: Math.max(0, Math.floor(input.messageCount)),
           toolCount: Math.max(0, Math.floor(input.toolCount)),
           requestChars: Math.max(0, Math.floor(input.requestChars)),

@@ -36,12 +36,55 @@ export interface BotAiExchangeHttpAttemptDiagnostics {
   transport?: 'fetch' | 'onResponse' | 'unavailable'
 }
 
+/** Prompt-cache affinity dispatch/suppression/fallback outcome for one exchange. */
+export type BotAiExchangeAffinityStatus =
+  | 'sent'
+  | 'omitted'
+  | 'disabled'
+  | 'suppressed'
+  | 'fallback_succeeded'
+  | 'fallback_failed'
+  | 'unsupported'
+
+/** Effective prompt-cache affinity mode configured on the provider for this exchange. */
+export type BotAiExchangeAffinityMode = 'auto' | 'openai' | 'openrouter' | 'off'
+
+/** Effective session-affinity header format when dispatched or configured. */
+export type BotAiExchangeAffinityFormat = 'openai' | 'openai-nosession' | 'openrouter'
+
+/** Structured reason explaining why affinity was omitted, suppressed, disabled, or retried. */
+export type BotAiExchangeAffinityReason =
+  | 'configured_off'
+  | 'learned_suppression'
+  | 'unsupported_api'
+  | 'no_session'
+  | 'compaction'
+  | 'auto_inactive'
+  | 'rejected_400'
+  | 'rejected_422'
+
+/** Sanitized prompt-cache affinity diagnostics stored alongside lazy-detail HTTP diagnostics. */
+export interface BotAiExchangeAffinityDiagnostics {
+  status: BotAiExchangeAffinityStatus
+  mode: BotAiExchangeAffinityMode
+  format?: BotAiExchangeAffinityFormat
+  promptCacheKeySent?: boolean
+  affinityHeadersSent?: string[]
+  reason?: BotAiExchangeAffinityReason
+  matchedToken?: string
+  rejectedStatus?: number
+  retriedWithoutAffinity?: boolean
+  learnedSuppression?: boolean
+}
+
 /** Lazy-detail-only HTTP diagnostics. Null means the exchange predates header capture. */
 export interface BotAiExchangeHttpDiagnostics {
   version: 1
   attempts: BotAiExchangeHttpAttemptDiagnostics[]
   /** True when no usable HTTP transport observation was available. */
   unavailable?: boolean
+  /** Optional sanitized prompt-cache affinity dispatch/suppression/fallback status. */
+  affinity?: BotAiExchangeAffinityDiagnostics
 }
 
 /** Replacement metadata stored in place of base64 image payloads. */
