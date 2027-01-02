@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   AGENTS,
   CUSTOM_AGENT,
+  MAX_AGENT_MODEL_LENGTH,
   MAX_SESSION_NAME_LENGTH,
   agentCommand,
   agentResumeCommand,
@@ -21,14 +22,22 @@ import {
   externalAttachmentDirs,
   findAgentByName,
   formatPromptWithAttachments,
+  getAgentTemplateCapabilities,
   inlineAttachmentMode,
   normalizeSessionName,
   sanitizeSessionNameInput,
   sessionNameError,
   shellQuote,
   taskSlug,
+  validateAgentLaunchOverrides,
   validateSessionName,
 } from '../src/shared/agents'
+import {
+  OPENCODE_REASONING_SUGGESTIONS,
+  buildOpenCodeConfigObject,
+  parseOpenCodeVariantToken,
+  resolveOpenCodeModelSelector,
+} from '../src/shared/opencodeConfig'
 import { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId } from '@renderer/ui/AgentIcon'
 import { agentTerminalLabel, sessionTip } from '@renderer/util/agentSession'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
@@ -1364,5 +1373,257 @@ describe('antigravityVersion semver parser and compatibility policy (issue #237)
       versionWarning: null,
       blockedReason: null,
     })
+  })
+})
+
+describe('OpenCode reasoning variants via provider/model#variant (issue #255)', () => {
+  it('declares OpenCode reasoningEffort capability with model-suffix mechanism, suggestions, and no strict values enum', () => {
+    const opencode = getAgentTemplateCapabilities('opencode')!
+    expect(opencode.reasoningEffort.supported).toBe(true)
+    expect(opencode.reasoningEffort.mechanism).toBe('model-suffix')
+    expect(opencode.reasoningEffort.suggestions).toEqual([
+      'low',
+      'medium',
+      'high',
+      'minimal',
+      'xhigh',
+      'max',
+      'none',
+      'thinking',
+    ])
+    expect(opencode.reasoningEffort.values).toBeUndefined()
+    expect(opencode.reasoningEffort.reason).toBeUndefined()
+
+    expect(getAgentTemplateCapabilities('claude')!.reasoningEffort.mechanism).toBe('flag')
+    expect(getAgentTemplateCapabilities('codex')!.reasoningEffort.mechanism).toBe('config')
+    expect(getAgentTemplateCapabilities('antigravity')!.reasoningEffort.mechanism).toBe('flag')
+    expect(getAgentTemplateCapabilities('pi')!.reasoningEffort.mechanism).toBe('flag')
+  })
+
+  it('parses, normalizes, and enforces precedence and validation rules on OpenCode selectors and variants', () => {
+    // Plain base model, embedded #variant, separate override, and default clearing.
+    expect(resolveOpenCodeModelSelector('  openai/gpt-5  ', '')).toEqual({
+      ok: true,
+      value: { baseModel: 'openai/gpt-5', variant: null, composedSelector: 'openai/gpt-5' },
+    })
+    expect(resolveOpenCodeModelSelector('  openai/gpt-5#high  ', '')).toEqual({
+      ok: true,
+      value: { baseModel: 'openai/gpt-5', variant: 'high', composedSelector: 'openai/gpt-5#high' },
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#low', '  xhigh  ')).toEqual({
+      ok: true,
+      value: { baseModel: 'openai/gpt-5', variant: 'xhigh', composedSelector: 'openai/gpt-5#xhigh' },
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#high', 'DEFAULT')).toEqual({
+      ok: true,
+      value: { baseModel: 'openai/gpt-5', variant: null, composedSelector: 'openai/gpt-5' },
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#Default', '')).toEqual({
+      ok: true,
+      value: { baseModel: 'openai/gpt-5', variant: null, composedSelector: 'openai/gpt-5' },
+    })
+    expect(resolveOpenCodeModelSelector('', 'default')).toEqual({
+      ok: true,
+      value: { baseModel: '', variant: null, composedSelector: null },
+    })
+
+    // Safe custom single-line variant tokens (letters, digits, -, _, ., :).
+    expect(resolveOpenCodeModelSelector('openai/gpt-6.1-sol', 'custom_tier-2.5:deep')).toEqual({
+      ok: true,
+      value: {
+        baseModel: 'openai/gpt-6.1-sol',
+        variant: 'custom_tier-2.5:deep',
+        composedSelector: 'openai/gpt-6.1-sol#custom_tier-2.5:deep',
+      },
+    })
+    expect(parseOpenCodeVariantToken('  custom-v1_2.3:pro  ')).toEqual({
+      ok: true,
+      variant: 'custom-v1_2.3:pro',
+    })
+
+    // Reject malformed # selectors, invalid variant chars, blank effective model + non-default variant, and > MAX_AGENT_MODEL_LENGTH.
+    expect(resolveOpenCodeModelSelector('#high', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#a#b', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5 #high', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5# high', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5#bad space', '')).toMatchObject({ ok: false, field: 'model' })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5', 'bad space')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5', 'high#extra')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5', 'high\nlow')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+    expect(resolveOpenCodeModelSelector('openai/gpt-5', 'high/low')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+    expect(resolveOpenCodeModelSelector('', 'high')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+
+    // Composed length enforcement at MAX_AGENT_MODEL_LENGTH (200).
+    const base195 = `p/${'a'.repeat(193)}`
+    expect(base195.length).toBe(195)
+    expect(resolveOpenCodeModelSelector(base195, 'high')).toMatchObject({ ok: true })
+    expect(resolveOpenCodeModelSelector(base195, 'xhigh')).toMatchObject({
+      ok: false,
+      field: 'reasoningEffort',
+    })
+    expect(resolveOpenCodeModelSelector(`${base195}#xhigh`, '')).toMatchObject({
+      ok: false,
+      field: 'model',
+    })
+    expect(MAX_AGENT_MODEL_LENGTH).toBe(200)
+
+    // validateAgentLaunchOverrides uses the shared helper for OpenCode and accepts custom tokens.
+    expect(validateAgentLaunchOverrides('opencode', { model: 'openai/gpt-5#low', reasoningEffort: 'custom_1:a-b.c' })).toEqual({
+      ok: true,
+      value: { model: 'openai/gpt-5', reasoningEffort: 'custom_1:a-b.c' },
+    })
+    expect(validateAgentLaunchOverrides('opencode', { model: 'openai/gpt-5#high' })).toEqual({
+      ok: true,
+      value: { model: 'openai/gpt-5', reasoningEffort: 'high' },
+    })
+    expect(validateAgentLaunchOverrides('opencode', { model: 'openai/gpt-5#high', reasoningEffort: 'default' })).toEqual({
+      ok: true,
+      value: { model: 'openai/gpt-5', reasoningEffort: '' },
+    })
+    expect(validateAgentLaunchOverrides('opencode', { model: '', reasoningEffort: 'high' })).toMatchObject({
+      ok: false,
+      code: 'invalid_input',
+    })
+    expect(validateAgentLaunchOverrides('opencode', { model: 'openai/gpt-5#' })).toMatchObject({
+      ok: false,
+      code: 'invalid_input',
+    })
+  })
+
+  it('composes OPENCODE_CONFIG_CONTENT via the shared helper across agentStatusArgs, launch, resume, quoting, and win32 prompt-file', () => {
+    const opencode = AGENTS.find((agent) => agent.id === 'opencode')!
+
+    // No variant -> compact config without agents block.
+    expect(buildOpenCodeConfigObject({ model: 'anthropic/claude-sonnet-4-5' })).toEqual({
+      model: 'anthropic/claude-sonnet-4-5',
+    })
+    expect(buildOpenCodeConfigObject({ model: 'anthropic/claude-sonnet-4-5#default' })).toEqual({
+      model: 'anthropic/claude-sonnet-4-5',
+    })
+    expect(buildOpenCodeConfigObject({ model: 'anthropic/claude-sonnet-4-5#high', reasoningEffort: 'DEFAULT' })).toEqual({
+      model: 'anthropic/claude-sonnet-4-5',
+    })
+
+    // Base model + separate variant -> root base model + agents.build.model.
+    expect(
+      buildOpenCodeConfigObject({
+        plugins: ['/path/to/plugin'],
+        model: 'openai/gpt-6.1-sol',
+        reasoningEffort: 'high',
+        instructionsFile: '/tmp/sys.md',
+        skillsDir: '/tmp/skills',
+      }),
+    ).toEqual({
+      plugins: ['/path/to/plugin'],
+      model: 'openai/gpt-6.1-sol',
+      agents: { build: { model: 'openai/gpt-6.1-sol#high' } },
+      instructions: ['/tmp/sys.md'],
+      skills: { paths: ['/tmp/skills'] },
+    })
+
+    // Embedded #variant directly in model applies via agents.build.model.
+    expect(agentCommand(opencode, 'Fix it', [], { model: 'openai/gpt-6.1-sol#high' })).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"openai/gpt-6.1-sol","agents":{"build":{"model":"openai/gpt-6.1-sol#high"}}}' opencode --standalone --prompt 'Fix it'`,
+    )
+
+    // Explicit separate variant overrides embedded #variant (never double-appends).
+    expect(
+      agentCommand(opencode, 'Fix it', [], { model: 'openai/gpt-6.1-sol#low', reasoningEffort: 'xhigh' }),
+    ).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"openai/gpt-6.1-sol","agents":{"build":{"model":"openai/gpt-6.1-sol#xhigh"}}}' opencode --standalone --prompt 'Fix it'`,
+    )
+
+    // Explicit default clears embedded #variant and restores compact model-only config.
+    expect(
+      agentCommand(opencode, 'Fix it', [], { model: 'openai/gpt-6.1-sol#high', reasoningEffort: 'default' }),
+    ).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"openai/gpt-6.1-sol"}' opencode --standalone --prompt 'Fix it'`,
+    )
+
+    // Single OPENCODE_CONFIG_CONTENT on buildSessionCommand & buildResumeSessionCommand with status hooks + instructions + skills.
+    const startWithHooks = buildSessionCommand(
+      { task: 'Ship feature', agent: 'opencode', command: '', setup: '' },
+      "/Users/o'reilly/App Support/opencode-status",
+      {
+        model: 'openai/gpt-6.1-sol#low',
+        reasoningEffort: 'custom_tier-2.5:deep',
+        systemPromptFile: "/tmp/o'reilly/prompt.md",
+        skillsDir: '/tmp/my skills',
+      },
+    )
+    expect(startWithHooks.match(/OPENCODE_CONFIG_CONTENT=/g)).toHaveLength(1)
+    expect(startWithHooks.match(/--standalone/g)).toHaveLength(1)
+    // Verify real POSIX shell parses the quoted OPENCODE_CONFIG_CONTENT JSON cleanly.
+    const parsedStartEnv = JSON.parse(
+      execFileSync('/bin/sh', ['-c', `${startWithHooks.split(' opencode ')[0]} /bin/sh -c 'printf %s "$OPENCODE_CONFIG_CONTENT"'`], {
+        encoding: 'utf8',
+      }),
+    )
+    expect(parsedStartEnv).toEqual({
+      plugins: ["/Users/o'reilly/App Support/opencode-status"],
+      model: 'openai/gpt-6.1-sol',
+      agents: { build: { model: 'openai/gpt-6.1-sol#custom_tier-2.5:deep' } },
+      instructions: ["/tmp/o'reilly/prompt.md"],
+      skills: { paths: ['/tmp/my skills'] },
+    })
+
+    const resumeWithHooks = buildResumeSessionCommand('opencode', 'ses_42', '/tmp/status', {
+      model: 'openai/gpt-6.1-sol',
+      reasoningEffort: 'high',
+      systemPromptFile: '/tmp/prompt.md',
+      skillsDir: '/tmp/skills',
+    })!
+    expect(resumeWithHooks.match(/OPENCODE_CONFIG_CONTENT=/g)).toHaveLength(1)
+    expect(resumeWithHooks.match(/--standalone/g)).toHaveLength(1)
+    expect(resumeWithHooks).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(resumeWithHooks).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#high"}}')
+    expect(resumeWithHooks).toContain('"instructions":["/tmp/prompt.md"]')
+    expect(resumeWithHooks).toContain('"skills":{"paths":["/tmp/skills"]}')
+    expect(resumeWithHooks).toContain("--session 'ses_42'")
+
+    // Resume without status hooks also emits OPENCODE_CONFIG_CONTENT with agents.build.model.
+    const resumeNoHooks = agentResumeCommand(opencode, 'ses_42', [], {
+      model: 'openai/gpt-6.1-sol',
+      reasoningEffort: 'thinking',
+    })
+    expect(resumeNoHooks).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"openai/gpt-6.1-sol","agents":{"build":{"model":"openai/gpt-6.1-sol#thinking"}}}' opencode --standalone --session 'ses_42'`,
+    )
+
+    // Existing win32 prompt-file/path quoting behavior remains intact when OpenCode variant is set.
+    const winCmd = buildSessionCommand(
+      {
+        task: 'Multi-line\nprompt',
+        agent: 'opencode',
+        command: '',
+        setup: '',
+        promptFile: "C:\\Users\\o'reilly\\prompt.txt",
+      },
+      undefined,
+      {
+        platform: 'win32',
+        model: 'openai/gpt-6.1-sol',
+        reasoningEffort: 'high',
+      },
+    )
+    expect(winCmd).toContain(`"agents":{"build":{"model":"openai/gpt-6.1-sol#high"}}`)
+    expect(winCmd).toContain(`--prompt (Get-Content -Raw -Encoding UTF8 'C:\\Users\\o''reilly\\prompt.txt')`)
+    expect(OPENCODE_REASONING_SUGGESTIONS.length).toBe(8)
   })
 })

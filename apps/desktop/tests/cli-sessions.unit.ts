@@ -638,6 +638,41 @@ describe('detail config formatting & transcript grouping', () => {
       config: { ...configured.config!, reasoningEffort: 'high' },
     }
     expect(formatLaunchConfigText(withReasoning)).toContain('Reasoning effort: high')
+
+    // OpenCode launch config normalization prevents duplicating #variant across model and reasoningEffort.
+    const capturedOpenCode = captureLaunchConfigForTerminal(
+      '/repos/demo',
+      {
+        harnessId: 'opencode',
+        hooks: 'opencode',
+        task: 'Review diff',
+        launch: {
+          agentName: 'OpenCode',
+          model: 'openai/gpt-6.1-sol#high',
+        },
+      },
+      '/profile/opencode-status',
+    )
+    expect(capturedOpenCode.model).toBe('openai/gpt-6.1-sol')
+    expect(capturedOpenCode.reasoningEffort).toBe('high')
+    expect(capturedOpenCode.launchCommand).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#high"}}')
+
+    // Legacy persisted OpenCode record with `#variant` embedded in `model` formats cleanly without duplicating `#variant`.
+    const legacyOpenCode: CliAgentRecord = {
+      ...configured,
+      harnessId: 'opencode',
+      config: {
+        ...configured.config!,
+        harnessId: 'opencode',
+        agentName: 'OpenCode',
+        model: 'openai/gpt-6.1-sol#xhigh',
+        reasoningEffort: undefined,
+      },
+    }
+    const legacyOpenCodeText = formatLaunchConfigText(legacyOpenCode)
+    expect(legacyOpenCodeText).toContain('  Model: openai/gpt-6.1-sol\n')
+    expect(legacyOpenCodeText).toContain('  Reasoning effort: xhigh\n')
+    expect(legacyOpenCodeText).not.toContain('Model: openai/gpt-6.1-sol#xhigh')
   })
 
   it('groups turns, merges initial-task into turn 1, pairs tool calls/results by toolCallId, computes thinking metadata, and attaches turn completion markers', () => {

@@ -17,8 +17,9 @@ export type FieldDef =
       type: 'text' | 'password'
       label?: string
       value?: string
-      placeholder?: string
-      hint?: string
+      placeholder?: string | ((values: FieldValues) => string)
+      hint?: string | ((values: FieldValues) => string)
+      suggestions?: readonly string[] | ((values: FieldValues) => readonly string[])
       className?: string
       /** Render in the monospace font. */
       mono?: boolean

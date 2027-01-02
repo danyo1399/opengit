@@ -328,6 +328,7 @@ async function createRuntimeHarness(options?: {
         ...currentAntigravityInfo,
       },
       { id: 'pi', name: 'pi', command: 'pi', available: installedSet.has('pi') },
+      { id: 'opencode', name: 'OpenCode', command: 'opencode', available: installedSet.has('opencode') },
       { id: 'cursor', name: 'Cursor', command: 'cursor-agent', available: installedSet.has('cursor') },
     ],
     agentPlugins: async () => [
@@ -787,6 +788,134 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(gitSync(h.repo.dir, ['branch', '--list', rejectedBranch]).trim()).toBe('')
     expect(existsSync(computeWorktreeFolder(h.repo.dir, rejectedBranch))).toBe(false)
     expect(h.terminal.sessions.size).toBe(terminalCount)
+  })
+
+  it('resolves OpenCode Preferences defaultModel inheritance, #variant precedence, validation before side effects, and resume parity', async () => {
+    const owner: CliAgentCaller = { kind: 'owner' }
+    const h = await createRuntimeHarness({
+      installedAgents: ['opencode'],
+      settingsPatch: {
+        agents: {
+          configs: {
+            opencode: { allowAllTools: false, defaultModel: 'openai/gpt-6.1-sol#low' },
+          },
+        },
+      },
+    })
+
+    // 1. Omitted model + omitted effort inherits Preferences defaultModel with embedded #low.
+    const inherited = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'opencode', task: 'Check default' },
+      owner,
+    )
+    const inheritedCmd = h.terminal.sessions.get(inherited.terminalId)?.startupCommands[0] ?? ''
+    expect(inheritedCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(inheritedCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#low"}}')
+    expect(inherited.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(inherited.config?.reasoningEffort).toBe('low')
+
+    // 2. Omitted model + explicit reasoningEffort inherits Preferences defaultModel and replaces embedded #low.
+    const inheritedOverride = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'opencode',
+        reasoningEffort: 'custom_tier-2.5:deep',
+      },
+      owner,
+    )
+    const inheritedOverrideCmd = h.terminal.sessions.get(inheritedOverride.terminalId)?.startupCommands[0] ?? ''
+    expect(inheritedOverrideCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(inheritedOverrideCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(inheritedOverride.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(inheritedOverride.config?.reasoningEffort).toBe('custom_tier-2.5:deep')
+
+    // 3. Omitted model + explicit 'default' clears embedded #low and omits agents block.
+    const clearedVariant = await h.runtime.startSession(
+      { repoPath: h.repo.dir, worktreePath: h.repo.dir, agent: 'opencode', reasoningEffort: 'DEFAULT' },
+      owner,
+    )
+    const clearedCmd = h.terminal.sessions.get(clearedVariant.terminalId)?.startupCommands[0] ?? ''
+    expect(clearedCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(clearedCmd).not.toContain('"agents":')
+    expect(clearedVariant.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(clearedVariant.config?.reasoningEffort).toBeUndefined()
+
+    // 4. Explicit blank model + non-default variant rejects invalid_input BEFORE creating worktree/branch/terminal!
+    const countBeforeReject = h.terminal.sessions.size
+    const blankModelBranch = 'opencode-blank-model-reject'
+    await expect(
+      h.runtime.startSession(
+        {
+          repoPath: h.repo.dir,
+          agent: 'opencode',
+          newWorktree: true,
+          newBranch: blankModelBranch,
+          model: '',
+          reasoningEffort: 'high',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(gitSync(h.repo.dir, ['branch', '--list', blankModelBranch]).trim()).toBe('')
+    expect(existsSync(computeWorktreeFolder(h.repo.dir, blankModelBranch))).toBe(false)
+    expect(h.terminal.sessions.size).toBe(countBeforeReject)
+
+    // 5. Manual resume preserves normalized base model + variant and passes agents.build.model on resume.
+    h.cliAgents.handleHookNote(inheritedOverride.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'OpenCode',
+      sessionId: 'ses_manual_1',
+    })
+    await h.runtime.stopSession(inheritedOverride.cliAgentId, {}, owner)
+    const resumed = await h.runtime.resumeSession({ cliAgentId: inheritedOverride.cliAgentId }, owner)
+    const resumeCmd = h.terminal.sessions.get(resumed.terminalId)?.startupCommands[0] ?? ''
+    expect(resumeCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(resumeCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(resumeCmd).toContain("--session 'ses_manual_1'")
+    expect(resumed.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(resumed.config?.reasoningEffort).toBe('custom_tier-2.5:deep')
+
+    // 6. Malformed saved Preferences defaultModel rejects invalid_input BEFORE worktree/terminal creation.
+    const hBadPrefs = await createRuntimeHarness({
+      installedAgents: ['opencode'],
+      settingsPatch: {
+        agents: {
+          configs: {
+            opencode: { allowAllTools: false, defaultModel: 'openai/gpt-6.1-sol#' },
+          },
+        },
+      },
+    })
+    const badPrefsBranch = 'opencode-bad-default-model'
+    await expect(
+      hBadPrefs.runtime.startSession(
+        { repoPath: hBadPrefs.repo.dir, agent: 'opencode', newWorktree: true, newBranch: badPrefsBranch },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(gitSync(hBadPrefs.repo.dir, ['branch', '--list', badPrefsBranch]).trim()).toBe('')
+    expect(existsSync(computeWorktreeFolder(hBadPrefs.repo.dir, badPrefsBranch))).toBe(false)
+    expect(hBadPrefs.terminal.sessions.size).toBe(0)
+
+    // 7. Unset Preferences defaultModel + omitted model + non-default variant rejects BEFORE side effects.
+    const hEmptyPrefs = await createRuntimeHarness({ installedAgents: ['opencode'] })
+    const noModelBranch = 'opencode-no-model-reject'
+    await expect(
+      hEmptyPrefs.runtime.startSession(
+        {
+          repoPath: hEmptyPrefs.repo.dir,
+          agent: 'opencode',
+          newWorktree: true,
+          newBranch: noModelBranch,
+          reasoningEffort: 'high',
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(gitSync(hEmptyPrefs.repo.dir, ['branch', '--list', noModelBranch]).trim()).toBe('')
+    expect(existsSync(computeWorktreeFolder(hEmptyPrefs.repo.dir, noModelBranch))).toBe(false)
+    expect(hEmptyPrefs.terminal.sessions.size).toBe(0)
   })
 
   it('supports existing checkout mode on main and linked worktree, rejects external paths and silent branch switches, and supports custom commands with {task}', async () => {

@@ -5,6 +5,7 @@
  * Must stay free of Node and DOM APIs.
  */
 import { findAgentById } from './agents'
+import { resolveDisplayModelAndEffort } from './opencodeConfig'
 import {
   cliAgentLifecycleState,
   normalizeCliAgentStatus,
@@ -143,10 +144,13 @@ export function formatLaunchConfigText(agent: CliAgentRecord): string {
   }
 
   const cfg = agent.config
+  const effectiveDisplay = resolveDisplayModelAndEffort(cfg.harnessId, cfg.model, cfg.reasoningEffort)
   lines.push('')
   lines.push('Launch configuration (frozen at creation):')
-  lines.push(`  Model: ${cfg.model ? redactCliConfigText(cfg.model) : 'Agent default'}`)
-  if (cfg.reasoningEffort) lines.push(`  Reasoning effort: ${redactCliConfigText(cfg.reasoningEffort)}`)
+  lines.push(`  Model: ${effectiveDisplay.model ? redactCliConfigText(effectiveDisplay.model) : 'Agent default'}`)
+  if (effectiveDisplay.reasoningEffort) {
+    lines.push(`  Reasoning effort: ${redactCliConfigText(effectiveDisplay.reasoningEffort)}`)
+  }
   lines.push(`  Allow all tools: ${cfg.allowAllTools ? 'Yes' : 'No'}`)
   if (cfg.resumed) lines.push('  Launch mode: Resumed session')
   if (cfg.hooksKind) {

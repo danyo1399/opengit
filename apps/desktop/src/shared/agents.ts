@@ -5,9 +5,15 @@
  */
 import { agentStatusArgs, type AgentHooks } from './agentStatus'
 import type { McpTransportType } from './mcp'
+import {
+  buildOpenCodeConfigObject,
+  MAX_OPENCODE_MODEL_LENGTH,
+  OPENCODE_REASONING_SUGGESTIONS,
+  resolveOpenCodeModelSelector,
+} from './opencodeConfig'
 
 /** Maximum length for a model identifier supplied to a CLI agent or template. */
-export const MAX_AGENT_MODEL_LENGTH = 200
+export const MAX_AGENT_MODEL_LENGTH = MAX_OPENCODE_MODEL_LENGTH
 
 export interface SessionAttachment {
   path: string
@@ -38,7 +44,12 @@ export interface AgentTemplateCapabilities {
   }
   reasoningEffort: {
     supported: boolean
+    /** How reasoning effort is passed to the harness (`flag`, `config` key, or OpenCode `model-suffix`). */
+    mechanism?: 'flag' | 'config' | 'model-suffix'
+    /** Strict allowlist for enum-validated harnesses; omitted for free-text harnesses like OpenCode. */
     values?: readonly string[]
+    /** Non-exhaustive UI suggestions for free-text harnesses (e.g. OpenCode `model-suffix`). */
+    suggestions?: readonly string[]
     flag?: string
     /** Codex-style `-c <key>="<value>"` config override key when no standalone flag exists. */
     configKey?: string
@@ -148,6 +159,7 @@ export const AGENTS: readonly AgentDef[] = [
       model: { supported: true, required: true, placeholder: 'e.g. sonnet or claude-sonnet-4-5' },
       reasoningEffort: {
         supported: true,
+        mechanism: 'flag',
         values: ['low', 'medium', 'high', 'xhigh', 'max'],
         flag: '--effort',
       },
@@ -212,6 +224,7 @@ export const AGENTS: readonly AgentDef[] = [
       model: { supported: true, required: true, placeholder: 'e.g. gpt-5.3-codex' },
       reasoningEffort: {
         supported: true,
+        mechanism: 'config',
         values: ['low', 'medium', 'high', 'xhigh'],
         configKey: 'model_reasoning_effort',
       },
@@ -249,6 +262,7 @@ export const AGENTS: readonly AgentDef[] = [
       model: { supported: true, required: true, placeholder: 'e.g. gemini-2.5-pro' },
       reasoningEffort: {
         supported: true,
+        mechanism: 'flag',
         values: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
         flag: '--effort',
       },
@@ -285,6 +299,7 @@ export const AGENTS: readonly AgentDef[] = [
       model: { supported: true, required: true, placeholder: 'e.g. openai/gpt-4o or sonnet:high' },
       reasoningEffort: {
         supported: true,
+        mechanism: 'flag',
         values: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         flag: '--thinking',
       },
@@ -313,12 +328,17 @@ export const AGENTS: readonly AgentDef[] = [
     hooks: 'opencode',
     attachMode: 'prompt-paths',
     allowAllToolsArgs: ['--auto'],
-    modelPlaceholder: 'e.g. anthropic/claude-sonnet-4-5',
+    modelPlaceholder: 'e.g. anthropic/claude-sonnet-4-5 or openai/gpt-5#high',
     templateCapabilities: {
-      model: { supported: true, required: true, placeholder: 'e.g. anthropic/claude-sonnet-4-5' },
+      model: {
+        supported: true,
+        required: true,
+        placeholder: 'e.g. anthropic/claude-sonnet-4-5 or openai/gpt-5#high',
+      },
       reasoningEffort: {
-        supported: false,
-        reason: 'OpenCode CLI does not provide a separate reasoning effort flag.',
+        supported: true,
+        mechanism: 'model-suffix',
+        suggestions: OPENCODE_REASONING_SUGGESTIONS,
       },
       systemPromptAddition: {
         supported: true,
@@ -427,6 +447,21 @@ export function validateAgentLaunchOverrides(
   if (/[\0-\x1f\x7f]/.test(model)) {
     return { ok: false, code: 'invalid_input', error: 'Model must be a single line without control characters.' }
   }
+
+  if (options.validateCapabilities !== false && agent?.templateCapabilities.reasoningEffort.mechanism === 'model-suffix') {
+    const resolved = resolveOpenCodeModelSelector(model, reasoningEffort, { maxLength: MAX_AGENT_MODEL_LENGTH })
+    if (!resolved.ok) {
+      return { ok: false, code: 'invalid_input', error: resolved.error }
+    }
+    return {
+      ok: true,
+      value: {
+        model: resolved.value.baseModel,
+        reasoningEffort: resolved.value.variant ?? '',
+      },
+    }
+  }
+
   if (model.length > MAX_AGENT_MODEL_LENGTH) {
     return {
       ok: false,
@@ -499,7 +534,7 @@ export function buildSessionCommand(
   const status = settings
     ? agentStatusArgs(agent?.hooks, settings, {
         model,
-        ...(isOpenCodeWithSettings ? { instructionsFile: systemPromptFile, skillsDir } : {}),
+        ...(isOpenCodeWithSettings ? { reasoningEffort, instructionsFile: systemPromptFile, skillsDir } : {}),
       })
     : { env: [], args: [] }
   const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
@@ -513,9 +548,9 @@ export function buildSessionCommand(
         allowAllTools: options?.allowAllTools,
         trustPaths: options?.trustPaths,
         antigravitySettingsFile: options?.antigravitySettingsFile,
-        // OpenCode's model, instructions, and skills are already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
+        // OpenCode's model, variant, instructions, and skills are already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
         model: isOpenCodeWithSettings ? undefined : model,
-        reasoningEffort,
+        reasoningEffort: isOpenCodeWithSettings ? undefined : reasoningEffort,
         systemPromptFile: isOpenCodeWithSettings ? undefined : systemPromptFile,
         skillsDir: isOpenCodeWithSettings ? undefined : skillsDir,
         mcpConfigFile,
@@ -561,7 +596,7 @@ export function buildResumeSessionCommand(
   const status = settings
     ? agentStatusArgs(agent.hooks, settings, {
         model,
-        ...(isOpenCodeWithSettings ? { instructionsFile: systemPromptFile, skillsDir } : {}),
+        ...(isOpenCodeWithSettings ? { reasoningEffort, instructionsFile: systemPromptFile, skillsDir } : {}),
       })
     : { env: [], args: [] }
   return [
@@ -572,7 +607,7 @@ export function buildResumeSessionCommand(
       antigravitySettingsFile: options?.antigravitySettingsFile,
       platform: options?.platform,
       model: isOpenCodeWithSettings ? undefined : model,
-      reasoningEffort,
+      reasoningEffort: isOpenCodeWithSettings ? undefined : reasoningEffort,
       systemPromptFile: isOpenCodeWithSettings ? undefined : systemPromptFile,
       skillsDir: isOpenCodeWithSettings ? undefined : skillsDir,
       mcpConfigFile,
@@ -743,19 +778,19 @@ function buildAgentTemplateEnvAndArgs(
   const mcpConfigFile = options.mcpConfigFile?.trim() ?? ''
 
   if (agent.id === 'opencode') {
-    const ocConfig: {
-      model?: string
-      instructions?: string[]
-      skills?: { paths: string[] }
-    } = {}
-    if (trimmedModel) ocConfig.model = trimmedModel
-    if (promptFile && agent.templateCapabilities.systemPromptAddition.mechanism === 'opencode-instructions-file') {
-      ocConfig.instructions = [promptFile]
-    }
-    if (skillsDir && agent.templateCapabilities.skills.mechanism === 'opencode-skills-paths') {
-      ocConfig.skills = { paths: [skillsDir] }
-    }
-    if (Object.keys(ocConfig).length > 0) {
+    const ocConfig = buildOpenCodeConfigObject({
+      model: trimmedModel || undefined,
+      reasoningEffort: trimmedEffort || undefined,
+      instructionsFile:
+        promptFile && agent.templateCapabilities.systemPromptAddition.mechanism === 'opencode-instructions-file'
+          ? promptFile
+          : undefined,
+      skillsDir:
+        skillsDir && agent.templateCapabilities.skills.mechanism === 'opencode-skills-paths'
+          ? skillsDir
+          : undefined,
+    })
+    if (ocConfig) {
       env.push(`OPENCODE_CONFIG_CONTENT=${shellQuote(JSON.stringify(ocConfig))}`)
       if (!extra.includes('--standalone')) {
         args.push('--standalone')

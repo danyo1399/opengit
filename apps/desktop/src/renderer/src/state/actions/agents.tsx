@@ -473,7 +473,10 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         label: 'Model',
         className: 'og-session-field--model',
         value: chosen === CUSTOM_AGENT ? '' : (defaultModelFor(chosen) ?? ''),
-        placeholder: 'Leave blank for agent default',
+        placeholder: (values) =>
+          values.agent === 'opencode'
+            ? 'e.g. anthropic/claude-sonnet-4-5 or openai/gpt-5#high'
+            : 'Leave blank for agent default',
         mono: true,
         shown: (values) => Boolean(findAgentById(String(values.agent))),
       },
@@ -490,7 +493,23 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
             ...(effort?.supported ? (effort.values ?? []).map((value) => ({ value, label: value })) : []),
           ]
         },
-        shown: (values) => Boolean(findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort.supported),
+        shown: (values) => {
+          const effort = findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort
+          return Boolean(effort?.supported && effort.mechanism !== 'model-suffix')
+        },
+      },
+      {
+        name: 'reasoningEffort',
+        type: 'text',
+        label: 'Reasoning level',
+        className: 'og-session-field--reasoning',
+        value: '',
+        placeholder: 'e.g. high (blank keeps #variant)',
+        mono: true,
+        suggestions: (values) =>
+          findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort.suggestions ?? [],
+        shown: (values) =>
+          findAgentById(String(values.agent))?.templateCapabilities.reasoningEffort.mechanism === 'model-suffix',
       },
       {
         name: 'command',

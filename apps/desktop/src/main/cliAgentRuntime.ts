@@ -29,6 +29,7 @@ import {
 import { generateWorkspaceName } from '../shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../shared/agentPluginAutoInstall'
 import { resumedAgentStatus, type AgentActivity, type AgentHooks, type CliAgentStartupState } from '../shared/agentStatus'
+import { resolveOpenCodeModelSelector } from '../shared/opencodeConfig'
 import {
   createAntigravityPtyReadinessDetector,
   detectAntigravityPtySignals,
@@ -1831,23 +1832,51 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const resolvedRepo = await resolveRepoTarget(input.repoPath)
     const agentSelection = await validateAgentSelection(effectiveAgentId, effectiveCustomCommand)
 
-    const overrideValidation = validateAgentLaunchOverrides(
-      agentSelection.harnessId,
-      { model: input.model, reasoningEffort: input.reasoningEffort },
-      { validateCapabilities: !templatePlan },
-    )
-    if (!overrideValidation.ok) {
-      throw new CliAgentRuntimeError(overrideValidation.code, overrideValidation.error)
-    }
-    const { model: modelOverride, reasoningEffort: reasoningOverride } = overrideValidation.value
-    if (templatePlan && (modelOverride || reasoningOverride)) {
-      throw new CliAgentRuntimeError(
-        'invalid_input',
-        'Templated launches do not accept per-launch model or reasoning overrides.',
+    const settings = await deps.app.getSettings()
+    let modelOverride = ''
+    let reasoningOverride = ''
+    if (templatePlan) {
+      const overrideValidation = validateAgentLaunchOverrides(
+        agentSelection.harnessId,
+        { model: input.model, reasoningEffort: input.reasoningEffort },
+        { validateCapabilities: false },
       )
+      if (!overrideValidation.ok) {
+        throw new CliAgentRuntimeError(overrideValidation.code, overrideValidation.error)
+      }
+      modelOverride = overrideValidation.value.model
+      reasoningOverride = overrideValidation.value.reasoningEffort
+      if (modelOverride || reasoningOverride) {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          'Templated launches do not accept per-launch model or reasoning overrides.',
+        )
+      }
+    } else {
+      const isOpenCode = agentSelection.harnessId === 'opencode'
+      if (isOpenCode && input.model !== undefined && typeof input.model !== 'string') {
+        throw new CliAgentRuntimeError('invalid_input', 'Model must be a string.')
+      }
+      // For OpenCode, resolve inherited Preferences defaultModel before selector/variant validation
+      // so omitted `model` + explicit `reasoningEffort` inherits a configured defaultModel, while
+      // explicit `model: ''` + non-default variant or a malformed saved defaultModel rejects cleanly
+      // before creating any worktree, terminal, or DB row.
+      const effectiveModelInput =
+        isOpenCode && input.model === undefined
+          ? (settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel ?? '')
+          : input.model
+      const overrideValidation = validateAgentLaunchOverrides(
+        agentSelection.harnessId,
+        { model: effectiveModelInput, reasoningEffort: input.reasoningEffort },
+        { validateCapabilities: true },
+      )
+      if (!overrideValidation.ok) {
+        throw new CliAgentRuntimeError(overrideValidation.code, overrideValidation.error)
+      }
+      modelOverride = overrideValidation.value.model
+      reasoningOverride = overrideValidation.value.reasoningEffort
     }
 
-    const settings = await deps.app.getSettings()
     const [worktrees, branches] = await Promise.all([
       deps.git.worktrees(resolvedRepo.mainRepoPath).catch(() => [] as Worktree[]),
       deps.git.branches(resolvedRepo.mainRepoPath).catch(() => [] as Branch[]),
@@ -2047,9 +2076,11 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const allowAllTools = Boolean(settings.agents?.configs?.[agentSelection.harnessId]?.allowAllTools)
     const model = templatePlan
       ? templatePlan.model
-      : input.model !== undefined
+      : agentSelection.harnessId === 'opencode'
         ? modelOverride || undefined
-        : settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
+        : input.model !== undefined
+          ? modelOverride || undefined
+          : settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
     const reasoningEffort = templatePlan ? (templatePlan.reasoningEffort ?? undefined) : reasoningOverride || undefined
     const sessionName =
       validatedSessionName.value ??
@@ -2835,12 +2866,19 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const allowAllTools = Boolean(settings.agents?.configs?.[known.id]?.allowAllTools)
     const displayName = preferredAgentName || known.name
     const resumedStatus = resumedAgentStatus()
-    const effectiveModel = frozenTemplatePlan
+    let effectiveModel = frozenTemplatePlan
       ? frozenTemplatePlan.model
       : (targetRecord?.config?.model ?? undefined)
-    const effectiveReasoningEffort = frozenTemplatePlan
+    let effectiveReasoningEffort = frozenTemplatePlan
       ? (frozenTemplatePlan.reasoningEffort ?? undefined)
       : (targetRecord?.config?.reasoningEffort ?? undefined)
+    if (!frozenTemplatePlan && known.id === 'opencode') {
+      const resolvedOpenCode = resolveOpenCodeModelSelector(effectiveModel, effectiveReasoningEffort)
+      if (resolvedOpenCode.ok) {
+        effectiveModel = resolvedOpenCode.value.baseModel || undefined
+        effectiveReasoningEffort = resolvedOpenCode.value.variant ?? undefined
+      }
+    }
 
     const winAntigravitySettings =
       known.id === 'antigravity' && platform === 'win32' && allowAllTools

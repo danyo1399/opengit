@@ -8,6 +8,7 @@ import type { AgentActivity, AgentHooks, CliAgentStartupState } from './agentSta
 import type { AgentVersionStatus } from './antigravityVersion'
 import { CUSTOM_AGENT, findAgentById, normalizeSessionName, type SessionAttachment } from './agents'
 import type { CliAgentTemplateProvenance } from './cliAgentTemplates'
+import { resolveOpenCodeModelSelector } from './opencodeConfig'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
 
 export const CLI_AGENT_STREAM_KIND = 'cli_agent'
@@ -556,11 +557,22 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     input.agentName?.trim() ||
     known?.name ||
     (parsedCustom.customCommand ? attachmentFileName(parsedCustom.customCommand) : harnessId)
-  const model = typeof input.model === 'string' && input.model.trim() ? redactCliConfigText(input.model.trim()) : null
-  const reasoningEffort =
+  const rawModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : null
+  const rawReasoningEffort =
     typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()
       ? input.reasoningEffort.trim()
       : null
+  let normalizedModel = rawModel
+  let normalizedReasoningEffort = rawReasoningEffort
+  if (harnessId === 'opencode') {
+    const resolved = resolveOpenCodeModelSelector(rawModel, rawReasoningEffort)
+    if (resolved.ok) {
+      normalizedModel = resolved.value.baseModel || null
+      normalizedReasoningEffort = resolved.value.variant
+    }
+  }
+  const model = normalizedModel ? redactCliConfigText(normalizedModel) : null
+  const reasoningEffort = normalizedReasoningEffort ? redactCliConfigText(normalizedReasoningEffort) : null
   const setupCommands = (input.setupCommands ?? [])
     .map((line) => line.trim())
     .filter(Boolean)

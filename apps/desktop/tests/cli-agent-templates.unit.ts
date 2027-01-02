@@ -487,7 +487,13 @@ describe('CLI Agent Templates — shared capability matrix, validators & selecto
     expect(pi.mcp).toMatchObject({ supported: false, strictIsolation: false })
 
     const opencode = getAgentTemplateCapabilities('opencode')!
-    expect(opencode.reasoningEffort.supported).toBe(false)
+    expect(opencode.reasoningEffort).toEqual({
+      supported: true,
+      mechanism: 'model-suffix',
+      suggestions: ['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'thinking'],
+    })
+    expect(opencode.reasoningEffort.values).toBeUndefined()
+    expect(opencode.reasoningEffort.reason).toBeUndefined()
     expect(opencode.systemPromptAddition).toMatchObject({ supported: true, mechanism: 'opencode-instructions-file' })
     expect(opencode.skills).toMatchObject({ supported: true, mechanism: 'opencode-skills-paths' })
     expect(opencode.mcp).toMatchObject({ supported: false, strictIsolation: false })
@@ -630,9 +636,36 @@ describe('CLI Agent Templates — harness command builders & composed configs', 
     })!
     expect(resumeCmd).toContain('OPENCODE_CONFIG_CONTENT=')
     expect(resumeCmd).toContain('"model":"anthropic/claude-sonnet-4-5"')
+    expect(resumeCmd).not.toContain('"agents":')
     expect(resumeCmd).toContain('"instructions":["/profile/cli-agent-runtime/sessions/s1/system-prompt.md"]')
     expect(resumeCmd).toContain('"skills":{"paths":["/profile/cli-agent-runtime/sessions/s1/skills"]}')
     expect(resumeCmd).toContain("--session 'ses_99'")
+
+    // With reasoning variant, OpenCode emits root base model + agents.build.model alongside plugins/instructions/skills on launch and resume.
+    const startVariantCmd = buildSessionCommand(
+      { task: 'Deep review', agent: 'opencode', command: '', setup: '' },
+      '/profile/opencode-status',
+      {
+        model: 'openai/gpt-6.1-sol',
+        reasoningEffort: 'custom_tier-2.5:deep',
+        systemPromptFile: '/profile/cli-agent-runtime/sessions/s1/system-prompt.md',
+        skillsDir: '/profile/cli-agent-runtime/sessions/s1/skills',
+      },
+    )
+    expect(startVariantCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(startVariantCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(startVariantCmd).toContain('"instructions":["/profile/cli-agent-runtime/sessions/s1/system-prompt.md"]')
+    expect(startVariantCmd).toContain('"skills":{"paths":["/profile/cli-agent-runtime/sessions/s1/skills"]}')
+
+    const resumeVariantCmd = buildResumeSessionCommand('opencode', 'ses_99', '/profile/opencode-status', {
+      model: 'openai/gpt-6.1-sol',
+      reasoningEffort: 'custom_tier-2.5:deep',
+      systemPromptFile: '/profile/cli-agent-runtime/sessions/s1/system-prompt.md',
+      skillsDir: '/profile/cli-agent-runtime/sessions/s1/skills',
+    })!
+    expect(resumeVariantCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(resumeVariantCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(resumeVariantCmd).toContain("--session 'ses_99'")
   })
 
   it('coexists Claude --settings with --effort, --append-system-prompt-file, --plugin-dir, and --mcp-config --strict-mcp-config on start and resume', () => {
@@ -1944,5 +1977,173 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       expect(mcpStartCli?.description).toBe(piStartCli.tool.description)
       expect(mcpStartCli?.inputSchema).toEqual(piStartCli.tool.botParameters ?? piStartCli.tool.parameters)
     }
+  })
+
+  it('validates, normalizes, freezes, preflights, and resumes OpenCode reasoning variant templates (including legacy #variant revisions and custom tokens)', async () => {
+    // 1. Validation & canonical normalization on save.
+    const embedded = validateCliAgentTemplateInput({
+      name: 'OC Embedded',
+      harnessId: 'opencode',
+      model: '  openai/gpt-6.1-sol#high  ',
+    })
+    expect(embedded).toMatchObject({
+      ok: true,
+      value: { model: 'openai/gpt-6.1-sol', reasoningEffort: 'high' },
+    })
+
+    const overridden = validateCliAgentTemplateInput({
+      name: 'OC Override',
+      harnessId: 'opencode',
+      model: 'openai/gpt-6.1-sol#low',
+      reasoningEffort: 'custom_tier-2.5:deep',
+    })
+    expect(overridden).toMatchObject({
+      ok: true,
+      value: { model: 'openai/gpt-6.1-sol', reasoningEffort: 'custom_tier-2.5:deep' },
+    })
+
+    const cleared = validateCliAgentTemplateInput({
+      name: 'OC Default',
+      harnessId: 'opencode',
+      model: 'openai/gpt-6.1-sol#high',
+      reasoningEffort: 'DEFAULT',
+    })
+    expect(cleared).toMatchObject({
+      ok: true,
+      value: { model: 'openai/gpt-6.1-sol', reasoningEffort: null },
+    })
+
+    expect(
+      validateCliAgentTemplateInput({ name: 'Bad Trail', harnessId: 'opencode', model: 'openai/gpt-5#' }),
+    ).toMatchObject({ ok: false, fieldErrors: { model: expect.any(String) } })
+    expect(
+      validateCliAgentTemplateInput({ name: 'Bad Lead', harnessId: 'opencode', model: '#high' }),
+    ).toMatchObject({ ok: false, fieldErrors: { model: expect.any(String) } })
+    expect(
+      validateCliAgentTemplateInput({ name: 'Bad Multi', harnessId: 'opencode', model: 'openai/gpt-5#a#b' }),
+    ).toMatchObject({ ok: false, fieldErrors: { model: expect.any(String) } })
+    expect(
+      validateCliAgentTemplateInput({
+        name: 'Bad Space',
+        harnessId: 'opencode',
+        model: 'openai/gpt-5',
+        reasoningEffort: 'bad space',
+      }),
+    ).toMatchObject({ ok: false, fieldErrors: { reasoningEffort: expect.any(String) } })
+    expect(
+      validateCliAgentTemplateInput({
+        name: 'Bad Length',
+        harnessId: 'opencode',
+        model: `p/${'a'.repeat(193)}`,
+        reasoningEffort: 'xhigh',
+      }),
+    ).toMatchObject({ ok: false, fieldErrors: { reasoningEffort: expect.any(String) } })
+
+    // 2. Non-destructive preflight of legacy persisted revision row containing `#variant` in `model`.
+    const legacyPlan = await preflightTemplateRevision(
+      {
+        id: 'rev-legacy-1',
+        templateId: 'tpl-legacy-1',
+        revision: 1,
+        name: 'Legacy OpenCode',
+        about: '',
+        harnessId: 'opencode',
+        model: 'openai/gpt-6.1-sol#thinking',
+        reasoningEffort: null,
+        systemPromptAddition: null,
+        skillIds: [],
+        mcpServerNames: [],
+        effectiveConfigHash: 'hash-legacy',
+        createdAt: 1_000,
+      },
+      {},
+    )
+    expect(legacyPlan.model).toBe('openai/gpt-6.1-sol')
+    expect(legacyPlan.reasoningEffort).toBe('thinking')
+    expect(legacyPlan.provenance.model).toBe('openai/gpt-6.1-sol')
+    expect(legacyPlan.provenance.reasoningEffort).toBe('thinking')
+
+    await expect(
+      preflightTemplateRevision(
+        {
+          id: 'rev-bad-1',
+          templateId: 'tpl-bad-1',
+          revision: 1,
+          name: 'Broken OpenCode',
+          about: '',
+          harnessId: 'opencode',
+          model: 'openai/gpt-6.1-sol#',
+          reasoningEffort: null,
+          systemPromptAddition: null,
+          skillIds: [],
+          mcpServerNames: [],
+          effectiveConfigHash: 'hash-bad',
+          createdAt: 1_000,
+        },
+        {},
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_template' })
+
+    // 3. End-to-end CRUD, bot discovery, launch, template edit, and frozen-revision resume!
+    const h = await createFullTemplateHarness({ availableAgents: { opencode: true, claude: true } })
+    const created = await h.templates.api.create({
+      name: 'OpenCode Deep Reviewer',
+      about: 'Runs OpenCode with custom reasoning variant',
+      harnessId: 'opencode',
+      model: 'openai/gpt-6.1-sol#low',
+      reasoningEffort: 'custom_tier-2.5:deep',
+      systemPromptAddition: 'Review carefully.',
+      assignToAllBots: true,
+    })
+    expect(created.model).toBe('openai/gpt-6.1-sol')
+    expect(created.reasoningEffort).toBe('custom_tier-2.5:deep')
+
+    // Bot list_cli_agent_templates exposes normalized model + custom variant.
+    const assigned = await h.templates.listEffectiveTemplatesForBot('bot-root')
+    expect(assigned).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: created.id,
+          harnessId: 'opencode',
+          model: 'openai/gpt-6.1-sol',
+          reasoningEffort: 'custom_tier-2.5:deep',
+        }),
+      ]),
+    )
+
+    // Launch via bot caller -> OPENCODE_CONFIG_CONTENT carries base model + agents.build.model + instructions.
+    const botCaller = { kind: 'bot' as const, botId: 'bot-root' }
+    const launched = await h.runtime.startSession(
+      { repoPath: h.repoDir, worktreePath: h.repoDir, template: created.id, task: 'Audit diff' },
+      botCaller,
+    )
+    const startCmd = h.spawnedCommands.at(-1)?.command ?? ''
+    expect(startCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(startCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(startCmd).toContain('"instructions":[')
+    expect(launched.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(launched.config?.reasoningEffort).toBe('custom_tier-2.5:deep')
+    expect(launched.config?.template?.model).toBe('openai/gpt-6.1-sol')
+    expect(launched.config?.template?.reasoningEffort).toBe('custom_tier-2.5:deep')
+
+    // Edit template to a different variant; resuming the original session reproduces revision 1's frozen variant!
+    await h.runtime.stopSession(launched.cliAgentId, { reason: 'done' }, { kind: 'owner' })
+    await h.templates.api.update(created.id, {
+      name: 'OpenCode Deep Reviewer',
+      about: 'Updated variant',
+      harnessId: 'opencode',
+      model: 'openai/gpt-6.1-sol',
+      reasoningEffort: 'low',
+      systemPromptAddition: 'Review carefully.',
+      assignToAllBots: true,
+    })
+
+    const resumed = await h.runtime.resumeSession({ cliAgentId: launched.cliAgentId }, botCaller)
+    const resumeCmd = h.spawnedCommands.at(-1)?.command ?? ''
+    expect(resumeCmd).toContain('"model":"openai/gpt-6.1-sol"')
+    expect(resumeCmd).toContain('"agents":{"build":{"model":"openai/gpt-6.1-sol#custom_tier-2.5:deep"}}')
+    expect(resumeCmd).not.toContain('#low')
+    expect(resumed.config?.model).toBe('openai/gpt-6.1-sol')
+    expect(resumed.config?.reasoningEffort).toBe('custom_tier-2.5:deep')
   })
 })

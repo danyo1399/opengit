@@ -406,6 +406,42 @@ describe('CLI Agent Templates E2E (issue #218 + Addendum)', () => {
     await page.getByTestId('template-harness-select').selectOption('codex')
     expect(await page.getByTestId('template-system-prompt-input').isDisabled()).toBe(true)
 
+    // OpenCode capability check: supports free-form reasoning variant text input with datalist suggestions.
+    await page.getByTestId('template-harness-select').selectOption('opencode')
+    await page.getByTestId('template-harness-capabilities').getByText('Reasoning effort: Supported').waitFor()
+    const ocEffortInput = page.getByTestId('template-effort-input')
+    await ocEffortInput.waitFor()
+    const ocSuggestions = await ocEffortInput.evaluate((el) => {
+      const listId = el.getAttribute('list')
+      if (!listId) return []
+      return Array.from(document.getElementById(listId)?.querySelectorAll('option') ?? []).map((opt) =>
+        opt.getAttribute('value'),
+      )
+    })
+    expect(ocSuggestions).toEqual(['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'thinking'])
+    await page.getByTestId('template-name-input').fill('OpenCode Variant Reviewer')
+    await page.getByTestId('template-about-input').fill('OpenCode with custom variant')
+    await page.getByTestId('template-model-input').fill('openai/gpt-6.1-sol#low')
+    await ocEffortInput.fill('custom_tier-2.5:deep')
+    await page.getByTestId('template-editor-save').click()
+    await page.getByTestId('cli-agent-templates-list').waitFor()
+    await page.getByTestId('cli-agent-template-name').getByText('OpenCode Variant Reviewer').waitFor()
+    const savedOcTemplate = await page.evaluate(async () => {
+      const res = (await window.opengit.invoke('cliAgentTemplates.list', [])) as {
+        ok: boolean
+        value?: Array<{ name: string; model: string; reasoningEffort: string | null }>
+      }
+      return res.value?.find((t) => t.name === 'OpenCode Variant Reviewer') ?? null
+    })
+    expect(savedOcTemplate).toMatchObject({
+      model: 'openai/gpt-6.1-sol',
+      reasoningEffort: 'custom_tier-2.5:deep',
+    })
+
+    // Open a fresh template editor for the Claude template flow below.
+    await page.getByTestId('cli-agent-template-new').click()
+    await page.getByTestId('cli-agent-template-editor').waitFor()
+
     // If any harness is currently unavailable in this environment, verify the unavailable warning callout appears.
     const unavailableHarnessId = await page.evaluate(async () => {
       const res = (await window.opengit.invoke('app.listAgents', [])) as {

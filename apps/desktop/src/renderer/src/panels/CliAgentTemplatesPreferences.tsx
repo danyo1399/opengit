@@ -313,26 +313,45 @@ export function TemplateEditorDialog({
             />
 
             <div className="og-tpl-field-block">
-              <Select
-                label="Reasoning effort (optional)"
-                value={draft.reasoningEffort}
-                disabled={!caps?.reasoningEffort.supported}
-                onChange={(e) => setDraft((prev) => ({ ...prev, reasoningEffort: e.target.value }))}
-                options={[
-                  { value: '', label: 'Default (harness default)' },
-                  ...(caps?.reasoningEffort.values ?? []).map((val) => ({ value: val, label: val })),
-                  ...(draft.reasoningEffort &&
-                  !(caps?.reasoningEffort.values ?? []).includes(draft.reasoningEffort)
-                    ? [{ value: draft.reasoningEffort, label: `${draft.reasoningEffort} (unsupported)` }]
-                    : []),
-                ]}
-                data-testid="template-effort-select"
-              />
-              <div className="og-hint">
-                {caps?.reasoningEffort.supported
-                  ? 'Leave blank to use the harness default.'
-                  : caps?.reasoningEffort.reason}
-              </div>
+              {caps?.reasoningEffort.mechanism === 'model-suffix' ? (
+                <>
+                  <TextField
+                    label="Reasoning effort (optional)"
+                    mono
+                    value={draft.reasoningEffort}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, reasoningEffort: e.target.value }))}
+                    placeholder="e.g. high, xhigh, or custom variant"
+                    suggestions={caps.reasoningEffort.suggestions}
+                    data-testid="template-effort-input"
+                  />
+                  <div className="og-hint">
+                    Optional OpenCode #variant token. Leave blank for default (or to preserve #variant from Model); type default to clear.
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Select
+                    label="Reasoning effort (optional)"
+                    value={draft.reasoningEffort}
+                    disabled={!caps?.reasoningEffort.supported}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, reasoningEffort: e.target.value }))}
+                    options={[
+                      { value: '', label: 'Default (harness default)' },
+                      ...(caps?.reasoningEffort.values ?? []).map((val) => ({ value: val, label: val })),
+                      ...(draft.reasoningEffort &&
+                      !(caps?.reasoningEffort.values ?? []).includes(draft.reasoningEffort)
+                        ? [{ value: draft.reasoningEffort, label: `${draft.reasoningEffort} (unsupported)` }]
+                        : []),
+                    ]}
+                    data-testid="template-effort-select"
+                  />
+                  <div className="og-hint">
+                    {caps?.reasoningEffort.supported
+                      ? 'Leave blank to use the harness default.'
+                      : caps?.reasoningEffort.reason}
+                  </div>
+                </>
+              )}
               {fieldErrors.reasoningEffort && (
                 <div className="og-field__error" role="alert">
                   {fieldErrors.reasoningEffort}

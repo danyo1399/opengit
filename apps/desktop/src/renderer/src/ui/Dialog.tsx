@@ -26,22 +26,28 @@ function Field({
 }) {
   switch (field.type) {
     case 'text':
-    case 'password':
+    case 'password': {
+      const placeholder = typeof field.placeholder === 'function' ? field.placeholder(values) : field.placeholder
+      const hint = typeof field.hint === 'function' ? field.hint(values) : field.hint
+      const suggestions = typeof field.suggestions === 'function' ? field.suggestions(values) : field.suggestions
       return (
         <TextField
           type={field.type}
           label={field.label}
-          placeholder={field.placeholder}
-          hint={field.hint}
+          placeholder={placeholder}
+          hint={hint}
+          suggestions={suggestions}
           className={field.className}
           mono={field.mono}
           autoFocus={field.autoFocus}
           value={String(value)}
           error={error}
+          data-testid={`dialog-field-${field.name}`}
           onFocus={field.selectOnFocus ? (event) => event.target.select() : undefined}
           onChange={(event) => onChange(field.name, field.transform ? field.transform(event.target.value) : event.target.value)}
         />
       )
+    }
     case 'path':
       return (
         <TextField
@@ -226,7 +232,7 @@ function DialogForm({ dialog, titleId }: { dialog: OpenDialog; titleId: string }
           {dialog.fields
             ?.filter((field) => !('shown' in field) || !field.shown || field.shown(values))
             .map((field) => (
-              <Fragment key={field.name}>
+              <Fragment key={`${field.name}:${field.type}`}>
                 <Field
                   field={field}
                   value={values[field.name] ?? ''}

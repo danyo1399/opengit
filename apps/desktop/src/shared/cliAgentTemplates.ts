@@ -12,6 +12,7 @@ import {
   MAX_AGENT_MODEL_LENGTH,
   type AgentTemplateCapabilities,
 } from './agents'
+import { resolveOpenCodeModelSelector } from './opencodeConfig'
 import {
   isHttpMcpServerConfig,
   isStdioMcpServerConfig,
@@ -441,22 +442,23 @@ export function validateCliAgentTemplateInput(
     fieldErrors.harnessId = `Unknown CLI harness "${harnessId}". Expected one of: ${AGENTS.map((a) => a.id).join(', ')}.`
   }
 
-  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  let model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  const caps = agent?.templateCapabilities ?? null
+  const isModelSuffixEffort = caps?.reasoningEffort.mechanism === 'model-suffix'
+
   if (!model) {
     fieldErrors.model = 'Enter a required model identifier for this template.'
-  } else if (/[\0\r\n]/.test(model)) {
+  } else if (/[\0-\x1f\x7f]/.test(model)) {
     fieldErrors.model = 'Model identifier must be a single line without control characters.'
-  } else if (model.length > MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH) {
+  } else if (!isModelSuffixEffort && model.length > MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH) {
     fieldErrors.model = `Model identifier must be ${MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH} characters or fewer.`
   }
-
-  const caps = agent?.templateCapabilities ?? null
 
   let reasoningEffort: string | null = null
   if (raw.reasoningEffort !== undefined && raw.reasoningEffort !== null && raw.reasoningEffort !== '') {
     if (typeof raw.reasoningEffort !== 'string') {
       fieldErrors.reasoningEffort = 'Reasoning effort must be a string.'
-    } else {
+    } else if (!isModelSuffixEffort) {
       const trimmedEffort = raw.reasoningEffort.trim()
       if (trimmedEffort) {
         if (caps && !caps.reasoningEffort.supported) {
@@ -468,6 +470,21 @@ export function validateCliAgentTemplateInput(
           reasoningEffort = trimmedEffort
         }
       }
+    }
+  }
+
+  if (isModelSuffixEffort && !fieldErrors.model && !fieldErrors.reasoningEffort) {
+    const rawEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort : ''
+    const resolved = resolveOpenCodeModelSelector(model, rawEffort, {
+      maxLength: MAX_CLI_AGENT_TEMPLATE_MODEL_LENGTH,
+    })
+    if (!resolved.ok) {
+      fieldErrors[resolved.field] = resolved.error
+    } else if (!resolved.value.baseModel) {
+      fieldErrors.model = 'Enter a required model identifier for this template.'
+    } else {
+      model = resolved.value.baseModel
+      reasoningEffort = resolved.value.variant
     }
   }
 

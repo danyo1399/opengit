@@ -29,11 +29,15 @@ export interface AgentStatus {
  */
 export type AgentHooks = 'claude' | 'pi' | 'opencode'
 
+import { buildOpenCodeConfigObject } from './opencodeConfig'
+
 /** `text` as one word for a POSIX shell, whatever it contains. */
 const quote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`
 
 export interface AgentStatusArgsOptions {
   model?: string
+  /** Optional reasoning/thinking variant applied via OpenCode `agents.build.model` in `OPENCODE_CONFIG_CONTENT`. */
+  reasoningEffort?: string
   /** Optional session-scoped instruction file path appended via `OPENCODE_CONFIG_CONTENT.instructions`. */
   instructionsFile?: string
   /** Optional session-scoped skills directory loaded via `OPENCODE_CONFIG_CONTENT.skills.paths`. */
@@ -57,18 +61,13 @@ export function agentStatusArgs(
       return { env: [], args: ['-e', quote(settings)] }
     // OpenCode: its plugin beside the user's, in a server of its own that runs where the terminal does.
     case 'opencode': {
-      const config: {
-        plugins: string[]
-        model?: string
-        instructions?: string[]
-        skills?: { paths: string[] }
-      } = { plugins: [settings] }
-      const model = options?.model?.trim()
-      if (model) config.model = model
-      const instructionsFile = options?.instructionsFile?.trim()
-      if (instructionsFile) config.instructions = [instructionsFile]
-      const skillsDir = options?.skillsDir?.trim()
-      if (skillsDir) config.skills = { paths: [skillsDir] }
+      const config = buildOpenCodeConfigObject({
+        plugins: [settings],
+        model: options?.model,
+        reasoningEffort: options?.reasoningEffort,
+        instructionsFile: options?.instructionsFile,
+        skillsDir: options?.skillsDir,
+      }) ?? { plugins: [settings] }
       return { env: [`OPENCODE_CONFIG_CONTENT=${quote(JSON.stringify(config))}`], args: ['--standalone'] }
     }
     // Claude Code: more settings beside whatever it reads of the user's; its hooks merge with theirs.

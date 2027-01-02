@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#app", "#agents", "#agent-session", "#ai", "#settings"]
 created: 2027-01-01
-updated: 2027-01-01
+updated: 2027-01-03
 related: [docs/specs/app/cli-sessions-view.md, docs/specs/bots/cli-agent-templates.md, docs/specs/toolbar-agent-session-button.md]
 ---
 
@@ -27,16 +27,16 @@ The **Start an Agent Session** dialog lets a user choose a coding agent, prompt,
 ## Functional requirements
 
 - **FR-1** — For a known coding agent, the session creation dialog must show an optional **Model** field initialized from that agent's configured default. Leaving it blank must explicitly request the agent's own default for that launch.
-- **FR-2** — For a known agent that supports reasoning configuration, the dialog must show a **Reasoning level** selector with an agent-default option and the agent's supported levels.
+- **FR-2** — For a known agent that supports reasoning configuration, the dialog must show a **Reasoning level** control: a selector with an agent-default option and the agent's supported levels for enum-validated harnesses, or a free-form single-line text input with suggested variant tokens for model-suffix harnesses (such as OpenCode). For OpenCode, leaving the reasoning input blank must preserve any `#variant` suffix embedded in the model field (including prefilled Preferences defaults), entering an explicit variant must replace any embedded `#variant`, and entering `default` (case-insensitive) must clear the variant overlay.
 - **FR-3** — Changing the selected agent must reset the model and reasoning fields to the newly selected agent's defaults and must hide reasoning configuration when the new agent does not support it. Custom-command agents must not show these known-agent options.
 - **FR-4** — Submitting the dialog must pass the chosen values to the managed launch, apply them to the agent command, and record them in the launch configuration snapshot. Omitting the values from other launch callers must continue to inherit the configured default model.
-- **FR-5** — The main process must reject invalid model or reasoning overrides before creating a worktree or terminal, including unsupported reasoning levels, overrides for custom-command agents, and non-empty per-launch overrides on templated launches. Bot callers must continue to be unable to supply raw harness or launch-configuration overrides.
+- **FR-5** — The main process must reject invalid model or reasoning overrides before creating a worktree or terminal, including unsupported reasoning levels, malformed OpenCode `#variant` selectors (leading/trailing/multiple `#`), invalid variant tokens (whitespace, control characters, `#`, or disallowed punctuation), a blank effective OpenCode model paired with a non-`default` variant, overrides for custom-command agents, and non-empty per-launch overrides on templated launches. Bot callers must continue to be unable to supply raw harness or launch-configuration overrides.
 - **FR-6** — Existing custom-command, quick-start, worktree, and session-entry-point behavior must remain unchanged when no per-session override is supplied.
 
 ## Technical requirements
 
-- **TR-1** — `StartCliAgentInput` must accept optional owner-supplied `model` and `reasoningEffort` values. The runtime must distinguish an explicitly blank model from an omitted model so blank means agent default while omission retains Preferences inheritance. Template-provided configuration remains authoritative; non-empty owner-supplied overrides on templated launches are rejected rather than silently ignored. Model identifiers are limited to 200 characters and validated by the same shared rules in the dialog and runtime.
-- **TR-2** — Launch values must use the existing harness command builders and frozen launch-configuration capture; no database schema change or new persistence format is required.
+- **TR-1** — `StartCliAgentInput` must accept optional owner-supplied `model` and `reasoningEffort` values. The runtime must distinguish an explicitly blank model from an omitted model so blank means agent default while omission retains Preferences inheritance (and for OpenCode, resolves an inherited Preferences default model before enforcing that non-`default` variants require a base model and rejecting malformed saved defaults before any side effects). Template-provided configuration remains authoritative; non-empty owner-supplied overrides on templated launches are rejected rather than silently ignored. Model identifiers—and composed OpenCode `provider/model#variant` selectors—are limited to 200 characters and validated by the same shared rules in the dialog and runtime.
+- **TR-2** — Launch values must use the existing harness command builders and frozen launch-configuration capture; no database schema change or new persistence format is required. For OpenCode, a single shared selector/config helper must emit root base `model` and `agents.build.model` (`provider/model#variant`) in `OPENCODE_CONFIG_CONTENT` on launch and resume when an effective variant applies (alongside `plugins`, `instructions`, and `skills.paths`), while keeping compact model-only config (omitting `agents`) when no variant applies and recording normalized base `model` and `reasoningEffort` without duplicating `#variant` in launch snapshots.
 - **TR-3** — Unit tests must cover override inheritance, validation, command construction, and launch snapshots; Electron coverage must verify the dialog controls, agent switching, and a launched agent receiving the selected values.
 
 ## Constraints

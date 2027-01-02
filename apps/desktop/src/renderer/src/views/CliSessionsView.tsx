@@ -23,6 +23,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
+import { resolveDisplayModelAndEffort } from '@shared/opencodeConfig'
 import {
   cliAgentLifecycleState,
   type CliAgentLifecycleState,
@@ -228,6 +229,9 @@ export const CliSessionConfigSection = memo(function CliSessionConfigSection({
 }: CliSessionConfigSectionProps) {
   const [expanded, setExpanded] = useState(true)
   const cfg = agent.config
+  const effectiveDisplay = cfg
+    ? resolveDisplayModelAndEffort(cfg.harnessId, cfg.model, cfg.reasoningEffort)
+    : null
 
   const handleCopy = () => {
     const text = formatLaunchConfigText(agent)
@@ -311,14 +315,14 @@ export const CliSessionConfigSection = memo(function CliSessionConfigSection({
                 <div className="og-cli-sessions__meta-item">
                   <span className="og-cli-sessions__meta-label">Model</span>
                   <span className="og-cli-sessions__meta-value mono" data-testid="cli-session-config-model">
-                    {cfg.model ? cfg.model : 'Agent default'}
+                    {effectiveDisplay?.model ? effectiveDisplay.model : 'Agent default'}
                   </span>
                 </div>
-                {cfg.reasoningEffort && (
+                {effectiveDisplay?.reasoningEffort && (
                   <div className="og-cli-sessions__meta-item">
                     <span className="og-cli-sessions__meta-label">Reasoning effort</span>
                     <span className="og-cli-sessions__meta-value mono" data-testid="cli-session-config-effort">
-                      {cfg.reasoningEffort}
+                      {effectiveDisplay.reasoningEffort}
                     </span>
                   </div>
                 )}

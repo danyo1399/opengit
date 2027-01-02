@@ -23,6 +23,7 @@ import {
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
 import { parseMessageCollapseMaxLinesInput } from '@shared/messageCollapse'
 import { AGENTS, type AgentDef } from '@shared/agents'
+import { resolveOpenCodeModelSelector } from '@shared/opencodeConfig'
 import { CUSTOM_TERMINAL } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
 import { DEFAULT_GITFLOW, type Branch, type DiffToolInfo, type GitflowConfig, type HookInfo, type Ref, type Remote, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
@@ -1975,9 +1976,20 @@ function AgentConfigCard({
   const [model, setModel] = useState(savedModel)
   useEffect(() => setModel(savedModel), [savedModel])
 
+  const modelError = useMemo(() => {
+    const trimmed = model.trim()
+    if (!trimmed || agent.id !== 'opencode') return undefined
+    const resolved = resolveOpenCodeModelSelector(trimmed, null)
+    return resolved.ok ? undefined : resolved.error
+  }, [agent.id, model])
+
   const saveModel = () => {
     const trimmed = model.trim()
     setModel(trimmed)
+    if (trimmed && agent.id === 'opencode') {
+      const resolved = resolveOpenCodeModelSelector(trimmed, null)
+      if (!resolved.ok) return
+    }
     if (trimmed !== savedModel) onChange({ defaultModel: trimmed })
   }
 
@@ -2021,7 +2033,8 @@ function AgentConfigCard({
                 </>
               ) : (
                 <>
-                  sets <span className="og-pref__mono">model</span> in <span className="og-pref__mono">OPENCODE_CONFIG_CONTENT</span>
+                  sets <span className="og-pref__mono">model</span> (and optional <span className="og-pref__mono">#variant</span> via{' '}
+                  <span className="og-pref__mono">agents.build.model</span>) in <span className="og-pref__mono">OPENCODE_CONFIG_CONTENT</span>
                 </>
               )}
             </div>
@@ -2033,6 +2046,7 @@ function AgentConfigCard({
               data-testid={`agent-default-model-${agent.id}`}
               placeholder={agent.modelPlaceholder ?? 'Default'}
               value={model}
+              error={modelError}
               onChange={(event) => setModel(event.target.value)}
               onBlur={saveModel}
               onKeyDown={(event) => {

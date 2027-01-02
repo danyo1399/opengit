@@ -1403,6 +1403,147 @@ if (process.argv.includes('--version')) process.stdout.write('1.0.0\\n')
     expect(calls[1][calls[1].indexOf('--model') + 1]).toBe('second/model')
     expect(calls[1][calls[1].indexOf('--thinking') + 1]).toBe('low')
   })
+
+  test('supports OpenCode #variant in Preferences, Start Agent Session suggestions/overrides, OPENCODE_CONFIG_CONTENT, and CLI Sessions display with zero CSP violations', { timeout: 90_000 }, async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.mkdir(f.path('home'), { recursive: true })
+      const pathExport = `export PATH="${f.path('bin')}:$PATH"\n`
+      for (const rc of ['.zprofile', '.zshrc', '.bash_profile', '.profile']) {
+        await fs.writeFile(path.join(f.path('home'), rc), pathExport)
+      }
+    })
+    const opencodeLog = fixture.path('opencode-variant-calls.jsonl')
+    const fakeOpenCode = `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('2.7.0\\n')
+  process.exit(0)
+}
+fs.appendFileSync(
+  ${JSON.stringify(opencodeLog)},
+  JSON.stringify({ argv: args, opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null }) + '\\n',
+)
+setInterval(() => {}, 1000)
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'opencode'), fakeOpenCode)
+    await fs.chmod(path.join(fixture.path('bin'), 'opencode'), 0o755)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await page.evaluate(() => {
+      const w = window as unknown as { __cspViolations?: string[] }
+      w.__cspViolations = []
+      document.addEventListener('securitypolicyviolation', (ev) => {
+        w.__cspViolations!.push(`${ev.violatedDirective}:${ev.blockedURI || ev.sample || ''}`)
+      })
+    })
+
+    // 1. Configure OpenCode default model with #variant in Preferences › Agents.
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
+    const prefs = page.getByTestId('preferences-agents')
+    await prefs.waitFor()
+    const opencodeModelInput = prefs.getByTestId('agent-default-model-opencode')
+    await opencodeModelInput.fill('openai/gpt-6.1-sol#high')
+    await opencodeModelInput.press('Enter')
+
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const res = await window.opengit.invoke<{ agents: { configs: Record<string, { defaultModel?: string }> } }>('app.getSettings', [])
+          return res.ok ? res.value.agents.configs.opencode?.defaultModel ?? null : null
+        }),
+      )
+      .toBe('openai/gpt-6.1-sol#high')
+
+    type LoggedCall = { argv: string[]; opencodeConfig: string | null }
+    const readCalls = async (): Promise<LoggedCall[]> => {
+      const text = await fs.readFile(opencodeLog, 'utf8').catch(() => '')
+      return text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as LoggedCall)
+    }
+
+    // 2. Start Agent Session dialog prefills Model with #high and renders free-form text input + datalist suggestions.
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+    await page.getByTestId('start-agent-session').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('opencode')
+
+    const modelInput = dialog.getByLabel('Model', { exact: true })
+    const reasoningInput = dialog.getByLabel('Reasoning level', { exact: true })
+    await expect.poll(() => modelInput.inputValue()).toBe('openai/gpt-6.1-sol#high')
+    expect(await reasoningInput.evaluate((el) => el.tagName.toLowerCase())).toBe('input')
+    const suggestionValues = await reasoningInput.evaluate((el) => {
+      const listId = el.getAttribute('list')
+      if (!listId) return []
+      return Array.from(document.getElementById(listId)?.querySelectorAll('option') ?? []).map((opt) =>
+        opt.getAttribute('value'),
+      )
+    })
+    expect(suggestionValues).toEqual(['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'thinking'])
+
+    // Leaving reasoning blank preserves embedded #high and emits agents.build.model.
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    await waitFor(readCalls, (calls) => calls.length === 1, 'opencode to launch with embedded #high')
+    const firstConfig = JSON.parse((await readCalls())[0].opencodeConfig!)
+    expect(firstConfig).toEqual({
+      plugins: [expect.any(String)],
+      model: 'openai/gpt-6.1-sol',
+      agents: { build: { model: 'openai/gpt-6.1-sol#high' } },
+    })
+
+    // 3. Second launch: blank model + non-default variant rejects inline; custom variant overrides embedded #low.
+    await showAgents(page)
+    await page.getByTestId('start-agent-session').click()
+    const secondDialog = page.getByRole('dialog')
+    await secondDialog.getByLabel('Coding agent', { exact: true }).selectOption('opencode')
+    const secondModel = secondDialog.getByLabel('Model', { exact: true })
+    const secondReasoning = secondDialog.getByLabel('Reasoning level', { exact: true })
+
+    await secondModel.fill('')
+    await secondReasoning.fill('high')
+    await secondDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    await secondDialog.getByRole('alert').getByText(/require a base provider\/model/i).waitFor()
+
+    await secondModel.fill('openai/gpt-6.1-sol#low')
+    await secondReasoning.fill('custom_tier-2.5:deep')
+    await secondDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    await waitFor(readCalls, (calls) => calls.length === 2, 'opencode to launch with custom variant override')
+    const secondConfig = JSON.parse((await readCalls())[1].opencodeConfig!)
+    expect(secondConfig).toEqual({
+      plugins: [expect.any(String)],
+      model: 'openai/gpt-6.1-sol',
+      agents: { build: { model: 'openai/gpt-6.1-sol#custom_tier-2.5:deep' } },
+    })
+
+    // 4. Verify CLI Sessions view renders effective base model and custom variant cleanly without duplicating #variant.
+    await showAgents(page)
+    await page.getByRole('button', { name: 'CLI Sessions', exact: true }).click()
+    await page.getByTestId('cli-sessions-view').waitFor()
+    await expect
+      .poll(async () => {
+        const items = page.getByTestId('cli-session-row')
+        if ((await items.count()) === 0) return null
+        await items.first().click()
+        const modelText = await page.getByTestId('cli-session-config-model').textContent().catch(() => null)
+        const effortText = await page.getByTestId('cli-session-config-effort').textContent().catch(() => null)
+        return { modelText: modelText?.trim(), effortText: effortText?.trim() }
+      })
+      .toEqual({ modelText: 'openai/gpt-6.1-sol', effortText: 'custom_tier-2.5:deep' })
+
+    // 5. Zero CSP violations across Preferences, Start Agent Session dialog, and CLI Sessions view.
+    const cspViolations = await page.evaluate(
+      () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+    )
+    expect(cspViolations).toEqual([])
+  })
 })
 
 describe('agent session persistence across restarts', () => {
@@ -1966,7 +2107,16 @@ describe('per-agent configuration', () => {
     await showAgents(page)
 
     const startAgentFromCard = async (menuLabel: string) => {
-      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await expect
+        .poll(async () => {
+          await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+          const item = page.getByRole('menuitem', { name: 'Start Agent Session' })
+          await item.waitFor()
+          const enabled = await item.isEnabled()
+          if (!enabled) await page.keyboard.press('Escape')
+          return enabled
+        })
+        .toBe(true)
       await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
       await page.getByRole('menuitem', { name: menuLabel }).click()
     }
@@ -2055,7 +2205,16 @@ describe('per-agent configuration', () => {
     await showAgents(page)
 
     const startAgentFromCard = async (menuLabel: string) => {
-      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await expect
+        .poll(async () => {
+          await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+          const item = page.getByRole('menuitem', { name: 'Start Agent Session' })
+          await item.waitFor()
+          const enabled = await item.isEnabled()
+          if (!enabled) await page.keyboard.press('Escape')
+          return enabled
+        })
+        .toBe(true)
       await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
       await page.getByRole('menuitem', { name: menuLabel }).click()
     }

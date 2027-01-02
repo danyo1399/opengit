@@ -28,12 +28,16 @@ interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   error?: string
   mono?: boolean
   pick?: PickOption
+  /** Optional datalist suggestions for free-form inputs with recommended values. */
+  suggestions?: readonly string[]
 }
 
 /** A labelled single-line input. */
-export function TextField({ label, hint, error, mono, pick, className, id, ...rest }: TextFieldProps) {
+export function TextField({ label, hint, error, mono, pick, suggestions, className, id, list, ...rest }: TextFieldProps) {
   const autoId = useId()
   const inputId = id ?? autoId
+  const hasSuggestions = Boolean(suggestions && suggestions.length > 0)
+  const listId = list ?? (hasSuggestions ? `${inputId}-suggestions` : undefined)
   return (
     <div className={cx('og-field', className)}>
       {label && (
@@ -44,10 +48,18 @@ export function TextField({ label, hint, error, mono, pick, className, id, ...re
       <div className="og-input-wrap">
         <input
           id={inputId}
+          list={listId}
           className={cx('og-input', mono && 'og-input--mono', error && 'og-input--invalid')}
           aria-invalid={error ? true : undefined}
           {...rest}
         />
+        {hasSuggestions && listId && (
+          <datalist id={listId}>
+            {suggestions!.map((item) => (
+              <option key={item} value={item} />
+            ))}
+          </datalist>
+        )}
         {pick && (
           <button
             type="button"

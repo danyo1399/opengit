@@ -310,6 +310,40 @@ describe('CliSessionsView renderer components', () => {
     expect(html).toContain('Turn done')
   })
 
+  it('renders normalized and legacy persisted OpenCode #variant configs cleanly without duplicating #variant', () => {
+    const legacyOpenCodeAgent = makeAgent({
+      harnessId: 'opencode',
+      config: {
+        ...makeAgent().config!,
+        harnessId: 'opencode',
+        agentName: 'OpenCode',
+        model: 'openai/gpt-6.1-sol#xhigh',
+        reasoningEffort: undefined,
+      },
+    })
+    const legacyHtml = renderToStaticMarkup(
+      createElement(CliSessionConfigSection, { agent: legacyOpenCodeAgent }),
+    )
+    expect(legacyHtml).toContain('data-testid="cli-session-config-model">openai/gpt-6.1-sol<')
+    expect(legacyHtml).toContain('data-testid="cli-session-config-effort">xhigh<')
+    expect(legacyHtml).not.toContain('openai/gpt-6.1-sol#xhigh</span>')
+
+    const normalizedOpenCodeAgent = makeAgent({
+      harnessId: 'opencode',
+      config: buildCliAgentLaunchConfig({
+        harnessId: 'opencode',
+        agentName: 'OpenCode',
+        model: 'openai/gpt-6.1-sol#low',
+        reasoningEffort: 'custom_tier-2.5:deep',
+      }),
+    })
+    const normalizedHtml = renderToStaticMarkup(
+      createElement(CliSessionConfigSection, { agent: normalizedOpenCodeAgent }),
+    )
+    expect(normalizedHtml).toContain('data-testid="cli-session-config-model">openai/gpt-6.1-sol<')
+    expect(normalizedHtml).toContain('data-testid="cli-session-config-effort">custom_tier-2.5:deep<')
+  })
+
   it('renders missing-config fallback and empty-transcript notice for legacy sessions without config or messages', () => {
     const legacy = makeAgent({ config: null, messageCount: 0, lastMessageAt: null })
     const html = renderToStaticMarkup(

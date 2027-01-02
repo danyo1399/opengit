@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { findAgentById, type AntigravitySessionSettings } from '../shared/agents'
+import { findAgentById, MAX_AGENT_MODEL_LENGTH, type AntigravitySessionSettings } from '../shared/agents'
 import {
   MAX_CLI_AGENT_TEMPLATE_SYSTEM_PROMPT_BYTES,
   utf8ByteLength,
@@ -32,6 +32,7 @@ import {
   type CliAgentTemplateProvenanceSkill,
   type CliAgentTemplateRevisionRecord,
 } from '../shared/cliAgentTemplates'
+import { resolveOpenCodeModelSelector } from '../shared/opencodeConfig'
 import type { ResolvedTemplateMcpServer } from './mcp'
 import { logger } from './log'
 
@@ -304,13 +305,25 @@ export async function preflightTemplateRevision(
   }
   const caps = agent.templateCapabilities
 
-  const model = revision.model.trim()
-  if (!model || /[\0\r\n]/.test(model)) {
+  let model = revision.model.trim()
+  if (!model || /[\0-\x1f\x7f]/.test(model)) {
     throw new TemplatePreflightError('invalid_template', `Template "${revision.name}" has an invalid or empty model.`)
   }
 
-  const reasoningEffort = revision.reasoningEffort?.trim() || null
-  if (reasoningEffort) {
+  let reasoningEffort = revision.reasoningEffort?.trim() || null
+  if (caps.reasoningEffort.mechanism === 'model-suffix') {
+    const resolved = resolveOpenCodeModelSelector(model, reasoningEffort, {
+      maxLength: MAX_AGENT_MODEL_LENGTH,
+    })
+    if (!resolved.ok || !resolved.value.baseModel) {
+      throw new TemplatePreflightError(
+        'invalid_template',
+        `Template "${revision.name}" has an invalid OpenCode model selector: ${!resolved.ok ? resolved.error : 'model is empty.'}`,
+      )
+    }
+    model = resolved.value.baseModel
+    reasoningEffort = resolved.value.variant
+  } else if (reasoningEffort) {
     if (!caps.reasoningEffort.supported) {
       throw new TemplatePreflightError(
         'unsupported_capability',
