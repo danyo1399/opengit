@@ -327,14 +327,26 @@ describe('durable Notifications screen & deep links across Desktop and Remote We
       await targetCard.waitFor()
       expect(await targetCard.innerText()).toContain('Line 42: durable detail payload')
 
-      // 5. Open source for team-card-reminder routes to Boards sub-view and opens target card detail!
+      // 5. Open source for team-card-reminder routes to Boards sub-view and opens target card detail
+      // (verifying both initial mount and reactive pendingBoardTarget while BotBoardsView is already mounted).
       await page
         .locator(`[data-testid="notifications-list-item"][data-notification-id="${cardRemId}"]`)
         .getByTestId('notifications-list-item-open')
         .click()
       await page.getByTestId('notification-open-source').click()
       await botsPage.getByTestId('card-detail-dialog').waitFor({ timeout: 15_000 })
-      expect(await botsPage.getByTestId('card-detail-dialog').innerText()).toContain('Verify deep link')
+      await expect
+        .poll(() => botsPage.getByTestId('card-detail-dialog').innerText(), { timeout: 10_000 })
+        .toContain('Verify deep link')
+      expect(await botsPage.getByTestId('card-detail-dialog').innerText()).not.toContain('Loading card')
+      await botsPage.getByTestId('card-detail-close-btn').click()
+      // Reactive pendingBoardTarget deep link while BotBoardsView is already mounted
+      await page.getByTestId('notification-open-source').click()
+      await botsPage.getByTestId('card-detail-dialog').waitFor({ timeout: 15_000 })
+      await expect
+        .poll(() => botsPage.getByTestId('card-detail-dialog').innerText(), { timeout: 10_000 })
+        .toContain('Verify deep link')
+      expect(await botsPage.getByTestId('card-detail-dialog').innerText()).not.toContain('Loading card')
 
       // 6. Missing notification deep link shows explicit "This notification is no longer available" notice alongside list.
       await clickSystemNotification(app, 'notif_missing_999999')
@@ -410,14 +422,29 @@ describe('durable Notifications screen & deep links across Desktop and Remote We
         'This notification is no longer available',
       )
 
-      // Remote Web Open source on team-card-reminder navigates to team Boards and opens card detail.
+      // Remote Web Open source on team-card-reminder navigates to team Boards and opens card detail
+      // (also verify fast-resolving card detail fetch populates card-detail-dialog rather than being dropped by openCardIdRef).
       await webPage
         .locator(`[data-testid="notifications-list-item"][data-notification-id="${cardRemId}"]`)
         .getByTestId('notifications-list-item-open')
         .click()
       await webPage.getByTestId('notification-open-source').click()
       await webPage.getByTestId('card-detail-dialog').waitFor({ timeout: 15_000 })
-      expect(await webPage.getByTestId('card-detail-dialog').innerText()).toContain('Verify deep link')
+      await expect
+        .poll(() => webPage.getByTestId('card-detail-dialog').innerText(), { timeout: 10_000 })
+        .toContain('Verify deep link')
+      expect(await webPage.getByTestId('card-detail-dialog').innerText()).not.toContain('Loading card')
+      await webPage.getByTestId('card-detail-close-btn').click()
+
+      // Trigger reactive pendingBoardTarget deep link while BoardsSubView is already mounted
+      await webPage.goto(`${remoteUrl}/notifications/${encodeURIComponent(cardRemId)}`)
+      await webPage.getByTestId('notification-open-source').waitFor({ timeout: 15_000 })
+      await webPage.getByTestId('notification-open-source').click()
+      await webPage.getByTestId('card-detail-dialog').waitFor({ timeout: 15_000 })
+      await expect
+        .poll(() => webPage.getByTestId('card-detail-dialog').innerText(), { timeout: 10_000 })
+        .toContain('Verify deep link')
+      expect(await webPage.getByTestId('card-detail-dialog').innerText()).not.toContain('Loading card')
 
       // Zero CSP violations or page errors throughout Remote Web session.
       const domCsp = await webPage.evaluate(

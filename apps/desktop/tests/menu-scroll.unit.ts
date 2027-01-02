@@ -6,7 +6,7 @@ import {
   shouldCloseMenuOnScroll,
   type ScrollNodeLike,
 } from '../src/renderer/src/ui/Menu'
-import { openContextMenu, openMenuAt, useUi } from '../src/renderer/src/state/uiStore'
+import { openContextMenu, openDropdown, openMenuAt, useUi } from '../src/renderer/src/state/uiStore'
 
 interface FakeNode extends ScrollNodeLike {
   children: FakeNode[]
@@ -235,5 +235,26 @@ describe('uiStore menu origin tracking', () => {
     )
     expect(prevented).toBe(true)
     expect(useUi.getState().menu).toMatchObject({ x: 40, y: 60, origin: null })
+  })
+
+  it('preserves MenuItem.testId and invokes openDropdown onClose callback on closeMenu', () => {
+    let closed = 0
+    const fakeAnchor = {
+      getBoundingClientRect: () => ({ left: 10, bottom: 20, top: 0, right: 40, width: 30, height: 20 }),
+    } as unknown as HTMLElement
+    openDropdown(
+      fakeAnchor,
+      [
+        { label: 'Move left', testId: 'column-menu-move-left', disabled: true },
+        { label: 'Move right', testId: 'column-menu-move-right' },
+      ],
+      { onClose: () => { closed += 1 } },
+    )
+    const menu = useUi.getState().menu
+    expect(menu?.anchor).toBe(fakeAnchor)
+    expect(menu?.items.map((i) => i.testId)).toEqual(['column-menu-move-left', 'column-menu-move-right'])
+    useUi.getState().closeMenu()
+    expect(closed).toBe(1)
+    expect(useUi.getState().menu).toBeNull()
   })
 })

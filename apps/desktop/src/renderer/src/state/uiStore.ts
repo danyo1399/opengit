@@ -8,6 +8,8 @@ export interface MenuItem {
   label?: string
   tip?: string
   icon?: ReactNode
+  /** Optional stable selector forwarded as `data-testid` on the menuitem button. */
+  testId?: string
   /** Shortcut shown on the right, already formatted for this platform. */
   shortcut?: string
   strong?: boolean
@@ -357,9 +359,19 @@ export function openMenuAt(x: number, y: number, items: MenuItem[], origin?: Nod
 }
 
 /** Open a menu hanging below an element, e.g. from a dropdown button. */
-export function openDropdown(anchor: HTMLElement, items: MenuItem[]): void {
+export function openDropdown(
+  anchor: HTMLElement,
+  items: MenuItem[],
+  options?: { onClose?: () => void },
+): void {
   const rect = anchor.getBoundingClientRect()
-  useUi.getState().openMenu({ items, x: rect.left, y: rect.bottom + 4, anchor })
+  useUi.getState().openMenu({
+    items,
+    x: rect.left,
+    y: rect.bottom + 4,
+    anchor,
+    ...(options?.onClose ? { onClose: options.onClose } : {}),
+  })
 }
 
 /** Open a menu rising above an element, e.g. from a button in the status bar. */

@@ -214,6 +214,7 @@ function MenuItemRow({
         ref={ref}
         type="button"
         role="menuitem"
+        data-testid={item.testId}
         data-tip={item.tip}
         aria-disabled={item.disabled || undefined}
         aria-haspopup={hasSubmenu || undefined}
@@ -594,7 +595,7 @@ export function MenuHost() {
           if (currentQuery.length > 0) {
             applyQueryAt(focusedLevel, '')
           } else {
-            const anchor = menu.showFilter ? menu.anchor : undefined
+            const anchor = menu.anchor
             closeMenu()
             if (anchor?.isConnected) anchor.focus()
           }

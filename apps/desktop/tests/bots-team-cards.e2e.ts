@@ -236,29 +236,192 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
         .filter({ hasText: 'Sprint Alpha' })
         .waitFor()
 
-      // Verify default columns To do, Doing, Done and palette color attribute (zero inline styles)
+      // Verify default columns To do, Doing, Done, compact header, and palette color attribute (zero inline styles)
       const columns = botsPage.getByTestId('boards-column')
       await expect.poll(async () => await columns.count()).toBe(3)
       expect(await botsPage.getByTestId('boards-active-banner').getAttribute('data-board-color')).toBe('teal')
+      expect(await botsPage.getByTestId('boards-color-dot').count()).toBe(1)
+      // Subtitle row renders when board description is non-empty
+      await botsPage.getByTestId('boards-subtitle-row').filter({ hasText: 'Bot-created board' }).waitFor()
+
+      // Verify empty columns collapse tightly (no 44px hollow void) & quiet non-dashed + Add card button
+      const emptyColumnMetrics = await botsPage.evaluate(() => {
+        const col = document.querySelector('[data-testid="boards-column"]') as HTMLElement
+        const list = col.querySelector('.og-cards-column__list') as HTMLElement
+        const head = col.querySelector('.og-cards-column__head') as HTMLElement
+        const foot = col.querySelector('.og-cards-column__foot') as HTMLElement
+        const addBtn = col.querySelector('[data-testid="column-add-card-btn"]') as HTMLElement
+        const canvas = document.querySelector('[data-testid="boards-canvas"]') as HTMLElement
+        const track = document.querySelector('.og-cards-columns') as HTMLElement
+        return {
+          listHeight: list.getBoundingClientRect().height,
+          colBorderRadius: getComputedStyle(col).borderRadius,
+          colBorderTopWidth: getComputedStyle(col).borderTopWidth,
+          colMaxHeight: getComputedStyle(col).maxHeight,
+          headBorderBottomWidth: getComputedStyle(head).borderBottomWidth,
+          footBorderTopWidth: getComputedStyle(foot).borderTopWidth,
+          addBtnBorderStyle: getComputedStyle(addBtn).borderTopStyle,
+          canvasOverflowY: getComputedStyle(canvas).overflowY,
+          trackOverflowY: getComputedStyle(track).overflowY,
+        }
+      })
+      expect(emptyColumnMetrics.listHeight).toBe(0)
+      expect(emptyColumnMetrics.colBorderRadius).toBe('12px')
+      expect(emptyColumnMetrics.colBorderTopWidth).not.toBe('3px')
+      expect(emptyColumnMetrics.colMaxHeight).toBe('100%')
+      expect(emptyColumnMetrics.headBorderBottomWidth).toBe('0px')
+      expect(emptyColumnMetrics.footBorderTopWidth).toBe('0px')
+      expect(emptyColumnMetrics.addBtnBorderStyle).toBe('none')
+      expect(emptyColumnMetrics.canvasOverflowY).toBe('hidden')
+      expect(emptyColumnMetrics.trackOverflowY).toBe('hidden')
+      expect(await columns.nth(0).getByTestId('column-color-dot').count()).toBe(0)
 
       const inlineStyleCount = await botsPage
         .locator('[data-testid="bot-boards-view"] [style]')
         .count()
       expect(inlineStyleCount).toBe(0)
 
-      // 3. Add a card to To do, move it to Doing using accessible Move button
+      // 3. Add a card to To do -> verify 3-zone omission (no empty label/meta zones), geometry, dark/light tokens,
+      // then move it to Doing via the unified ⋯ card menu -> Move to column submenu
       const todoCol = columns.nth(0)
+      const doingCol = columns.nth(1)
+      const doingColId = await doingCol.getAttribute('data-column-id')
+      expect(doingColId).toBeTruthy()
+
       await todoCol.getByTestId('column-add-card-btn').click()
-      await todoCol.getByTestId('column-new-card-input').fill('Ship Boards UI')
+      await todoCol.getByTestId('column-new-card-input').fill('Ship Boards UI with a long title to verify reserved trigger space')
       await todoCol.getByTestId('column-new-card-submit').click()
 
       const card = todoCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
       await card.waitFor()
-      await card.getByTestId('card-move-next-col-btn').click()
 
-      const doingCol = columns.nth(1)
+      // Zone 1 (labels) and Zone 3 (metadata) must be omitted completely when empty (zero dead spacing)
+      expect(await card.getByTestId('card-zone-labels').count()).toBe(0)
+      expect(await card.getByTestId('card-zone-meta').count()).toBe(0)
+      expect(await card.locator('.og-cards-card__controls').count()).toBe(0)
+
+      // Card geometry: ⋯ trigger must NOT overlap title text, and hovering must NOT shift card height
+      const cardGeomBefore = await card.evaluate((el) => {
+        const title = el.querySelector('.og-cards-card__title') as HTMLElement
+        const menuBtn = el.querySelector('[data-testid="card-menu-btn"]') as HTMLElement
+        return {
+          cardHeight: el.getBoundingClientRect().height,
+          titleRight: title.getBoundingClientRect().right,
+          menuLeft: menuBtn.getBoundingClientRect().left,
+        }
+      })
+      expect(cardGeomBefore.titleRight).toBeLessThanOrEqual(cardGeomBefore.menuLeft + 1)
+      await card.hover()
+      const cardHeightAfterHover = await card.evaluate((el) => el.getBoundingClientRect().height)
+      expect(cardHeightAfterHover).toBe(cardGeomBefore.cardHeight)
+
+      // Verify 3-tier surface token hierarchy in BOTH dark and light themes
+      const readSurfaceTokens = () =>
+        botsPage.evaluate(() => {
+          const hexToRgb = (hex: string) => {
+            const raw = hex.trim().replace(/^#/, '')
+            const h = raw.length === 3 ? raw.split('').map((c) => c + c).join('') : raw
+            return `rgb(${parseInt(h.slice(0, 2), 16)}, ${parseInt(h.slice(2, 4), 16)}, ${parseInt(h.slice(4, 6), 16)})`
+          }
+          const rootStyle = getComputedStyle(document.documentElement)
+          const view = document.querySelector('[data-testid="bot-boards-view"]') as HTMLElement
+          const col = document.querySelector('[data-testid="boards-column"]') as HTMLElement
+          const cardEl = document.querySelector('[data-testid="boards-card"]') as HTMLElement
+          return {
+            expectedApp: hexToRgb(rootStyle.getPropertyValue('--bg-app')),
+            expectedPanel: hexToRgb(rootStyle.getPropertyValue('--bg-panel')),
+            expectedRaised: hexToRgb(rootStyle.getPropertyValue('--bg-raised')),
+            actualViewBg: getComputedStyle(view).backgroundColor,
+            actualColBg: getComputedStyle(col).backgroundColor,
+            actualCardBg: getComputedStyle(cardEl).backgroundColor,
+            cardRadius: getComputedStyle(cardEl).borderRadius,
+            cardShadow: getComputedStyle(cardEl).boxShadow,
+          }
+        })
+      // Move cursor off card so resting --bg-raised is measured cleanly (after hover/theme transitions settle)
+      await botsPage.mouse.move(4, 4)
+      for (const theme of ['dark', 'light'] as const) {
+        await botsPage.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
+        await expect
+          .poll(async () => {
+            const snap = await readSurfaceTokens()
+            return {
+              viewOk: snap.actualViewBg === snap.expectedApp,
+              colOk: snap.actualColBg === snap.expectedPanel,
+              cardOk: snap.actualCardBg === snap.expectedRaised,
+              cardRadius: snap.cardRadius,
+              hasShadow: snap.cardShadow !== 'none',
+            }
+          })
+          .toEqual({
+            viewOk: true,
+            colOk: true,
+            cardOk: true,
+            cardRadius: '8px',
+            hasShadow: true,
+          })
+      }
+      await botsPage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
+
+      // Verify column color dot via column ⋯ menu -> Edit column (sets blue color; no 3px top bar)
+      await todoCol.getByTestId('column-menu-btn').click()
+      expect(await botsPage.getByTestId('column-menu-move-left').getAttribute('aria-disabled')).toBe('true')
+      await botsPage.getByTestId('column-menu-edit').click()
+      const colDialog = botsPage.getByTestId('column-dialog')
+      await colDialog.waitFor()
+      await colDialog.getByTestId('cards-color-blue').click()
+      await colDialog.getByTestId('column-dialog-submit').click()
+      await expect.poll(async () => await todoCol.getAttribute('data-column-color')).toBe('blue')
+      const dotGeom = await todoCol.getByTestId('column-color-dot').evaluate((el) => {
+        const r = el.getBoundingClientRect()
+        return { width: Math.round(r.width), height: Math.round(r.height), radius: getComputedStyle(el).borderRadius }
+      })
+      expect(dotGeom.width).toBe(8)
+      expect(dotGeom.height).toBe(8)
+      expect(await todoCol.evaluate((el) => getComputedStyle(el).borderTopWidth)).not.toBe('3px')
+
+      // Escape layering + non-filtered dropdown focus restoration:
+      // Open inline add-card form, then open column ⋯ menu -> Escape #1 closes ONLY menu and restores focus to column-menu-btn
+      // while inline add-card form stays open; Escape #2 closes inline add-card form!
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').waitFor()
+      await todoCol.getByTestId('column-menu-btn').click()
+      await botsPage.getByTestId('column-menu-edit').waitFor()
+      await botsPage.keyboard.press('Escape')
+      await expect.poll(async () => await botsPage.getByTestId('column-menu-edit').count()).toBe(0)
+      expect(await todoCol.getByTestId('column-new-card-input').isVisible()).toBe(true)
+      expect(
+        await botsPage.evaluate(() => document.activeElement?.getAttribute('data-testid')),
+      ).toBe('column-menu-btn')
+      await botsPage.keyboard.press('Escape')
+      await expect.poll(async () => await todoCol.getByTestId('column-new-card-input').count()).toBe(0)
+
+      // Move card to Doing via card ⋯ menu -> Move to column submenu (verify disabled parity on current col & first/last bounds)
+      const todoColId = await todoCol.getAttribute('data-column-id')
+      await card.getByTestId('card-menu-btn').click()
+      expect(await botsPage.getByTestId('card-menu-move-up').getAttribute('aria-disabled')).toBe('true')
+      expect(await botsPage.getByTestId('card-menu-move-down').getAttribute('aria-disabled')).toBe('true')
+      await botsPage.getByTestId('card-menu-move-to-column').hover()
+      await botsPage.getByTestId(`card-menu-move-to-col-${doingColId}`).waitFor()
+      expect(
+        await botsPage.getByTestId(`card-menu-move-to-col-${todoColId}`).getAttribute('aria-disabled'),
+      ).toBe('true')
+      await botsPage.getByTestId(`card-menu-move-to-col-${doingColId}`).click()
+
       const movedCard = doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
       await movedCard.waitFor()
+
+      // Right-click context menu on card opens the same unified card menu; Edit opens Card Detail directly in edit mode
+      await movedCard.click({ button: 'right' })
+      await botsPage.getByTestId('card-menu-edit').waitFor()
+      await botsPage.getByTestId('card-menu-edit').click()
+      const quickEditDialog = botsPage.getByTestId('card-detail-dialog')
+      await quickEditDialog.waitFor()
+      await quickEditDialog.getByTestId('card-edit-title-input').waitFor()
+      await quickEditDialog.getByTestId('card-edit-title-input').fill('Ship Boards UI')
+      await quickEditDialog.getByTestId('card-edit-save-btn').click()
+      await quickEditDialog.getByTestId('card-detail-edit-btn').waitFor()
+      await quickEditDialog.getByTestId('card-detail-close-btn').click()
 
       // 3b. Define board labels in the Board Label Manager (strict CSP palette tokens, zero inline styles)
       await botsPage.getByTestId('boards-labels-btn').click()
@@ -370,14 +533,16 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       await botsPage.getByTestId('boards-archived-section').waitFor()
 
       // Finding #4 regression: moving a column while Show archived is active keeps archived section visible
-      await columns.nth(0).getByTestId('column-move-right-btn').click()
+      await columns.nth(0).getByTestId('column-menu-btn').click()
+      await botsPage.getByTestId('column-menu-move-right').click()
       await expect
         .poll(async () => await columns.nth(0).textContent())
         .toContain('Doing')
       await botsPage.getByTestId('boards-archived-section').waitFor()
       expect(await botsPage.getByTestId('archived-card-restore-btn').count()).toBe(1)
-      // Restore column order back
-      await columns.filter({ hasText: 'To do' }).getByTestId('column-move-left-btn').click()
+      // Restore column order back via column ⋯ menu
+      await columns.filter({ hasText: 'To do' }).getByTestId('column-menu-btn').click()
+      await botsPage.getByTestId('column-menu-move-left').click()
       await expect
         .poll(async () => await columns.nth(0).textContent())
         .toContain('To do')
@@ -421,11 +586,149 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
 
       await botsPage.getByTestId('boards-search-input').fill('Match')
       await expect.poll(async () => await todoCol.getByTestId('boards-card').count()).toBe(2)
-      await todoCol.getByTestId('boards-card').nth(0).getByTestId('card-move-down-btn').click()
+      // Filtered-empty distinction on Doing (has 'Ship Boards UI' which does not match 'Match') -> 0 / 1 + 'No matching cards'
+      expect(await doingCol.getByTestId('column-card-count').textContent()).toBe('0 / 1')
+      await doingCol.getByTestId('column-filtered-empty').filter({ hasText: 'No matching cards' }).waitFor()
+
+      await todoCol.getByTestId('boards-card').nth(0).getByTestId('card-menu-btn').click()
+      await botsPage.getByTestId('card-menu-move-down').click()
       await expect
         .poll(async () => await todoCol.getByTestId('boards-card').nth(0).textContent())
         .toContain('Match Second')
       await botsPage.getByTestId('boards-search-input').fill('')
+
+      // Drag-and-drop visual feedback: soft column highlight (non-dashed) + 2px drop-before indicator
+      // on hovered target card only (including cards[0], verifying ::before sits unclipped inside scrollport!)
+      const dndFeedback = await botsPage.evaluate(async () => {
+        const nextFrames = () =>
+          new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+        const todo = document.querySelectorAll('[data-testid="boards-column"]')[0] as HTMLElement
+        const list = todo.querySelector('.og-cards-column__list') as HTMLElement
+        const cards = todo.querySelectorAll('[data-testid="boards-card"]')
+        const cardA = cards[0] as HTMLElement
+        const cardB = cards[1] as HTMLElement
+        const dt = new DataTransfer()
+
+        // 1. Drag cardA over cardB
+        cardA.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+        cardB.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+        const active = {
+          colHasDropTarget: todo.classList.contains('og-cards-column--drop-target'),
+          colOutlineStyle: getComputedStyle(todo).outlineStyle,
+          cardAHasDropBefore: cardA.classList.contains('og-cards-card--drop-before'),
+          cardBHasDropBefore: cardB.classList.contains('og-cards-card--drop-before'),
+        }
+        cardA.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+        const selfHasDropBefore = cardA.classList.contains('og-cards-card--drop-before')
+        cardA.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+
+        // 2. Drag cardB over FIRST card (cardA) -> verify 2px ::before line is strictly inside scrollport (unclipped)
+        const dt2 = new DataTransfer()
+        cardB.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        cardA.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        const listRect = list.getBoundingClientRect()
+        const cardARect = cardA.getBoundingClientRect()
+        const cardABorderTop = parseFloat(getComputedStyle(cardA).borderTopWidth) || 0
+        const beforeStyle = getComputedStyle(cardA, '::before')
+        const beforeTop = parseFloat(beforeStyle.top)
+        const beforeHeight = parseFloat(beforeStyle.height)
+        const lineTop = cardARect.top + cardABorderTop + beforeTop
+        const lineBottom = lineTop + beforeHeight
+        const firstCardIndicator = {
+          cardAHasDropBefore: cardA.classList.contains('og-cards-card--drop-before'),
+          cardBHasDropBefore: cardB.classList.contains('og-cards-card--drop-before'),
+          beforeHeight,
+          unclippedTop: lineTop >= listRect.top,
+          unclippedBottom: lineBottom <= listRect.bottom,
+          topInsetPx: Math.round(lineTop - listRect.top),
+        }
+        cardB.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        return {
+          ...active,
+          selfHasDropBefore,
+          firstCardIndicator,
+          clearedCol: !todo.classList.contains('og-cards-column--drop-target'),
+          clearedCardA: !cardA.classList.contains('og-cards-card--drop-before'),
+          clearedCardB: !cardB.classList.contains('og-cards-card--drop-before'),
+        }
+      })
+      expect(dndFeedback.colHasDropTarget).toBe(true)
+      expect(dndFeedback.colOutlineStyle).not.toBe('dashed')
+      expect(dndFeedback.cardAHasDropBefore).toBe(false)
+      expect(dndFeedback.cardBHasDropBefore).toBe(true)
+      expect(dndFeedback.selfHasDropBefore).toBe(false)
+      expect(dndFeedback.firstCardIndicator.cardAHasDropBefore).toBe(true)
+      expect(dndFeedback.firstCardIndicator.cardBHasDropBefore).toBe(false)
+      expect(dndFeedback.firstCardIndicator.beforeHeight).toBeCloseTo(2, 1)
+      expect(dndFeedback.firstCardIndicator.unclippedTop).toBe(true)
+      expect(dndFeedback.firstCardIndicator.unclippedBottom).toBe(true)
+      expect(dndFeedback.firstCardIndicator.topInsetPx).toBeGreaterThanOrEqual(1)
+      expect(dndFeedback.clearedCol).toBe(true)
+      expect(dndFeedback.clearedCardA).toBe(true)
+      expect(dndFeedback.clearedCardB).toBe(true)
+
+      // Regression: close-while-loading race + archived-in-flight guard on card-menu-edit
+      const raceCard = todoCol.getByTestId('boards-card').filter({ hasText: 'Match First' })
+      const raceCardId = await raceCard.getAttribute('data-card-id')
+      expect(raceCardId).toMatch(/^crd-/)
+      await raceCard.getByTestId('card-menu-btn').click()
+      await botsPage.getByTestId('card-menu-edit').click()
+      await botsPage.keyboard.press('Escape')
+      await expect.poll(async () => await botsPage.getByTestId('card-detail-dialog').count()).toBe(0)
+      await botsPage.waitForTimeout(150)
+      expect(await botsPage.getByTestId('card-detail-dialog').count()).toBe(0)
+
+      // Archived-in-flight guard: open card ⋯ menu on Match First, archive it via IPC while menu is open,
+      // then click Edit -> must open read-only Card Detail (Restore card visible, NOT edit mode!)
+      await raceCard.getByTestId('card-menu-btn').click()
+      await botsPage.getByTestId('card-menu-edit').waitFor()
+      await botsPage.evaluate(async (cid) => {
+        const og = (window as unknown as {
+          opengit: {
+            invoke: <T>(method: string, args: unknown[]) => Promise<{ ok: boolean; value?: T }>
+          }
+        }).opengit
+        const listed = await og.invoke<{ bots: Array<{ id: string; parentBotId: string | null }> }>(
+          'bots.list',
+          [],
+        )
+        const leader = listed.value!.bots.find((b) => b.parentBotId === null)!
+        await og.invoke('bots.setTeamCardArchived', [leader.id, cid, { archived: true }])
+      }, raceCardId!)
+      await botsPage.getByTestId('card-menu-edit').click()
+      const archivedInFlightDialog = botsPage.getByTestId('card-detail-dialog')
+      await archivedInFlightDialog.waitFor()
+      await archivedInFlightDialog.getByTestId('card-detail-restore-btn').waitFor()
+      expect(await archivedInFlightDialog.getByTestId('card-edit-save-btn').count()).toBe(0)
+      await archivedInFlightDialog.getByTestId('card-detail-restore-btn').click()
+      await archivedInFlightDialog.getByTestId('card-detail-archive-btn').waitFor()
+      await archivedInFlightDialog.getByTestId('card-detail-close-btn').click()
+
+      // Conditional subtitle omission when board description is cleared, and reappearance + disabled parity when board is archived
+      await botsPage.getByTestId('boards-edit-btn').click()
+      const editBoardDialog = botsPage.getByTestId('board-dialog')
+      await editBoardDialog.waitFor()
+      await editBoardDialog.getByTestId('board-description-input').fill('')
+      await editBoardDialog.getByTestId('board-dialog-submit').click()
+      await expect.poll(async () => await botsPage.getByTestId('boards-subtitle-row').count()).toBe(0)
+
+      await botsPage.getByTestId('boards-archive-toggle-btn').click()
+      await botsPage.getByTestId('boards-subtitle-row').filter({ hasText: 'Archived' }).waitFor()
+      await doingCol.getByTestId('boards-card').first().getByTestId('card-menu-btn').click()
+      expect(await botsPage.getByTestId('card-menu-move-up').getAttribute('aria-disabled')).toBe('true')
+      expect(await botsPage.getByTestId('card-menu-move-down').getAttribute('aria-disabled')).toBe('true')
+      expect(await botsPage.getByTestId('card-menu-move-to-column').getAttribute('aria-disabled')).toBe('true')
+      expect(await botsPage.getByTestId('card-menu-archive').getAttribute('aria-disabled')).toBe('true')
+      await botsPage.keyboard.press('Escape')
+      await botsPage.getByTestId('boards-subtitle-restore-btn').click()
+      await expect.poll(async () => await botsPage.getByTestId('boards-subtitle-row').count()).toBe(0)
 
       // 6. Card watchers E2E (#246): bot calls watch_team_card -> card face count badge + read-only roster -> unwatch_team_card clears roster
       await botsPage.getByTestId('boards-back-btn').click()

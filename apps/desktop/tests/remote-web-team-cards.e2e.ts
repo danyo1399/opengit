@@ -136,23 +136,156 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
 
       await page.getByTestId('boards-active-banner').filter({ hasText: 'Mobile Sprint' }).waitFor()
       expect(await page.getByTestId('boards-active-banner').getAttribute('data-board-color')).toBe('indigo')
+      expect(await page.getByTestId('boards-color-dot').count()).toBe(1)
+      await page.getByTestId('boards-subtitle-row').filter({ hasText: 'Responsive Remote Web board' }).waitFor()
 
       // Verify zero inline styles inside Boards view (strict CSP)
       expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
 
-      // 3. Add a card and move it using accessible Move button (iOS Safari / mobile friendly)
+      // 3. Add a card and verify empty column collapse, quiet add-card, 3-zone card layout, dark/light tokens,
+      // then move it to Doing via the CSP-safe Card Action Sheet!
       const columns = page.getByTestId('boards-column')
       await expect.poll(async () => await columns.count()).toBe(3)
       const todoCol = columns.nth(0)
+      const doingCol = columns.nth(1)
+      const todoColId = await todoCol.getAttribute('data-column-id')
+      const doingColId = await doingCol.getAttribute('data-column-id')
+
+      const rwEmptyColMetrics = await page.evaluate(() => {
+        const col = document.querySelector('[data-testid="boards-column"]') as HTMLElement
+        const list = col.querySelector('.rw-cards-column__list') as HTMLElement
+        const head = col.querySelector('.rw-cards-column__head') as HTMLElement
+        const foot = col.querySelector('.rw-cards-column__foot') as HTMLElement
+        const addBtn = col.querySelector('[data-testid="column-add-card-btn"]') as HTMLElement
+        const canvas = document.querySelector('[data-testid="boards-canvas"]') as HTMLElement
+        const track = document.querySelector('.rw-cards-columns') as HTMLElement
+        return {
+          listHeight: list.getBoundingClientRect().height,
+          colBorderRadius: getComputedStyle(col).borderRadius,
+          colBorderTopWidth: getComputedStyle(col).borderTopWidth,
+          colMaxHeight: getComputedStyle(col).maxHeight,
+          headBorderBottomWidth: getComputedStyle(head).borderBottomWidth,
+          footBorderTopWidth: getComputedStyle(foot).borderTopWidth,
+          addBtnBorderStyle: getComputedStyle(addBtn).borderTopStyle,
+          canvasOverflowY: getComputedStyle(canvas).overflowY,
+          trackOverflowY: getComputedStyle(track).overflowY,
+        }
+      })
+      expect(rwEmptyColMetrics.listHeight).toBe(0)
+      expect(rwEmptyColMetrics.colBorderRadius).toBe('12px')
+      expect(rwEmptyColMetrics.colBorderTopWidth).not.toBe('3px')
+      expect(rwEmptyColMetrics.colMaxHeight).toBe('100%')
+      expect(rwEmptyColMetrics.headBorderBottomWidth).toBe('0px')
+      expect(rwEmptyColMetrics.footBorderTopWidth).toBe('0px')
+      expect(rwEmptyColMetrics.addBtnBorderStyle).toBe('none')
+      expect(rwEmptyColMetrics.canvasOverflowY).toBe('hidden')
+      expect(rwEmptyColMetrics.trackOverflowY).toBe('hidden')
+
       await todoCol.getByTestId('column-add-card-btn').click()
       await todoCol.getByTestId('column-new-card-input').fill('Verify SSE live sync')
       await todoCol.getByTestId('column-new-card-submit').click()
 
       const card = todoCol.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' })
       await card.waitFor()
-      await card.getByTestId('card-move-next-col-btn').click()
 
-      const doingCol = columns.nth(1)
+      // Empty label & metadata zones omitted completely (zero dead spacing) and no footer strip
+      expect(await card.getByTestId('card-zone-labels').count()).toBe(0)
+      expect(await card.getByTestId('card-zone-meta').count()).toBe(0)
+      expect(await card.locator('.rw-cards-card__controls').count()).toBe(0)
+
+      // 3-tier surface token hierarchy in dark & light themes + trigger touch sizing & no title overlap
+      const readRwSurfaces = () =>
+        page.evaluate(() => {
+          const hexToRgb = (hex: string) => {
+            const raw = hex.trim().replace(/^#/, '')
+            const h = raw.length === 3 ? raw.split('').map((c) => c + c).join('') : raw
+            return `rgb(${parseInt(h.slice(0, 2), 16)}, ${parseInt(h.slice(2, 4), 16)}, ${parseInt(h.slice(4, 6), 16)})`
+          }
+          const rootStyle = getComputedStyle(document.documentElement)
+          const view = document.querySelector('[data-testid="bot-boards-view"]') as HTMLElement
+          const col = document.querySelector('[data-testid="boards-column"]') as HTMLElement
+          const cardEl = document.querySelector('[data-testid="boards-card"]') as HTMLElement
+          const titleEl = cardEl.querySelector('.rw-cards-card__title') as HTMLElement
+          const menuBtn = cardEl.querySelector('[data-testid="card-menu-btn"]') as HTMLElement
+          return {
+            expectedApp: hexToRgb(rootStyle.getPropertyValue('--bg-app')),
+            expectedPanel: hexToRgb(rootStyle.getPropertyValue('--bg-panel')),
+            expectedRaised: hexToRgb(rootStyle.getPropertyValue('--bg-raised')),
+            actualViewBg: getComputedStyle(view).backgroundColor,
+            actualColBg: getComputedStyle(col).backgroundColor,
+            actualCardBg: getComputedStyle(cardEl).backgroundColor,
+            cardRadius: getComputedStyle(cardEl).borderRadius,
+            cardShadow: getComputedStyle(cardEl).boxShadow,
+            titleRight: titleEl.getBoundingClientRect().right,
+            menuRect: {
+              left: menuBtn.getBoundingClientRect().left,
+              width: menuBtn.getBoundingClientRect().width,
+              height: menuBtn.getBoundingClientRect().height,
+            },
+            menuOpacity: Number(getComputedStyle(menuBtn).opacity),
+          }
+        })
+      await page.mouse.move(4, 4)
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
+        await expect
+          .poll(async () => {
+            const snap = await readRwSurfaces()
+            return {
+              theme,
+              actualViewBg: snap.actualViewBg,
+              expectedApp: snap.expectedApp,
+              actualColBg: snap.actualColBg,
+              expectedPanel: snap.expectedPanel,
+              actualCardBg: snap.actualCardBg,
+              expectedRaised: snap.expectedRaised,
+              cardRadius: snap.cardRadius,
+              hasShadow: snap.cardShadow !== 'none',
+              noOverlap: snap.titleRight <= snap.menuRect.left + 1,
+              touchSized: snap.menuRect.width >= 32 && snap.menuRect.height >= 32,
+              visibleOpacity: snap.menuOpacity > 0.4,
+            }
+          })
+          .toEqual({
+            theme,
+            actualViewBg: theme === 'dark' ? 'rgb(32, 35, 40)' : 'rgb(230, 232, 236)',
+            expectedApp: theme === 'dark' ? 'rgb(32, 35, 40)' : 'rgb(230, 232, 236)',
+            actualColBg: theme === 'dark' ? 'rgb(38, 42, 48)' : 'rgb(243, 244, 247)',
+            expectedPanel: theme === 'dark' ? 'rgb(38, 42, 48)' : 'rgb(243, 244, 247)',
+            actualCardBg: theme === 'dark' ? 'rgb(46, 51, 59)' : 'rgb(255, 255, 255)',
+            expectedRaised: theme === 'dark' ? 'rgb(46, 51, 59)' : 'rgb(255, 255, 255)',
+            cardRadius: '8px',
+            hasShadow: true,
+            noOverlap: true,
+            touchSized: true,
+            visibleOpacity: true,
+          })
+      }
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
+
+      // Escape layering on Remote Web: inline add-card form + action sheet -> Escape #1 closes ONLY sheet & restores focus!
+      await todoCol.getByTestId('column-add-card-btn').click()
+      await todoCol.getByTestId('column-new-card-input').waitFor()
+      await card.getByTestId('card-menu-btn').click()
+      const cardSheetForEsc = page.getByTestId('card-action-sheet')
+      await cardSheetForEsc.waitFor()
+      expect(await cardSheetForEsc.locator('[style]').count()).toBe(0)
+      await page.keyboard.press('Escape')
+      await expect.poll(async () => await page.getByTestId('card-action-sheet').count()).toBe(0)
+      expect(await todoCol.getByTestId('column-new-card-input').isVisible()).toBe(true)
+      expect(await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('card-menu-btn')
+      await page.keyboard.press('Escape')
+      await expect.poll(async () => await todoCol.getByTestId('column-new-card-input').count()).toBe(0)
+
+      // Move card to Doing via Card Action Sheet -> Move to column section (current column disabled & marked Current)
+      await card.getByTestId('card-menu-btn').click()
+      const cardSheet = page.getByTestId('card-action-sheet')
+      await cardSheet.waitFor()
+      expect(await cardSheet.getByTestId('card-menu-move-up').isDisabled()).toBe(true)
+      expect(await cardSheet.getByTestId('card-menu-move-down').isDisabled()).toBe(true)
+      expect(await cardSheet.getByTestId(`card-menu-move-to-col-${todoColId}`).isDisabled()).toBe(true)
+      await cardSheet.getByTestId(`card-menu-move-to-col-${doingColId}`).click()
+
       await doingCol.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' }).waitFor()
 
       // 4. Live SSE sync: create board labels & card from backend API (simulating a bot tool mutation) and verify live UI refresh!
@@ -212,16 +345,26 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
         .toBe(0)
       expect(await dialog.getByTestId(`card-label-checkbox-${sseLabel.id}`).isChecked()).toBe(true)
 
-      // Saving must fail with version conflict instead of silently overwriting
+      // Saving must fail with version conflict instead of silently overwriting, and error banner uses .rw-banner--danger (#245 follow-up)
       await dialog.getByTestId('card-edit-save-btn').click()
-      await page.getByTestId('boards-error-banner').filter({ hasText: /version conflict/i }).waitFor()
+      const boardsErrBanner = page.getByTestId('boards-error-banner').filter({ hasText: /version conflict/i })
+      await boardsErrBanner.waitFor()
+      const errBannerClasses = await boardsErrBanner.getAttribute('class')
+      expect(errBannerClasses).toContain('rw-banner--danger')
+      expect(errBannerClasses).not.toContain('rw-banner--error')
+      const errBannerBg = await boardsErrBanner.evaluate((el) => getComputedStyle(el).backgroundColor)
+      expect(errBannerBg).not.toBe('rgba(0, 0, 0, 0)')
       await dialog.getByTestId('card-detail-close-btn').click()
 
-      // 5c. Finding #4 regression: moving a column while Show archived is active preserves archived cards
+      // 5c. Finding #4 regression: moving a column while Show archived is active preserves archived cards (via column action sheet)
       await botsMgr.api.setTeamCardArchived(leader.id, sseCardRecord.id, { archived: true })
       await page.getByTestId('boards-show-archived-toggle').check()
       await page.getByTestId('boards-archived-section').waitFor()
-      await columns.nth(0).getByTestId('column-move-right-btn').click()
+      await columns.nth(0).getByTestId('column-menu-btn').click()
+      const colSheet = page.getByTestId('column-action-sheet')
+      await colSheet.waitFor()
+      expect(await colSheet.getByTestId('column-menu-move-left').isDisabled()).toBe(true)
+      await colSheet.getByTestId('column-menu-move-right').click()
       await page.getByTestId('boards-archived-section').waitFor()
       expect(await page.getByTestId('archived-card-restore-btn').count()).toBe(1)
 
@@ -414,12 +557,21 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       const mobileLabelId = await mobileTagRow.getAttribute('data-label-id')
       expect(mobileLabelId).toMatch(/^lbl-/)
 
-      // Trigger duplicate label name -> inline error alert renders visibly inside the Label Manager sheet
+      // Trigger duplicate label name -> inline error alert renders visibly inside the Label Manager sheet with .rw-banner--danger (#245 follow-up)
       await rwLabelMgr.getByTestId('board-label-create-name').fill('mobiletag')
       await rwLabelMgr.getByTestId('board-label-create-submit').click()
       const inlineError = rwLabelMgr.getByTestId('board-labels-error-banner')
       await inlineError.waitFor()
       expect(await inlineError.isVisible()).toBe(true)
+      const labelErrClasses = await inlineError.getAttribute('class')
+      expect(labelErrClasses).toContain('rw-banner--danger')
+      expect(labelErrClasses).not.toContain('rw-banner--error')
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
+        const bg = await inlineError.evaluate((el) => getComputedStyle(el).backgroundColor)
+        expect(bg, `${theme} board-labels-error-banner danger tint`).not.toBe('rgba(0, 0, 0, 0)')
+      }
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
 
       // Edit (rename & recolor) MobileTag -> MobileUI (indigo)
       const editMobileRow = rwLabelMgr.locator(
@@ -474,10 +626,223 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
         .poll(async () => await page.getByTestId('boards-card').count())
         .toBe(1)
       expect(await page.getByTestId('boards-card').first().textContent()).toContain('Verify SSE live sync')
+      // Filtered-empty distinction: search for something matching zero cards -> '0 / 1' + 'No matching cards'
       await page.getByTestId('boards-label-filter').selectOption('')
+      await page.getByTestId('boards-search-input').fill('NoSuchCardXYZ')
+      await columns.nth(0).getByTestId('column-filtered-empty').filter({ hasText: 'No matching cards' }).waitFor()
+      expect(await columns.nth(0).getByTestId('column-card-count').textContent()).toBe('0 / 1')
+      await page.getByTestId('boards-search-input').fill('')
       await expect
         .poll(async () => await page.getByTestId('boards-card').count())
         .toBeGreaterThanOrEqual(2)
+
+      // Verify card-menu-edit initializes editBaseVersion for optimistic concurrency on Remote Web
+      const controlCard = page.getByTestId('boards-card').filter({ hasText: 'Unlabeled Filter Control Card' })
+      await controlCard.getByTestId('card-menu-btn').click()
+      await page.getByTestId('card-action-sheet').getByTestId('card-menu-edit').click()
+      const menuEditDialog = page.getByTestId('card-detail-dialog')
+      await menuEditDialog.waitFor()
+      await menuEditDialog.getByTestId('card-edit-title-input').waitFor()
+      const controlCardId = await controlCard.getAttribute('data-card-id')
+      await menuEditDialog.getByTestId('card-edit-title-input').fill('Local Edit From Menu')
+      await botsMgr.api.updateTeamCard(leader.id, controlCardId!, {
+        description: 'Concurrent backend change',
+      })
+      await menuEditDialog.getByTestId('card-edit-remote-changed-banner').waitFor({ timeout: 10_000 })
+      expect(await menuEditDialog.getByTestId('card-edit-title-input').inputValue()).toBe('Local Edit From Menu')
+      await menuEditDialog.getByTestId('card-detail-close-btn').click()
+
+      // Seed 2 additional cards in To do (columns.nth(1)) to verify vertical move across filter-hidden sibling & drop-before DnD
+      await botsMgr.api.createTeamCard(leader.id, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'RW Match A',
+      })
+      await botsMgr.api.createTeamCard(leader.id, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'RW Hidden Middle',
+      })
+      await botsMgr.api.createTeamCard(leader.id, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'RW Match B',
+      })
+      const todoColAfterMove = columns.filter({ hasText: 'To do' })
+      await todoColAfterMove.getByTestId('boards-card').filter({ hasText: 'RW Match B' }).waitFor({ timeout: 10_000 })
+
+      // Move RW Match A down across filter-hidden 'RW Hidden Middle' via Card Action Sheet
+      await page.getByTestId('boards-search-input').fill('RW Match')
+      await expect.poll(async () => await todoColAfterMove.getByTestId('boards-card').count()).toBe(2)
+      await todoColAfterMove.getByTestId('boards-card').nth(0).getByTestId('card-menu-btn').click()
+      await page.getByTestId('card-action-sheet').getByTestId('card-menu-move-down').click()
+      await expect
+        .poll(async () => await todoColAfterMove.getByTestId('boards-card').nth(0).textContent())
+        .toContain('RW Match B')
+      await page.getByTestId('boards-search-input').fill('')
+
+      // Verify drag-and-drop drop-before indicator & soft column highlight on Remote Web
+      // (including dragging onto FIRST card c0 and verifying 2px ::before line is strictly unclipped inside scrollport!)
+      const rwDnd = await page.evaluate(async () => {
+        const nextFrames = () =>
+          new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+        const col = document.querySelectorAll('[data-testid="boards-column"]')[1] as HTMLElement
+        const list = col.querySelector('.rw-cards-column__list') as HTMLElement
+        const cards = col.querySelectorAll('[data-testid="boards-card"]')
+        const c0 = cards[0] as HTMLElement
+        const c1 = cards[1] as HTMLElement
+        const dt = new DataTransfer()
+        c0.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+        c1.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+        const active = {
+          colHighlight: col.classList.contains('rw-cards-column--drop-target'),
+          colOutlineStyle: getComputedStyle(col).outlineStyle,
+          c0DropBefore: c0.classList.contains('rw-cards-card--drop-before'),
+          c1DropBefore: c1.classList.contains('rw-cards-card--drop-before'),
+        }
+        c0.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }))
+        await nextFrames()
+
+        // Drag c1 over FIRST card c0 -> verify 2px ::before insertion line is strictly inside scrollport
+        const dt2 = new DataTransfer()
+        c1.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        c0.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        const listRect = list.getBoundingClientRect()
+        const c0Rect = c0.getBoundingClientRect()
+        const c0BorderTop = parseFloat(getComputedStyle(c0).borderTopWidth) || 0
+        const beforeStyle = getComputedStyle(c0, '::before')
+        const beforeTop = parseFloat(beforeStyle.top)
+        const beforeHeight = parseFloat(beforeStyle.height)
+        const lineTop = c0Rect.top + c0BorderTop + beforeTop
+        const lineBottom = lineTop + beforeHeight
+        const firstCardIndicator = {
+          c0DropBefore: c0.classList.contains('rw-cards-card--drop-before'),
+          c1DropBefore: c1.classList.contains('rw-cards-card--drop-before'),
+          beforeHeight,
+          unclippedTop: lineTop >= listRect.top,
+          unclippedBottom: lineBottom <= listRect.bottom,
+          topInsetPx: Math.round(lineTop - listRect.top),
+        }
+        c1.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt2 }))
+        await nextFrames()
+        return {
+          ...active,
+          firstCardIndicator,
+          cleared:
+            !col.classList.contains('rw-cards-column--drop-target') &&
+            !c0.classList.contains('rw-cards-card--drop-before') &&
+            !c1.classList.contains('rw-cards-card--drop-before'),
+        }
+      })
+      expect(rwDnd.colHighlight).toBe(true)
+      expect(rwDnd.colOutlineStyle).not.toBe('dashed')
+      expect(rwDnd.c0DropBefore).toBe(false)
+      expect(rwDnd.c1DropBefore).toBe(true)
+      expect(rwDnd.firstCardIndicator.c0DropBefore).toBe(true)
+      expect(rwDnd.firstCardIndicator.c1DropBefore).toBe(false)
+      expect(rwDnd.firstCardIndicator.beforeHeight).toBeCloseTo(2, 1)
+      expect(rwDnd.firstCardIndicator.unclippedTop).toBe(true)
+      expect(rwDnd.firstCardIndicator.unclippedBottom).toBe(true)
+      expect(rwDnd.firstCardIndicator.topInsetPx).toBeGreaterThanOrEqual(1)
+      expect(rwDnd.cleared).toBe(true)
+
+      // Regression (Blocking #2): close-while-loading race on Remote Web — closing loading modal before deferred
+      // getTeamCard resolves must keep dialog closed with zero stale setCardDetail/enterCardEditMode
+      const rwMatchACard = todoColAfterMove.getByTestId('boards-card').filter({ hasText: 'RW Match A' })
+      const rwMatchAId = await rwMatchACard.getAttribute('data-card-id')
+      expect(rwMatchAId).toMatch(/^crd-/)
+      let releaseDeferredCard!: () => void
+      const deferredCardGate = new Promise<void>((resolve) => {
+        releaseDeferredCard = resolve
+      })
+      const matchAUrlPattern = `**/api/bots/${leader.id}/cards/${rwMatchAId}`
+      await page.route(matchAUrlPattern, async (route) => {
+        if (route.request().method() === 'GET') {
+          await deferredCardGate
+        }
+        await route.continue()
+      })
+      await rwMatchACard.getByTestId('card-menu-btn').click()
+      await page.getByTestId('card-action-sheet').getByTestId('card-menu-edit').click()
+      await page.getByTestId('card-detail-dialog').waitFor()
+      // Close modal while getTeamCard is still in flight
+      await page.keyboard.press('Escape')
+      await expect.poll(async () => await page.getByTestId('card-detail-dialog').count()).toBe(0)
+      releaseDeferredCard()
+      await page.waitForTimeout(200)
+      expect(await page.getByTestId('card-detail-dialog').count()).toBe(0)
+      await page.unroute(matchAUrlPattern)
+
+      // Regression (Polish #2): archived-in-flight guard on card-menu-edit — if card is archived on backend
+      // while getTeamCard is in flight, dialog must open read-only (Restore card visible, NOT edit mode!)
+      const rwMatchBCard = todoColAfterMove.getByTestId('boards-card').filter({ hasText: 'RW Match B' })
+      const rwMatchBId = await rwMatchBCard.getAttribute('data-card-id')
+      expect(rwMatchBId).toMatch(/^crd-/)
+      let releaseArchivedInFlight!: () => void
+      const archivedInFlightGate = new Promise<void>((resolve) => {
+        releaseArchivedInFlight = resolve
+      })
+      const matchBUrlPattern = `**/api/bots/${leader.id}/cards/${rwMatchBId}`
+      await page.route(matchBUrlPattern, async (route) => {
+        if (route.request().method() === 'GET') {
+          await archivedInFlightGate
+        }
+        await route.continue()
+      })
+      await rwMatchBCard.getByTestId('card-menu-btn').click()
+      await page.getByTestId('card-action-sheet').getByTestId('card-menu-edit').click()
+      await page.getByTestId('card-detail-dialog').waitFor()
+      await botsMgr.api.setTeamCardArchived(leader.id, rwMatchBId!, { archived: true })
+      releaseArchivedInFlight()
+      const rwArchivedInFlightDialog = page.getByTestId('card-detail-dialog')
+      await rwArchivedInFlightDialog.getByTestId('card-detail-restore-btn').waitFor({ timeout: 10_000 })
+      expect(await rwArchivedInFlightDialog.getByTestId('card-edit-save-btn').count()).toBe(0)
+      await rwArchivedInFlightDialog.getByTestId('card-detail-close-btn').click()
+      await page.unroute(matchBUrlPattern)
+
+      // Regression (Polish #1): stale action-sheet Escape after live SSE removal — if SSE removes the card
+      // whose action sheet is open, the next Escape must immediately close underlying UI (not be swallowed once!)
+      await todoColAfterMove.getByTestId('column-add-card-btn').click()
+      await todoColAfterMove.getByTestId('column-new-card-input').waitFor()
+      await rwMatchACard.getByTestId('card-menu-btn').click()
+      await page.getByTestId('card-action-sheet').waitFor()
+      await botsMgr.api.setTeamCardArchived(leader.id, rwMatchAId!, { archived: true })
+      await expect.poll(async () => await page.getByTestId('card-action-sheet').count()).toBe(0)
+      // Single Escape must immediately close the inline add-card form (zero swallowed Escape!)
+      await page.keyboard.press('Escape')
+      await expect.poll(async () => await todoColAfterMove.getByTestId('column-new-card-input').count()).toBe(0)
+
+      // Verify column color dot via column action sheet -> Edit column (no 3px top bar)
+      await columns.nth(0).getByTestId('column-menu-btn').click()
+      await page.getByTestId('column-action-sheet').getByTestId('column-menu-edit').click()
+      const rwColDialog = page.getByTestId('column-dialog')
+      await rwColDialog.waitFor()
+      await rwColDialog.getByTestId('cards-color-teal').click()
+      await rwColDialog.getByTestId('column-dialog-submit').click()
+      await expect.poll(async () => await columns.nth(0).getAttribute('data-column-color')).toBe('teal')
+      expect(await columns.nth(0).getByTestId('column-color-dot').count()).toBe(1)
+      expect(await columns.nth(0).evaluate((el) => getComputedStyle(el).borderTopWidth)).not.toBe('3px')
+
+      // Mobile viewport (390x844) sanity check: no double vertical scrollbar and no card title/trigger overlap
+      await page.setViewportSize({ width: 390, height: 844 })
+      const mobileGeom = await page.evaluate(() => {
+        const cardEl = document.querySelector('[data-testid="boards-card"]') as HTMLElement
+        const titleEl = cardEl.querySelector('.rw-cards-card__title') as HTMLElement
+        const menuBtn = cardEl.querySelector('[data-testid="card-menu-btn"]') as HTMLElement
+        const col = document.querySelector('[data-testid="boards-column"]') as HTMLElement
+        return {
+          titleRight: titleEl.getBoundingClientRect().right,
+          menuLeft: menuBtn.getBoundingClientRect().left,
+          colMaxHeight: getComputedStyle(col).maxHeight,
+        }
+      })
+      expect(mobileGeom.titleRight).toBeLessThanOrEqual(mobileGeom.menuLeft + 1)
+      expect(mobileGeom.colMaxHeight).toBe('100%')
+      await page.setViewportSize({ width: 1280, height: 800 })
 
       // 5f. Card watchers live SSE sync & read-only roster (#246)
       const syncCardId = await page

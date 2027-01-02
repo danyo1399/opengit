@@ -317,3 +317,92 @@ describe('multiline textarea minimum heights', () => {
     expect(textareaCount).toBeGreaterThanOrEqual(20)
   })
 })
+
+describe('team cards / boards styles (issue #254)', () => {
+  const botsCss = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'bots.css'),
+    'utf8',
+  )
+  const remoteWebCss = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'styles.css'),
+    'utf8',
+  )
+  const boardsSubViewTsx = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'components', 'BoardsSubView.tsx'),
+    'utf8',
+  )
+
+  const desktopCardsSection = botsCss.slice(
+    botsCss.indexOf('/* Team Cards / Boards sub-view') > -1
+      ? botsCss.indexOf('/* Team Cards / Boards sub-view')
+      : botsCss.indexOf('.og-cards-view {'),
+  )
+  const rwCardsStart = remoteWebCss.indexOf('.rw-cards-view {')
+  const rwCardsEnd = remoteWebCss.indexOf('/* Remote Web Notifications bell', rwCardsStart)
+  const rwCardsSection = remoteWebCss.slice(rwCardsStart, rwCardsEnd)
+
+  it('uses only defined base.css tokens and no harsh var(--border) outlines in Cards sections', () => {
+    for (const [label, section] of [
+      ['bots.css Cards', desktopCardsSection],
+      ['remote-web/src/styles.css Cards', rwCardsSection],
+    ] as const) {
+      expect(section.length, label).toBeGreaterThan(2000)
+      expect(section, `${label} --bg-subtle`).not.toMatch(/--bg-subtle\b/)
+      expect(section, `${label} --bg)`).not.toMatch(/--bg\)/)
+      expect(section, `${label} --warn`).not.toMatch(/--warn\b/)
+      expect(section, `${label} var(--border)`).not.toMatch(/var\(--border\)/)
+    }
+    // Preserve Remote Web push preferences section inside styles.css
+    expect(rwCardsSection).toContain('.rw-push-prefs {')
+    expect(rwCardsSection).toContain('.rw-push-pref-row {')
+  })
+
+  it('enforces the 3-tier surface ladder, canvas-height columns, quiet add-card, and 2px drop-before line', () => {
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-view')[0]).toContain('background: var(--bg-app);')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-view')[0]).toContain('background: var(--bg-app);')
+
+    const ogCol = ruleBlocks(desktopCardsSection, '.og-cards-column')[0]
+    const rwCol = ruleBlocks(rwCardsSection, '.rw-cards-column')[0]
+    for (const block of [ogCol, rwCol]) {
+      expect(block).toContain('background: var(--bg-panel);')
+      expect(block).toContain('border-radius: 12px;')
+      expect(block).toContain('max-height: 100%;')
+      expect(block).not.toContain('calc(100vh')
+      expect(block).not.toContain('border-top: 3px')
+    }
+
+    const ogCard = ruleBlocks(desktopCardsSection, '.og-cards-card')[0]
+    const rwCard = ruleBlocks(rwCardsSection, '.rw-cards-card')[0]
+    for (const block of [ogCard, rwCard]) {
+      expect(block).toContain('background: var(--bg-raised);')
+      expect(block).toContain('border-radius: 8px;')
+      expect(block).toContain('box-shadow:')
+    }
+
+    const ogList = ruleBlocks(desktopCardsSection, '.og-cards-column__list')[0]
+    const rwList = ruleBlocks(rwCardsSection, '.rw-cards-column__list')[0]
+    expect(ogList).not.toContain('min-height: 44px')
+    expect(rwList).not.toContain('min-height: 44px')
+    expect(ogList).toContain('padding: 6px 8px 6px;')
+    expect(rwList).toContain('padding: 6px 8px 6px;')
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-column__list:empty')[0]).toContain('padding: 0;')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-column__list:empty')[0]).toContain('padding: 0;')
+
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-add-card-trigger')[0]).not.toContain('dashed')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-add-card-trigger')[0]).not.toContain('dashed')
+
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-card--drop-before::before')[0]).toContain('height: 2px;')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-card--drop-before::before')[0]).toContain('height: 2px;')
+
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-due-badge--future')[0]).toContain('border-color: var(--border-soft);')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-due-badge--future')[0]).toContain('border-color: var(--border-soft);')
+    expect(ruleBlocks(desktopCardsSection, '.og-cards-reminder-chip')[0]).toContain('border: 1px solid var(--border-soft);')
+    expect(ruleBlocks(rwCardsSection, '.rw-cards-reminder-chip')[0]).toContain('border: 1px solid var(--border-soft);')
+  })
+
+  it('aligns Remote Web Boards error banners to .rw-banner--danger (issue #245 follow-up)', () => {
+    expect(boardsSubViewTsx).not.toContain('rw-banner--error')
+    expect(boardsSubViewTsx).toContain('rw-banner rw-banner--danger')
+    expect(remoteWebCss).toContain('.rw-banner--danger {')
+  })
+})
