@@ -2201,17 +2201,8 @@ export function toolSummary(tool: string, args: unknown): string {
       return parts.join(' · ') || 'all'
     }
     case 'get_cli_agent':
+    case 'close_cli_agent':
       return text('cliAgentId').trim()
-    case 'stop_cli_agent': {
-      const id = text('cliAgentId').trim()
-      const flags: string[] = []
-      if (input.removeWorktree === true) {
-        flags.push('removeWorktree')
-        flags.push(input.deleteBranch === false ? 'keepBranch' : 'deleteBranch')
-        if (input.force === true) flags.push('force')
-      }
-      return [id, flags.length > 0 ? `(${flags.join(', ')})` : ''].filter(Boolean).join(' ')
-    }
     case 'read_cli_agent_messages': {
       const id = text('cliAgentId').trim()
       const limit = typeof input.limit === 'number' ? `limit ${input.limit}` : ''
@@ -2436,7 +2427,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'watch_cli_agent':
     case 'list_cli_agent_watches':
     case 'cancel_cli_agent_watch':
-    case 'stop_cli_agent':
+    case 'close_cli_agent':
     case 'remove_cli_worktree':
     case 'list_jobs':
     case 'get_job':

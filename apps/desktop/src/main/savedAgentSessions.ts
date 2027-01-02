@@ -43,6 +43,13 @@ export interface SavedAgentSessionsStore {
   upsert(session: SavedAgentSession): Promise<SavedAgentSession[]>
   /** Remove a saved session matching `(cwd, agentId, sessionId)` (e.g. when resumed). */
   removeByIdentity(cwd: string, agentId: string, sessionId: string): Promise<SavedAgentSession[]>
+  /** Remove any saved session(s) matching `cliAgentId` (e.g. on explicit close or resume, even if `sessionId` drifted). */
+  removeByCliAgentId(cliAgentId: string): Promise<SavedAgentSession[]>
+  /** Atomically remove any saved session(s) matching `cliAgentId` and/or any provided `(cwd, agentId, sessionId)` identities in one write + broadcast. */
+  removeMatching(criteria: {
+    cliAgentId?: string
+    identities?: ReadonlyArray<{ cwd: string; agentId: string; sessionId: string }>
+  }): Promise<SavedAgentSession[]>
   /** Remove all saved sessions whose `cwd` is `targetCwd` or inside `targetCwd` (e.g. on worktree removal). */
   removeForCwd(targetCwd: string): Promise<{ removed: number; sessions: SavedAgentSession[] }>
 }
@@ -138,6 +145,46 @@ export function createSavedAgentSessionsStore(
         const current = await readRaw()
         const targetKey = savedSessionKey(cwd, agentId, sessionId)
         const next = current.filter((item) => savedSessionKey(item.cwd, item.agentId, item.sessionId) !== targetKey)
+        if (next.length === current.length) return current
+        const saved = await writeRaw(next)
+        options.onChanged?.(saved)
+        return saved
+      })
+    },
+
+    removeByCliAgentId(cliAgentId: string): Promise<SavedAgentSession[]> {
+      const trimmed = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+      return enqueue(async () => {
+        const current = await readRaw()
+        if (!trimmed) return current
+        const next = current.filter((item) => item.cliAgentId !== trimmed)
+        if (next.length === current.length) return current
+        const saved = await writeRaw(next)
+        options.onChanged?.(saved)
+        return saved
+      })
+    },
+
+    removeMatching(criteria: {
+      cliAgentId?: string
+      identities?: ReadonlyArray<{ cwd: string; agentId: string; sessionId: string }>
+    }): Promise<SavedAgentSession[]> {
+      const trimmedId = typeof criteria.cliAgentId === 'string' ? criteria.cliAgentId.trim() : ''
+      const identityKeys = new Set<string>()
+      for (const identity of criteria.identities ?? []) {
+        if (!identity.cwd?.trim() || !identity.agentId?.trim() || !identity.sessionId?.trim()) continue
+        identityKeys.add(savedSessionKey(identity.cwd, identity.agentId, identity.sessionId.trim()))
+      }
+      return enqueue(async () => {
+        const current = await readRaw()
+        if (!trimmedId && identityKeys.size === 0) return current
+        const next = current.filter((item) => {
+          if (trimmedId && item.cliAgentId === trimmedId) return false
+          if (identityKeys.size > 0 && identityKeys.has(savedSessionKey(item.cwd, item.agentId, item.sessionId))) {
+            return false
+          }
+          return true
+        })
         if (next.length === current.length) return current
         const saved = await writeRaw(next)
         options.onChanged?.(saved)

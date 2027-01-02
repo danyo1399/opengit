@@ -221,13 +221,12 @@ import type {
   CliAgentRecord,
   CliAgentsSnapshot,
   CliAgentStatus,
+  CloseCliAgentResult,
   RemoveCliWorktreeInput,
   RemoveCliWorktreeResult,
   ResumeCliAgentInput,
   SendCliAgentMessageResult,
   StartCliAgentInput,
-  StopCliAgentOptions,
-  StopCliAgentResult,
   StoredEvent,
 } from './cliAgents'
 import type {
@@ -1573,8 +1572,8 @@ export interface CliAgentsApi {
   resume(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
   /** Send a follow-up prompt safely to a live idle CLI agent PTY. */
   sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
-  /** Stop a live CLI agent terminal cleanly (idempotent if already ended), optionally cleaning up its managed worktree. */
-  stop(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult>
+  /** Close a live CLI agent terminal cleanly (identical to Desktop Close session; idempotent if already ended). */
+  close(cliAgentId: string): Promise<CloseCliAgentResult>
   /** Remove a linked CLI agent worktree (and optionally its local/remote branches) with UI-parity cleanup and guards. */
   removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
   /** List currently live main-process-managed CLI agent terminal sessions for late renderer adoption. */

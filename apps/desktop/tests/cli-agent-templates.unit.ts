@@ -951,9 +951,9 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     expect(otherWatch.isError).toBe(true)
     expect((otherWatch.details as { code?: string }).code).toBe('access_denied')
 
-    const otherStop = await h.execTool('stop_cli_agent', { cliAgentId: startedId }, 'bot-other')
-    expect(otherStop.isError).toBe(true)
-    expect((otherStop.details as { code?: string }).code).toBe('access_denied')
+    const otherClose = await h.execTool('close_cli_agent', { cliAgentId: startedId }, 'bot-other')
+    expect(otherClose.isError).toBe(true)
+    expect((otherClose.details as { code?: string }).code).toBe('access_denied')
 
     const otherRemoveWt = await h.execTool(
       'remove_cli_worktree',
@@ -1038,17 +1038,17 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     const cancelAgain = await h.execTool('cancel_cli_agent_watch', { watchId }, 'bot-root')
     expect(cancelAgain.isError).toBeFalsy()
 
-    // bot-root can no longer stop its own session after template revocation
-    const revokedStop = await h.execTool('stop_cli_agent', { cliAgentId: startedId }, 'bot-root')
-    expect(revokedStop.isError).toBe(true)
-    expect((revokedStop.details as { code?: string }).code).toBe('access_denied')
+    // bot-root can no longer close its own session after template revocation
+    const revokedClose = await h.execTool('close_cli_agent', { cliAgentId: startedId }, 'bot-root')
+    expect(revokedClose.isError).toBe(true)
+    expect((revokedClose.details as { code?: string }).code).toBe('access_denied')
 
     // Re-enabling assignment grants future rights without resurrecting cancelled watch
     await h.templates.api.setBotOverrides('bot-root', [{ templateId: tplShared.id, mode: 'inherit' }])
     expect(h.watches.getWatch(watchId)?.status).toBe('cancelled')
 
-    // Owner stops the session -> session runtime artifacts cleaned up on exit!
-    await h.runtime.stopSession(startedId, { reason: 'done' }, { kind: 'owner' })
+    // Owner closes the session -> session runtime artifacts cleaned up on exit!
+    await h.runtime.closeSession(startedId, { kind: 'owner' })
     expect(existsSync(sessionDir)).toBe(false)
 
     // Edit template to rev 2 with a different model, then owner resumes -> reproduces FROZEN rev 1 AND preserves origin: 'bot' & launchedByBotId!
@@ -1284,7 +1284,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     })
   })
 
-  it('refuses stop_cli_agent({ removeWorktree: true, force: true }) on shared worktree with foreign session, allows user-authored workspace workflow owner-exempt launch, and retains historical revision after unassign-and-delete', async () => {
+  it('refuses remove_cli_worktree({ force: true }) on shared worktree with foreign session, rejects cleanup args on close_cli_agent, allows user-authored workspace workflow owner-exempt launch, and retains historical revision after unassign-and-delete', async () => {
     const h = await createFullTemplateHarness()
 
     const tpl = await h.templates.api.create({
@@ -1298,7 +1298,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     // Bot-root creates a managed worktree session.
     const rootStart = await h.execTool(
       'start_cli_agent',
-      { repoPath: h.repoDir, template: tpl.id, newBranch: 'feat/shared-wt-stop', task: 'Root work' },
+      { repoPath: h.repoDir, template: tpl.id, newBranch: 'feat/shared-wt-close', task: 'Root work' },
       'bot-root',
     )
     expect(rootStart.isError).toBeFalsy()
@@ -1310,13 +1310,23 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       { kind: 'owner' },
     )
 
-    // Bot-root attempting stop_cli_agent({ removeWorktree: true, force: true }) MUST fail BEFORE stopping either process or deleting the worktree!
-    const deniedForceStop = await h.execTool(
-      'stop_cli_agent',
+    // Bot-root attempting close_cli_agent with legacy cleanup args is rejected with invalid_input,
+    // and remove_cli_worktree({ force: true }) MUST fail BEFORE closing either process or deleting the worktree!
+    const invalidCloseCleanup = await h.execTool(
+      'close_cli_agent',
       { cliAgentId: rootDetails.cliAgentId, removeWorktree: true, force: true },
       'bot-root',
     )
-    expect(deniedForceStop.isError).toBe(true)
+    expect(invalidCloseCleanup.isError).toBe(true)
+    expect((invalidCloseCleanup.details as { code?: string }).code).toBe('invalid_input')
+
+    const deniedForceRemove = await h.execTool(
+      'remove_cli_worktree',
+      { repoPath: h.repoDir, worktreePath: rootDetails.worktreePath, force: true },
+      'bot-root',
+    )
+    expect(deniedForceRemove.isError).toBe(true)
+    expect((deniedForceRemove.details as { code?: string }).code).toBe('access_denied')
     expect(h.liveTerms.has(rootDetails.terminalId)).toBe(true)
     expect(h.liveTerms.has(ownerSession.terminalId)).toBe(true)
     expect(existsSync(rootDetails.worktreePath)).toBe(true)
@@ -1385,7 +1395,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       agentName: 'Claude Code',
       sessionId: 'claude-hist-rev-1',
     })
-    await h.runtime.stopSession(rootDetails.cliAgentId, undefined, { kind: 'owner' })
+    await h.runtime.closeSession(rootDetails.cliAgentId, { kind: 'owner' })
     const deleted = await h.templates.api.delete(tpl.id, { unassignFirst: true })
     expect(deleted.deleted).toBe(true)
     expect(h.templates.getRevisionById(revAtLaunch.id)).not.toBeNull()
@@ -1527,7 +1537,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       agentName: 'Claude Code',
       sessionId: 'claude-zero-mcp-1',
     })
-    await h.execTool('stop_cli_agent', { cliAgentId }, 'bot-root')
+    await h.execTool('close_cli_agent', { cliAgentId }, 'bot-root')
     expect(existsSync(sessionDir)).toBe(false)
 
     // Resume recreates empty 0600 mcp-config.json and passes --mcp-config + --strict-mcp-config!
@@ -1570,20 +1580,20 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
       'bot-root',
     )
     expect(started.isError).toBeFalsy()
-    const { cliAgentId, terminalId, worktreePath } = started.details as {
+    const { terminalId, worktreePath } = started.details as {
       cliAgentId: string
       terminalId: string
       worktreePath: string
     }
 
-    // 1. Snapshot query throws -> removeWorktree & stopSession({ removeWorktree: true, force: true }) fail closed!
+    // 1. Snapshot query throws -> removeWorktree({ force: true }) fails closed!
     const snapSpy = vi
       .spyOn(h.cliAgents.cliAgentsApi, 'snapshot')
       .mockRejectedValueOnce(new Error('SQLITE_CORRUPT: database disk image is malformed'))
     try {
       const res = await h.execTool(
-        'stop_cli_agent',
-        { cliAgentId, removeWorktree: true, force: true },
+        'remove_cli_worktree',
+        { repoPath: h.repoDir, worktreePath, force: true },
         'bot-root',
       )
       expect(res.isError).toBe(true)
@@ -2127,7 +2137,7 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
     expect(launched.config?.template?.reasoningEffort).toBe('custom_tier-2.5:deep')
 
     // Edit template to a different variant; resuming the original session reproduces revision 1's frozen variant!
-    await h.runtime.stopSession(launched.cliAgentId, { reason: 'done' }, { kind: 'owner' })
+    await h.runtime.closeSession(launched.cliAgentId, { kind: 'owner' })
     await h.templates.api.update(created.id, {
       name: 'OpenCode Deep Reviewer',
       about: 'Updated variant',

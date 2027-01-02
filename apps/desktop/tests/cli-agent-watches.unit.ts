@@ -2437,7 +2437,8 @@ describe('text-only wake payload filtering, truncation/redaction, and outcome-sp
     expect(waitingText).toMatch(/approval|input/i)
     expect(waitingText).toContain('send_cli_agent_message')
     expect(waitingText).toMatch(/cannot answer interactive approval/i)
-    expect(waitingText).toMatch(/stop_cli_agent/i)
+    expect(waitingText).toMatch(/close_cli_agent/i)
+    expect(waitingText).not.toMatch(/stop_cli_agent/i)
 
     // 3. failed -> surfaces error + resumability + do not silently retry
     const failedText = formatCliAgentWatchWakeMessage([

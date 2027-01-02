@@ -56,7 +56,13 @@ import {
   parseAntigravityVersion,
 } from '../src/shared/antigravityVersion'
 import { shouldNotifyAgentExit } from '../src/shared/notifications'
-import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
+import {
+  isSavedSessionLiveInTab,
+  mergeSavedAgentSessions,
+  parseSavedAgentSessions,
+  pickSurvivingRepoStore,
+} from '../src/shared/savedAgentSessions'
+import { mergeCliAgentResumedConfig, type CliAgentLaunchConfig } from '../src/shared/cliAgents'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
 import { customTerminalLabel } from '../src/shared/terminals'
 import { needsPromptFile, PROMPT_FILE_LIMIT, stageSessionFiles } from '../src/main/sessionFiles'
@@ -436,13 +442,142 @@ describe('savedAgentSessions', () => {
     ])
   })
 
-  it('preserves optional sessionName on saved sessions', () => {
+  it('preserves optional sessionName and cliAgentId, deduplicates duplicate cliAgentId by newer savedAt, and reconciles live sessionId drift', () => {
     const parsed = parseSavedAgentSessions([
       { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: 'Do X', sessionName: '  Fix auth  ', savedAt: 10 },
     ])
     expect(parsed).toEqual([
       { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: 'Do X', sessionName: 'Fix auth', savedAt: 10 },
     ])
+
+    // Parses optional cliAgentId while remaining backward-compatible with legacy entries,
+    // preferring newer savedAt on duplicate cliAgentId (even when sessionId drifted) and
+    // upgrading legacy tuple matches when a canonical cliAgentId entry is present.
+    const parsedWithIds = parseSavedAgentSessions([
+      { id: 'term-1', cliAgentId: '  agent-1  ', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: 'old-sess', task: 'T', savedAt: 100 },
+      { id: 'term-1', cliAgentId: 'agent-1', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: 'new-sess', task: 'T', savedAt: 200 },
+      { id: 'term-1', cliAgentId: 'agent-1', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: 'stale-older', task: 'T', savedAt: 50 },
+      { id: 'legacy-1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 'legacy-s', task: '', savedAt: 10 },
+      { id: 'term-2', cliAgentId: 'agent-2', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 'legacy-s', task: '', savedAt: 15 },
+      { id: 'legacy-only', repoPath: '/repo', cwd: '/repo', agentId: 'codex', agentName: 'Codex', sessionId: 'codex-1', task: '', savedAt: 30 },
+    ])
+    expect(parsedWithIds).toEqual([
+      { id: 'term-1', cliAgentId: 'agent-1', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: 'new-sess', task: 'T', savedAt: 200 },
+      { id: 'term-2', cliAgentId: 'agent-2', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 'legacy-s', task: '', savedAt: 15 },
+      { id: 'legacy-only', repoPath: '/repo', cwd: '/repo', agentId: 'codex', agentName: 'Codex', sessionId: 'codex-1', task: '', savedAt: 30 },
+    ])
+
+    // Live updates supersede paused entries by cliAgentId AND by terminal id when sessionId changes,
+    // preventing ghost paused rows on disk.
+    const pausedWithDrift = [
+      { id: 'term-pi', cliAgentId: 'agent-pi', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: '01a2ceb9', task: 'Build', savedAt: 100 },
+      { id: 'term-unmanaged', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 'old-claude', task: '', savedAt: 120 },
+      { id: 'other-paused', cliAgentId: 'agent-other', repoPath: '/repo', cwd: '/repo', agentId: 'codex', agentName: 'Codex', sessionId: 'codex-paused', task: '', savedAt: 90 },
+    ]
+    const liveAfterDrift = [
+      { id: 'term-pi-new', cliAgentId: 'agent-pi', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: '8110a361', task: 'Build', savedAt: 300 },
+      { id: 'term-unmanaged', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 'new-claude', task: '', savedAt: 310 },
+    ]
+    expect(mergeSavedAgentSessions(pausedWithDrift, liveAfterDrift)).toEqual([
+      pausedWithDrift[2],
+      liveAfterDrift[0],
+      liveAfterDrift[1],
+    ])
+
+    // Canonical live exclusion for AgentsPanel pausedFor: matches by cliAgentId, terminal id, or legacy (agentId, sessionId).
+    expect(
+      isSavedSessionLiveInTab(
+        { id: 'old-term', cliAgentId: 'agent-pi', agentId: 'pi', sessionId: 'drifted-old' },
+        { id: 'new-term', agent: { id: 'pi', cliAgentId: 'agent-pi', sessionId: 'current-new' } },
+      ),
+    ).toBe(true)
+    expect(
+      isSavedSessionLiveInTab(
+        { id: 'term-same', agentId: 'pi', sessionId: 'drifted-old' },
+        { id: 'term-same', agent: { id: 'pi', sessionId: 'current-new' } },
+      ),
+    ).toBe(true)
+    expect(
+      isSavedSessionLiveInTab(
+        { id: 'legacy-term', agentId: 'claude', sessionId: 'same-sess' },
+        { id: 'other-term', agent: { id: 'claude', sessionId: 'same-sess' } },
+      ),
+    ).toBe(true)
+    expect(
+      isSavedSessionLiveInTab(
+        { id: 'paused-other', cliAgentId: 'agent-2', agentId: 'claude', sessionId: 'other-sess' },
+        { id: 'live-1', agent: { id: 'claude', cliAgentId: 'agent-1', sessionId: 'live-sess' } },
+      ),
+    ).toBe(false)
+  })
+
+  it('mergeCliAgentResumedConfig preserves bot ownership on owner resume with or without template provenance while keeping user sessions user-owned', () => {
+    const base = (overrides: Partial<CliAgentLaunchConfig>): CliAgentLaunchConfig => ({
+      harnessId: 'claude',
+      agentName: 'Claude Code',
+      customCommand: null,
+      customArgs: [],
+      launchCommand: null,
+      model: 'sonnet',
+      usesDefaultModel: false,
+      allowAllTools: false,
+      setupCommands: [],
+      trustPaths: [],
+      attachments: [],
+      task: 'Task',
+      sessionName: null,
+      harnessSessionId: 'sess-1',
+      resumed: false,
+      hooksKind: null,
+      hookSettingsCreated: false,
+      ...overrides,
+    })
+
+    // 1. Bot-launched WITHOUT template provenance resumed by owner -> preserves origin: 'bot' and launchedByBotId!
+    const untemplatedBot = mergeCliAgentResumedConfig(
+      base({ origin: 'bot', launchedByBotId: 'bot-legacy' }),
+      base({ origin: 'user', launchedByBotId: null, resumed: true }),
+    )
+    expect(untemplatedBot?.origin).toBe('bot')
+    expect(untemplatedBot?.launchedByBotId).toBe('bot-legacy')
+    expect(untemplatedBot?.template).toBeUndefined()
+
+    // 2. Bot-launched WITH template provenance resumed by owner -> preserves origin, launchedByBotId, and frozen template!
+    const templatedBot = mergeCliAgentResumedConfig(
+      base({
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+        model: 'claude-sonnet-4-5',
+        template: {
+          templateId: 'tpl-1',
+          templateName: 'Reviewer',
+          revisionId: 'rev-1',
+          revision: 1,
+          effectiveConfigHash: 'abc',
+          harnessId: 'claude',
+          model: 'claude-sonnet-4-5',
+          reasoningEffort: 'high',
+          systemPromptHash: null,
+          systemPromptBytes: 0,
+          skills: [],
+          mcpServerNames: [],
+        },
+      }),
+      base({ origin: 'user', launchedByBotId: null, model: 'different', resumed: true }),
+    )
+    expect(templatedBot?.origin).toBe('bot')
+    expect(templatedBot?.launchedByBotId).toBe('bot-1')
+    expect(templatedBot?.model).toBe('claude-sonnet-4-5')
+    expect(templatedBot?.reasoningEffort).toBe('high')
+    expect(templatedBot?.template?.templateId).toBe('tpl-1')
+
+    // 3. Owner-launched session resumed by owner -> remains origin: 'user' with no launchedByBotId.
+    const userResumed = mergeCliAgentResumedConfig(
+      base({ origin: 'user' }),
+      base({ origin: 'user', resumed: true }),
+    )
+    expect(userResumed?.origin).toBe('user')
+    expect(userResumed?.launchedByBotId ?? null).toBeNull()
   })
 
   it('picks the best surviving store in the same repo for a foreign-cwd terminal', () => {

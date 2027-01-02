@@ -345,7 +345,7 @@ describe('CLI Agent Templates E2E (issue #218 + Addendum)', () => {
         if (step === 7) {
           toolResults.set('template_get', lastTool)
           step = 8
-          return { type: 'tool_call', id: 'a-6', name: 'stop_cli_agent', args: { cliAgentId: launchedAgentId } }
+          return { type: 'tool_call', id: 'a-6', name: 'close_cli_agent', args: { cliAgentId: launchedAgentId } }
         }
         toolResults.set('template_stop', lastTool)
         return `PHASE_ASSIGNED_DONE:${launchedAgentId}`
@@ -600,7 +600,7 @@ describe('CLI Agent Templates E2E (issue #218 + Addendum)', () => {
         { repoPath, worktreePath: repoPath, agent: 'claude', task: 'Owner raw launch check' },
       ])) as { ok: boolean; value?: { cliAgentId: string; origin: string } }
       if (res.ok && res.value?.cliAgentId) {
-        await window.opengit.invoke('cliAgents.stop', [res.value.cliAgentId])
+        await window.opengit.invoke('cliAgents.close', [res.value.cliAgentId])
       }
       return res
     }, realRepoPath)

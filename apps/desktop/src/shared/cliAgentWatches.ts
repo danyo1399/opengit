@@ -241,13 +241,13 @@ export function formatCliAgentWatchGuidance(
       return (
         'Next steps: The CLI agent needs user approval or interactive input. ' +
         '`send_cli_agent_message` cannot answer interactive approval prompts. ' +
-        'Inform the user so they can approve or respond in the terminal, or call `stop_cli_agent` if the session should be stopped.'
+        'Inform the user so they can approve or respond in the terminal, or call `close_cli_agent` if the session should be closed.'
       )
     case 'completed':
       return (
         `Next steps: Act on the final assistant text above${
           options.truncated ? ' (truncated; call `read_cli_agent_messages` only if you need the omitted tail)' : ''
-        }. Follow up with \`send_cli_agent_message\` only if a next step is actually needed; once coding work is merged or no longer needed, call \`stop_cli_agent\` with \`removeWorktree: true\` to clean up its managed worktree.`
+        }. Follow up with \`send_cli_agent_message\` only if a next step is actually needed; once coding work is merged or no longer needed, call \`close_cli_agent\` to close the session and \`remove_cli_worktree\` to clean up its linked worktree.`
       )
     case 'failed':
       return (

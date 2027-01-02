@@ -450,40 +450,39 @@ describe('cli-agents tool category, policy, permissions, and summaries', () => {
       expect(waitEntry.tool.description).not.toContain('120s')
     }
     expect(toolSummary('send_cli_agent_message', { cliAgentId: 'a1', text: 'Commit and push' })).toBe('a1: Commit and push')
-    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1' })).toBe('a1')
-    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: false })).toBe('a1')
-    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true })).toBe(
-      'a1 (removeWorktree, deleteBranch)',
-    )
-    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true, deleteBranch: false })).toBe(
-      'a1 (removeWorktree, keepBranch)',
-    )
-    expect(
-      toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true, deleteBranch: true, force: true }),
-    ).toBe('a1 (removeWorktree, deleteBranch, force)')
-    expect(toolInput('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true })).toBeUndefined()
+    expect(toolSummary('close_cli_agent', { cliAgentId: 'a1' })).toBe('a1')
+    expect(toolInput('close_cli_agent', { cliAgentId: 'a1' })).toBeUndefined()
     expect(toolSummary('remove_cli_worktree', { worktreePath: '/repos/demo.worktrees/feat-x', deleteBranch: true, force: true })).toBe(
       'feat-x (deleteBranch, force)',
     )
-    const stopEntry = h.registry.get('stop_cli_agent')!
-    expect(stopEntry.kind).toBe('custom')
-    if (stopEntry.kind === 'custom') {
-      const props = (stopEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> }).properties
-      expect(props?.removeWorktree).toMatchObject({ type: 'boolean' })
-      expect(props?.deleteBranch).toMatchObject({ type: 'boolean' })
-      expect(props?.force).toMatchObject({ type: 'boolean' })
-      expect(props?.force?.default).toBeUndefined()
-      expect(stopEntry.tool.promptSnippet).toContain('removeWorktree')
-      expect(stopEntry.tool.description).toContain('removeWorktree')
-      expect(stopEntry.tool.description).toContain('deleteBranch')
-      expect(stopEntry.tool.description).toMatch(/explicitly authorized/i)
-      expect(stopEntry.tool.description).toContain('remove_cli_worktree')
+    expect(h.registry.get('stop_cli_agent')).toBeUndefined()
+    const closeEntry = h.registry.get('close_cli_agent')!
+    expect(closeEntry.kind).toBe('custom')
+    if (closeEntry.kind === 'custom') {
+      const schema = closeEntry.tool.parameters as {
+        properties?: Record<string, Record<string, unknown>>
+        required?: string[]
+        additionalProperties?: boolean
+      }
+      expect(Object.keys(schema.properties ?? {})).toEqual(['cliAgentId'])
+      expect(schema.properties?.cliAgentId).toMatchObject({ type: 'string' })
+      expect(schema.required).toEqual(['cliAgentId'])
+      expect(schema.additionalProperties).toBe(false)
+      expect(closeEntry.tool.category).toBe('cli-agents')
+      expect(closeEntry.tool.scope).toBe('workspace')
+      expect(closeEntry.tool.mutating).toBe(true)
+      expect(closeEntry.tool.readOnlySafe).toBe(false)
+      expect(closeEntry.tool.approval).toBe('none')
+      expect(closeEntry.tool.promptSnippet).toContain('remove_cli_worktree')
+      expect(closeEntry.tool.description).toContain('remove_cli_worktree')
+      expect(closeEntry.tool.description).not.toContain('stop_cli_agent')
     }
     const removeWtEntry = h.registry.get('remove_cli_worktree')!
     expect(removeWtEntry.kind).toBe('custom')
     if (removeWtEntry.kind === 'custom') {
-      expect(removeWtEntry.tool.promptSnippet).toContain('stop_cli_agent')
-      expect(removeWtEntry.tool.description).toContain('stop_cli_agent')
+      expect(removeWtEntry.tool.promptSnippet).not.toContain('stop_cli_agent')
+      expect(removeWtEntry.tool.description).toContain('close_cli_agent')
+      expect(removeWtEntry.tool.description).not.toContain('stop_cli_agent')
       expect(removeWtEntry.tool.description).toContain('deleteRemoteBranches')
       expect(removeWtEntry.tool.description).toMatch(/explicitly authorized/i)
     }
@@ -605,10 +604,16 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     })
     expect(finalMsgs.text).toContain('Committed and fast-forwarded main.')
 
-    // 7. stop_cli_agent (idempotent).
-    const stopped = await h.exec('stop_cli_agent', { cliAgentId: startDetails.cliAgentId })
-    expect(stopped.isError).toBeFalsy()
-    expect((stopped.details as { stopped: boolean; resumable: boolean }).stopped).toBe(true)
+    // 7. close_cli_agent (idempotent, terminal_closed, no Paused row).
+    const closed = await h.exec('close_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    expect(closed.isError).toBeFalsy()
+    expect((closed.details as { closed: boolean; alreadyEnded: boolean; exitReason: string; resumable: boolean })).toMatchObject({
+      closed: true,
+      alreadyEnded: false,
+      exitReason: 'terminal_closed',
+      resumable: true,
+    })
+    expect(await h.savedSessions.list()).toHaveLength(0)
 
     // 8. resume_cli_agent on stopped session -> reopens the SAME cliAgentId with no duplicate row!
     const resumePromise = h.exec('resume_cli_agent', {
@@ -727,7 +732,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(readDisabled.text).toContain('recording is currently disabled')
     expect((readDisabled.details as { recordingDisabled: boolean }).recordingDisabled).toBe(true)
 
-    await h.exec('stop_cli_agent', { cliAgentId: id1 })
+    await h.exec('close_cli_agent', { cliAgentId: id1 })
 
     const liveOnly = await h.exec('list_cli_agents', { liveOnly: true })
     expect((liveOnly.details as { agents: Array<{ cliAgentId: string }> }).agents.map((a) => a.cliAgentId)).toEqual([id2])
@@ -761,7 +766,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       timedOut: true,
     })
     expect(waited.text).toContain('Pending turn: yes')
-    await h.exec('stop_cli_agent', { cliAgentId })
+    await h.exec('close_cli_agent', { cliAgentId })
   })
 
   it('never reports working in wait_cli_agent, get_cli_agent, or list_cli_agents text or details for a session stopped while working', async () => {
@@ -783,10 +788,10 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       sessionId: 'claude-stopped-working',
     })
 
-    // Stop the session while wait_cli_agent is waiting.
-    let stopPromise: Promise<unknown> | null = null
+    // Close the session while wait_cli_agent is waiting.
+    let closePromise: Promise<unknown> | null = null
     setTimeout(() => {
-      stopPromise = h.exec('stop_cli_agent', { cliAgentId })
+      closePromise = h.exec('close_cli_agent', { cliAgentId })
     }, 15)
 
     const waitRes = await h.exec('wait_cli_agent', {
@@ -794,7 +799,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       timeoutSeconds: 5,
       until: 'idle_or_ended',
     })
-    await stopPromise
+    await closePromise
     await h.savedSessions.list()
     expect(waitRes.isError).toBeFalsy()
     expect(waitRes.text).toContain(`CLI agent ${cliAgentId}: ended`)
@@ -809,7 +814,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       liveActivity: null,
       timedOut: false,
       changed: true,
-      exitReason: 'stopped',
+      exitReason: 'terminal_closed',
     })
 
     // get_cli_agent text & details must also report ended/idle with live=false, liveActivity=null.
@@ -1217,14 +1222,14 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(got.text).toContain('Session name: Release Checklist #151')
     expect((got.details as { sessionName: string }).sessionName).toBe('Release Checklist #151')
 
-    // 5. stop_cli_agent + resume_cli_agent preserves sessionName in text, details, list, and get.
+    // 5. close_cli_agent + resume_cli_agent preserves sessionName in text, details, list, and get.
     h.cliAgents.handleHookNote(startDetails.terminalId, {
       status: { activity: 'ready', detail: 'Ready', at: Date.now() },
       agentName: 'Claude Code',
       sessionId: 'claude-release-151',
       rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-release-151' },
     })
-    await h.exec('stop_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    await h.exec('close_cli_agent', { cliAgentId: startDetails.cliAgentId })
     const resumed = await h.exec('resume_cli_agent', { cliAgentId: startDetails.cliAgentId })
     expect(resumed.isError).toBeFalsy()
     expect(resumed.text).toContain('Session name: Release Checklist #151')
@@ -1525,134 +1530,136 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     })
   })
 
-  it('stop_cli_agent validates arguments, preflights safety guards, reports cleanup outcomes and partial failures, and has MCP bridge parity', async () => {
+  it('close_cli_agent rejects legacy cleanup/unknown args, closes cleanly without Paused row, cleans stale paused entry, enforces auth, and has MCP bridge parity', async () => {
     const h = await setupToolPlatform()
 
     const started = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       template: 'Claude Tool Template',
-      task: 'Tool cleanup test',
-      newBranch: 'feat/tool-stop-cleanup',
+      task: 'Close tool test',
+      newBranch: 'feat/tool-close-check',
     })
     expect(started.isError).toBeFalsy()
-    const { cliAgentId, worktreePath } = started.details as { cliAgentId: string; worktreePath: string }
-
-    // 1. Argument validation & invalid combinations rejected clearly without stopping the agent.
-    const badDeleteBranch = await h.exec('stop_cli_agent', { cliAgentId, deleteBranch: true })
-    expect(badDeleteBranch.isError).toBe(true)
-    expect(badDeleteBranch.text).toContain('deleteBranch: true requires removeWorktree: true')
-
-    const badForce = await h.exec('stop_cli_agent', { cliAgentId, force: true })
-    expect(badForce.isError).toBe(true)
-    expect(badForce.text).toContain('force: true requires removeWorktree: true')
-
-    const badRemote = await h.exec('stop_cli_agent', {
-      cliAgentId,
-      removeWorktree: true,
-      deleteRemoteBranches: ['origin/feat/tool-stop-cleanup'],
-    })
-    expect(badRemote.isError).toBe(true)
-    expect(badRemote.text).toContain('remove_cli_worktree')
-
-    const badType = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: 'true' })
-    expect(badType.isError).toBe(true)
-    expect(badType.text).toContain('removeWorktree must be a boolean')
-    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
-
-    // 2. Dirty preflight refusal returns isError: true with code 'guard_refused' and leaves agent running!
-    await fs.writeFile(path.join(worktreePath, 'dirty.txt'), 'uncommitted\n')
-    const refused = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: true })
-    expect(refused.isError).toBe(true)
-    expect(refused.details).toMatchObject({
-      code: 'guard_refused',
-      refused: true,
-      stopped: false,
-      status: 'running',
-      worktreeRemoved: false,
-      branchDeleted: false,
-    })
-    expect(refused.text).toContain('agent left running')
-    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
-
-    // Clean up dirty file, commit and merge into main so cleanup succeeds cleanly without force.
-    await fs.rm(path.join(worktreePath, 'dirty.txt'))
-    await fs.writeFile(path.join(worktreePath, 'done.txt'), 'done\n')
-    gitSync(worktreePath, ['add', 'done.txt'])
-    gitSync(worktreePath, ['commit', '-m', 'Feature done'])
-    gitSync(h.repoDir, ['merge', '--ff-only', 'feat/tool-stop-cleanup'])
-
-    const cleaned = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: true })
-    expect(cleaned.isError).toBeFalsy()
-    expect(cleaned.details).toMatchObject({
-      cliAgentId,
-      stopped: true,
-      alreadyEnded: false,
-      status: 'ended',
-      cleanupRequested: true,
-      worktreeRemoved: true,
-      branchDeleted: true,
-      branchName: 'feat/tool-stop-cleanup',
-      worktreePath,
-      resumable: false,
-    })
-    expect(cleaned.text).toContain('removed its managed worktree')
-    expect(cleaned.text).toContain('Deleted local branch: feat/tool-stop-cleanup')
-    expect(existsSync(worktreePath)).toBe(false)
-    expect(h.audits.some((a) => a.toolName === 'stop_cli_agent' && a.botId === 'bot-alpha' && a.ok)).toBe(true)
-
-    // 3. Main checkout session reports cleanup-skipped cleanly without removing repo.
-    const mainStarted = await h.exec('start_cli_agent', {
-      repoPath: h.repoDir,
-      worktreePath: h.repoDir,
-      template: 'Claude Tool Template',
-      task: 'Main check',
-    })
-    const mainId = (mainStarted.details as { cliAgentId: string }).cliAgentId
-    const mainSkipped = await h.exec('stop_cli_agent', { cliAgentId: mainId, removeWorktree: true })
-    expect(mainSkipped.isError).toBeFalsy()
-    expect(mainSkipped.details).toMatchObject({
-      stopped: true,
-      worktreeRemoved: false,
-      branchDeleted: false,
-      cleanupSkippedReason: 'main_checkout',
-    })
-    expect(mainSkipped.text).toContain('Worktree cleanup skipped (main_checkout)')
-    expect(existsSync(h.repoDir)).toBe(true)
-
-    // 4. Post-stop cleanup failure surfaces isError: true (no silent success) with redacted cleanup error and stopped: true.
-    const failStarted = await h.exec('start_cli_agent', {
-      repoPath: h.repoDir,
-      template: 'Claude Tool Template',
-      task: 'Cleanup failure test',
-      newBranch: 'feat/tool-partial-fail',
-    })
-    const failId = (failStarted.details as { cliAgentId: string }).cliAgentId
-    const removeSpy = vi
-      .spyOn(h.git, 'removeWorktree')
-      .mockRejectedValueOnce(new Error('Permission denied using token=ghp_1234567890abcdefghijklmnop'))
-    try {
-      const partial = await h.exec('stop_cli_agent', { cliAgentId: failId, removeWorktree: true })
-      expect(partial.isError).toBe(true)
-      expect(partial.details).toMatchObject({
-        code: 'cleanup_failed',
-        stopped: true,
-        worktreeRemoved: false,
-        branchDeleted: false,
-        partialFailure: true,
-      })
-      expect(partial.text).toContain('post-stop worktree cleanup failed')
-      expect(partial.text).not.toContain('ghp_1234567890abcdefghijklmnop')
-      expect(partial.text).toContain('[redacted]')
-    } finally {
-      removeSpy.mockRestore()
+    const { cliAgentId, terminalId, worktreePath } = started.details as {
+      cliAgentId: string
+      terminalId: string
+      worktreePath: string
     }
 
-    // 5. CLI-backed bot MCP bridge parity: tools/list exposes new stop_cli_agent schema and tools/call executes cleanup!
+    h.cliAgents.handleHookNote(terminalId, {
+      status: { activity: 'ready', detail: 'Idle', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-close-live-1',
+    })
+
+    // Seed a stale paused entry for this cliAgentId (with a drifted sessionId) AND an unrelated paused entry.
+    await h.savedSessions.upsert({
+      id: 'stale-term-id',
+      cliAgentId,
+      repoPath: h.repoDir,
+      cwd: worktreePath,
+      agentId: 'claude',
+      agentName: 'Claude Code',
+      sessionId: 'stale-drifted-session-id',
+      task: 'Stale',
+      savedAt: 100,
+    })
+    await h.savedSessions.upsert({
+      id: 'unrelated-term-id',
+      cliAgentId: 'unrelated-agent-id',
+      repoPath: h.repoDir,
+      cwd: h.repoDir,
+      agentId: 'claude',
+      agentName: 'Claude Code',
+      sessionId: 'unrelated-session-1',
+      task: 'Unrelated',
+      savedAt: 200,
+    })
+
+    // 1. Strict argument rejection: legacy cleanup keys and arbitrary unknown keys fail with invalid_input and point to remove_cli_worktree, leaving session live.
+    for (const badArgs of [
+      { cliAgentId, removeWorktree: true },
+      { cliAgentId, removeWorktree: false },
+      { cliAgentId, deleteBranch: true },
+      { cliAgentId, force: true },
+      { cliAgentId, deleteRemoteBranches: ['origin/feat/tool-close-check'] },
+      { cliAgentId, unexpectedKey: 'nope' },
+    ]) {
+      const badRes = await h.exec('close_cli_agent', badArgs)
+      expect(badRes.isError).toBe(true)
+      expect((badRes.details as { code?: string }).code).toBe('invalid_input')
+      expect(badRes.text).toContain('remove_cli_worktree')
+    }
+    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
+
+    // 2. Authorization checks: other bot, owner-launched session, and unknown session are rejected.
+    const otherBotCtx = {
+      botId: 'bot-other',
+      botName: 'Other',
+      homeDir: h.dataDir,
+      profileIdentity: defaultBotProfileIdentity(),
+      emit: () => undefined,
+      auditSink: (entry: (typeof h.audits)[number]) => h.audits.push(entry),
+    }
+    const otherClose = await h.registry.executeTool('close_cli_agent', { cliAgentId }, otherBotCtx)
+    expect(otherClose.isError).toBe(true)
+    expect((otherClose.details as { code?: string }).code).toBe('access_denied')
+    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
+
+    const unknownClose = await h.exec('close_cli_agent', { cliAgentId: 'does-not-exist' })
+    expect(unknownClose.isError).toBe(true)
+    expect((unknownClose.details as { code?: string }).code).toBe('not_found')
+
+    const ownerStarted = await h.runtime.startSession(
+      { repoPath: h.repoDir, worktreePath: h.repoDir, agent: 'claude', task: 'Owner session' },
+      { kind: 'owner' },
+    )
+    const botClosingOwner = await h.exec('close_cli_agent', { cliAgentId: ownerStarted.cliAgentId })
+    expect(botClosingOwner.isError).toBe(true)
+    expect((botClosingOwner.details as { code?: string }).code).toBe('access_denied')
+    expect(h.runtime.getLiveInfo(ownerStarted.cliAgentId).live).toBe(true)
+    await h.runtime.closeSession(ownerStarted.cliAgentId, { kind: 'owner' })
+
+    // 3. Live close terminates with terminal_closed, preserves worktree/branch/history, suppresses new Paused row,
+    //    and removes stale paused entry matching cliAgentId while leaving unrelated paused entries untouched.
+    const closed = await h.exec('close_cli_agent', { cliAgentId })
+    expect(closed.isError).toBeFalsy()
+    expect(closed.details).toMatchObject({
+      cliAgentId,
+      alreadyEnded: false,
+      closed: true,
+      status: 'ended',
+      exitReason: 'terminal_closed',
+      resumable: true,
+    })
+    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(false)
+    expect(existsSync(worktreePath)).toBe(true)
+    expect((await h.git.branches(h.repoDir)).some((b) => b.isLocal && b.name === 'feat/tool-close-check')).toBe(true)
+    const savedAfterClose = await h.savedSessions.list()
+    expect(savedAfterClose.some((s) => s.cliAgentId === cliAgentId)).toBe(false)
+    expect(savedAfterClose.some((s) => s.cliAgentId === 'unrelated-agent-id')).toBe(true)
+    expect(h.audits.some((a) => a.toolName === 'close_cli_agent' && a.botId === 'bot-alpha' && a.ok)).toBe(true)
+
+    // 4. Already-ended idempotent no-op returns alreadyEnded: true, closed: false, status: 'ended' with no side effects.
+    const closedAgain = await h.exec('close_cli_agent', { cliAgentId })
+    expect(closedAgain.isError).toBeFalsy()
+    expect(closedAgain.details).toMatchObject({
+      cliAgentId,
+      alreadyEnded: true,
+      closed: false,
+      status: 'ended',
+      exitReason: 'terminal_closed',
+      resumable: true,
+    })
+    expect((await h.savedSessions.list()).some((s) => s.cliAgentId === 'unrelated-agent-id')).toBe(true)
+
+    // 5. CLI-backed bot MCP bridge parity: tools/list exposes close_cli_agent (only cliAgentId, additionalProperties: false),
+    //    omits stop_cli_agent completely, and tools/call closes cleanly while rejecting legacy cleanup args.
     const mcpStarted = await h.exec('start_cli_agent', {
       repoPath: h.repoDir,
       template: 'Claude Tool Template',
-      task: 'MCP parity session',
-      newBranch: 'feat/mcp-stop-cleanup',
+      task: 'MCP parity close session',
+      newBranch: 'feat/mcp-close-parity',
     })
     const mcpAgentId = (mcpStarted.details as { cliAgentId: string }).cliAgentId
     const mcpWtPath = (mcpStarted.details as { worktreePath: string }).worktreePath
@@ -1684,25 +1691,35 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     }
 
     const listResp = await mcpRequest('tools/list')
-    const mcpTools = (listResp.result?.tools as Array<{ name: string; description: string; inputSchema: { properties?: Record<string, unknown> } }>) ?? []
-    const mcpStop = mcpTools.find((t) => t.name === 'stop_cli_agent')
-    expect(mcpStop).toBeDefined()
-    expect(mcpStop?.description).toContain('removeWorktree')
-    expect(mcpStop?.inputSchema?.properties).toMatchObject({
-      cliAgentId: { type: 'string' },
-      removeWorktree: { type: 'boolean' },
-      deleteBranch: { type: 'boolean' },
-      force: { type: 'boolean' },
+    const mcpTools =
+      (listResp.result?.tools as Array<{
+        name: string
+        description: string
+        inputSchema: { properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean }
+      }>) ?? []
+    expect(mcpTools.find((t) => t.name === 'stop_cli_agent')).toBeUndefined()
+    const mcpClose = mcpTools.find((t) => t.name === 'close_cli_agent')
+    expect(mcpClose).toBeDefined()
+    expect(mcpClose?.description).toContain('remove_cli_worktree')
+    expect(Object.keys(mcpClose?.inputSchema?.properties ?? {})).toEqual(['cliAgentId'])
+    expect(mcpClose?.inputSchema?.required).toEqual(['cliAgentId'])
+    expect(mcpClose?.inputSchema?.additionalProperties).toBe(false)
+
+    const badMcpCall = await mcpRequest('tools/call', {
+      name: 'close_cli_agent',
+      arguments: { cliAgentId: mcpAgentId, removeWorktree: true },
     })
+    expect(badMcpCall.result?.isError).toBe(true)
+    expect(h.runtime.getLiveInfo(mcpAgentId).live).toBe(true)
 
     const callResp = await mcpRequest('tools/call', {
-      name: 'stop_cli_agent',
-      arguments: { cliAgentId: mcpAgentId, removeWorktree: true },
+      name: 'close_cli_agent',
+      arguments: { cliAgentId: mcpAgentId },
     })
     expect(callResp.result?.isError).toBeFalsy()
     const contentText = ((callResp.result?.content as Array<{ text?: string }>) ?? [])[0]?.text ?? ''
-    expect(contentText).toContain('removed its managed worktree')
-    expect(contentText).toContain('Deleted local branch: feat/mcp-stop-cleanup')
-    expect(existsSync(mcpWtPath)).toBe(false)
+    expect(contentText).toContain(`Closed CLI agent ${mcpAgentId}`)
+    expect(h.runtime.getLiveInfo(mcpAgentId).live).toBe(false)
+    expect(existsSync(mcpWtPath)).toBe(true)
   })
 })

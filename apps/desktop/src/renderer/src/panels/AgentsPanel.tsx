@@ -8,6 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, History, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Regex, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
+import { isSavedSessionLiveInTab } from '@shared/savedAgentSessions'
 import { api, errorMessage } from '@renderer/api/client'
 import { defaultAgent, quickAgentSession, renameAgentSession, renameSavedAgentSession, resumeAgentSession, startAgentIn, startAgentSession } from '@renderer/state/actions/agents'
 import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
@@ -753,7 +754,7 @@ export function AgentsPanel() {
     return savedAgentSessions.filter(
       (saved) =>
         samePath(saved.cwd, checkout.path) &&
-        !live.some(({ tab }) => tab.agent?.id === saved.agentId && tab.agent?.sessionId === saved.sessionId),
+        !live.some(({ tab }) => isSavedSessionLiveInTab(saved, tab)),
     )
   }
   const starter = defaultAgent(agents)

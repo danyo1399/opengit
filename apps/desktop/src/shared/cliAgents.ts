@@ -745,8 +745,9 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
  * Merge an existing session's frozen launch configuration with a resumed launch's configuration,
  * preserving initial launch details that resume does not re-specify (such as original model,
  * reasoning effort, template provenance, setup commands, attachments, and custom command).
- * When an owner resumes a bot-launched templated session, preserves original `origin: 'bot'`,
- * `launchedByBotId`, and frozen `template` provenance (FR-5 / FR-10).
+ * When an owner resumes any bot-launched session, preserves original `origin: 'bot'` and
+ * `launchedByBotId` (with or without template provenance), keeping frozen `template` provenance
+ * authoritative whenever present.
  */
 export function mergeCliAgentResumedConfig(
   existing: CliAgentLaunchConfig | null,
@@ -764,7 +765,7 @@ export function mergeCliAgentResumedConfig(
   const mergedReasoningEffort = existingTemplate
     ? existingTemplate.reasoningEffort
     : (resumed.reasoningEffort ?? existing.reasoningEffort ?? null)
-  const preserveBotProvenance = Boolean(existingTemplate && existing.origin === 'bot')
+  const preserveBotProvenance = existing.origin === 'bot'
   const mergedOrigin = preserveBotProvenance ? existing.origin : (resumed.origin ?? existing.origin)
   const mergedLaunchedByBotId = preserveBotProvenance
     ? existing.launchedByBotId
@@ -904,6 +905,7 @@ export interface ResumeCliAgentInput {
   /** Optional saved-session descriptor (used by Agents panel paused session click). */
   savedSession?: {
     id: string
+    cliAgentId?: string
     repoPath: string
     cwd: string
     agentId: string
@@ -962,67 +964,15 @@ export interface SendCliAgentMessageResult {
   liveActivity: AgentActivity | null
 }
 
-/** Reason why worktree cleanup was skipped when `stop_cli_agent` is called with `removeWorktree: true`. */
-export type StopCliAgentCleanupSkippedReason =
-  | 'main_checkout'
-  | 'existing_checkout'
-  | 'no_managed_worktree'
-  | 'worktree_not_registered'
-
-/** Options for stopping a CLI agent session, with optional managed worktree/branch cleanup. */
-export interface StopCliAgentOptions {
-  reason?: string
-  /** When true, preflight guards and remove the session's own managed linked worktree after stopping (default false). */
-  removeWorktree?: boolean
-  /** When removeWorktree is true, also delete the local branch checked out in that worktree (default true when removeWorktree is true). */
-  deleteBranch?: boolean
-  /** Override dirty/unmerged/unpushed/locked/running-agent cleanup guards (default false; never overrides main-checkout/existing-checkout/unregistered protection). */
-  force?: boolean
-  /** Caller origin (`'user'` or `'bot'`). */
-  origin?: CliAgentLaunchOrigin
-}
-
-/** Result of stopping a CLI agent session (idempotent), optionally with managed worktree cleanup. */
-export interface StopCliAgentResult {
+/** Result of closing a CLI agent session (idempotent; matches Desktop Close session semantics). */
+export interface CloseCliAgentResult {
   cliAgentId: string
   alreadyEnded: boolean
-  stopped: boolean
-  status: 'ended' | 'running'
+  closed: boolean
+  status: 'ended'
   exitCode: number | null
   exitReason: string | null
   resumable: boolean
-  /** True when `removeWorktree: true` was requested. */
-  cleanupRequested?: boolean
-  /** True when cleanup preflight refused without `force: true` (agent was NOT stopped). */
-  refused?: boolean
-  /** Structured guard refusal details when `refused` is true. */
-  guard?: RemoveCliWorktreeGuardDetails
-  /** True when the managed linked worktree was removed. */
-  worktreeRemoved?: boolean
-  /** True when the worktree's local branch was deleted. */
-  branchDeleted?: boolean
-  /** Local branch name associated with the worktree (deleted or retained), or null. */
-  branchName?: string | null
-  /** Path of the worktree considered for cleanup, or null. */
-  worktreePath?: string | null
-  /** Reason cleanup was skipped when the session has no eligible managed linked worktree. */
-  cleanupSkippedReason?: StopCliAgentCleanupSkippedReason
-  /** Human-readable explanation when cleanup was skipped. */
-  cleanupSkippedMessage?: string
-  /** True when the session stopped but post-stop worktree/branch cleanup failed partially or completely. */
-  partialFailure?: boolean
-  /** Primary cleanup error message when post-stop cleanup failed. */
-  cleanupError?: string
-  /** Individual cleanup step failures, if any. */
-  partialFailures?: Array<{ step: string; target: string; error: string }>
-  /** Additional live CLI agents closed in the same worktree (only when `force: true`). */
-  closedCliAgentIds?: string[]
-  /** Built-in agent chats stopped/relocated in the removed worktree. */
-  stoppedAgentChats?: number
-  /** Paused saved sessions dismissed for the removed worktree. */
-  dismissedSavedSessions?: number
-  /** True if pinned-worktree metadata was cleared for the removed worktree. */
-  clearedPinnedWorktree?: boolean
 }
 
 /** Input for removing a linked CLI agent worktree and optionally its branch(es). */

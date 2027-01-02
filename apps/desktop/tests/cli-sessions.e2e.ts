@@ -508,8 +508,21 @@ if (!isResume) {
     await pausedRow.waitFor({ timeout: 15_000 })
     await pausedRow.click()
 
-    // Saved paused session disappears while the resumed terminal is live.
+    // Saved paused session disappears and the resumed live terminal is adopted.
     await expect.poll(async () => page.getByTestId('agent-session-paused').count(), { timeout: 15_000 }).toBe(0)
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (id) => {
+            const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+              ok: boolean
+              value?: Array<{ cliAgentId: string }>
+            }
+            return res.ok && Array.isArray(res.value) && res.value.some((item) => item.cliAgentId === id)
+          }, originalAgentId),
+        { timeout: 15_000 },
+      )
+      .toBe(true)
 
     // Open CLI Sessions view: must contain EXACTLY ONE session entry (same id), now live/Idle, with prior transcript intact!
     await openCliSessionsFromMenu(app)

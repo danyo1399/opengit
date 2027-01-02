@@ -999,7 +999,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       start: (input) => cliAgentRuntime.startSession(input, { kind: 'owner' }),
       resume: (input) => cliAgentRuntime.resumeSession(input, { kind: 'owner' }),
       sendMessage: (cliAgentId, text) => cliAgentRuntime.sendMessage(cliAgentId, text, { kind: 'owner' }),
-      stop: (cliAgentId, stopOptions) => cliAgentRuntime.stopSession(cliAgentId, stopOptions, { kind: 'owner' }),
+      close: (cliAgentId) => cliAgentRuntime.closeSession(cliAgentId, { kind: 'owner' }),
       removeWorktree: (input) => cliAgentRuntime.removeWorktree(input, { kind: 'owner' }),
       listLive: async () => cliAgentRuntime.listLive(),
     },

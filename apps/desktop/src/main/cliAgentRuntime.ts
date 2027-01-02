@@ -5,7 +5,7 @@
  * Owns repository/worktree resolution, agent validation, Preferences inheritance
  * (default model, allowAllTools, setup commands, workspace pre-trust, status
  * plugin auto-install), PTY launch with main-side `runWhenReady`, safe follow-up
- * prompt submission, resume, idempotent stop, bounded waiting, saved/paused
+ * prompt submission, resume, idempotent close, bounded waiting, saved/paused
  * session persistence, UI adoption broadcasts, and worktree removal cleanup.
  */
 import { existsSync, realpathSync, statSync } from 'node:fs'
@@ -49,15 +49,13 @@ import {
   type CliAgentRecord,
   type CliAgentTurnCompletionRecord,
   type CliAgentTurnStatus,
+  type CloseCliAgentResult,
   type RemoveCliWorktreeGuardDetails,
   type RemoveCliWorktreeInput,
   type RemoveCliWorktreeResult,
   type ResumeCliAgentInput,
   type SendCliAgentMessageResult,
   type StartCliAgentInput,
-  type StopCliAgentCleanupSkippedReason,
-  type StopCliAgentOptions,
-  type StopCliAgentResult,
 } from '../shared/cliAgents'
 import {
   resolveBotTemplateSelector,
@@ -388,7 +386,7 @@ export interface CliAgentRuntime {
   startSession(input: StartCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult>
   resumeSession(input: ResumeCliAgentInput, caller: CliAgentCaller): Promise<CliAgentLaunchResult>
   sendMessage(cliAgentId: string, text: string, caller: CliAgentCaller): Promise<SendCliAgentMessageResult>
-  stopSession(cliAgentId: string, options: StopCliAgentOptions | undefined, caller: CliAgentCaller): Promise<StopCliAgentResult>
+  closeSession(cliAgentId: string, caller: CliAgentCaller): Promise<CloseCliAgentResult>
   waitSession(cliAgentId: string, options?: WaitCliAgentOptions): Promise<WaitCliAgentResult>
   removeWorktree(input: RemoveCliWorktreeInput, caller: CliAgentCaller): Promise<RemoveCliWorktreeResult>
   /** Return sanitized summaries of templates currently allowed for `caller` (respecting `actorBotId ∩ botId` intersection). */
@@ -965,6 +963,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (!existsSync(agent.cwd)) return
     const saved: SavedAgentSession = {
       id: terminalId || agent.id,
+      cliAgentId: agent.id,
       repoPath: agent.repoPath,
       cwd: agent.cwd,
       agentId: known.id,
@@ -1277,14 +1276,14 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (botId && forBot >= maxPerBot) {
       throw new CliAgentRuntimeError(
         'concurrency_limit',
-        `Concurrent CLI agent limit reached for this bot (${forBot}/${maxPerBot} live sessions). Stop an existing session with stop_cli_agent (optionally with removeWorktree: true for finished work) before starting another.`,
+        `Concurrent CLI agent limit reached for this bot (${forBot}/${maxPerBot} live sessions). Close an existing session with close_cli_agent (and call remove_cli_worktree separately if you also need to remove its worktree) before starting another.`,
         { currentForBot: forBot, maxPerBot, totalBotSessions: totalBots, maxBotProfile },
       )
     }
     if (totalBots >= maxBotProfile) {
       throw new CliAgentRuntimeError(
         'concurrency_limit',
-        `Profile-wide concurrent bot CLI agent limit reached (${totalBots}/${maxBotProfile} live bot sessions). Stop an existing session before starting another.`,
+        `Profile-wide concurrent bot CLI agent limit reached (${totalBots}/${maxBotProfile} live bot sessions). Close an existing session with close_cli_agent before starting another.`,
         { currentForBot: forBot, maxPerBot, totalBotSessions: totalBots, maxBotProfile },
       )
     }
@@ -1712,8 +1711,38 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         { worktreePath: targetWorktreePath },
       )
     }
+    const allRecordsById = new Map(allRecords.map((rec) => [rec.id, rec]))
     for (const entry of saved) {
       if (!isSameOrSubpathCanonical(entry.cwd, targetWorktreePath)) continue
+      const savedCliAgentId = entry.cliAgentId?.trim() || ''
+      if (savedCliAgentId) {
+        let resolved: CliAgentRecord | null = allRecordsById.get(savedCliAgentId) ?? null
+        if (!resolved) {
+          try {
+            resolved = await deps.cliAgents.cliAgentsApi.get(savedCliAgentId)
+          } catch (error) {
+            throw new CliAgentRuntimeError(
+              'degraded',
+              `Cannot verify paused CLI agent session "${savedCliAgentId}" in worktree "${targetWorktreePath}": ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+              { worktreePath: targetWorktreePath, cliAgentId: savedCliAgentId },
+            )
+          }
+        }
+        if (!resolved) {
+          throw new CliAgentRuntimeError(
+            'access_denied',
+            `Cannot remove worktree "${targetWorktreePath}": it contains a paused CLI agent session ("${savedCliAgentId}") whose record could not be found and cannot be verified for bot "${caller.botId}".`,
+            { worktreePath: targetWorktreePath, cliAgentId: savedCliAgentId },
+          )
+        }
+        if (!checkedIds.has(resolved.id)) {
+          checkedIds.add(resolved.id)
+          assertBotAuthorizedForRecord(resolved, caller, 'remove worktree containing')
+        }
+        continue
+      }
       const candidates = allRecords.filter(
         (c) =>
           c.harnessId === entry.agentId &&
@@ -2766,41 +2795,82 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         )
       }
       const saved = input.savedSession
-      harnessId = saved.agentId
-      harnessSessionId = saved.sessionId.trim()
-      cwd = saved.cwd
-      repoPath = saved.repoPath
-      task = saved.task ?? ''
       const savedSessionName = saved.sessionName ? normalizeSessionName(saved.sessionName) || undefined : undefined
-      sessionName = savedSessionName
-      preferredAgentName = saved.agentName
+      const savedCliAgentId = saved.cliAgentId?.trim() || ''
 
-      // Resolve an existing persisted record by (cwd, harnessId, harnessSessionId)
-      // (preferring the latest matching ended record) so resuming reopens the same session
-      // instead of creating a duplicate entry. Only fall back to creating a new record when
-      // no matching record exists (legacy / plain-terminal edge case).
-      if (harnessId.trim() && harnessSessionId && cwd.trim()) {
-        const candidates = deps.cliAgents
-          .findByHarnessSession(harnessId.trim(), harnessSessionId)
-          .filter((candidate) => sameCanonicalPath(candidate.cwd, cwd))
-        const liveMatch = candidates.find((candidate) => candidate.endedAt === null && isLiveTerminal(candidate.id))
-        if (liveMatch) {
+      if (savedCliAgentId) {
+        // Authoritative lookup by canonical cliAgentId: fail closed when missing/deleted
+        // rather than falling back to tuple matching or minting a duplicate user-owned row.
+        const record = await deps.cliAgents.cliAgentsApi.get(savedCliAgentId)
+        if (!record) {
           throw new CliAgentRuntimeError(
-            'busy',
-            `CLI agent session "${liveMatch.id}" is already live. Use send_cli_agent_message instead of resume_cli_agent.`,
-            { cliAgentId: liveMatch.id, status: liveMatch.status, live: true },
+            'not_resumable',
+            `Paused CLI agent session "${savedCliAgentId}" can no longer be resumed because its session record was not found.`,
+            { cliAgentId: savedCliAgentId },
           )
         }
-        const matched = candidates[0] ?? null
-        if (matched) {
-          targetRecord = matched
-          previousCliAgentId = matched.id
-          repoPath = matched.repoPath || repoPath
-          worktreePath = matched.worktreePath
-          branch = matched.branch
-          task = matched.task ?? task
-          sessionName = savedSessionName || matched.sessionName || undefined
-          preferredAgentName = matched.config?.agentName || saved.agentName
+        if (record.endedAt === null && isLiveTerminal(record.id)) {
+          throw new CliAgentRuntimeError(
+            'busy',
+            `CLI agent session "${record.id}" is already live. Use send_cli_agent_message instead of resume_cli_agent.`,
+            { cliAgentId: record.id, status: record.status, live: true },
+          )
+        }
+        const resumableCheck = isResumable(record)
+        if (!resumableCheck.resumable) {
+          throw new CliAgentRuntimeError(
+            'not_resumable',
+            `CLI agent session "${record.id}" cannot be resumed: ${resumableCheck.reason ?? 'not resumable'}`,
+            { cliAgentId: record.id, reason: resumableCheck.reason },
+          )
+        }
+        targetRecord = record
+        previousCliAgentId = record.id
+        harnessId = record.harnessId
+        harnessSessionId = record.harnessSessionId!.trim()
+        cwd = record.cwd
+        repoPath = record.repoPath
+        worktreePath = record.worktreePath
+        branch = record.branch
+        task = record.task ?? ''
+        sessionName = savedSessionName || record.sessionName || undefined
+        preferredAgentName = record.config?.agentName || saved.agentName
+      } else {
+        harnessId = saved.agentId
+        harnessSessionId = saved.sessionId.trim()
+        cwd = saved.cwd
+        repoPath = saved.repoPath
+        task = saved.task ?? ''
+        sessionName = savedSessionName
+        preferredAgentName = saved.agentName
+
+        // Legacy saved entry without cliAgentId: resolve an existing persisted record by
+        // (cwd, harnessId, harnessSessionId) (preferring the latest matching ended record)
+        // so resuming reopens the same session instead of creating a duplicate entry. Only
+        // fall back to creating a new record when no matching record exists.
+        if (harnessId.trim() && harnessSessionId && cwd.trim()) {
+          const candidates = deps.cliAgents
+            .findByHarnessSession(harnessId.trim(), harnessSessionId)
+            .filter((candidate) => sameCanonicalPath(candidate.cwd, cwd))
+          const liveMatch = candidates.find((candidate) => candidate.endedAt === null && isLiveTerminal(candidate.id))
+          if (liveMatch) {
+            throw new CliAgentRuntimeError(
+              'busy',
+              `CLI agent session "${liveMatch.id}" is already live. Use send_cli_agent_message instead of resume_cli_agent.`,
+              { cliAgentId: liveMatch.id, status: liveMatch.status, live: true },
+            )
+          }
+          const matched = candidates[0] ?? null
+          if (matched) {
+            targetRecord = matched
+            previousCliAgentId = matched.id
+            repoPath = matched.repoPath || repoPath
+            worktreePath = matched.worktreePath
+            branch = matched.branch
+            task = matched.task ?? task
+            sessionName = savedSessionName || matched.sessionName || undefined
+            preferredAgentName = matched.config?.agentName || saved.agentName
+          }
         }
       }
     } else {
@@ -2840,8 +2910,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       }
     }
 
-    // Owner resume of a bot-launched templated session preserves original origin/launchedByBotId/provenance (FR-5/FR-10).
-    const preserveBotProvenance = Boolean(existingTemplateProv && targetRecord?.config?.origin === 'bot')
+    // Owner resume of any bot-launched session preserves original origin and launchedByBotId
+    // (with or without template provenance), keeping frozen template provenance authoritative when present.
+    const preserveBotProvenance = targetRecord?.config?.origin === 'bot'
     const effectiveOrigin: CliAgentLaunchOrigin = preserveBotProvenance ? 'bot' : callerOrigin
     const effectiveLaunchedByBotId: string | null = preserveBotProvenance
       ? (targetRecord?.config?.launchedByBotId ?? null)
@@ -3119,13 +3190,34 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (ptyState) activatePtyReadiness(ptyState)
     armStartupTimeout(binding)
 
-    // Remove paused entry now that a live terminal owns (cwd, agentId, sessionId).
-    await deps.savedSessions.removeByIdentity(cwd, known.id, harnessSessionId).catch(() => undefined)
-    if (input.savedSession?.cwd && input.savedSession.cwd !== cwd) {
-      await deps.savedSessions.removeByIdentity(input.savedSession.cwd, known.id, harnessSessionId).catch(() => undefined)
-    }
-
     deps.eventBus?.publish('cliAgent.launched', toLaunchEvent(binding))
+
+    // Remove paused entries in a single atomic disk write + broadcast (clearing both cliAgentId and canonical/drifted identities).
+    const identitiesToRemove: Array<{ cwd: string; agentId: string; sessionId: string }> = [
+      { cwd, agentId: known.id, sessionId: harnessSessionId },
+    ]
+    if (input.savedSession?.cwd && input.savedSession.cwd !== cwd) {
+      identitiesToRemove.push({ cwd: input.savedSession.cwd, agentId: known.id, sessionId: harnessSessionId })
+    }
+    if (input.savedSession?.sessionId && input.savedSession.sessionId.trim() !== harnessSessionId) {
+      identitiesToRemove.push({
+        cwd: input.savedSession.cwd || cwd,
+        agentId: input.savedSession.agentId || known.id,
+        sessionId: input.savedSession.sessionId.trim(),
+      })
+    }
+    if (typeof deps.savedSessions.removeMatching === 'function') {
+      await deps.savedSessions
+        .removeMatching({ cliAgentId, identities: identitiesToRemove })
+        .catch(() => undefined)
+    } else {
+      await deps.savedSessions.removeByCliAgentId(cliAgentId).catch(() => undefined)
+      for (const identity of identitiesToRemove) {
+        await deps.savedSessions
+          .removeByIdentity(identity.cwd, identity.agentId, identity.sessionId)
+          .catch(() => undefined)
+      }
+    }
 
     let messageSent = false
     if (initialMessage) {
@@ -3238,34 +3330,16 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function stopSession(
+  async function closeSession(
     cliAgentId: string,
-    options: StopCliAgentOptions | undefined,
     caller: CliAgentCaller,
-  ): Promise<StopCliAgentResult> {
+  ): Promise<CloseCliAgentResult> {
     if (!caller || (caller.kind !== 'owner' && caller.kind !== 'bot')) {
       throw new CliAgentRuntimeError('access_denied', 'Trusted caller identity is required.')
     }
     const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
     if (!trimmedId) {
       throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
-    }
-    if (options?.removeWorktree !== undefined && typeof options.removeWorktree !== 'boolean') {
-      throw new CliAgentRuntimeError('invalid_input', 'removeWorktree must be a boolean.')
-    }
-    if (options?.deleteBranch !== undefined && typeof options.deleteBranch !== 'boolean') {
-      throw new CliAgentRuntimeError('invalid_input', 'deleteBranch must be a boolean.')
-    }
-    if (options?.force !== undefined && typeof options.force !== 'boolean') {
-      throw new CliAgentRuntimeError('invalid_input', 'force must be a boolean.')
-    }
-
-    const removeWorktreeRequested = options?.removeWorktree === true
-    if (!removeWorktreeRequested && options?.deleteBranch === true) {
-      throw new CliAgentRuntimeError('invalid_input', 'deleteBranch: true requires removeWorktree: true.')
-    }
-    if (!removeWorktreeRequested && options?.force === true) {
-      throw new CliAgentRuntimeError('invalid_input', 'force: true requires removeWorktree: true.')
     }
 
     const record = await deps.cliAgents.cliAgentsApi.get(trimmedId)
@@ -3274,252 +3348,48 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         cliAgentId: trimmedId,
       })
     }
-    assertBotAuthorizedForRecord(record, caller, 'stop')
+    assertBotAuthorizedForRecord(record, caller, 'close')
 
-    const reason = options?.reason?.trim() || 'stopped'
-
-    const stopTargetOnly = async (suppressSavedSession = false): Promise<{
-      wasLive: boolean
-      terminalId: string | null
-      after: CliAgentRecord
-    }> => {
-      const binding = isLiveTerminal(trimmedId)
-      if (!binding) {
-        return { wasLive: false, terminalId: null, after: record }
-      }
-      if (suppressSavedSession) {
-        suppressedSaveTerminals.add(binding.terminalId)
-      }
-      deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
-      cleanupPtyReadiness(binding.terminalId)
-      if (deps.profileDataDir) {
-        cleanupSessionRuntimeDir(deps.profileDataDir(), trimmedId)
-      }
-      if (liveByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
-        liveByAgentId.delete(trimmedId)
-      }
-      liveByTerminalId.delete(binding.terminalId)
-      if (fallbackByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
-        fallbackByAgentId.delete(trimmedId)
-      }
-      fallbackByTerminalId.delete(binding.terminalId)
-      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
-      return { wasLive: true, terminalId: binding.terminalId, after }
-    }
-
-    // Default stop-only behavior (unchanged).
-    if (!removeWorktreeRequested) {
-      const binding = isLiveTerminal(trimmedId)
-      if (!binding && record.endedAt !== null) {
-        const resumableInfo = isResumable(record)
-        return {
-          cliAgentId: trimmedId,
-          alreadyEnded: true,
-          stopped: false,
-          status: 'ended',
-          exitCode: record.exitCode,
-          exitReason: record.exitReason,
-          resumable: resumableInfo.resumable,
-        }
-      }
-      const { wasLive, after } = await stopTargetOnly(false)
-      const resumableInfo = isResumable(after)
+    const binding = isLiveTerminal(trimmedId)
+    if (!binding) {
+      const resumableInfo = isResumable(record)
       return {
         cliAgentId: trimmedId,
-        alreadyEnded: !wasLive,
-        stopped: wasLive,
+        alreadyEnded: true,
+        closed: false,
         status: 'ended',
-        exitCode: after.exitCode,
-        exitReason: after.exitReason ?? reason,
-        resumable: resumableInfo.resumable,
-      }
-    }
-
-    // Combined stop + managed worktree cleanup.
-    const deleteBranch = options?.deleteBranch ?? true
-    const force = options?.force === true
-
-    const finishWithSkippedCleanup = async (
-      skipReason: StopCliAgentCleanupSkippedReason,
-      skipMessage: string,
-      worktreePath: string | null,
-    ): Promise<StopCliAgentResult> => {
-      const { wasLive, after } = await stopTargetOnly(false)
-      const resumableInfo = isResumable(after)
-      return {
-        cliAgentId: trimmedId,
-        alreadyEnded: !wasLive,
-        stopped: wasLive,
-        status: 'ended',
-        exitCode: after.exitCode,
-        exitReason: after.exitReason ?? (wasLive ? reason : null),
-        resumable: resumableInfo.resumable,
-        cleanupRequested: true,
-        worktreeRemoved: false,
-        branchDeleted: false,
-        branchName: after.branch ?? record.branch,
-        worktreePath,
-        cleanupSkippedReason: skipReason,
-        cleanupSkippedMessage: skipMessage,
-      }
-    }
-
-    // Ownership check: only remove a managed linked worktree owned by this session.
-    // Main checkouts, existing checkouts started via `worktreePath`, and sessions without
-    // managed worktree ownership metadata are never removed (even with `force: true`).
-    if (!record.worktreePath) {
-      const isMainCheckout = Boolean(record.repoPath && sameCanonicalPath(record.cwd, record.repoPath))
-      return finishWithSkippedCleanup(
-        isMainCheckout ? 'main_checkout' : 'no_managed_worktree',
-        isMainCheckout
-          ? 'Session ran in the main repository checkout; main checkouts are never removed.'
-          : 'Session has no managed linked worktree to remove.',
-        null,
-      )
-    }
-
-    if (record.config?.managedWorktree === false) {
-      return finishWithSkippedCleanup(
-        'existing_checkout',
-        `Session ran in an existing checkout ("${record.worktreePath}") passed via worktreePath rather than a session-managed worktree; worktree and branch were preserved.`,
-        record.worktreePath,
-      )
-    }
-
-    if (record.config?.managedWorktree !== true) {
-      return finishWithSkippedCleanup(
-        'no_managed_worktree',
-        `Session does not own a managed linked worktree ("${record.worktreePath}"); worktree and branch were preserved. Use remove_cli_worktree explicitly to remove a standalone linked worktree.`,
-        record.worktreePath,
-      )
-    }
-
-    // Preflight shared worktree cleanup guards BEFORE stopping the target session.
-    // Exclude the target session from the running-agent guard since we are about to stop it,
-    // while keeping guards active for any other live CLI agent or built-in chat in that worktree.
-    let plan: WorktreeCleanupPlan
-    try {
-      plan = await inspectWorktreeCleanupPlan({
-        repoPath: record.repoPath,
-        worktreePath: record.worktreePath,
-        deleteBranch,
-        deleteRemoteBranches: [],
-        force,
-        enforceAllGuards: true,
-        excludeCliAgentIds: new Set([trimmedId]),
-      })
-    } catch (error) {
-      if (
-        error instanceof CliAgentRuntimeError &&
-        (error.code === 'main_checkout_rejected' || error.code === 'path_outside_repo' || error.code === 'repo_not_found')
-      ) {
-        const skipReason: StopCliAgentCleanupSkippedReason =
-          error.code === 'main_checkout_rejected' ? 'main_checkout' : 'worktree_not_registered'
-        const skipMessage =
-          skipReason === 'main_checkout'
-            ? 'Target path resolved to the main repository checkout; main checkouts are never removed.'
-            : `Worktree "${record.worktreePath}" is not a registered linked worktree of "${record.repoPath}" (it may already have been removed or is unregistered); worktree cleanup skipped.`
-        return finishWithSkippedCleanup(skipReason, skipMessage, record.worktreePath)
-      }
-      throw error
-    }
-
-    // For bot callers, verify ownership and active template assignment for EVERY live and resumable
-    // session in the target worktree BEFORE stopping any process or mutating Git/files (even with force: true).
-    if (caller.kind === 'bot') {
-      await assertBotAuthorizedForWorktreeSessions(plan.resolvedRepo.mainRepoPath, plan.targetPath, caller)
-    }
-
-    // If preflight guards refuse without force: true, do NOT stop the agent or mutate anything.
-    if (plan.refused) {
-      const binding = isLiveTerminal(trimmedId)
-      const alreadyEnded = !binding && record.endedAt !== null
-      return {
-        cliAgentId: trimmedId,
-        alreadyEnded,
-        stopped: false,
-        status: alreadyEnded ? 'ended' : 'running',
         exitCode: record.exitCode,
         exitReason: record.exitReason,
-        resumable: isResumable(record).resumable,
-        cleanupRequested: true,
-        refused: true,
-        guard: plan.guard,
-        worktreeRemoved: false,
-        branchDeleted: false,
-        branchName: plan.branchName,
-        worktreePath: plan.targetPath,
+        resumable: resumableInfo.resumable,
       }
     }
 
-    // Preflight succeeded (or force: true). Stop the target session first, then remove the worktree.
-    const { wasLive, terminalId: stoppedTerminalId } = await stopTargetOnly(true)
+    suppressedSaveTerminals.add(binding.terminalId)
+    deps.terminal.closeWithReason(binding.terminalId, 'terminal_closed', { broadcastExit: true })
+    cleanupPtyReadiness(binding.terminalId)
+    if (deps.profileDataDir) {
+      cleanupSessionRuntimeDir(deps.profileDataDir(), trimmedId)
+    }
+    if (liveByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
+      liveByAgentId.delete(trimmedId)
+    }
+    liveByTerminalId.delete(binding.terminalId)
+    if (fallbackByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
+      fallbackByAgentId.delete(trimmedId)
+    }
+    fallbackByTerminalId.delete(binding.terminalId)
 
-    try {
-      const cleanup = await executeWorktreeCleanupPlan(plan)
-      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
-      const resumableInfo = isResumable(after)
-      const hasPartialFailures = cleanup.partialFailures.length > 0
-      const cleanupError = hasPartialFailures
-        ? cleanup.partialFailures.map((pf) => `${pf.step} (${pf.target}): ${pf.error}`).join('; ')
-        : undefined
-      return {
-        cliAgentId: trimmedId,
-        alreadyEnded: !wasLive,
-        stopped: wasLive,
-        status: 'ended',
-        exitCode: after.exitCode,
-        exitReason: after.exitReason ?? (wasLive ? reason : null),
-        resumable: resumableInfo.resumable,
-        cleanupRequested: true,
-        worktreeRemoved: cleanup.removed,
-        branchDeleted: cleanup.deletedBranch !== null,
-        branchName: cleanup.branch,
-        worktreePath: cleanup.worktreePath,
-        closedCliAgentIds: cleanup.closedCliAgentIds,
-        stoppedAgentChats: cleanup.stoppedAgentChats,
-        dismissedSavedSessions: cleanup.dismissedSavedSessions,
-        clearedPinnedWorktree: cleanup.clearedPinnedWorktree,
-        ...(hasPartialFailures
-          ? {
-              partialFailure: true,
-              cleanupError,
-              partialFailures: cleanup.partialFailures,
-            }
-          : {}),
-      }
-    } catch (cleanupErr) {
-      const errMessage = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
-      const worktreeStillExists = existsSync(plan.targetPath)
-      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
-      if (worktreeStillExists && stoppedTerminalId) {
-        suppressedSaveTerminals.delete(stoppedTerminalId)
-        persistPausedSessionIfResumable(after, stoppedTerminalId)
-      }
-      const resumableInfo = isResumable(after)
-      return {
-        cliAgentId: trimmedId,
-        alreadyEnded: !wasLive,
-        stopped: wasLive,
-        status: 'ended',
-        exitCode: after.exitCode,
-        exitReason: after.exitReason ?? (wasLive ? reason : null),
-        resumable: resumableInfo.resumable,
-        cleanupRequested: true,
-        worktreeRemoved: !worktreeStillExists,
-        branchDeleted: false,
-        branchName: plan.branchName,
-        worktreePath: plan.targetPath,
-        partialFailure: true,
-        cleanupError: errMessage,
-        partialFailures: [
-          {
-            step: 'remove_worktree',
-            target: plan.targetPath,
-            error: errMessage,
-          },
-        ],
-      }
+    await deps.savedSessions.removeByCliAgentId(trimmedId).catch(() => undefined)
+    const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
+    const resumableInfo = isResumable(after)
+    return {
+      cliAgentId: trimmedId,
+      alreadyEnded: false,
+      closed: true,
+      status: 'ended',
+      exitCode: after.exitCode,
+      exitReason: after.exitReason ?? 'terminal_closed',
+      resumable: resumableInfo.resumable,
     }
   }
 
@@ -4355,7 +4225,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     startSession,
     resumeSession,
     sendMessage,
-    stopSession,
+    closeSession,
     waitSession,
     removeWorktree,
     listAllowedTemplatesForCaller,

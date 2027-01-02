@@ -174,13 +174,18 @@ function showPluginNoticeToast(notice: CliAgentLaunchResult['pluginNotice']): vo
 async function adoptLaunchedResult(
   store: StoreApi<RepoState>,
   result: CliAgentLaunchResult,
-  options: { openCheckout?: boolean } = {},
+  options: { openCheckout?: boolean; onlyActivateIfTabId?: string | null } = {},
 ): Promise<void> {
   showPluginNoticeToast(result.pluginNotice)
   let targetStore = store
   if (!samePath(result.cwd, store.getState().path)) {
     if (options.openCheckout) {
-      const opened = await useApp.getState().openRepo(result.cwd)
+      const opened = await useApp.getState().openRepo(
+        result.cwd,
+        options.onlyActivateIfTabId !== undefined
+          ? { onlyActivateIfTabId: options.onlyActivateIfTabId }
+          : undefined,
+      )
       if (opened?.kind === 'repo') {
         targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
       }
@@ -257,6 +262,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     toast('error', 'Cannot resume session', `Unknown agent "${saved.agentName}".`)
     return
   }
+  const startingActiveTabId = useApp.getState().activeTabId
   resumingSaved.add(saved.id)
   try {
     let result: CliAgentLaunchResult
@@ -269,7 +275,10 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
       toast('error', 'Cannot resume session', errorMessage(cause))
       return
     }
-    await adoptLaunchedResult(store, result, { openCheckout: true })
+    await adoptLaunchedResult(store, result, {
+      openCheckout: true,
+      ...(startingActiveTabId !== undefined ? { onlyActivateIfTabId: startingActiveTabId } : {}),
+    })
   } finally {
     resumingSaved.delete(saved.id)
   }

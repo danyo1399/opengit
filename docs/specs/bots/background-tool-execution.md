@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#jobs", "#queues", "#tools", "#worktrees", "#agents"]
 created: 2026-12-26
-updated: 2026-12-29
+updated: 2027-01-03
 related: [docs/specs/bots/bots.md, docs/specs/bots/tasks.md, docs/specs/bots/metrics-dashboard.md, docs/specs/app/background-jobs.md, docs/specs/app/queue-core.md, docs/specs/agent-shell-tool.md, docs/specs/bots/cli-agent-management.md]
 ---
 
@@ -29,7 +29,7 @@ This spec defines bot-scoped background command execution (`run_in_background` a
 - Changing the in-turn `bash` or `powershell` tools to be asynchronous (they remain synchronous to keep in-turn semantics predictable).
 - Exposing `run_in_background` or `cancel_background` to user Agent Chat or durable code-mode workflows (bot-scope only; workflows already have their own durable runs).
 - Sandboxing or privilege separation for background commands (background execution carries the same local-privilege security posture as `bash`/`powershell`).
-- Replacing managed interactive CLI coding agent sessions (`start_cli_agent`, `send_cli_agent_message`, `wait_cli_agent`, `stop_cli_agent`), which remain the dedicated mechanism for interactive coding agents in worktrees and terminals (`docs/specs/bots/cli-agent-management.md`).
+- Replacing managed interactive CLI coding agent sessions (`start_cli_agent`, `send_cli_agent_message`, `wait_cli_agent`, `close_cli_agent`), which remain the dedicated mechanism for interactive coding agents in worktrees and terminals (`docs/specs/bots/cli-agent-management.md`).
 
 ## Functional requirements
 

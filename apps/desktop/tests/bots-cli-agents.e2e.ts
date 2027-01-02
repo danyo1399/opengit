@@ -176,6 +176,7 @@ const transcriptDir = path.join(process.env.HOME, '.claude', 'projects', 'bot-cl
 fs.mkdirSync(transcriptDir, { recursive: true })
 const transcriptPath = path.join(transcriptDir, sessionId + '.jsonl')
 
+const runTag = process.pid + '-' + Date.now()
 let msgSeq = 0
 const appendLine = (obj) => fs.appendFileSync(transcriptPath, JSON.stringify(obj) + '\\n')
 const fireHook = (event, fields = {}) => {
@@ -217,6 +218,29 @@ if (!isResume) {
   initialPrompt = positionals[positionals.length - 1] || ''
 }
 
+// Attach stdin listener BEFORE firing SessionStart so any prompt written immediately
+// after readiness is received deterministically without racing startup hooks.
+const rl = readline.createInterface({ input: process.stdin, terminal: false })
+rl.on('line', (raw) => {
+  const cleaned = raw.replace(/\\x1b\\[20[01]~/g, '').trim()
+  if (!cleaned) return
+  appendLine({
+    uuid: 'u-' + runTag + '-' + (++msgSeq),
+    type: 'user',
+    timestamp: new Date().toISOString(),
+    message: { role: 'user', content: cleaned },
+  })
+  fireHook('UserPromptSubmit', { prompt: cleaned })
+  const reply = 'E2E_FOLLOWUP_ACK: ' + cleaned
+  appendLine({
+    uuid: 'a-' + runTag + '-' + (++msgSeq),
+    type: 'assistant',
+    timestamp: new Date().toISOString(),
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+  })
+  fireHook('Stop', { last_assistant_message: reply })
+})
+
 fireHook('SessionStart', { source: isResume ? 'resume' : 'startup' })
 
 if (!isResume && initialPrompt) {
@@ -224,7 +248,7 @@ if (!isResume && initialPrompt) {
   // so wait_cli_agent must ignore boot-time ready and wait for the initial task turn.
   setTimeout(() => {
     appendLine({
-      uuid: 'u-' + (++msgSeq),
+      uuid: 'u-' + runTag + '-' + (++msgSeq),
       type: 'user',
       timestamp: new Date().toISOString(),
       message: { role: 'user', content: initialPrompt },
@@ -234,39 +258,22 @@ if (!isResume && initialPrompt) {
       setTimeout(() => {
         const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
         appendLine({
-          uuid: 'a-' + (++msgSeq),
+          uuid: 'a-' + runTag + '-' + (++msgSeq),
           type: 'assistant',
           timestamp: new Date().toISOString(),
           message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
         })
         fireHook('Stop', { last_assistant_message: reply })
+        if (initialPrompt.includes('EXIT_AFTER_DONE')) {
+          setTimeout(() => {
+            fireHook('SessionEnd', { reason: 'other' })
+            process.exit(0)
+          }, 80)
+        }
       }, 120)
     }
   }, 200)
-} else {
-  fireHook('Stop', { last_assistant_message: isResume ? 'E2E_RESUMED_READY' : 'E2E_INTERACTIVE_READY' })
 }
-
-const rl = readline.createInterface({ input: process.stdin, terminal: false })
-rl.on('line', (raw) => {
-  const cleaned = raw.replace(/\\x1b\\[20[01]~/g, '').trim()
-  if (!cleaned) return
-  appendLine({
-    uuid: 'u-' + (++msgSeq),
-    type: 'user',
-    timestamp: new Date().toISOString(),
-    message: { role: 'user', content: cleaned },
-  })
-  fireHook('UserPromptSubmit', { prompt: cleaned })
-  const reply = 'E2E_FOLLOWUP_ACK: ' + cleaned
-  appendLine({
-    uuid: 'a-' + (++msgSeq),
-    type: 'assistant',
-    timestamp: new Date().toISOString(),
-    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
-  })
-  fireHook('Stop', { last_assistant_message: reply })
-})
 
 process.on('SIGTERM', () => process.exit(0))
 process.on('SIGINT', () => process.exit(0))
@@ -372,14 +379,14 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
         return `PHASE_1_COMPLETE:${worktreeAgentId}`
       }
 
-      // Turn 2: stop_cli_agent -> resume_cli_agent -> wait_cli_agent -> stop resumed -> remove_cli_worktree (guard refused -> force:true) -> start in main checkout -> reject main removal
+      // Turn 2: close_cli_agent -> resume_cli_agent -> wait_cli_agent -> remove_cli_worktree (guard refused -> force:true) -> start in main checkout -> reject main removal -> close_cli_agent
       if (req.lastUser.includes('PHASE_2_LIFECYCLE_AND_CLEANUP')) {
         if (turnStep === 7) {
           turnStep = 8
-          return { type: 'tool_call', id: 'tc-8', name: 'stop_cli_agent', args: { cliAgentId: worktreeAgentId } }
+          return { type: 'tool_call', id: 'tc-8', name: 'close_cli_agent', args: { cliAgentId: worktreeAgentId } }
         }
         if (turnStep === 8) {
-          toolResults.push({ step: 'stop_first', text: lastTool })
+          toolResults.push({ step: 'close_first', text: lastTool })
           turnStep = 9
           return {
             type: 'tool_call',
@@ -451,9 +458,9 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
         if (turnStep === 14) {
           toolResults.push({ step: 'remove_main_rejected', text: lastTool })
           turnStep = 15
-          return { type: 'tool_call', id: 'tc-15', name: 'stop_cli_agent', args: { cliAgentId: mainAgentId } }
+          return { type: 'tool_call', id: 'tc-15', name: 'close_cli_agent', args: { cliAgentId: mainAgentId } }
         }
-        toolResults.push({ step: 'stop_main', text: lastTool })
+        toolResults.push({ step: 'close_main', text: lastTool })
         return `PHASE_2_COMPLETE:${resumedAgentId}:${mainAgentId}`
       }
 
@@ -551,8 +558,8 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(mainAgentId).toBeTruthy()
 
     const byStep2 = new Map(toolResults.map((r) => [r.step, r.text]))
-    expect(byStep2.get('stop_first')).toContain('Stopped CLI agent')
-    expect(byStep2.get('stop_first')).toContain('resumable: yes')
+    expect(byStep2.get('close_first')).toContain('Closed CLI agent')
+    expect(byStep2.get('close_first')).toContain('resumable: yes')
     expect(byStep2.get('resume_agent')).toContain('Resumed Claude Code')
     expect(byStep2.get('resume_agent')).toContain('Session name: Bot Widget Build')
     expect(byStep2.get('remove_refused')).toContain('Refused to remove worktree')
@@ -652,7 +659,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
             setTimeout(() => {
               void app!.page
                 .evaluate(async (id) => {
-                  await window.opengit.invoke('cliAgents.stop', [id, { reason: 'stopped' }])
+                  await window.opengit.invoke('cliAgents.close', [id])
                 }, stoppedAgentId)
                 .then(resolve, reject)
             }, 300)
@@ -749,7 +756,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(persisted?.status).toBe('idle')
   }, 120_000)
 
-  test('stop_cli_agent preserves worktree by default, refuses unsafe cleanup without force (agent stays running), and cleans up merged worktree + local branch while preserving history', async () => {
+  test('close_cli_agent matches Desktop Close session (terminal_closed, no Paused row, worktree preserved) and Desktop resume of a Paused bot session preserves bot ownership', async () => {
     const gitIn = (cwd: string, args: string[]): string =>
       execFileSync('git', args, {
         cwd,
@@ -764,7 +771,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
       }).trim()
 
     const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# bot cli-agents stop cleanup e2e\n')
+      await f.write('README.md', '# bot cli-agents close & ownership e2e\n')
       f.commit('Initial', '2026-12-01T10:00:00Z')
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'claude'), INTERACTIVE_FAKE_CLAUDE)
@@ -774,201 +781,363 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
 
     const realRepoPath = await fs.realpath(fixture.dir)
     const repoBase = path.basename(realRepoPath)
-    const stopOnlyWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-stop-only')
-    const cleanupWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-stop-cleanup')
+    const botCloseWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-bot-close')
+    const desktopCloseWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-desktop-close')
+    const pausedResumeWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-paused-ownership')
 
     const toolResults: Array<{ step: string; text: string }> = []
-    let stopOnlyAgentId = ''
-    let cleanupAgentId = ''
+    let botCloseAgentId = ''
+    let desktopCloseAgentId = ''
+    let pausedAgentId = ''
     let step = 0
 
     const ai = await startMultiTurnAi(async (req) => {
       const toolMsgs = req.messages.filter((m) => m.role === 'tool')
       const lastTool = toolMsgs.at(-1)?.text ?? ''
+      expect(req.toolNames).toContain('close_cli_agent')
+      expect(req.toolNames).not.toContain('stop_cli_agent')
 
-      // Turn 1: Start session in worktree -> wait idle -> stop_cli_agent (stop-only default) -> worktree preserved.
-      if (req.lastUser.includes('PHASE_1_STOP_ONLY')) {
+      // Phase 1: Start session 1 -> wait idle -> reject legacy removeWorktree arg -> close_cli_agent -> start session 2 (for Desktop Close) -> start session 3 (EXIT_AFTER_DONE -> Paused).
+      if (req.lastUser.includes('PHASE_1_CLOSE_PARITY')) {
         if (step === 0) {
           step = 1
           return {
             type: 'tool_call',
-            id: 'sc-1',
+            id: 'c-1',
             name: 'start_cli_agent',
             args: {
               repoPath: realRepoPath,
               template: 'Claude E2E Template',
-              newBranch: 'feat-stop-only',
-              task: 'Stop only work',
+              newBranch: 'feat-bot-close',
+              sessionName: 'Bot Close Target',
+              task: 'Work for bot close parity',
             },
           }
         }
         if (step === 1) {
-          toolResults.push({ step: 'start_stop_only', text: lastTool })
-          stopOnlyAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
+          toolResults.push({ step: 'start_bot_close', text: lastTool })
+          botCloseAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
           step = 2
           return {
             type: 'tool_call',
-            id: 'sc-2',
+            id: 'c-2',
             name: 'wait_cli_agent',
-            args: { cliAgentId: stopOnlyAgentId, timeoutSeconds: 20 },
+            args: { cliAgentId: botCloseAgentId, timeoutSeconds: 20 },
           }
         }
         if (step === 2) {
-          toolResults.push({ step: 'wait_stop_only', text: lastTool })
+          toolResults.push({ step: 'wait_bot_close', text: lastTool })
           step = 3
+          // Calling close_cli_agent with legacy cleanup parameter must be rejected cleanly with invalid_input!
           return {
             type: 'tool_call',
-            id: 'sc-3',
-            name: 'stop_cli_agent',
-            args: { cliAgentId: stopOnlyAgentId },
+            id: 'c-3',
+            name: 'close_cli_agent',
+            args: { cliAgentId: botCloseAgentId, removeWorktree: true },
           }
         }
-        toolResults.push({ step: 'stop_only', text: lastTool })
-        return `PHASE_1_DONE:${stopOnlyAgentId}`
-      }
-
-      // Turn 2: Start session in worktree -> wait idle -> unsafe cleanup refused (dirty; agent stays running) ->
-      // merge work cleanly -> stop_cli_agent with removeWorktree: true removes worktree + local branch.
-      if (req.lastUser.includes('PHASE_2_STOP_CLEANUP')) {
         if (step === 3) {
+          toolResults.push({ step: 'close_extra_arg_rejected', text: lastTool })
           step = 4
           return {
             type: 'tool_call',
-            id: 'sc-4',
+            id: 'c-4',
+            name: 'close_cli_agent',
+            args: { cliAgentId: botCloseAgentId },
+          }
+        }
+        if (step === 4) {
+          toolResults.push({ step: 'bot_closed', text: lastTool })
+          step = 5
+          return {
+            type: 'tool_call',
+            id: 'c-5',
             name: 'start_cli_agent',
             args: {
               repoPath: realRepoPath,
               template: 'Claude E2E Template',
-              newBranch: 'feat-stop-cleanup',
-              task: 'Build merged feature',
+              newBranch: 'feat-desktop-close',
+              sessionName: 'Desktop Close Target',
+              task: 'Work for desktop close parity',
             },
           }
         }
-        if (step === 4) {
-          toolResults.push({ step: 'start_cleanup', text: lastTool })
-          cleanupAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
-          step = 5
-          return {
-            type: 'tool_call',
-            id: 'sc-5',
-            name: 'wait_cli_agent',
-            args: { cliAgentId: cleanupAgentId, timeoutSeconds: 20 },
-          }
-        }
         if (step === 5) {
-          toolResults.push({ step: 'wait_cleanup', text: lastTool })
-          // Make the worktree dirty so stop_cli_agent({ removeWorktree: true }) without force MUST refuse!
-          await fs.writeFile(path.join(cleanupWtPath, 'dirty-wip.txt'), 'uncommitted work\n')
+          toolResults.push({ step: 'start_desktop_close', text: lastTool })
+          desktopCloseAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
           step = 6
           return {
             type: 'tool_call',
-            id: 'sc-6',
-            name: 'stop_cli_agent',
-            args: { cliAgentId: cleanupAgentId, removeWorktree: true },
+            id: 'c-6',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: desktopCloseAgentId, timeoutSeconds: 20 },
           }
         }
         if (step === 6) {
-          toolResults.push({ step: 'stop_cleanup_refused', text: lastTool })
-          // Verify agent stayed live in runtime after refusal, then commit and merge cleanly!
-          const liveIds = await app!.page.evaluate(async () => {
-            const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
-              ok: boolean
-              value?: Array<{ cliAgentId: string }>
-            }
-            return res.ok && Array.isArray(res.value) ? res.value.map((x) => x.cliAgentId) : []
-          })
-          expect(liveIds).toContain(cleanupAgentId)
-
-          await fs.rm(path.join(cleanupWtPath, 'dirty-wip.txt'))
-          await fs.writeFile(path.join(cleanupWtPath, 'merged-feature.txt'), 'completed feature\n')
-          gitIn(cleanupWtPath, ['add', 'merged-feature.txt'])
-          gitIn(cleanupWtPath, ['commit', '-m', 'Complete feature'])
-          gitIn(realRepoPath, ['merge', '--ff-only', 'feat-stop-cleanup'])
-
+          toolResults.push({ step: 'wait_desktop_close', text: lastTool })
           step = 7
           return {
             type: 'tool_call',
-            id: 'sc-7',
-            name: 'stop_cli_agent',
-            args: { cliAgentId: cleanupAgentId, removeWorktree: true },
+            id: 'c-7',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              template: 'Claude E2E Template',
+              newBranch: 'feat-paused-ownership',
+              sessionName: 'Paused Ownership Target',
+              task: 'EXIT_AFTER_DONE paused ownership check',
+            },
           }
         }
-        toolResults.push({ step: 'stop_cleanup_success', text: lastTool })
-        return `PHASE_2_DONE:${cleanupAgentId}`
+        if (step === 7) {
+          toolResults.push({ step: 'start_paused', text: lastTool })
+          pausedAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
+          step = 8
+          return {
+            type: 'tool_call',
+            id: 'c-8',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: pausedAgentId, timeoutSeconds: 20 },
+          }
+        }
+        toolResults.push({ step: 'wait_paused', text: lastTool })
+        return `PHASE_1_DONE:${botCloseAgentId}:${desktopCloseAgentId}:${pausedAgentId}`
+      }
+
+      // Phase 2: After Desktop owner resumed the Paused bot session, originating bot STILL owns it:
+      // send_cli_agent_message -> wait_cli_agent -> close_cli_agent -> remove_cli_worktree!
+      if (req.lastUser.includes('PHASE_2_BOT_STILL_OWNS')) {
+        if (step === 8) {
+          step = 9
+          return {
+            type: 'tool_call',
+            id: 'c-9',
+            name: 'send_cli_agent_message',
+            args: { cliAgentId: pausedAgentId, text: 'Bot follow-up after owner resume' },
+          }
+        }
+        if (step === 9) {
+          toolResults.push({ step: 'bot_send_after_owner_resume', text: lastTool })
+          step = 10
+          return {
+            type: 'tool_call',
+            id: 'c-10',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: pausedAgentId, timeoutSeconds: 20 },
+          }
+        }
+        if (step === 10) {
+          toolResults.push({ step: 'bot_wait_after_owner_resume', text: lastTool })
+          step = 11
+          return {
+            type: 'tool_call',
+            id: 'c-11',
+            name: 'close_cli_agent',
+            args: { cliAgentId: pausedAgentId },
+          }
+        }
+        if (step === 11) {
+          toolResults.push({ step: 'bot_close_after_owner_resume', text: lastTool })
+          step = 12
+          return {
+            type: 'tool_call',
+            id: 'c-12',
+            name: 'remove_cli_worktree',
+            args: { repoPath: realRepoPath, worktreePath: pausedResumeWtPath, deleteBranch: true, force: true },
+          }
+        }
+        toolResults.push({ step: 'bot_remove_after_owner_resume', text: lastTool })
+        return `PHASE_2_DONE:${pausedAgentId}`
       }
 
       return 'UNEXPECTED'
     })
     cleanups.push(() => ai.close())
 
-    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cli-cleanup-e2e-'))
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cli-close-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
     app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
+    await page.evaluate(() => {
+      ;(window as unknown as { __cspViolations: string[] }).__cspViolations = []
+      window.addEventListener('securitypolicyviolation', (e) => {
+        ;(window as unknown as { __cspViolations: string[] }).__cspViolations.push(`${e.violatedDirective}:${e.blockedURI}`)
+      })
+    })
+
     await configureAi(page, ai.url)
     await page.evaluate(async () => {
       await window.opengit.invoke('cliAgentTemplates.create', [
         {
           name: 'Claude E2E Template',
-          about: 'Assigned Claude template for cleanup E2E test',
+          about: 'Assigned Claude template for close & ownership E2E test',
           harnessId: 'claude',
           model: 'sonnet',
           assignToAllBots: true,
         },
       ])
     })
-    const botsPage = await createBot(app, 'Cleanup Orchestrator', 'Tests stop_cli_agent with optional managed worktree cleanup.')
+    const botsPage = await createBot(app, 'Ownership Orchestrator', 'Tests close_cli_agent parity and paused-resume ownership.')
 
-    // Phase 1: stop-only preserves worktree and local branch.
-    await sendBotMessage(botsPage, 'PHASE_1_STOP_ONLY', 'PHASE_1_DONE:')
-    expect(stopOnlyAgentId).toBeTruthy()
-    expect(existsSync(stopOnlyWtPath)).toBe(true)
-    expect(gitIn(realRepoPath, ['branch', '--list', 'feat-stop-only'])).toContain('feat-stop-only')
+    // Phase 1: Bot closes session 1 (rejecting legacy removeWorktree arg first), leaves session 2 live, lets session 3 naturally exit to Paused.
+    await sendBotMessage(botsPage, 'PHASE_1_CLOSE_PARITY', 'PHASE_1_DONE:')
+    expect(botCloseAgentId).toBeTruthy()
+    expect(desktopCloseAgentId).toBeTruthy()
+    expect(pausedAgentId).toBeTruthy()
 
-    // Phase 2: unsafe cleanup refused (agent stays running), then merged worktree + branch removed cleanly.
-    await sendBotMessage(botsPage, 'PHASE_2_STOP_CLEANUP', 'PHASE_2_DONE:')
-    expect(cleanupAgentId).toBeTruthy()
+    const byStep1 = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep1.get('close_extra_arg_rejected')).toMatch(/removeWorktree.*unknown field|remove_cli_worktree/i)
+    expect(byStep1.get('bot_closed')).toContain('Closed CLI agent')
+    expect(byStep1.get('bot_closed')).toContain('resumable: yes')
 
-    const byStep = new Map(toolResults.map((r) => [r.step, r.text]))
-    expect(byStep.get('stop_only')).toContain('Stopped CLI agent')
-    expect(byStep.get('stop_only')).toContain('resumable: yes')
-    expect(byStep.get('stop_cleanup_refused')).toContain('agent left running')
-    expect(byStep.get('stop_cleanup_refused')).toContain('uncommitted or untracked')
-    expect(byStep.get('stop_cleanup_success')).toContain('removed its managed worktree')
-    expect(byStep.get('stop_cleanup_success')).toContain('Deleted local branch: feat-stop-cleanup')
+    // Verify bot-closed session 1: terminal_closed, worktree & branch preserved, NO Paused row!
+    expect(existsSync(botCloseWtPath)).toBe(true)
+    expect(gitIn(realRepoPath, ['branch', '--list', 'feat-bot-close'])).toContain('feat-bot-close')
 
-    // Worktree directory and local branch are gone, while merged file is in main and CLI history is preserved!
-    expect(existsSync(cleanupWtPath)).toBe(false)
-    expect(gitIn(realRepoPath, ['branch', '--list', 'feat-stop-cleanup'])).toBe('')
-    expect(existsSync(path.join(realRepoPath, 'merged-feature.txt'))).toBe(true)
+    // Wait for session 3's natural exit to persist its Paused saved session WITH cliAgentId.
+    const savedBeforeDesktopClose = await waitFor(
+      () =>
+        page.evaluate(async () => {
+          const res = (await window.opengit.invoke('app.getSavedAgentSessions', [])) as {
+            ok: boolean
+            value?: Array<{ id: string; cliAgentId?: string; cwd: string; sessionId: string; sessionName?: string }>
+          }
+          return res.ok && Array.isArray(res.value) ? res.value : []
+        }),
+      (list) => list.some((entry) => entry.cliAgentId === pausedAgentId),
+      'paused session 3 persisted with cliAgentId',
+      15_000,
+    )
+    expect(savedBeforeDesktopClose.some((entry) => entry.cliAgentId === botCloseAgentId)).toBe(false)
 
-    const history = await page.evaluate(async (id) => {
-      const rec = (await window.opengit.invoke('cliAgents.get', [id])) as {
-        ok: boolean
-        value?: { id: string; endedAt: number | null; exitReason: string | null }
-      }
-      const msgs = (await window.opengit.invoke('cliAgents.messages', [id, { limit: 20 }])) as {
-        ok: boolean
-        value?: { messages: Array<{ text: string }> }
-      }
-      const live = (await window.opengit.invoke('cliAgents.listLive', [])) as {
-        ok: boolean
-        value?: Array<{ cliAgentId: string }>
-      }
-      return {
-        rec: rec.value ?? null,
-        texts: (msgs.value?.messages ?? []).map((m) => m.text),
-        liveIds: (live.value ?? []).map((x) => x.cliAgentId),
-      }
-    }, cleanupAgentId)
+    // Now exercise Desktop Close on live session 2 via the REAL AgentsPanel UI context menu (closeTerminal -> api.cliAgents.close)!
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    const desktopCloseRow = page.locator('[data-testid="agent-session"]', { hasText: 'Desktop Close Target' }).first()
+    await desktopCloseRow.waitFor({ timeout: 10_000 })
+    await desktopCloseRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Close session' }).click()
 
-    expect(history.rec?.id).toBe(cleanupAgentId)
-    expect(history.rec?.endedAt).not.toBeNull()
-    expect(history.rec?.exitReason).toBe('stopped')
-    expect(history.texts.some((t) => t.includes('E2E_INITIAL_DONE: Build merged feature'))).toBe(true)
-    expect(history.liveIds).not.toContain(cleanupAgentId)
-  }, 120_000)
+    // Verify Desktop-closed session 2 matches bot-closed session 1: terminal_closed, NO Paused row, worktree + history preserved!
+    await waitFor(
+      () =>
+        page.evaluate(async (id) => {
+          const res = (await window.opengit.invoke('cliAgents.get', [id])) as {
+            ok: boolean
+            value?: { endedAt: number | null; exitReason: string | null }
+          }
+          return res.value ?? null
+        }, desktopCloseAgentId),
+      (rec) => Boolean(rec && rec.endedAt !== null && rec.exitReason === 'terminal_closed'),
+      'desktop closed session 2 ended with terminal_closed',
+      10_000,
+    )
+    expect(existsSync(desktopCloseWtPath)).toBe(true)
+    const parityCheck = await page.evaluate(
+      async ({ id1, id2 }) => {
+        const r1 = (await window.opengit.invoke('cliAgents.get', [id1])) as { ok: boolean; value?: { exitReason: string | null; endedAt: number | null } }
+        const r2 = (await window.opengit.invoke('cliAgents.get', [id2])) as { ok: boolean; value?: { exitReason: string | null; endedAt: number | null } }
+        const saved = (await window.opengit.invoke('app.getSavedAgentSessions', [])) as { ok: boolean; value?: Array<{ cliAgentId?: string }> }
+        return {
+          r1: r1.value ?? null,
+          r2: r2.value ?? null,
+          savedCliAgentIds: (saved.value ?? []).map((s) => s.cliAgentId),
+        }
+      },
+      { id1: botCloseAgentId, id2: desktopCloseAgentId },
+    )
+    expect(parityCheck.r1?.exitReason).toBe('terminal_closed')
+    expect(parityCheck.r2?.exitReason).toBe('terminal_closed')
+    expect(parityCheck.savedCliAgentIds).not.toContain(botCloseAgentId)
+    expect(parityCheck.savedCliAgentIds).not.toContain(desktopCloseAgentId)
+    expect(parityCheck.savedCliAgentIds).toContain(pausedAgentId)
+
+    // Verify neither bot-closed nor Desktop-closed session appears as Paused in AgentsPanel.
+    expect(await page.locator('[data-testid="agent-session-paused"]', { hasText: 'Bot Close Target' }).count()).toBe(0)
+    expect(await page.locator('[data-testid="agent-session-paused"]', { hasText: 'Desktop Close Target' }).count()).toBe(0)
+
+    // Naturally-exited session 3 still has its exited terminal tab open; closing that already-ended tab
+    // is an idempotent no-op that preserves its Paused row so the user can click Paused to resume it!
+    const endedTabRow = page.locator('[data-testid="agent-session"]', { hasText: 'Paused Ownership Target' }).first()
+    if (await endedTabRow.isVisible().catch(() => false)) {
+      await endedTabRow.click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Close session' }).click()
+    }
+    const pausedRow = page.locator('[data-testid="agent-session-paused"]', { hasText: 'Paused Ownership Target' }).first()
+    await pausedRow.waitFor({ timeout: 10_000 })
+    await pausedRow.click()
+
+    // Wait until resumed fake claude reaches startupState === 'ready' with idle ready hook and bot ownership preserved!
+    const resumedLive = await waitFor(
+      () =>
+        page.evaluate(async (id) => {
+          const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+            ok: boolean
+            value?: Array<{
+              cliAgentId: string
+              origin: string
+              launchedByBotId?: string | null
+              resumed: boolean
+              startupState?: string
+              pendingTurn?: boolean
+              status?: { activity?: string }
+            }>
+          }
+          return res.ok && Array.isArray(res.value) ? (res.value.find((item) => item.cliAgentId === id) ?? null) : null
+        }, pausedAgentId),
+      (item) =>
+        Boolean(
+          item &&
+            item.resumed === true &&
+            item.startupState === 'ready' &&
+            item.pendingTurn === false &&
+            item.status?.activity === 'ready',
+        ),
+      'owner-resumed bot session ready via Desktop UI click',
+      15_000,
+    )
+    expect(resumedLive?.origin).toBe('bot')
+    expect(resumedLive?.launchedByBotId).toBeTruthy()
+
+    // Phase 2: Originating bot still owns the session after Desktop owner resume ->
+    // sends follow-up, waits, closes via close_cli_agent, and removes worktree via remove_cli_worktree!
+    await sendBotMessage(botsPage, 'PHASE_2_BOT_STILL_OWNS', 'PHASE_2_DONE:')
+    const byStep2 = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep2.get('bot_send_after_owner_resume')).toContain('Sent follow-up prompt')
+    expect(byStep2.get('bot_wait_after_owner_resume')).toContain('E2E_FOLLOWUP_ACK: Bot follow-up after owner resume')
+    expect(byStep2.get('bot_close_after_owner_resume')).toContain('Closed CLI agent')
+    expect(byStep2.get('bot_remove_after_owner_resume')).toContain('Removed worktree')
+    expect(byStep2.get('bot_remove_after_owner_resume')).toContain('Deleted local branch: feat-paused-ownership')
+
+    // Worktree removed, history preserved on the single original cliAgentId (zero duplicate user-owned rows!).
+    expect(existsSync(pausedResumeWtPath)).toBe(false)
+    const finalRecords = await page.evaluate(
+      async ({ wtPath, expectedId }) => {
+        const list = (await window.opengit.invoke('cliAgents.list', [])) as {
+          ok: boolean
+          value?: Array<{ id: string; worktreePath: string | null; config?: { origin?: string; launchedByBotId?: string | null } | null }>
+        }
+        const rec = (await window.opengit.invoke('cliAgents.get', [expectedId])) as {
+          ok: boolean
+          value?: { id: string; endedAt: number | null; exitReason: string | null; config?: { origin?: string; launchedByBotId?: string | null } | null }
+        }
+        const csp = (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []
+        return {
+          inWorktree: (list.value ?? []).filter((r) => r.worktreePath === wtPath),
+          rec: rec.value ?? null,
+          csp,
+        }
+      },
+      { wtPath: pausedResumeWtPath, expectedId: pausedAgentId },
+    )
+    expect(finalRecords.inWorktree.map((r) => r.id)).toEqual([pausedAgentId])
+    expect(finalRecords.rec?.endedAt).not.toBeNull()
+    expect(finalRecords.rec?.exitReason).toBe('terminal_closed')
+    expect(finalRecords.rec?.config?.origin).toBe('bot')
+    expect(finalRecords.rec?.config?.launchedByBotId).toBeTruthy()
+    expect(finalRecords.csp).toEqual([])
+  }, 150_000)
 })

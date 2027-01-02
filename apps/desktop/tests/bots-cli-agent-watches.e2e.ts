@@ -405,7 +405,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
         }
         if (s === 3) {
           toolResults.set('finish_wake_list', lastTool)
-          return { type: 'tool_call', id: 'fw-4', name: 'stop_cli_agent', args: { cliAgentId: finishAgentId } }
+          return { type: 'tool_call', id: 'fw-4', name: 'close_cli_agent', args: { cliAgentId: finishAgentId } }
         }
         return `WAKE_FINISH_OK:${finishWatchId}`
       }
@@ -443,7 +443,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
       if (waitingWatchId && req.lastUser.includes(waitingWatchId)) {
         const s = nextStep('waiting_wake')
         if (s === 0) {
-          return { type: 'tool_call', id: 'ww-1', name: 'stop_cli_agent', args: { cliAgentId: waitingAgentId } }
+          return { type: 'tool_call', id: 'ww-1', name: 'close_cli_agent', args: { cliAgentId: waitingAgentId } }
         }
         return `WAKE_WAITING_OK:${waitingWatchId}`
       }
@@ -481,7 +481,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
       if (failedWatchId && req.lastUser.includes(failedWatchId)) {
         const s = nextStep('failed_wake')
         if (s === 0) {
-          return { type: 'tool_call', id: 'flw-1', name: 'stop_cli_agent', args: { cliAgentId: failedAgentId } }
+          return { type: 'tool_call', id: 'flw-1', name: 'close_cli_agent', args: { cliAgentId: failedAgentId } }
         }
         return `WAKE_FAILED_OK:${failedWatchId}`
       }
@@ -519,7 +519,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
       if (timeoutWatchId && req.lastUser.includes(timeoutWatchId)) {
         const s = nextStep('timeout_wake')
         if (s === 0) {
-          return { type: 'tool_call', id: 'tow-1', name: 'stop_cli_agent', args: { cliAgentId: timeoutAgentId } }
+          return { type: 'tool_call', id: 'tow-1', name: 'close_cli_agent', args: { cliAgentId: timeoutAgentId } }
         }
         return `WAKE_TIMEOUT_OK:${timeoutWatchId}`
       }

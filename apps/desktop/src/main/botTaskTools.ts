@@ -407,7 +407,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
     botEligible: true,
     workflowEligible: false,
     description:
-      'Cancel a permitted non-terminal task owned by this bot (or an owned direct team member via optional botId), dispatching to its owning primitive. Cancelling a CLI watch cancels only the watch and does NOT stop the CLI agent (use stop_cli_agent separately to stop a CLI agent). Cancelling a direct or team wait removes the unstarted queued target prompt and stops ONLY the matching active target turn if still running, without cancelling unrelated target work. Already-terminal tasks return an idempotent already_terminal result with no side effects.',
+      'Cancel a permitted non-terminal task owned by this bot (or an owned direct team member via optional botId), dispatching to its owning primitive. Cancelling a CLI watch cancels only the watch and does NOT close the CLI agent (use close_cli_agent separately to close a CLI agent). Cancelling a direct or team wait removes the unstarted queued target prompt and stops ONLY the matching active target turn if still running, without cancelling unrelated target work. Already-terminal tasks return an idempotent already_terminal result with no side effects.',
     promptSnippet: 'Cancel an active wait, CLI watch (without stopping agent), background job, or workflow run',
     parameters: {
       type: 'object',
@@ -513,7 +513,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
       } else if (result.outcome === 'partial') {
         summaryText = `Task \`${rawTaskId}\` was marked cancelled, with partial target cleanup issues: ${(result.partialErrors ?? []).join('; ')}.`
       } else if (result.kind === 'cli_watch') {
-        summaryText = `Cancelled CLI watch \`${rawTaskId}\`. The CLI agent session itself was NOT stopped (use stop_cli_agent separately if needed).`
+        summaryText = `Cancelled CLI watch \`${rawTaskId}\`. The CLI agent session itself was NOT closed (use close_cli_agent separately if needed).`
       } else if (result.kind === 'direct_wait' || result.kind === 'team_wait') {
         const effectParts: string[] = []
         if (result.effect?.inboxRemoved) effectParts.push('removed queued prompt on target')

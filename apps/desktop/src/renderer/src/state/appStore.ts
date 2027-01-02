@@ -117,6 +117,12 @@ export interface AppState {
   receiveSavedAgentSessions: (sessions: SavedAgentSession[]) => void
   /** Forget one paused saved agent session and update disk. */
   dismissSavedAgentSession: (id: string) => void
+  /** Drop cached saved entries matching an explicitly closed live terminal tab (without wiping unrelated paused sessions). */
+  dismissSavedAgentSessionsForClosedTab: (
+    tabId: string,
+    cliAgentId?: string,
+    legacyIdentity?: { cwd: string; agentId: string; sessionId: string },
+  ) => void
   /** Rename one paused saved agent session and update disk. */
   renameSavedAgentSession: (id: string, sessionName: string) => void
   /** Forget every paused saved agent session whose folder is `cwd` and update disk. */
@@ -130,7 +136,10 @@ export interface AppState {
   recordRepoCommonDir: (repoPath: string, commonDir: string) => void
   /** Resolve and cache Git commonDirs for any unopened repository paths not yet known. */
   ensureRepoCommonDirs: (paths?: readonly string[]) => Promise<void>
-  openRepo: (target: string, options?: { activate?: boolean; replaceRepoPath?: string }) => Promise<Tab | null>
+  openRepo: (
+    target: string,
+    options?: { activate?: boolean; replaceRepoPath?: string; onlyActivateIfTabId?: string | null },
+  ) => Promise<Tab | null>
   openWorkspace: (workspace: Workspace) => Promise<void>
   closeTab: (id: string) => void
   /** Close every open repository tab, unwatching and cleaning up their stores. */
@@ -251,6 +260,7 @@ export function liveSessionsOf(repoPath: string, store: StoreApi<RepoState>): Sa
     if (tab.exitCode !== null || !agent?.id || !agent.sessionId || agent.status?.activity === 'ended') continue
     result.push({
       id: tab.id,
+      ...(agent.cliAgentId ? { cliAgentId: agent.cliAgentId } : {}),
       repoPath,
       cwd: tab.cwd ?? repoPath,
       agentId: agent.id,
@@ -632,7 +642,10 @@ export const useApp = create<AppState>()((set, get) => ({
     }
     const existing = state.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && samePath(tab.repoPath, repoPath))
     if (existing) {
-      if (options.activate !== false) set({ activeTabId: existing.id })
+      const shouldActivate =
+        options.activate !== false &&
+        (options.onlyActivateIfTabId === undefined || state.activeTabId === options.onlyActivateIfTabId)
+      if (shouldActivate) set({ activeTabId: existing.id })
       const existingStore = get().repoStores[existing.repoPath]
       if (existingStore) adoptWorktreeTerminals(existingStore)
       return existing
@@ -650,12 +663,14 @@ export const useApp = create<AppState>()((set, get) => ({
       // Worktrees of an already-open repository switch that tab in place instead of opening another tab.
       const sameRepo = current.tabs.find((item) => item.kind === 'repo' && samePath(item.commonDir, commonDir))
       const tabs = sameRepo ? current.tabs.map((item) => (item === sameRepo ? tab : item)) : [...current.tabs, tab]
-      const activeTabId =
-        options.activate === false
-          ? sameRepo && current.activeTabId === sameRepo.id
-            ? tab.id
-            : current.activeTabId
-          : tab.id
+      const shouldActivate =
+        options.activate !== false &&
+        (options.onlyActivateIfTabId === undefined || current.activeTabId === options.onlyActivateIfTabId)
+      const activeTabId = shouldActivate
+        ? tab.id
+        : sameRepo && current.activeTabId === sameRepo.id
+          ? tab.id
+          : current.activeTabId
       const normalizedCommon = normalizeRepoAliasKey(commonDir)
       const nextCommonDirs = { ...current.repoCommonDirs, [normalizeRepoAliasKey(repoPath)]: normalizedCommon }
       if (info.mainWorktreePath) nextCommonDirs[normalizeRepoAliasKey(info.mainWorktreePath)] = normalizedCommon
@@ -695,6 +710,27 @@ export const useApp = create<AppState>()((set, get) => ({
   dismissSavedAgentSession: (id) => {
     set((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((session) => session.id !== id) }))
     syncSavedAgentSessions()
+  },
+
+  dismissSavedAgentSessionsForClosedTab: (tabId, cliAgentId, legacyIdentity) => {
+    const trimmedAgentId = cliAgentId?.trim() || undefined
+    set((state) => {
+      const next = state.savedAgentSessions.filter((session) => {
+        if (session.id === tabId) return false
+        if (trimmedAgentId && session.cliAgentId === trimmedAgentId) return false
+        if (
+          !session.cliAgentId &&
+          legacyIdentity &&
+          sameSessionPath(session.cwd, legacyIdentity.cwd) &&
+          session.agentId === legacyIdentity.agentId &&
+          session.sessionId === legacyIdentity.sessionId
+        ) {
+          return false
+        }
+        return true
+      })
+      return next.length === state.savedAgentSessions.length ? state : { savedAgentSessions: next }
+    })
   },
 
   renameSavedAgentSession: (id, sessionName) => {

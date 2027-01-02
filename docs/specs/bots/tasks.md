@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#jobs", "#queues", "#tools", "#ux", "#remote-web"]
 created: 2026-12-29
-updated: 2026-12-31
+updated: 2027-01-03
 related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/app/background-jobs.md, docs/specs/bots/background-tool-execution.md, docs/specs/workflows.md, docs/specs/bots/routines.md, docs/specs/app/remote-web.md, docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md]
 ---
 
@@ -30,7 +30,7 @@ Existing durable jobs, message queues/inbox, CLI agent watches, workflow runtime
 - Including scheduled future routines, routine run history, inbound queued prompts, human user turns, plain team posts without mentions, internal `workflow.advance` engine jobs, or wake-coalescing jobs in v1 Tasks (routines remain in **Routines**, inbound prompts remain in the queued dock, and internal jobs remain behind **Background jobs**).
 - Automatic wait timeouts or automatic LLM wake turns on wait failure or cancellation in v1.
 - Injecting dynamic task lists into bot persona prompts or `AGENTS.md`.
-- Stopping a managed CLI agent process or removing its worktree when cancelling a `cli_watch` task (`stop_cli_agent` and `remove_cli_worktree` remain separate).
+- Closing a managed CLI agent process or removing its worktree when cancelling a `cli_watch` task (`close_cli_agent` and `remove_cli_worktree` remain separate).
 
 ## Functional requirements
 

@@ -608,6 +608,8 @@ export interface AgentPluginInfo {
 export interface SavedAgentSession {
   /** Stable identifier for this saved entry. */
   id: string
+  /** Optional canonical `cli_agents` record id for authoritative resume and guard lookup. */
+  cliAgentId?: string
   /** The repository tab that owned the terminal. */
   repoPath: string
   /** The working directory (worktree folder) where the agent ran. */

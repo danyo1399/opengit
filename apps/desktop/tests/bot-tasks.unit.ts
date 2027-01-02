@@ -1038,7 +1038,7 @@ describe('Unified BotTasksService adapters, deduplication, sanitization, cancell
       latestTurnCompletedSeq: 0,
       resumable: true,
     }
-    const stopCliAgentSpy = vi.fn()
+    const closeCliAgentSpy = vi.fn()
     const cliWatches = createCliAgentWatchService({
       sharedDb: opengitDb,
       queues,
@@ -1180,7 +1180,7 @@ describe('Unified BotTasksService adapters, deduplication, sanitization, cancell
     expect(watchCancel.ok).toBe(true)
     expect(watchCancel.outcome).toBe('cancelled')
     expect(watchCancel.effect?.cliAgentStillRunning).toBe(true)
-    expect(stopCliAgentSpy).not.toHaveBeenCalled()
+    expect(closeCliAgentSpy).not.toHaveBeenCalled()
 
     // 4. Cancel internal workflow.advance job via job:<id> -> rejected (not_cancellable)!
     const internalCancel = await tasksService.cancelTask({

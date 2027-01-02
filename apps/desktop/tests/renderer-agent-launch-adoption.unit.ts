@@ -438,4 +438,23 @@ describe('duplicate adoption completion freshness', () => {
       })
     },
   )
+
+  it('passes starting activeTabId to openRepo on resumeAgentSession so navigating to another tab does not get stolen back', async () => {
+    const store = createStore(() => ({ path: '/repo', terminals: [] }) as any)
+    ;(mocks.appState as Record<string, unknown>).activeTabId = 'repo:/repo'
+    mocks.resume.mockResolvedValue({
+      ...launchResult('booting'),
+      startupState: 'ready',
+      cwd: '/repo.worktrees/feat-1',
+      worktreePath: '/repo.worktrees/feat-1',
+    })
+    mocks.appState.openRepo = vi.fn(async () => ({ kind: 'repo', repoPath: '/repo.worktrees/feat-1' }))
+
+    await resumeAgentSession(store, { ...saved, cliAgentId: 'agent-1', cwd: '/repo.worktrees/feat-1' })
+
+    expect(mocks.appState.openRepo).toHaveBeenCalledWith('/repo.worktrees/feat-1', {
+      onlyActivateIfTabId: 'repo:/repo',
+    })
+    delete (mocks.appState as Record<string, unknown>).activeTabId
+  })
 })

@@ -174,11 +174,26 @@ export async function addTerminal(
 
 /** End a shell and drop its tab. The previous terminal in this worktree is shown instead. */
 export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
-  api.terminal.close(id)
+  const state = store.getState()
+  const closingTab = state.terminals.find((tab) => tab.id === id)
+  const cliAgentId = closingTab?.agent?.cliAgentId?.trim() || undefined
+  if (cliAgentId && api.cliAgents?.close) {
+    void api.cliAgents
+      .close(cliAgentId)
+      .then((res) => {
+        // When the CLI agent already ended (e.g. SessionEnd returned to a shell prompt),
+        // closeSession is an idempotent no-op, so also close the underlying shell PTY.
+        if (res?.alreadyEnded) api.terminal.close(id)
+      })
+      .catch(() => {
+        api.terminal.close(id)
+      })
+  } else {
+    api.terminal.close(id)
+  }
   releaseTerminal(id)
   autoNameAttempted.delete(id)
   renameRevision.delete(id)
-  const state = store.getState()
   const { terminals, activeTerminal, terminalOpen, terminalMaximized } = state
   const rest = terminals.filter((tab) => tab.id !== id)
   const localBefore = worktreeTerminals(state)
@@ -197,6 +212,18 @@ export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
     terminalOpen: localRest.length > 0 ? terminalOpen : false,
     terminalMaximized: localRest.length > 0 ? terminalMaximized : false,
   })
+  const closingLiveAgent = Boolean(closingTab && closingTab.exitCode === null && closingTab.agent?.status?.activity !== 'ended')
+  if (closingLiveAgent) {
+    const legacyIdentity =
+      closingTab?.agent?.id && closingTab.agent.sessionId
+        ? {
+            cwd: closingTab.cwd ?? state.path,
+            agentId: closingTab.agent.id,
+            sessionId: closingTab.agent.sessionId,
+          }
+        : undefined
+    useApp.getState().dismissSavedAgentSessionsForClosedTab?.(id, cliAgentId, legacyIdentity)
+  }
   clearTerminalInteraction(id)
   syncSavedAgentSessions()
 }
@@ -286,6 +313,7 @@ export function agentStatusHeard(
         if (
           nextId !== tab.agent.id ||
           nextSessionId !== tab.agent.sessionId ||
+          nextCliAgentId !== tab.agent.cliAgentId ||
           (nextStatus?.activity === 'ended') !== (tab.agent.status?.activity === 'ended')
         ) {
           persistChanged = true

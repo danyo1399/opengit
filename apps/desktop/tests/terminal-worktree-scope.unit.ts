@@ -4,6 +4,27 @@ import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
 
 const terminalOpenMock = vi.fn()
 const terminalCloseMock = vi.fn()
+const cliAgentsCloseMock = vi.fn<
+  (cliAgentId: string) => Promise<{
+    cliAgentId: string
+    alreadyEnded: boolean
+    closed: boolean
+    status: 'ended'
+    exitCode: number | null
+    exitReason: string | null
+    resumable: boolean
+  }>
+>(async () => ({
+  cliAgentId: '',
+  alreadyEnded: false,
+  closed: true,
+  status: 'ended',
+  exitCode: null,
+  exitReason: 'terminal_closed',
+  resumable: true,
+}))
+const syncSavedAgentSessionsMock = vi.fn()
+const dismissSavedAgentSessionsForClosedTabMock = vi.fn()
 const repoStores: Record<string, StoreApi<RepoState>> = {}
 const listeners = new Map<string, Set<(payload: unknown) => void>>()
 
@@ -13,6 +34,9 @@ vi.mock('@renderer/api/client', () => ({
       open: terminalOpenMock,
       close: terminalCloseMock,
     },
+    cliAgents: {
+      close: cliAgentsCloseMock,
+    },
     ai: {
       agentSessionMeta: vi.fn(),
     },
@@ -21,13 +45,14 @@ vi.mock('@renderer/api/client', () => ({
 }))
 
 vi.mock('@renderer/state/appStore', () => ({
-  syncSavedAgentSessions: vi.fn(),
+  syncSavedAgentSessions: syncSavedAgentSessionsMock,
   useApp: {
     getState: () => ({
       repoStores,
       tabs: [],
       activeTabId: null,
       openRepo: vi.fn(),
+      dismissSavedAgentSessionsForClosedTab: dismissSavedAgentSessionsForClosedTabMock,
     }),
   },
 }))
@@ -50,9 +75,17 @@ const { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals } = await 
 const { bufferTerminalOutput, releaseTerminal, takeBufferedTerminalOutput } = await import(
   '@renderer/components/terminal/keptTerminals'
 )
-const { addTerminal, adoptWorktreeTerminals, closeTerminal, moveTerminal, openTerminal, terminalExited, toggleTerminal } = await import(
-  '@renderer/state/actions/terminal'
-)
+const {
+  addTerminal,
+  adoptWorktreeTerminals,
+  agentStatusHeard,
+  closeTerminal,
+  closeTerminals,
+  moveTerminal,
+  openTerminal,
+  terminalExited,
+  toggleTerminal,
+} = await import('@renderer/state/actions/terminal')
 
 function makeRepoStore(path: string, initial: Partial<RepoState> = {}): StoreApi<RepoState> {
   return createStore<RepoState>()(
@@ -84,6 +117,18 @@ describe('worktree terminal scoping', () => {
   beforeEach(() => {
     terminalOpenMock.mockReset()
     terminalCloseMock.mockReset()
+    cliAgentsCloseMock.mockReset()
+    cliAgentsCloseMock.mockResolvedValue({
+      cliAgentId: '',
+      alreadyEnded: false,
+      closed: true,
+      status: 'ended',
+      exitCode: null,
+      exitReason: 'terminal_closed',
+      resumable: true,
+    })
+    syncSavedAgentSessionsMock.mockReset()
+    dismissSavedAgentSessionsForClosedTabMock.mockReset()
     toastMock.mockReset()
     for (const key of Object.keys(repoStores)) delete repoStores[key]
     listeners.clear()
@@ -323,5 +368,134 @@ describe('worktree terminal scoping', () => {
       'Cannot open a terminal: "/repos/app/missing" is not a folder.',
     )
     expect(store.getState().terminalOpen).toBe(false)
+  })
+
+  it('routes Desktop closeTerminal for managed CLI tabs via api.cliAgents.close (with fallback), marks persistChanged on cliAgentId attach, and keeps repo-tab closeTerminals on api.terminal.close', async () => {
+    const repoPath = '/repos/app'
+    const managedTab: TerminalTab = {
+      id: 'term-managed',
+      title: 'Claude Code',
+      exitCode: null,
+      cwd: repoPath,
+      agent: { id: 'claude', name: 'Claude Code', task: 'Build', cliAgentId: 'agent-123', sessionId: 'sess-1' },
+    }
+    const plainTab: TerminalTab = {
+      id: 'term-plain',
+      title: 'zsh',
+      exitCode: null,
+      cwd: repoPath,
+    }
+    const alreadyEndedTab: TerminalTab = {
+      id: 'term-ended',
+      title: 'Claude Code',
+      exitCode: 0,
+      cwd: repoPath,
+      agent: { id: 'claude', name: 'Claude Code', task: 'Ended', cliAgentId: 'agent-ended', sessionId: 'sess-e' },
+    }
+    const store = makeRepoStore(repoPath, {
+      terminals: [managedTab, plainTab, alreadyEndedTab],
+      activeTerminal: 'term-managed',
+      terminalOpen: true,
+    })
+
+    // 1. Managed live CLI agent tab -> calls api.cliAgents.close(cliAgentId) and dismisses cached live saved entry.
+    closeTerminal(store, 'term-managed')
+    expect(cliAgentsCloseMock).toHaveBeenCalledWith('agent-123')
+    expect(terminalCloseMock).not.toHaveBeenCalled()
+    expect(dismissSavedAgentSessionsForClosedTabMock).toHaveBeenCalledWith('term-managed', 'agent-123', {
+      cwd: repoPath,
+      agentId: 'claude',
+      sessionId: 'sess-1',
+    })
+
+    // 2. Plain/unmanaged terminal tab -> calls api.terminal.close(id).
+    closeTerminal(store, 'term-plain')
+    expect(terminalCloseMock).toHaveBeenCalledWith('term-plain')
+
+    // 3. Closing an already-exited agent tab (or one whose agent reported activity: 'ended' while shell is still open)
+    //    calls api.cliAgents.close (idempotent no-op), closes the leftover shell PTY, and does NOT wipe its paused entry!
+    dismissSavedAgentSessionsForClosedTabMock.mockReset()
+    cliAgentsCloseMock.mockReset()
+    terminalCloseMock.mockReset()
+    cliAgentsCloseMock.mockResolvedValue({
+      cliAgentId: 'agent-ended',
+      alreadyEnded: true,
+      closed: false,
+      status: 'ended',
+      exitCode: 0,
+      exitReason: null,
+      resumable: true,
+    })
+    closeTerminal(store, 'term-ended')
+    await Promise.resolve()
+    expect(cliAgentsCloseMock).toHaveBeenCalledWith('agent-ended')
+    expect(terminalCloseMock).toHaveBeenCalledWith('term-ended')
+    expect(dismissSavedAgentSessionsForClosedTabMock).not.toHaveBeenCalled()
+
+    const endedInShellStore = makeRepoStore(repoPath, {
+      terminals: [
+        {
+          id: 'term-ended-shell',
+          title: 'Claude Code',
+          exitCode: null,
+          cwd: repoPath,
+          agent: {
+            id: 'claude',
+            name: 'Claude Code',
+            task: 'Ended in shell',
+            cliAgentId: 'agent-ended-shell',
+            sessionId: 'sess-es',
+            status: { activity: 'ended', detail: 'Session ended', at: 1 },
+          },
+        },
+      ],
+    })
+    dismissSavedAgentSessionsForClosedTabMock.mockReset()
+    terminalCloseMock.mockReset()
+    closeTerminal(endedInShellStore, 'term-ended-shell')
+    await Promise.resolve()
+    expect(cliAgentsCloseMock).toHaveBeenCalledWith('agent-ended-shell')
+    expect(terminalCloseMock).toHaveBeenCalledWith('term-ended-shell')
+    expect(dismissSavedAgentSessionsForClosedTabMock).not.toHaveBeenCalled()
+
+    // 4. Fallback to api.terminal.close if api.cliAgents.close rejects.
+    const fallbackStore = makeRepoStore(repoPath, {
+      terminals: [{ ...managedTab, id: 'term-fallback' }],
+      activeTerminal: 'term-fallback',
+      terminalOpen: true,
+    })
+    terminalCloseMock.mockReset()
+    cliAgentsCloseMock.mockRejectedValueOnce(new Error('not found'))
+    closeTerminal(fallbackStore, 'term-fallback')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(terminalCloseMock).toHaveBeenCalledWith('term-fallback')
+
+    // 5. agentStatusHeard marks persistChanged = true and syncs when cliAgentId is newly attached to a live tab.
+    syncSavedAgentSessionsMock.mockReset()
+    const attachStore = makeRepoStore(repoPath, {
+      terminals: [
+        {
+          id: 'term-attach',
+          title: 'Claude Code',
+          exitCode: null,
+          cwd: repoPath,
+          agent: { id: 'claude', name: 'Claude Code', task: 'Work', sessionId: 'sess-attach' },
+        },
+      ],
+    })
+    agentStatusHeard(attachStore, 'term-attach', undefined, undefined, undefined, undefined, 'agent-attached-1')
+    expect(attachStore.getState().terminals[0].agent?.cliAgentId).toBe('agent-attached-1')
+    expect(syncSavedAgentSessionsMock).toHaveBeenCalledTimes(1)
+
+    // 6. Repo-tab teardown closeTerminals calls api.terminal.close directly (NOT api.cliAgents.close), preserving paused sessions!
+    cliAgentsCloseMock.mockReset()
+    terminalCloseMock.mockReset()
+    const repoTeardownStore = makeRepoStore(repoPath, {
+      terminals: [managedTab],
+    })
+    closeTerminals(repoTeardownStore)
+    expect(terminalCloseMock).toHaveBeenCalledWith('term-managed')
+    expect(cliAgentsCloseMock).not.toHaveBeenCalled()
   })
 })
