@@ -207,6 +207,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     providers: aiSettings.providers,
     defaultModel: aiSettings.defaultModel,
     chatModel: aiSettings.chatModel,
+    disabledModels: aiSettings.disabledModels,
     chatDisabledModels: aiSettings.chatDisabledModels,
     promptOverrides: aiSettings.promptOverrides,
   })

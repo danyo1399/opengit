@@ -34,8 +34,12 @@ import {
   effectivePromptCacheAffinity,
   isChatModelDisabled,
   isExplicitModelRef,
+  isModelDisabled,
   isPromptCacheAffinityApi,
   isProviderUsable,
+  modelRefKey,
+  parseModelRefKey,
+  reconcileBuiltinCatalogSettings,
   supportedReasoningLevels,
 } from '../shared/settings'
 import type {
@@ -822,6 +826,21 @@ export interface CreatePiBackendOptions {
   catalogRefreshTimeoutMs?: number
   /** Optional observer notified whenever built-in catalog refresh status or models change. */
   onCatalogChanged?: (event: AiCatalogChangedEvent) => void
+  /**
+   * Optional serialized persistence callback invoked when built-in catalog capture/refresh
+   * updates `knownBuiltinModels` and/or `disabledModels`. Receives a pure mutator that runs
+   * atomically against the latest persisted `AiSettings` and returns the updated `AiSettings`
+   * (or `null` when unchanged). Must return the committed `AiSettings`.
+   */
+  persistCatalogSettings?: (
+    mutate: (latest: AiSettings) => AiSettings | null,
+  ) => Promise<AiSettings>
+  /**
+   * Optional reader returning the latest committed `AiSettings` from the settings store.
+   * Used inside `syncSettings` so an earlier user update never overwrites a newer catalog
+   * persistence write.
+   */
+  readLatestSettings?: () => Promise<AiSettings>
 }
 
 export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
@@ -973,6 +992,100 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return before !== catalogModelsFingerprint(builtinCatalogModels)
   }
 
+  function buildBuiltinCatalogModelIdMap(): Map<string, string[]> {
+    const map = new Map<string, string[]>()
+    for (const [providerId, models] of builtinCatalogModels) {
+      map.set(providerId, models.map((m) => m.id))
+    }
+    return map
+  }
+
+  /**
+   * Reconcile `knownBuiltinModels` and `disabledModels` against the captured built-in catalog.
+   * MUST only be called from `initRuntime()` or inside a `syncQueue` task so baseline/disabled
+   * updates serialize with settings sync and catalog refresh before UIs or callers observe new models.
+   */
+  async function reconcileBuiltinCatalog(providerIds?: readonly string[]): Promise<boolean> {
+    if (shutDown) return false
+    const catalogIdsByProvider = buildBuiltinCatalogModelIdMap()
+    let mutated = false
+    const runMutator = (latest: AiSettings): AiSettings | null => {
+      const result = reconcileBuiltinCatalogSettings(latest, catalogIdsByProvider, { providerIds })
+      if (result.nextAi) mutated = true
+      return result.nextAi
+    }
+    if (options.persistCatalogSettings) {
+      try {
+        const committed = await options.persistCatalogSettings(runMutator)
+        currentSettings = committed
+      } catch (error) {
+        log.warn('failed to persist built-in model catalog baseline', { error })
+        recordActivityError({ label: 'AI: Persist model catalog baseline', error })
+        const fallback = reconcileBuiltinCatalogSettings(currentSettings, catalogIdsByProvider, { providerIds })
+        if (fallback.nextAi) {
+          currentSettings = fallback.nextAi
+          mutated = true
+        }
+      }
+    } else {
+      const result = reconcileBuiltinCatalogSettings(currentSettings, catalogIdsByProvider, { providerIds })
+      if (result.nextAi) {
+        currentSettings = result.nextAi
+        mutated = true
+      }
+    }
+    return mutated
+  }
+
+  function getKnownBaselineSets(ai: AiSettings): {
+    knownSet: ReadonlySet<string> | null
+    knownProviders: ReadonlySet<string> | null
+  } {
+    if (ai.knownBuiltinModels === undefined) {
+      return { knownSet: null, knownProviders: null }
+    }
+    const knownSet = new Set(ai.knownBuiltinModels)
+    const knownProviders = new Set<string>()
+    for (const key of ai.knownBuiltinModels) {
+      const parsed = parseModelRefKey(key)
+      if (parsed) knownProviders.add(parsed.provider)
+    }
+    return { knownSet, knownProviders }
+  }
+
+  function isUserAddedModel(ai: AiSettings, ref: AiModelRef): boolean {
+    const provider = ai.providers.find((p) => p.id === ref.provider)
+    if (!provider) return false
+    return provider.models.some((m) => m.id.trim() === ref.id)
+  }
+
+  function isBuiltinCatalogModel(ai: AiSettings, ref: AiModelRef): boolean {
+    const provider = ai.providers.find((p) => p.id === ref.provider)
+    if (!provider || provider.kind !== 'builtin') return false
+    return !isUserAddedModel(ai, ref)
+  }
+
+  /**
+   * Whether `ref` is globally excluded from selectable pickers and automatic resolution.
+   * Also acts as a zero-flash guard during an in-flight `runtime.refresh`: if a built-in provider
+   * already has an initialized baseline and a model suddenly appears in Pi's `ModelRuntime` before
+   * baseline reconciliation completes, never expose it as enabled unless it is user-added.
+   */
+  function isModelGloballyExcluded(
+    ai: AiSettings,
+    ref: AiModelRef,
+    baseline?: { knownSet: ReadonlySet<string> | null; knownProviders: ReadonlySet<string> | null },
+  ): boolean {
+    if (isModelDisabled(ai, ref)) return true
+    const { knownSet, knownProviders } = baseline ?? getKnownBaselineSets(ai)
+    if (knownSet && knownProviders && knownProviders.has(ref.provider) && !knownSet.has(modelRefKey(ref))) {
+      if (isBuiltinCatalogModel(ai, ref)) {
+        return true
+      }
+    }
+    return false
+  }
+
   const disposedRuntimes = new WeakSet<ModelRuntime>()
   const disposeRuntime = (runtime: ModelRuntime | null): void => {
     if (!runtime || typeof runtime.dispose !== 'function' || disposedRuntimes.has(runtime)) return
@@ -1013,6 +1126,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     // Capture the unmodified built-in catalog (including any cached models restored
     // from OpenGit's profile `agent-runtime/models-store.json`) before applying user overrides.
     captureBuiltinCatalog(runtime)
+
+    // Reconcile the persisted known built-in baseline and auto-disable any newly appearing
+    // built-in models (e.g. bundled/cached SDK upgrade, including offline) BEFORE exposing
+    // models to callers.
+    await reconcileBuiltinCatalog()
+    if (shutDown) {
+      if (activeRuntime === runtime) activeRuntime = null
+      disposeRuntime(runtime)
+      return runtime
+    }
 
     await affinitySuppressionStore.ensureLoaded().catch((error) => {
       log.debug('failed to preload affinity suppression store', { error })
@@ -1181,12 +1304,17 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     runtimeSyncSeq++
   }
 
-  function getAppModels(runtime: ModelRuntime): RawModelLike[] {
+  function getAppModels(runtime: ModelRuntime, opts?: { includeDisabled?: boolean }): RawModelLike[] {
+    const includeDisabled = Boolean(opts?.includeDisabled)
+    const baseline = includeDisabled ? undefined : getKnownBaselineSets(currentSettings)
     const models: RawModelLike[] = []
     for (const provider of currentSettings.providers) {
       if (!activeProviderIds.has(provider.id)) continue
       const providerModels = runtime.getModels(provider.id) as unknown as RawModelLike[]
-      models.push(...providerModels)
+      for (const model of providerModels) {
+        if (!includeDisabled && isModelGloballyExcluded(currentSettings, model, baseline)) continue
+        models.push(model)
+      }
     }
     return models
   }
@@ -1205,9 +1333,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   }
 
   function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null, skipChatDisabled = false): RawModelLike | null {
+    const baseline = getKnownBaselineSets(currentSettings)
     const candidates: Array<AiModelRef | null | undefined> = [preferred, currentSettings.defaultModel]
     for (const ref of candidates) {
       if (!ref || !activeProviderIds.has(ref.provider)) continue
+      if (isModelGloballyExcluded(currentSettings, ref, baseline)) continue
       if (skipChatDisabled && isChatModelDisabled(currentSettings, ref)) continue
       const found = runtime.getModel(ref.provider, ref.id) as unknown as RawModelLike | undefined
       if (found) return found
@@ -1217,12 +1347,25 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   }
 
   async function syncSettings(ai: AiSettings): Promise<void> {
-    currentSettings = ai
-    const pendingRuntime = runtimePromise
-    if (!pendingRuntime || shutDown) return
+    if (shutDown) return
     const task = syncQueue.then(async () => {
       if (shutDown) return
+      if (options.readLatestSettings) {
+        try {
+          currentSettings = await options.readLatestSettings()
+        } catch {
+          currentSettings = ai
+        }
+      } else {
+        currentSettings = ai
+      }
+      const pendingRuntime = runtimePromise
+      if (!pendingRuntime || shutDown) return
       const runtime = await pendingRuntime
+      if (shutDown) return
+      // Seed initial built-in models for any newly configured/enabled built-in provider
+      // before any subsequent catalog refresh runs.
+      await reconcileBuiltinCatalog()
       if (shutDown) return
       const nextFingerprint = providersConfigFingerprint(currentSettings.providers)
       if (appliedProvidersFingerprint === nextFingerprint) return
@@ -1428,7 +1571,10 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
       // Synchronize refreshed built-in models (if any provider succeeded or updated)
       // while preserving all user overrides, custom models, and custom providers.
+      // Reconcile baseline + auto-disable newly discovered built-in models BEFORE
+      // re-applying runtime overrides or emitting catalog notifications.
       let catalogChanged = false
+      let baselineChanged = false
       const succeededProviders = attemptProviders.filter((id) => !resultErrors.has(id))
       if (!unexpectedError && !interruptedWithoutCompletion && (succeededProviders.length > 0 || !aborted)) {
         const providersToCapture = timedOut ? attemptProviders : succeededProviders
@@ -1438,6 +1584,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             const needsReapply = providersToCapture.some((id) => registeredProviderIds.has(id))
             const changed = captureBuiltinCatalog(runtime, providersToCapture)
             catalogChanged = changed
+            baselineChanged = await reconcileBuiltinCatalog(providersToCapture)
             if (needsReapply || changed) {
               await applySettingsToRuntime(runtime, currentSettings)
             }
@@ -1551,7 +1698,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       }
 
-      emitCatalogChanged(catalogChanged)
+      emitCatalogChanged(catalogChanged || baselineChanged)
       return cloneCatalogStatus()
     })().finally(() => {
       if (activeCatalogRefresh === refreshEntry) {
@@ -1576,6 +1723,22 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       .filter((model): model is AgentModelInfo => model !== null)
   }
 
+  async function listManageableModels(): Promise<AgentModelInfo[]> {
+    const runtime = await ensureRuntime()
+    const baseline = getKnownBaselineSets(currentSettings)
+    const models: AgentModelInfo[] = []
+    for (const rawModel of getAppModels(runtime, { includeDisabled: true })) {
+      const info = toModelInfo(rawModel, providerNames)
+      if (!info) continue
+      models.push({
+        ...info,
+        disabled: isModelGloballyExcluded(currentSettings, rawModel, baseline),
+        isBuiltinCatalog: isBuiltinCatalogModel(currentSettings, rawModel),
+      })
+    }
+    return models
+  }
+
   async function listChatModels(): Promise<AgentModelInfo[]> {
     const models = await listAvailableModels()
     return models.filter((model) => !isChatModelDisabled(currentSettings, model))
@@ -1587,12 +1750,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   }
 
   function requireRawModel(runtime: ModelRuntime, model?: AiModelRef): RawModelLike {
+    const excluded = model ? isModelGloballyExcluded(currentSettings, model) : false
     const rawModel = model
-      ? activeProviderIds.has(model.provider)
+      ? activeProviderIds.has(model.provider) && !excluded
         ? (runtime.getModel(model.provider, model.id) as unknown as RawModelLike | undefined)
         : undefined
       : resolveRawModel(runtime)
     if (!rawModel) {
+      if (model && activeProviderIds.has(model.provider) && excluded) {
+        throw new Error(`The model ${model.provider}/${model.id} is disabled in Preferences › AI.`)
+      }
       throw new Error(
         model
           ? `The model ${model.provider}/${model.id} is not configured.`
@@ -2894,10 +3061,17 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
     applyToolMode(readOnly)
 
-    // Strictly expose only app-configured models (never an ambient env-var model picked by the SDK).
+    // Strictly expose only app-configured enabled models (never an ambient env-var or disabled model).
     const activeModel = (): AgentModelInfo | null => {
       const m = agent.model as unknown as RawModelLike | undefined
-      if (!m || !activeProviderIds.has(m.provider) || isChatModelDisabled(currentSettings, m)) return null
+      if (
+        !m ||
+        !activeProviderIds.has(m.provider) ||
+        isModelGloballyExcluded(currentSettings, m) ||
+        isChatModelDisabled(currentSettings, m)
+      ) {
+        return null
+      }
       // Re-resolve from runtime so updated names/capabilities are reflected.
       const latest = (runtime.getModel(m.provider, m.id) as unknown as RawModelLike | undefined) ?? m
       return toModelInfo(latest, providerNames)
@@ -2905,7 +3079,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     const activeReasoningEffort = (): AiReasoningEffort => {
       const m = agent.model as unknown as RawModelLike | undefined
-      if (!m || !activeProviderIds.has(m.provider) || isChatModelDisabled(currentSettings, m)) return 'off'
+      if (
+        !m ||
+        !activeProviderIds.has(m.provider) ||
+        isModelGloballyExcluded(currentSettings, m) ||
+        isChatModelDisabled(currentSettings, m)
+      ) {
+        return 'off'
+      }
       const latest = (runtime.getModel(m.provider, m.id) as unknown as RawModelLike | undefined) ?? m
       return clampReasoningEffort(agent.thinkingLevel as AiReasoningEffort, supportedReasoningLevels(latest))
     }
@@ -3082,6 +3263,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (!activeProviderIds.has(provider)) {
           throw new Error(`The model ${provider}/${id} is not configured.`)
         }
+        if (isModelGloballyExcluded(currentSettings, { provider, id })) {
+          throw new Error(`The model ${provider}/${id} is disabled in Preferences › AI.`)
+        }
         if (isChatModelDisabled(currentSettings, { provider, id })) {
           throw new Error(`The model ${provider}/${id} is turned off for Agent chat.`)
         }
@@ -3093,8 +3277,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       async syncModel(preferred) {
         const current = agent.model as unknown as RawModelLike | undefined
-        // A model turned off for chat is left behind, even mid-session.
-        if (current && activeProviderIds.has(current.provider) && !isChatModelDisabled(currentSettings, current)) {
+        // A model turned off globally or for chat is left behind, even mid-session.
+        if (
+          current &&
+          activeProviderIds.has(current.provider) &&
+          !isModelGloballyExcluded(currentSettings, current) &&
+          !isChatModelDisabled(currentSettings, current)
+        ) {
           const refreshed = runtime.getModel(current.provider, current.id)
           if (refreshed) {
             await agent.setModel(refreshed)
@@ -3187,6 +3376,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     getCatalogRefreshStatus,
     refreshModelCatalog,
     listAvailableModels,
+    listManageableModels,
     listChatModels,
     resolveModel,
     complete,

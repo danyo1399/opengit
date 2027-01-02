@@ -338,4 +338,43 @@ describe('main/settings persistence isolation and write serialization', () => {
     const reloadedInvalid = await (await import('../src/main/settings')).loadSettings()
     expect(reloadedInvalid.bots.messageCollapseMaxLines).toBe(30)
   })
+
+  it('persists initialized empty knownBuiltinModels: [] across disk reload and serializes mutateSettings with updateSettings', async () => {
+    const { loadSettings, mutateSettings } = await import('../src/main/settings')
+
+    // Pre-feature profile starts with knownBuiltinModels === undefined.
+    const initial = await loadSettings()
+    expect(initial.ai.knownBuiltinModels).toBeUndefined()
+
+    // Initializing empty baseline via mutateSettings persists [] to settings.json.
+    const mutated = await mutateSettings((current) => ({
+      ...current,
+      ai: { ...current.ai, knownBuiltinModels: [] },
+    }))
+    expect(mutated.changed).toBe(true)
+    expect(mutated.settings.ai.knownBuiltinModels).toEqual([])
+
+    // Reloading fresh from disk preserves [] (never coerces back to undefined).
+    vi.resetModules()
+    const reloaded = await (await import('../src/main/settings')).loadSettings()
+    expect(reloaded.ai.knownBuiltinModels).toEqual([])
+
+    // Concurrent updateSettings and mutateSettings serialize cleanly without dropping either write.
+    const settingsMod = await import('../src/main/settings')
+    await Promise.all([
+      settingsMod.updateSettings({ ai: { disabledModels: ['anthropic/claude-user-disabled'] } }),
+      settingsMod.mutateSettings((current) => ({
+        ...current,
+        ai: {
+          ...current.ai,
+          knownBuiltinModels: ['anthropic/claude-1', 'anthropic/claude-new'],
+          disabledModels: [...(current.ai.disabledModels ?? []), 'anthropic/claude-new'],
+        },
+      })),
+    ])
+
+    const afterConcurrent = await settingsMod.loadSettings()
+    expect(afterConcurrent.ai.knownBuiltinModels).toEqual(['anthropic/claude-1', 'anthropic/claude-new'])
+    expect(afterConcurrent.ai.disabledModels).toEqual(['anthropic/claude-user-disabled', 'anthropic/claude-new'])
+  })
 })

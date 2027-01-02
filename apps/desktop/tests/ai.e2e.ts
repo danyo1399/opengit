@@ -883,16 +883,26 @@ describe('AI assistance', () => {
       )
       expect(saved).toMatchObject({ ok: true })
 
-      // Open Preferences › AI and verify initial background refresh delivers v1 while preserving overrides and custom models.
+      // Open Preferences › AI and verify initial background refresh delivers v1 as auto-disabled while preserving overrides and custom models.
       await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
       await page.getByTestId('preferences').waitFor()
       await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
       await page.getByTestId('preferences-ai').waitFor()
 
       const defaultModelSelect = page.getByTestId('ai-default-model')
+      const chatModelSelect = page.getByTestId('ai-chat-model')
+      const enabledModelsSection = page.getByTestId('ai-enabled-models')
+
+      // Newly discovered remote built-in v1 appears immediately in Preferences › AI as unchecked/disabled,
+      // and is excluded from selectable pickers; user-added and custom models stay enabled immediately.
+      const v1Toggle = page.getByTestId('ai-model-toggle-anthropic/claude-pi-catalog-v1')
+      await v1Toggle.waitFor({ state: 'attached' })
+      await expect.poll(() => v1Toggle.isChecked()).toBe(false)
       await expect
-        .poll(() => defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v1"]').count())
-        .toBe(1)
+        .poll(() => enabledModelsSection.locator('[data-model-key="anthropic/claude-pi-catalog-v1"]').getAttribute('data-model-disabled'))
+        .toBe('true')
+      expect(await defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v1"]').count()).toBe(0)
+      expect(await chatModelSelect.locator('option[value="anthropic/claude-pi-catalog-v1"]').count()).toBe(0)
       await expect
         .poll(() => defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count())
         .toBe(1)
@@ -905,14 +915,26 @@ describe('AI assistance', () => {
       catalogMode = 'v2'
       await page.getByTestId('ai-refresh-catalog').click()
 
+      const v2Toggle = page.getByTestId('ai-model-toggle-anthropic/claude-pi-catalog-v2')
+      await v2Toggle.waitFor({ state: 'attached' })
+      await expect.poll(() => v2Toggle.isChecked()).toBe(false)
+      expect(anthropicRequestCount).toBeGreaterThan(countBeforeManual)
+      await expect.poll(() => page.getByTestId('ai-catalog-status').getAttribute('data-state')).toBe('ready')
+      // v2 is excluded from selectable pickers until explicitly enabled; user-added and custom models stay intact.
+      expect(await defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count()).toBe(0)
+      expect(await chatModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count()).toBe(0)
+      expect(await defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count()).toBe(1)
+      expect(await defaultModelSelect.locator('option[value="local-custom/local-llama"]').count()).toBe(1)
+
+      // Explicitly enable v2 in Preferences › AI -> immediately selectable in pickers!
+      await v2Toggle.check()
+      await expect.poll(() => v2Toggle.isChecked()).toBe(true)
       await expect
         .poll(() => defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
         .toBe(1)
-      expect(anthropicRequestCount).toBeGreaterThan(countBeforeManual)
-      await expect.poll(() => page.getByTestId('ai-catalog-status').getAttribute('data-state')).toBe('ready')
-      // User-added model, provider override, and custom endpoint stay intact.
-      expect(await defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count()).toBe(1)
-      expect(await defaultModelSelect.locator('option[value="local-custom/local-llama"]').count()).toBe(1)
+      await expect
+        .poll(() => chatModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
+        .toBe(1)
 
       // Verify cache lives in profile agent-runtime and never in ~/.pi/agent.
       const cachedFile = path.join(userDataDir, 'agent-runtime', 'models-store.json')
@@ -920,7 +942,7 @@ describe('AI assistance', () => {
       expect(cachedJson).toContain('claude-pi-catalog-v2')
       await expect(fs.access(path.join(home, '.pi', 'agent', 'models-store.json'))).rejects.toThrow()
 
-      // Switch stand-in server to HTTP 500: manual refresh reports a non-blocking error and keeps v2 usable.
+      // Switch stand-in server to HTTP 500: manual refresh reports a non-blocking error and keeps enabled v2 usable.
       catalogMode = 'error'
       await page.getByTestId('ai-refresh-catalog').click()
       await expect.poll(() => page.getByTestId('ai-catalog-status').getAttribute('data-state')).toBe('error')
@@ -928,7 +950,7 @@ describe('AI assistance', () => {
       expect(await defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count()).toBe(1)
       expect(await defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count()).toBe(1)
 
-      // Verify newly refreshed model is also visible live in Agent chat without restarting.
+      // Verify newly enabled model is also visible live in Agent chat without restarting.
       await page.locator('[data-tab-id^="repo:"]').first().click()
       await page.getByTestId('toolbar-chat').click()
       await page.getByTestId('agent-chat').waitFor()
@@ -954,7 +976,7 @@ describe('AI assistance', () => {
       await offlinePage.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
       await offlinePage.getByTestId('preferences-ai').waitFor()
 
-      // Offline startup still serves the last cached built-in model alongside user overrides and custom models.
+      // Offline startup still serves the enabled cached built-in model alongside user overrides and custom models.
       const offlineSelect = offlinePage.getByTestId('ai-default-model')
       await expect
         .poll(() => offlineSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
@@ -967,10 +989,14 @@ describe('AI assistance', () => {
         .toBe(1)
       await expect.poll(() => offlinePage.getByTestId('ai-catalog-status').textContent()).toMatch(/cached/i)
 
-      // Built-in provider overrides (baseUrl, headers) survived every refresh and restart untouched.
+      // Built-in provider overrides (baseUrl, headers) and knownBuiltinModels baseline survived every refresh and restart untouched.
       const reloadedSettings = await offlinePage.evaluate(() =>
         window.opengit.invoke<{
-          ai: { providers: Array<{ id: string; baseUrl?: string; headers?: Record<string, string>; models: Array<{ id: string }> }> }
+          ai: {
+            providers: Array<{ id: string; baseUrl?: string; headers?: Record<string, string>; models: Array<{ id: string }> }>
+            knownBuiltinModels?: string[]
+            disabledModels?: string[]
+          }
         }>('app.getSettings', []),
       )
       expect(reloadedSettings.ok).toBe(true)
@@ -979,7 +1005,213 @@ describe('AI assistance', () => {
         expect(anthropic?.baseUrl).toBe('https://anthropic-proxy.local')
         expect(anthropic?.headers).toEqual({ 'X-Custom-Proxy': 'keep-me' })
         expect(anthropic?.models.map((m) => m.id)).toEqual(['my-extra-claude'])
+        expect(reloadedSettings.value.ai.knownBuiltinModels).toContain('anthropic/claude-pi-catalog-v1')
+        expect(reloadedSettings.value.ai.knownBuiltinModels).toContain('anthropic/claude-pi-catalog-v2')
+        expect(reloadedSettings.value.ai.disabledModels ?? []).not.toContain('anthropic/claude-pi-catalog-v2')
       }
+    } finally {
+      await closeCatalogServer()
+    }
+  })
+
+  test('preserves existing built-in models on rollout, auto-disables newly discovered catalog models across Preferences/Chat/Bots, and persists live enable toggle across restarts', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# rollout-auto-disable\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('home'), { recursive: true })
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const home = fixture.path('home')
+    const userDataDir = fixture.path('user-data')
+
+    // Pre-seed a pre-feature profile on disk (no `knownBuiltinModels`) with an existing cached built-in model.
+    const agentRuntimeDir = path.join(userDataDir, 'agent-runtime')
+    await fs.mkdir(agentRuntimeDir, { recursive: true })
+    const existingModel = {
+      id: 'claude-rollout-existing',
+      name: 'Claude Rollout Existing',
+      api: 'anthropic-messages',
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      reasoning: true,
+      input: ['text', 'image'],
+      cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    }
+    const newlyServedModel = {
+      ...existingModel,
+      id: 'claude-rollout-new',
+      name: 'Claude Rollout New',
+    }
+    await fs.writeFile(
+      path.join(agentRuntimeDir, 'models-store.json'),
+      `${JSON.stringify(
+        {
+          anthropic: {
+            models: [existingModel],
+            lastModified: Date.parse('Wed, 31 Dec 2099 00:00:00 GMT'),
+            checkedAt: Date.now() - 86_400_000,
+            etag: '"rollout-v1"',
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(userDataDir, 'settings.json'),
+      `${JSON.stringify(
+        {
+          ai: {
+            providers: [
+              {
+                id: 'anthropic',
+                name: 'Anthropic',
+                kind: 'builtin',
+                enabled: true,
+                apiKey: 'sk-ant-rollout-e2e',
+                models: [],
+              },
+            ],
+            defaultModel: { provider: 'anthropic', id: 'claude-rollout-existing' },
+            chatModel: null,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+
+    const catalogServer = createServer((req, res) => {
+      const url = req.url ?? '/'
+      const match = /^\/api\/models\/providers\/([^/?]+)/.exec(url)
+      const providerId = match ? decodeURIComponent(match[1]) : ''
+      if (providerId !== 'anthropic') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': 'Wed, 31 Dec 2099 00:00:00 GMT',
+        etag: '"rollout-v2"',
+      })
+      res.end(JSON.stringify([existingModel, newlyServedModel]))
+    })
+    await new Promise<void>((resolve) => catalogServer.listen(0, '127.0.0.1', resolve))
+    const { port } = catalogServer.address() as { port: number }
+    const catalogBaseUrl = `http://127.0.0.1:${port}`
+    const closeCatalogServer = () =>
+      new Promise<void>((resolve) => {
+        catalogServer.closeAllConnections?.()
+        catalogServer.close(() => resolve())
+      })
+
+    try {
+      app = await launchApp({
+        openPath: fixture.dir,
+        home,
+        userDataDir,
+        env: {
+          OPENGIT_PI_CATALOG_BASE_URL: catalogBaseUrl,
+          OPENGIT_PI_CATALOG_REFRESH_TIMEOUT_MS: '2000',
+        },
+      })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+
+      // Open Preferences › AI: existing model stayed enabled on rollout, while newly served model is disabled/unchecked.
+      await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByTestId('preferences').waitFor()
+      await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await page.getByTestId('preferences-ai').waitFor()
+
+      const existingToggle = page.getByTestId('ai-model-toggle-anthropic/claude-rollout-existing')
+      const newToggle = page.getByTestId('ai-model-toggle-anthropic/claude-rollout-new')
+      await existingToggle.waitFor({ state: 'attached' })
+      await newToggle.waitFor({ state: 'attached' })
+
+      await expect.poll(() => existingToggle.isChecked()).toBe(true)
+      await expect.poll(() => newToggle.isChecked()).toBe(false)
+
+      const defaultModelSelect = page.getByTestId('ai-default-model')
+      await expect
+        .poll(() => defaultModelSelect.locator('option[value="anthropic/claude-rollout-existing"]').count())
+        .toBe(1)
+      expect(await defaultModelSelect.locator('option[value="anthropic/claude-rollout-new"]').count()).toBe(0)
+
+      // Agent Chat picker includes rollout-existing and excludes newly auto-disabled model.
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await page.getByTestId('toolbar-chat').click()
+      await page.getByTestId('agent-chat').waitFor()
+      const chatModelSelect = page.getByTestId('chat-model')
+      await expect
+        .poll(() => chatModelSelect.locator('option[value="anthropic/claude-rollout-existing"]').count())
+        .toBe(1)
+      expect(await chatModelSelect.locator('option[value="anthropic/claude-rollout-new"]').count()).toBe(0)
+
+      // Bots picker also includes rollout-existing and excludes newly auto-disabled model.
+      const botsPage = await openBotsWindow(app, { trigger: 'tab-bar' })
+      await botsPage.getByTestId('bots-new').click()
+      const createDialog = botsPage.getByRole('dialog', { name: 'New bot' })
+      await createDialog.waitFor()
+      await createDialog.getByLabel('Name').fill('Rollout Test Bot')
+      await createDialog.getByLabel('About').fill('Checks Pi model availability.')
+      await createDialog.getByRole('button', { name: 'Create bot' }).click()
+
+      const botModelSelect = botsPage.getByTestId('bot-model')
+      await botModelSelect.waitFor()
+      await expect
+        .poll(() => botModelSelect.locator('option[value="anthropic/claude-rollout-existing"]').count())
+        .toBe(1)
+      expect(await botModelSelect.locator('option[value="anthropic/claude-rollout-new"]').count()).toBe(0)
+
+      // Enable claude-rollout-new live in Preferences › AI -> immediately appears in Default, Agent Chat, and Bots pickers!
+      await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByTestId('preferences').waitFor()
+      await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await page.getByTestId('preferences-ai').waitFor()
+      await page.getByTestId('ai-model-toggle-anthropic/claude-rollout-new').check()
+
+      await expect
+        .poll(() => page.getByTestId('ai-default-model').locator('option[value="anthropic/claude-rollout-new"]').count())
+        .toBe(1)
+      await expect
+        .poll(() => botModelSelect.locator('option[value="anthropic/claude-rollout-new"]').count())
+        .toBe(1)
+
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await expect
+        .poll(() => page.getByTestId('chat-model').locator('option[value="anthropic/claude-rollout-new"]').count())
+        .toBe(1)
+
+      // Restart offline against the same profile folder -> enabled state persists!
+      await app.close()
+      app = null
+      await closeCatalogServer()
+
+      app = await launchApp({
+        openPath: fixture.dir,
+        home,
+        userDataDir,
+        env: { PI_OFFLINE: '1' },
+      })
+      const restartedPage = app.page
+      await restartedPage.getByTestId('repo-view').waitFor()
+      await restartedPage.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await restartedPage.getByTestId('preferences').waitFor()
+      await restartedPage.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await restartedPage.getByTestId('preferences-ai').waitFor()
+
+      await expect
+        .poll(() => restartedPage.getByTestId('ai-model-toggle-anthropic/claude-rollout-new').isChecked())
+        .toBe(true)
+      await expect
+        .poll(() => restartedPage.getByTestId('ai-default-model').locator('option[value="anthropic/claude-rollout-new"]').count())
+        .toBe(1)
     } finally {
       await closeCatalogServer()
     }

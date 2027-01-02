@@ -309,6 +309,14 @@ export interface AiSettings {
   chatReasoningEffort?: AiChatReasoningEffortSetting
   /** Windows-only Pi SDK coding shell tool (`'powershell'` default, or `'bash'`). Ignored on macOS/Linux while preserved in stored settings. */
   windowsShellTool?: AiWindowsShellTool
+  /** Models turned off globally across all pickers and automatic resolution, as `provider/modelId` keys. */
+  disabledModels?: string[]
+  /**
+   * Persisted baseline of built-in Pi catalog models already known to this profile, as `provider/modelId` keys.
+   * `undefined` indicates a pre-feature profile needing one-time rollout seeding; `[]` indicates an initialized
+   * empty baseline (zero built-in models seen yet) and must be preserved across load and merge.
+   */
+  knownBuiltinModels?: string[]
   /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
   chatDisabledModels?: string[]
   /** Optional global and per-feature custom instructions appended to AI system prompts. */

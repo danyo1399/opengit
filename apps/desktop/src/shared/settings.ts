@@ -109,7 +109,19 @@ export type SettingsPatch = Partial<
 /** `current` with `patch` on top, the nested groups merged key by key. */
 export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSettings {
   const ai: AiSettings = { ...current.ai, ...(patch.ai ?? {}) }
-  if (!ai.chatDisabledModels?.length) delete ai.chatDisabledModels
+  const chatDisabledModels = normalizeModelRefKeys(ai.chatDisabledModels)
+  if (chatDisabledModels) ai.chatDisabledModels = chatDisabledModels
+  else delete ai.chatDisabledModels
+  const disabledModels = normalizeModelRefKeys(ai.disabledModels)
+  if (disabledModels) ai.disabledModels = disabledModels
+  else delete ai.disabledModels
+  if (ai.knownBuiltinModels !== undefined) {
+    const knownBuiltinModels = normalizeModelRefKeys(ai.knownBuiltinModels, { preserveEmpty: true })
+    if (knownBuiltinModels !== undefined) ai.knownBuiltinModels = knownBuiltinModels
+    else delete ai.knownBuiltinModels
+  } else {
+    delete ai.knownBuiltinModels
+  }
   const promptOverrides = normalizeAiPromptOverrides(ai.promptOverrides)
   if (promptOverrides) ai.promptOverrides = promptOverrides
   else delete ai.promptOverrides
@@ -648,8 +660,8 @@ function normalizeProvider(raw: unknown, decryptedKeys?: Record<string, string>)
   }
 }
 
-/** Validated list of `provider/modelId` keys, or undefined when there are none to keep. */
-function normalizeModelRefKeys(raw: unknown): string[] | undefined {
+/** Validated list of `provider/modelId` keys, or undefined when there are none to keep (unless `preserveEmpty` is true). */
+function normalizeModelRefKeys(raw: unknown, options?: { preserveEmpty?: boolean }): string[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const keys: string[] = []
   for (const item of raw) {
@@ -662,7 +674,8 @@ function normalizeModelRefKeys(raw: unknown): string[] | undefined {
     const key = modelRefKey({ provider, id })
     if (!keys.includes(key)) keys.push(key)
   }
-  return keys.length > 0 ? keys : undefined
+  if (keys.length > 0) return keys
+  return options?.preserveEmpty ? [] : undefined
 }
 
 /**
@@ -677,6 +690,8 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
       .map((entry) => normalizeProvider(entry, options.decryptedKeys))
       .filter((entry): entry is AiProviderConfig => entry !== null)
     const chatDisabledModels = normalizeModelRefKeys(obj.chatDisabledModels)
+    const disabledModels = normalizeModelRefKeys(obj.disabledModels)
+    const knownBuiltinModels = normalizeModelRefKeys(obj.knownBuiltinModels, { preserveEmpty: true })
     const promptOverrides = normalizeAiPromptOverrides(obj.promptOverrides)
     const reasoningEffort = validReasoningEffort(obj.reasoningEffort)
     const chatReasoningEffort = validChatReasoningEffortSetting(obj.chatReasoningEffort)
@@ -688,6 +703,8 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(chatReasoningEffort ? { chatReasoningEffort } : {}),
       ...(windowsShellTool ? { windowsShellTool } : {}),
+      ...(disabledModels ? { disabledModels } : {}),
+      ...(knownBuiltinModels !== undefined ? { knownBuiltinModels } : {}),
       ...(chatDisabledModels ? { chatDisabledModels } : {}),
       ...(promptOverrides ? { promptOverrides } : {}),
     }
@@ -735,9 +752,109 @@ export function modelRefKey(ref: AiModelRef): string {
   return `${ref.provider}/${ref.id}`
 }
 
+/** Whether a model has been turned off globally across all pickers and automatic resolution. */
+export function isModelDisabled(ai: Pick<AiSettings, 'disabledModels'>, ref: AiModelRef): boolean {
+  return (ai.disabledModels ?? []).includes(modelRefKey(ref))
+}
+
 /** Whether a model has been turned off for agent chat. */
 export function isChatModelDisabled(ai: Pick<AiSettings, 'chatDisabledModels'>, ref: AiModelRef): boolean {
   return (ai.chatDisabledModels ?? []).includes(modelRefKey(ref))
+}
+
+export interface ReconcileBuiltinCatalogResult {
+  /** Updated `AiSettings` when `knownBuiltinModels` or `disabledModels` changed, otherwise `null`. */
+  nextAi: AiSettings | null
+  /** Model keys newly added to `knownBuiltinModels` as enabled (rollout or first-time provider setup). */
+  seededEnabled: string[]
+  /** Model keys newly discovered and auto-disabled (added to both `knownBuiltinModels` and `disabledModels`). */
+  autoDisabled: string[]
+}
+
+/**
+ * Reconcile the profile's persisted `knownBuiltinModels` baseline and global `disabledModels`
+ * against the currently available built-in Pi catalog models for configured built-in providers.
+ *
+ * Rules:
+ * - Pre-feature rollout (`knownBuiltinModels === undefined`): seeds all currently available built-in
+ *   models for configured built-in providers into `knownBuiltinModels` as enabled (or `[]` when none).
+ * - First setup of a built-in provider (no keys for that provider in `knownBuiltinModels` yet):
+ *   seeds that provider's current built-in catalog models into `knownBuiltinModels` as enabled.
+ * - Subsequent discovery (remote refresh OR bundled/cached Pi SDK upgrade, including offline):
+ *   any built-in catalog model key absent from `knownBuiltinModels` (and not a user-added model in
+ *   `provider.models`) is added to BOTH `knownBuiltinModels` and `disabledModels`.
+ * - Existing `knownBuiltinModels` entries are always retained (so temporarily removed then
+ *   reappearing models are never treated as newly discovered again).
+ * - Custom providers (`kind: 'custom'`) and user-added models (`provider.models`) are exempt.
+ */
+export function reconcileBuiltinCatalogSettings(
+  ai: AiSettings,
+  builtinCatalogModelIdsByProvider: ReadonlyMap<string, readonly string[]>,
+  options?: { providerIds?: readonly string[] },
+): ReconcileBuiltinCatalogResult {
+  const isRollout = ai.knownBuiltinModels === undefined
+  const existingKnown = ai.knownBuiltinModels ?? []
+  const knownSet = new Set(existingKnown)
+  const knownProviders = new Set<string>()
+  for (const key of existingKnown) {
+    const parsed = parseModelRefKey(key)
+    if (parsed) knownProviders.add(parsed.provider)
+  }
+
+  const existingDisabled = ai.disabledModels ?? []
+  const disabledSet = new Set(existingDisabled)
+  const nextKnown = [...existingKnown]
+  const nextDisabled = [...existingDisabled]
+  const seededEnabled: string[] = []
+  const autoDisabled: string[] = []
+
+  const filterSet = !isRollout && options?.providerIds ? new Set(options.providerIds) : null
+
+  for (const provider of ai.providers) {
+    if (provider.kind !== 'builtin' || !isProviderUsable(provider)) continue
+    if (filterSet && !filterSet.has(provider.id)) continue
+    const catalogIds = builtinCatalogModelIdsByProvider.get(provider.id)
+    if (!catalogIds || catalogIds.length === 0) continue
+
+    const userModelIds = new Set(provider.models.map((m) => m.id.trim()).filter((id) => id.length > 0))
+    const isInitialProviderSeed = isRollout || !knownProviders.has(provider.id)
+
+    for (const rawId of catalogIds) {
+      const id = rawId.trim()
+      if (!id) continue
+      const key = modelRefKey({ provider: provider.id, id })
+      if (knownSet.has(key)) continue
+
+      knownSet.add(key)
+      nextKnown.push(key)
+
+      if (isInitialProviderSeed || userModelIds.has(id)) {
+        seededEnabled.push(key)
+      } else {
+        autoDisabled.push(key)
+        if (!disabledSet.has(key)) {
+          disabledSet.add(key)
+          nextDisabled.push(key)
+        }
+      }
+    }
+  }
+
+  const knownChanged = isRollout || nextKnown.length !== existingKnown.length
+  const disabledChanged = nextDisabled.length !== existingDisabled.length
+
+  if (!knownChanged && !disabledChanged) {
+    return { nextAi: null, seededEnabled, autoDisabled }
+  }
+
+  const nextAi: AiSettings = {
+    ...ai,
+    knownBuiltinModels: nextKnown,
+    ...(nextDisabled.length > 0 ? { disabledModels: nextDisabled } : {}),
+  }
+  if (nextDisabled.length === 0) delete nextAi.disabledModels
+
+  return { nextAi, seededEnabled, autoDisabled }
 }
 
 /** Parse a `provider/modelId` key back into a model reference. */

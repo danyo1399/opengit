@@ -13,6 +13,8 @@ import {
   effectivePiShellTool,
   effectivePromptCacheAffinity,
   findLiveServerRoots,
+  isChatModelDisabled,
+  isModelDisabled,
   isPromptCacheAffinityApi,
   listIanaTimezones,
   LIVE_SERVER_PREFERRED_PORT,
@@ -28,6 +30,7 @@ import {
   normalizeUserContextAboutMe,
   normalizeUserContextName,
   normalizeUserContextSettings,
+  reconcileBuiltinCatalogSettings,
   removeLiveServerRoot,
   resolveSystemTimezone,
   USER_CONTEXT_ABOUT_MAX_CHARS,
@@ -775,5 +778,160 @@ describe('AI provider promptCacheAffinity settings', () => {
     })
     expect(merged.ai.providers[0]?.promptCacheAffinity).toBe('openai')
     expect(merged.ai.providers[1]?.promptCacheAffinity).toBeUndefined()
+  })
+})
+
+describe('AI disabledModels and knownBuiltinModels normalization & baseline reconciliation', () => {
+  it('distinguishes undefined (pre-feature rollout) from [] (initialized empty baseline) across normalizeAiSettings and mergeSettings', () => {
+    const preFeature = normalizeAiSettings({ providers: [], defaultModel: null, chatModel: null })
+    expect(preFeature.knownBuiltinModels).toBeUndefined()
+    expect(preFeature.disabledModels).toBeUndefined()
+
+    const initializedEmpty = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: [],
+      disabledModels: [],
+      chatDisabledModels: [],
+    })
+    // Empty knownBuiltinModels MUST stay [] (never coerced to undefined).
+    expect(initializedEmpty.knownBuiltinModels).toEqual([])
+    // disabledModels and chatDisabledModels keep empty-array omission.
+    expect(initializedEmpty.disabledModels).toBeUndefined()
+    expect(initializedEmpty.chatDisabledModels).toBeUndefined()
+
+    // Invalid/non-canonical entries in knownBuiltinModels still preserve an initialized [] baseline.
+    const onlyInvalid = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: ['not-a-key', '/missing-provider', 'missing-model/', 42],
+    })
+    expect(onlyInvalid.knownBuiltinModels).toEqual([])
+
+    // Deduplicates and canonicalizes valid provider/modelId keys while preserving order.
+    const populated = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: [' anthropic/claude-1 ', 'anthropic/claude-1', 'openai/gpt-5', 'bad'],
+      disabledModels: ['openai/gpt-5', 'openai/gpt-5', 'bad'],
+      chatDisabledModels: ['anthropic/claude-1'],
+    })
+    expect(populated.knownBuiltinModels).toEqual(['anthropic/claude-1', 'openai/gpt-5'])
+    expect(populated.disabledModels).toEqual(['openai/gpt-5'])
+    expect(populated.chatDisabledModels).toEqual(['anthropic/claude-1'])
+    expect(isModelDisabled(populated, { provider: 'openai', id: 'gpt-5' })).toBe(true)
+    expect(isModelDisabled(populated, { provider: 'anthropic', id: 'claude-1' })).toBe(false)
+    expect(isChatModelDisabled(populated, { provider: 'anthropic', id: 'claude-1' })).toBe(true)
+    expect(isChatModelDisabled(populated, { provider: 'openai', id: 'gpt-5' })).toBe(false)
+
+    // mergeSettings preserves knownBuiltinModels: [] across unrelated and AI patches.
+    const withEmptyBaseline = mergeSettings(DEFAULT_SETTINGS, { ai: { knownBuiltinModels: [] } })
+    expect(withEmptyBaseline.ai.knownBuiltinModels).toEqual([])
+    const afterUnrelated = mergeSettings(withEmptyBaseline, { wordDiff: false })
+    expect(afterUnrelated.ai.knownBuiltinModels).toEqual([])
+    const afterAiPatch = mergeSettings(afterUnrelated, { ai: { reasoningEffort: 'high' } })
+    expect(afterAiPatch.ai.knownBuiltinModels).toEqual([])
+
+    // mergeSettings keeps disabledModels independent of chatDisabledModels and strips disabledModels when cleared.
+    const withBoth = mergeSettings(afterAiPatch, {
+      ai: {
+        disabledModels: ['anthropic/claude-new'],
+        chatDisabledModels: ['anthropic/claude-old'],
+      },
+    })
+    expect(withBoth.ai.disabledModels).toEqual(['anthropic/claude-new'])
+    expect(withBoth.ai.chatDisabledModels).toEqual(['anthropic/claude-old'])
+    const clearedGlobal = mergeSettings(withBoth, { ai: { disabledModels: [] } })
+    expect(clearedGlobal.ai.disabledModels).toBeUndefined()
+    expect(clearedGlobal.ai.chatDisabledModels).toEqual(['anthropic/claude-old'])
+    expect(clearedGlobal.ai.knownBuiltinModels).toEqual([])
+  })
+
+  it('reconciles rollout seeding, empty baseline, first-provider seeding, new discovery auto-disable, reappearance, and exemptions', () => {
+    const catalog = new Map<string, string[]>([
+      ['anthropic', ['claude-1', 'claude-2']],
+      ['openai', ['gpt-1']],
+    ])
+
+    // 1. Pre-feature rollout with configured Anthropic -> seeds enabled, no disabledModels additions.
+    const rolloutAi = normalizeAiSettings({
+      providers: [
+        { id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] },
+        { id: 'local', name: 'Local', kind: 'custom', enabled: true, api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: '', models: [{ id: 'llama' }] },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    })
+    const rolloutRes = reconcileBuiltinCatalogSettings(rolloutAi, catalog)
+    expect(rolloutRes.seededEnabled).toEqual(['anthropic/claude-1', 'anthropic/claude-2'])
+    expect(rolloutRes.autoDisabled).toEqual([])
+    expect(rolloutRes.nextAi?.knownBuiltinModels).toEqual(['anthropic/claude-1', 'anthropic/claude-2'])
+    expect(rolloutRes.nextAi?.disabledModels).toBeUndefined()
+
+    // 2. Pre-feature rollout with NO built-in providers -> initializes knownBuiltinModels: [].
+    const customOnlyAi = normalizeAiSettings({
+      providers: [
+        { id: 'local', name: 'Local', kind: 'custom', enabled: true, api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: '', models: [{ id: 'llama' }] },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    })
+    const customOnlyRes = reconcileBuiltinCatalogSettings(customOnlyAi, catalog)
+    expect(customOnlyRes.nextAi?.knownBuiltinModels).toEqual([])
+    expect(customOnlyRes.nextAi?.disabledModels).toBeUndefined()
+    // Re-running with initialized [] is a no-op.
+    expect(reconcileBuiltinCatalogSettings(customOnlyRes.nextAi!, catalog).nextAi).toBeNull()
+
+    // 3. Subsequent discovery on already-seeded Anthropic (including a user-added model sharing an ID).
+    const withUserExtra = {
+      ...rolloutRes.nextAi!,
+      providers: rolloutRes.nextAi!.providers.map((p) =>
+        p.id === 'anthropic' ? { ...p, models: [{ id: 'claude-user-added', images: true }] } : p,
+      ),
+    }
+    const updatedCatalog = new Map<string, string[]>([
+      ['anthropic', ['claude-1', 'claude-3-new', 'claude-user-added']],
+      ['openai', ['gpt-1']],
+    ])
+    const discoveryRes = reconcileBuiltinCatalogSettings(withUserExtra, updatedCatalog)
+    expect(discoveryRes.autoDisabled).toEqual(['anthropic/claude-3-new'])
+    expect(discoveryRes.seededEnabled).toEqual(['anthropic/claude-user-added'])
+    // claude-2 was temporarily removed from catalog, yet MUST remain in knownBuiltinModels.
+    expect(discoveryRes.nextAi?.knownBuiltinModels).toEqual([
+      'anthropic/claude-1',
+      'anthropic/claude-2',
+      'anthropic/claude-3-new',
+      'anthropic/claude-user-added',
+    ])
+    expect(discoveryRes.nextAi?.disabledModels).toEqual(['anthropic/claude-3-new'])
+
+    // 4. claude-2 reappears in a later refresh -> NOT treated as new or disabled.
+    const reappearRes = reconcileBuiltinCatalogSettings(discoveryRes.nextAi!, catalog)
+    expect(reappearRes.nextAi).toBeNull()
+
+    // 5. First-time setup of OpenAI on already-initialized profile -> seeds OpenAI models enabled!
+    const withOpenAi = {
+      ...discoveryRes.nextAi!,
+      providers: [
+        ...discoveryRes.nextAi!.providers,
+        { id: 'openai', name: 'OpenAI', kind: 'builtin' as const, enabled: true, apiKey: 'sk-oai', models: [] },
+      ],
+    }
+    const firstOpenAiRes = reconcileBuiltinCatalogSettings(withOpenAi, catalog)
+    expect(firstOpenAiRes.seededEnabled).toEqual(['openai/gpt-1'])
+    expect(firstOpenAiRes.autoDisabled).toEqual([])
+    expect(firstOpenAiRes.nextAi?.disabledModels).toEqual(['anthropic/claude-3-new'])
+
+    // 6. Subsequent OpenAI refresh discovers gpt-2 -> auto-disabled!
+    const openAiNewCatalog = new Map<string, string[]>([
+      ['anthropic', ['claude-1', 'claude-2']],
+      ['openai', ['gpt-1', 'gpt-2-new']],
+    ])
+    const openAiDiscoveryRes = reconcileBuiltinCatalogSettings(firstOpenAiRes.nextAi!, openAiNewCatalog)
+    expect(openAiDiscoveryRes.autoDisabled).toEqual(['openai/gpt-2-new'])
+    expect(openAiDiscoveryRes.nextAi?.disabledModels).toEqual(['anthropic/claude-3-new', 'openai/gpt-2-new'])
   })
 })

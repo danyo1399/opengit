@@ -465,6 +465,26 @@
   cursor: default;
 }
 
+.og-chat-models__item {
+  display: flex;
+  align-items: center;
+}
+
+.og-chat-models__item--disabled .og-check {
+  color: var(--text-muted);
+}
+
+.og-chat-models__item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-chat-models__disabled-badge {
+  font-size: var(--font-size-xs);
+  opacity: 0.85;
+}
+
 .og-ai-card__advanced {
   margin-top: 12px;
   font-size: var(--font-size-sm);

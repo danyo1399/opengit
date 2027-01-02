@@ -365,8 +365,13 @@ export interface AiBackend {
   getCatalogRefreshStatus?(): Promise<AiCatalogRefreshStatus>
   /** Refresh configured built-in provider catalogs through Pi's ModelRuntime. */
   refreshModelCatalog?(options?: RefreshModelCatalogOptions): Promise<AiCatalogRefreshStatus>
-  /** All models currently usable from app-configured providers. */
+  /** All enabled models currently usable from app-configured providers. */
   listAvailableModels(): Promise<AgentModelInfo[]>
+  /**
+   * Unfiltered management list of all configured models (including globally disabled ones),
+   * annotated with `disabled` and `isBuiltinCatalog` for Preferences › AI.
+   */
+  listManageableModels?(): Promise<AgentModelInfo[]>
   /** Models offered in agent chat: the available ones, minus any turned off for chat. */
   listChatModels(): Promise<AgentModelInfo[]>
   /** Resolve a specific model or fall back to the active default model. */

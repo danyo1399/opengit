@@ -209,6 +209,22 @@ export function updateSettings(patch: SettingsPatch): Promise<AppSettings> {
   })
 }
 
+/**
+ * Atomically read, transform, and persist settings inside the serialized write queue.
+ * Returning `null` from `mutator` skips writing and leaves `changed: false`.
+ */
+export function mutateSettings(
+  mutator: (current: AppSettings) => AppSettings | null,
+): Promise<{ settings: AppSettings; changed: boolean }> {
+  return enqueueWrite(async () => {
+    const current = await loadSettings()
+    const next = mutator(current)
+    if (!next) return { settings: current, changed: false }
+    await writeSettingsUnqueued(next)
+    return { settings: next, changed: true }
+  })
+}
+
 /** Zoom the windows' pages to `zoom` percent (scaled from `ZOOM_BASE_FACTOR`): every window's, unless some are named. */
 export function applyZoom(zoom: number, windows: BrowserWindow[] = BrowserWindow.getAllWindows()): void {
   const factor = zoomToFactor(zoom)

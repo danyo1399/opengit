@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAiApi } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
 import { createFileModelsStore } from '../src/main/piModelsStore'
-import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import { DEFAULT_SETTINGS, mergeSettings, normalizeAiSettings } from '../src/shared/settings'
 import type { AiCatalogChangedEvent, AiSettings } from '../src/shared/types'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -250,19 +250,46 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
       chatModel: null,
     }
 
+    let persistedAi: AiSettings = ai
+    let settingsQueue: Promise<void> = Promise.resolve()
+    const settingsFile = path.join(profileDir, 'settings.json')
+    const writePersistedAi = async (next: AiSettings): Promise<void> => {
+      persistedAi = next
+      await fs.mkdir(profileDir, { recursive: true })
+      await fs.writeFile(settingsFile, `${JSON.stringify({ ai: next }, null, 2)}\n`, 'utf8')
+    }
+    const persistCatalogSettings = (mutate: (latest: AiSettings) => AiSettings | null): Promise<AiSettings> => {
+      const run = settingsQueue.then(async () => {
+        const next = mutate(persistedAi)
+        if (!next) return persistedAi
+        const merged = mergeSettings({ ...DEFAULT_SETTINGS, ai: persistedAi }, { ai: next }).ai
+        await writePersistedAi(merged)
+        return merged
+      })
+      settingsQueue = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    }
+
     const events: AiCatalogChangedEvent[] = []
     const backend1 = createPiBackend({
       agentDir: () => agentDir,
       initialSettings: ai,
       catalogBaseUrl: server.url,
+      persistCatalogSettings,
+      readLatestSettings: async () => persistedAi,
       onCatalogChanged: (event) => events.push(event),
     })
     cleanups.push(async () => backend1.shutdown())
 
-    // Before refresh, bundled models exist and remote-only model does not.
+    // Before refresh, bundled models exist (seeded enabled on rollout) and remote-only model does not.
     const beforeModels = await backend1.listAvailableModels()
     expect(beforeModels.length).toBeGreaterThan(0)
     expect(beforeModels.some((m) => m.id === 'claude-catalog-v1')).toBe(false)
+    expect(persistedAi.knownBuiltinModels?.length).toBeGreaterThan(0)
+    expect(persistedAi.disabledModels).toBeUndefined()
 
     // Refresh pulls the newer catalog through Pi's ModelRuntime.
     const status = await backend1.refreshModelCatalog!({ force: false })
@@ -274,10 +301,29 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     expect(events.some((e) => e.status.state === 'refreshing')).toBe(true)
     expect(events.some((e) => e.status.state === 'ready' && e.catalogChanged)).toBe(true)
 
-    const afterModels = await backend1.listAvailableModels()
-    expect(afterModels.some((m) => m.provider === 'anthropic' && m.id === 'claude-catalog-v1')).toBe(true)
+    // Newly discovered built-in model is auto-disabled by default: excluded from selectable lists,
+    // visible as disabled in the management list, and persisted in knownBuiltinModels + disabledModels.
+    expect((await backend1.listAvailableModels()).some((m) => m.id === 'claude-catalog-v1')).toBe(false)
+    expect((await backend1.listChatModels()).some((m) => m.id === 'claude-catalog-v1')).toBe(false)
+    const afterManageable = await backend1.listManageableModels!()
+    expect(afterManageable.find((m) => m.provider === 'anthropic' && m.id === 'claude-catalog-v1')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(persistedAi.knownBuiltinModels).toContain('anthropic/claude-catalog-v1')
+    expect(persistedAi.disabledModels).toContain('anthropic/claude-catalog-v1')
+
     const afterCatalog = await backend1.listCatalogProviders()
     expect(afterCatalog.find((p) => p.id === 'anthropic')?.models.some((m) => m.id === 'claude-catalog-v1')).toBe(true)
+
+    // Explicitly enabling the model makes it selectable immediately and persists across offline restart.
+    const enabledAi = mergeSettings(
+      { ...DEFAULT_SETTINGS, ai: persistedAi },
+      { ai: { disabledModels: (persistedAi.disabledModels ?? []).filter((k) => k !== 'anthropic/claude-catalog-v1') } },
+    ).ai
+    await writePersistedAi(enabledAi)
+    await backend1.syncSettings(enabledAi)
+    expect((await backend1.listAvailableModels()).some((m) => m.provider === 'anthropic' && m.id === 'claude-catalog-v1')).toBe(true)
 
     // Persisted strictly inside OpenGit's profile agent-runtime, never ~/.pi/agent.
     const storeFile = path.join(agentDir, 'models-store.json')
@@ -290,14 +336,15 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     await server.close()
     process.env.PI_OFFLINE = '1'
 
+    const reloadedDiskAi = normalizeAiSettings((JSON.parse(await fs.readFile(settingsFile, 'utf8')) as { ai: unknown }).ai)
     const backend2 = createPiBackend({
       agentDir: () => agentDir,
-      initialSettings: ai,
+      initialSettings: reloadedDiskAi,
       catalogBaseUrl: server.url,
     })
     cleanups.push(async () => backend2.shutdown())
 
-    // Offline startup restores the cached built-in model immediately.
+    // Offline startup restores the cached built-in model immediately and keeps it enabled.
     const offlineModels = await backend2.listAvailableModels()
     expect(offlineModels.some((m) => m.provider === 'anthropic' && m.id === 'claude-catalog-v1')).toBe(true)
     const offlineCatalog = await backend2.listCatalogProviders()
@@ -362,29 +409,37 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
 
     await backend.refreshModelCatalog!({ force: false })
     expect(server.requests.filter((r) => r.providerId === 'anthropic')).toHaveLength(1)
-    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-v1')).toBe(true)
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-v1')).toBe(false)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-v1')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
 
     // Within freshness window, non-forced refresh skips the network request.
     mode = 'v2'
     await backend.refreshModelCatalog!({ force: false })
     expect(server.requests.filter((r) => r.providerId === 'anthropic')).toHaveLength(1)
-    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-v1')).toBe(true)
+    expect((await backend.listManageableModels!()).some((m) => m.id === 'claude-v1')).toBe(true)
 
-    // Manual forced refresh bypasses freshness window, sends If-None-Match, and loads v2.
+    // Manual forced refresh bypasses freshness window, sends If-None-Match, and loads v2 (auto-disabled).
     const forcedStatus = await backend.refreshModelCatalog!({ force: true })
     expect(forcedStatus.state).toBe('ready')
     const anthropicReqs = server.requests.filter((r) => r.providerId === 'anthropic')
     expect(anthropicReqs).toHaveLength(2)
     expect(anthropicReqs[1].ifNoneMatch).toBe('"v1"')
-    const v2Models = await backend.listAvailableModels()
-    expect(v2Models.some((m) => m.id === 'claude-v2')).toBe(true)
-    expect(v2Models.some((m) => m.id === 'claude-v1')).toBe(false)
+    const v2Manageable = await backend.listManageableModels!()
+    expect(v2Manageable.find((m) => m.id === 'claude-v2')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(v2Manageable.some((m) => m.id === 'claude-v1')).toBe(false)
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-v2')).toBe(false)
 
-    // 304 Not Modified keeps v2 active and stays healthy.
+    // 304 Not Modified keeps v2 present in catalog and stays healthy.
     mode = '304'
     const revalidatedStatus = await backend.refreshModelCatalog!({ force: true })
     expect(revalidatedStatus.state).toBe('ready')
-    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-v2')).toBe(true)
+    expect((await backend.listManageableModels!()).some((m) => m.id === 'claude-v2')).toBe(true)
   })
 
   it('retains the previous cached catalog and reports non-blocking errors on HTTP failure, timeout, and unreachable server', async () => {
@@ -415,30 +470,42 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
       // 'hang': intentionally never ends to exercise timeout bounding.
     })
 
+    // Seed successful cached catalog first, then enable the newly discovered model.
+    let failTestAi: AiSettings = {
+      providers: [
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-ant-test',
+          models: [],
+        },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    }
     const backend = createPiBackend({
       agentDir: () => agentDir,
-      initialSettings: {
-        providers: [
-          {
-            id: 'anthropic',
-            name: 'Anthropic',
-            kind: 'builtin',
-            enabled: true,
-            apiKey: 'sk-ant-test',
-            models: [],
-          },
-        ],
-        defaultModel: null,
-        chatModel: null,
-      },
+      initialSettings: failTestAi,
       catalogBaseUrl: server.url,
       catalogRefreshTimeoutMs: 250,
+      persistCatalogSettings: async (mutate) => {
+        const next = mutate(failTestAi)
+        if (next) failTestAi = next
+        return failTestAi
+      },
+      readLatestSettings: async () => failTestAi,
     })
     cleanups.push(async () => backend.shutdown())
 
-    // Seed successful cached catalog first.
     const okStatus = await backend.refreshModelCatalog!({ force: true })
     expect(okStatus.state).toBe('ready')
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-cached-ok')).toBe(false)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-cached-ok')?.disabled).toBe(true)
+    // User enables claude-cached-ok so it is usable across subsequent failure/timeout/restart fallbacks.
+    failTestAi = { ...failTestAi, disabledModels: undefined }
+    await backend.syncSettings(failTestAi)
     expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-cached-ok')).toBe(true)
 
     // 1. HTTP 500 leaves cached model usable and reports a non-blocking error.
@@ -465,20 +532,7 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     await server.close()
     const backendAfterRestart = createPiBackend({
       agentDir: () => agentDir,
-      initialSettings: {
-        providers: [
-          {
-            id: 'anthropic',
-            name: 'Anthropic',
-            kind: 'builtin',
-            enabled: true,
-            apiKey: 'sk-ant-test',
-            models: [],
-          },
-        ],
-        defaultModel: null,
-        chatModel: null,
-      },
+      initialSettings: failTestAi,
       catalogBaseUrl: server.url,
       catalogRefreshTimeoutMs: 1_500,
     })
@@ -557,10 +611,17 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
       chatModel: null,
     }
 
+    let currentAi = ai
     const backend = createPiBackend({
       agentDir: () => agentDir,
-      initialSettings: ai,
+      initialSettings: currentAi,
       catalogBaseUrl: catalogServer.url,
+      persistCatalogSettings: async (mutate) => {
+        const next = mutate(currentAi)
+        if (next) currentAi = next
+        return currentAi
+      },
+      readLatestSettings: async () => currentAi,
     })
     cleanups.push(async () => backend.shutdown())
 
@@ -570,17 +631,32 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     // Only the configured built-in provider was refreshed — never ambient env openai or custom local-ollama.
     expect(catalogServer.requests.map((r) => r.providerId)).toEqual(['anthropic'])
 
-    const models = await backend.listAvailableModels()
-    const freshModel = models.find((m) => m.provider === 'anthropic' && m.id === 'claude-fresh-override')
-    const customUnderBuiltin = models.find((m) => m.provider === 'anthropic' && m.id === 'my-custom-claude')
-    const customEndpointModel = models.find((m) => m.provider === 'local-ollama' && m.id === 'llama3.2')
-
-    expect(freshModel).toBeDefined()
-    expect(freshModel?.providerName).toBe('My Anthropic Proxy')
+    // User-added model under built-in provider and custom endpoint model stay enabled immediately,
+    // while newly discovered built-in model is auto-disabled until explicitly enabled.
+    const availableBeforeEnable = await backend.listAvailableModels()
+    expect(availableBeforeEnable.some((m) => m.provider === 'anthropic' && m.id === 'claude-fresh-override')).toBe(false)
+    const customUnderBuiltin = availableBeforeEnable.find((m) => m.provider === 'anthropic' && m.id === 'my-custom-claude')
+    const customEndpointModel = availableBeforeEnable.find((m) => m.provider === 'local-ollama' && m.id === 'llama3.2')
     expect(customUnderBuiltin).toBeDefined()
     expect(customUnderBuiltin?.name).toBe('My Custom Claude')
     expect(customUnderBuiltin?.reasoningLevels).toContain('xhigh')
     expect(customEndpointModel).toBeDefined()
+
+    const manageable = await backend.listManageableModels!()
+    const freshManaged = manageable.find((m) => m.provider === 'anthropic' && m.id === 'claude-fresh-override')
+    expect(freshManaged).toMatchObject({
+      providerName: 'My Anthropic Proxy',
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(manageable.find((m) => m.id === 'my-custom-claude')).toMatchObject({
+      disabled: false,
+      isBuiltinCatalog: false,
+    })
+    expect(manageable.find((m) => m.id === 'llama3.2')).toMatchObject({
+      disabled: false,
+      isBuiltinCatalog: false,
+    })
 
     // Unmodified built-in catalog snapshot exposes the refreshed built-in model without leaking user-added models or proxy baseUrl.
     const catalogProviders = await backend.listCatalogProviders()
@@ -589,12 +665,23 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     expect(anthropicCatalog?.models.some((m) => m.id === 'my-custom-claude')).toBe(false)
     expect(anthropicCatalog?.defaultBaseUrl).not.toBe(proxyUrl)
 
-    // Requests to BOTH the refreshed built-in model and user-added model still route through the user's proxy baseUrl and custom headers.
     const api = createAiApi({
       backend,
-      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai: currentAi }),
       saveSettings: async () => {},
     })
+    // Testing a disabled model explicitly fails cleanly; enabling it restores access via the proxy & headers.
+    expect(await api.test({ provider: 'anthropic', id: 'claude-fresh-override' })).toMatchObject({
+      ok: false,
+      message: expect.stringMatching(/disabled/i),
+    })
+    currentAi = {
+      ...currentAi,
+      disabledModels: (currentAi.disabledModels ?? []).filter((k) => k !== 'anthropic/claude-fresh-override'),
+    }
+    await backend.syncSettings(currentAi)
+
+    // Requests to BOTH the enabled refreshed built-in model and user-added model still route through the user's proxy baseUrl and custom headers.
     expect(await api.test({ provider: 'anthropic', id: 'claude-fresh-override' })).toMatchObject({ ok: true })
     expect(await api.test({ provider: 'anthropic', id: 'my-custom-claude' })).toMatchObject({ ok: true })
     expect(observedModels).toEqual(['claude-fresh-override', 'my-custom-claude'])
@@ -713,7 +800,11 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     const status1 = await refresh1Promise
     expect(status1.state).toBe('ready')
     expect(anthropicAttempt).toBe(1)
-    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-after-sync')).toBe(true)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-after-sync')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-after-sync')).toBe(false)
 
     // Case 2: Provider-mutating syncSettings mid-flight triggers applySettingsToRuntime (which
     // supersedes Pi's in-flight refresh), so refreshModelCatalog detects the interruption and
@@ -788,7 +879,12 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     expect(status2.error).toBeNull()
     expect(providerSyncAttempt).toBeGreaterThanOrEqual(2)
     const models2 = await backend2.listAvailableModels()
-    expect(models2.some((m) => m.provider === 'anthropic' && m.id === 'claude-retried-after-provider-sync')).toBe(true)
+    const manageable2 = await backend2.listManageableModels!()
+    expect(manageable2.find((m) => m.provider === 'anthropic' && m.id === 'claude-retried-after-provider-sync')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(models2.some((m) => m.provider === 'anthropic' && m.id === 'claude-retried-after-provider-sync')).toBe(false)
     expect(models2.some((m) => m.provider === 'anthropic' && m.id === 'my-midflight-model')).toBe(true)
     expect(models2.some((m) => m.provider === 'local-midflight' && m.id === 'llama-midflight')).toBe(true)
   })
@@ -863,7 +959,10 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
 
     // Seed anthropic v1 so it is inside Pi's 4-hour freshness window.
     await backend.refreshModelCatalog!({ force: false })
-    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-overlap-v1')).toBe(true)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-overlap-v1')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
 
     // Advance anthropic to v2 and start a forced refresh for anthropic (held open on the server).
     anthropicVersion = 2
@@ -894,10 +993,16 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     expect(statusA.state).toBe('ready')
     expect(statusB.state).toBe('ready')
 
-    // Both openai AND forced anthropic v2 (bypassing freshness window!) must be present.
-    const models = await backend.listAvailableModels()
-    expect(models.some((m) => m.provider === 'openai' && m.id === 'gpt-overlap-v1')).toBe(true)
-    expect(models.some((m) => m.provider === 'anthropic' && m.id === 'claude-overlap-v2')).toBe(true)
+    // Both openai AND forced anthropic v2 (bypassing freshness window!) must be captured in the catalog (auto-disabled).
+    const manageable = await backend.listManageableModels!()
+    expect(manageable.find((m) => m.provider === 'openai' && m.id === 'gpt-overlap-v1')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(manageable.find((m) => m.provider === 'anthropic' && m.id === 'claude-overlap-v2')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
   })
 
   it('disposes the underlying Pi ModelRuntime when the backend shuts down', async () => {
@@ -926,5 +1031,518 @@ describe('Pi SDK built-in model catalog refresh with cached fallback', () => {
     // Subsequent shutdown calls are safe no-ops.
     backend.shutdown()
     expect(disposeSpy).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Auto-disable newly discovered Pi catalog models (#252)', () => {
+  function createSettingsHarness(profileDir: string, initialAi: AiSettings) {
+    let state: AiSettings = initialAi
+    let queue: Promise<void> = Promise.resolve()
+    const filePath = path.join(profileDir, 'settings.json')
+
+    const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = queue.then(fn, fn)
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    }
+
+    const write = async (next: AiSettings): Promise<AiSettings> => {
+      state = next
+      await fs.mkdir(profileDir, { recursive: true })
+      await fs.writeFile(filePath, `${JSON.stringify({ ai: next }, null, 2)}\n`, 'utf8')
+      return next
+    }
+
+    return {
+      filePath,
+      get: () => state,
+      persistCatalogSettings: (mutate: (latest: AiSettings) => AiSettings | null) =>
+        enqueue(async () => {
+          const next = mutate(state)
+          if (!next) return state
+          const merged = mergeSettings({ ...DEFAULT_SETTINGS, ai: state }, { ai: next }).ai
+          return write(merged)
+        }),
+      updateUserAi: (patch: Partial<AiSettings>) =>
+        enqueue(async () => {
+          const merged = mergeSettings({ ...DEFAULT_SETTINGS, ai: state }, { ai: patch }).ai
+          return write(merged)
+        }),
+      readLatestSettings: async () => state,
+      reloadFromDisk: async () => {
+        const raw = JSON.parse(await fs.readFile(filePath, 'utf8')) as { ai: unknown }
+        return normalizeAiSettings(raw.ai)
+      },
+    }
+  }
+
+  it('seeds existing built-in models enabled on rollout and preserves empty initialized baselines [] across reload', async () => {
+    process.env.PI_OFFLINE = '1'
+
+    // 1. Existing profile with pre-cached built-in model and knownBuiltinModels === undefined.
+    const profileDir = await makeTempDir('opengit-rollout-builtin-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+    const store = createFileModelsStore(() => path.join(agentDir, 'models-store.json'))
+    await store.write('anthropic', {
+      models: [makeAnthropicCatalogModel('claude-preexisting-cached', 'Claude Preexisting Cached') as unknown as Record<string, unknown>],
+      lastModified: Date.parse(FUTURE_LAST_MODIFIED),
+      checkedAt: Date.now(),
+      etag: '"pre"',
+    })
+
+    const settings = createSettingsHarness(profileDir, {
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+      defaultModel: null,
+      chatModel: null,
+    })
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: settings.get(),
+      persistCatalogSettings: settings.persistCatalogSettings,
+      readLatestSettings: settings.readLatestSettings,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    const available = await backend.listAvailableModels()
+    expect(available.some((m) => m.provider === 'anthropic' && m.id === 'claude-preexisting-cached')).toBe(true)
+    const onDisk = await settings.reloadFromDisk()
+    expect(onDisk.knownBuiltinModels).toContain('anthropic/claude-preexisting-cached')
+    expect(onDisk.disabledModels).toBeUndefined()
+
+    // 2. Profile with NO built-in providers seeds knownBuiltinModels: [] and preserves [] across reload.
+    const emptyProfileDir = await makeTempDir('opengit-rollout-empty-')
+    const emptySettings = createSettingsHarness(emptyProfileDir, {
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+    })
+    const emptyBackend = createPiBackend({
+      agentDir: () => path.join(emptyProfileDir, 'agent-runtime'),
+      initialSettings: emptySettings.get(),
+      persistCatalogSettings: emptySettings.persistCatalogSettings,
+      readLatestSettings: emptySettings.readLatestSettings,
+    })
+    cleanups.push(async () => emptyBackend.shutdown())
+
+    expect(await emptyBackend.listAvailableModels()).toEqual([])
+    const reloadedEmpty = await emptySettings.reloadFromDisk()
+    expect(reloadedEmpty.knownBuiltinModels).toEqual([])
+    expect(reloadedEmpty.disabledModels).toBeUndefined()
+  })
+
+  it('auto-disables newly appearing built-in models on offline bundled/cached SDK upgrade and persists across restarts', async () => {
+    process.env.PI_OFFLINE = '1'
+    const profileDir = await makeTempDir('opengit-offline-upgrade-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+    const store = createFileModelsStore(() => path.join(agentDir, 'models-store.json'))
+
+    // Simulate a newer SDK/cached catalog introducing `claude-sdk-upgrade-new` alongside already-known `claude-sdk-old`.
+    await store.write('anthropic', {
+      models: [
+        makeAnthropicCatalogModel('claude-sdk-old', 'Claude SDK Old') as unknown as Record<string, unknown>,
+        makeAnthropicCatalogModel('claude-sdk-upgrade-new', 'Claude SDK Upgrade New') as unknown as Record<string, unknown>,
+      ],
+      lastModified: Date.parse(FUTURE_LAST_MODIFIED),
+      checkedAt: Date.now(),
+      etag: '"upgrade"',
+    })
+
+    const settings = createSettingsHarness(profileDir, {
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: ['anthropic/claude-sdk-old'],
+    })
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: settings.get(),
+      persistCatalogSettings: settings.persistCatalogSettings,
+      readLatestSettings: settings.readLatestSettings,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    const available = await backend.listAvailableModels()
+    expect(available.some((m) => m.id === 'claude-sdk-old')).toBe(true)
+    expect(available.some((m) => m.id === 'claude-sdk-upgrade-new')).toBe(false)
+
+    const manageable = await backend.listManageableModels!()
+    expect(manageable.find((m) => m.id === 'claude-sdk-old')).toMatchObject({ disabled: false, isBuiltinCatalog: true })
+    expect(manageable.find((m) => m.id === 'claude-sdk-upgrade-new')).toMatchObject({ disabled: true, isBuiltinCatalog: true })
+
+    const persisted = await settings.reloadFromDisk()
+    // Both newly appearing cached and bundled built-in models absent from the pre-upgrade baseline are auto-disabled.
+    expect(persisted.knownBuiltinModels).toContain('anthropic/claude-sdk-old')
+    expect(persisted.knownBuiltinModels).toContain('anthropic/claude-sdk-upgrade-new')
+    expect(persisted.disabledModels).toContain('anthropic/claude-sdk-upgrade-new')
+    expect(persisted.disabledModels).not.toContain('anthropic/claude-sdk-old')
+
+    // Offline restart preserves the auto-disabled state.
+    backend.shutdown()
+    const backend2 = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: persisted,
+    })
+    cleanups.push(async () => backend2.shutdown())
+    expect((await backend2.listAvailableModels()).some((m) => m.id === 'claude-sdk-upgrade-new')).toBe(false)
+    expect((await backend2.listAvailableModels()).some((m) => m.id === 'claude-sdk-old')).toBe(true)
+    expect((await backend2.listManageableModels!()).find((m) => m.id === 'claude-sdk-upgrade-new')?.disabled).toBe(true)
+  })
+
+  it('seeds a first-time built-in provider enabled and only auto-disables models discovered subsequently', async () => {
+    delete process.env.PI_OFFLINE
+    const profileDir = await makeTempDir('opengit-first-provider-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+
+    const server = await startStandInCatalogServer((providerId, _req, res) => {
+      if (providerId === 'anthropic') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'last-modified': FUTURE_LAST_MODIFIED,
+          etag: '"first-ant-v2"',
+        })
+        res.end(JSON.stringify([makeAnthropicCatalogModel('claude-discovered-later', 'Claude Discovered Later')]))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    // Start with an initialized empty baseline (no built-in providers yet).
+    const settings = createSettingsHarness(profileDir, {
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: [],
+    })
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: settings.get(),
+      catalogBaseUrl: server.url,
+      persistCatalogSettings: settings.persistCatalogSettings,
+      readLatestSettings: settings.readLatestSettings,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    await backend.listAvailableModels()
+    expect(settings.get().knownBuiltinModels).toEqual([])
+
+    // User adds Anthropic for the first time -> its initial bundled models are seeded ENABLED.
+    const addedAnthropic = await settings.updateUserAi({
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+    })
+    await backend.syncSettings(addedAnthropic)
+
+    const initialModels = await backend.listAvailableModels()
+    expect(initialModels.length).toBeGreaterThan(0)
+    expect(settings.get().knownBuiltinModels!.some((k) => k.startsWith('anthropic/'))).toBe(true)
+    expect(settings.get().disabledModels).toBeUndefined()
+
+    // Subsequent catalog refresh discovers `claude-discovered-later` -> auto-disabled!
+    const status = await backend.refreshModelCatalog!({ force: true })
+    expect(status.state).toBe('ready')
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-discovered-later')).toBe(false)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-discovered-later')).toMatchObject({
+      disabled: true,
+      isBuiltinCatalog: true,
+    })
+    expect(settings.get().disabledModels).toEqual(['anthropic/claude-discovered-later'])
+  })
+
+  it('never transiently exposes newly discovered models as enabled during refresh persistence (zero-flash)', async () => {
+    delete process.env.PI_OFFLINE
+    const profileDir = await makeTempDir('opengit-zero-flash-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+
+    const server = await startStandInCatalogServer((providerId, _req, res) => {
+      if (providerId === 'anthropic') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'last-modified': FUTURE_LAST_MODIFIED,
+          etag: '"zf-v1"',
+        })
+        res.end(
+          JSON.stringify([
+            makeAnthropicCatalogModel('claude-existing-zf', 'Claude Existing ZF'),
+            makeAnthropicCatalogModel('claude-zero-flash-new', 'Claude Zero Flash New'),
+          ]),
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const settings = createSettingsHarness(profileDir, {
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: ['anthropic/claude-existing-zf'],
+    })
+
+    let holdPersist = false
+    let persistEntered!: () => void
+    const persistSeen = new Promise<void>((resolve) => {
+      persistEntered = resolve
+    })
+    let releasePersist!: () => void
+    const persistGate = new Promise<void>((resolve) => {
+      releasePersist = resolve
+    })
+
+    let catalogEventObservedDisabled = false
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: settings.get(),
+      catalogBaseUrl: server.url,
+      persistCatalogSettings: async (mutate) => {
+        if (holdPersist) {
+          holdPersist = false
+          persistEntered()
+          await persistGate
+        }
+        return settings.persistCatalogSettings(mutate)
+      },
+      readLatestSettings: settings.readLatestSettings,
+      onCatalogChanged: (event) => {
+        if (event.catalogChanged) {
+          catalogEventObservedDisabled = Boolean(settings.get().disabledModels?.includes('anthropic/claude-zero-flash-new'))
+        }
+      },
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    // Prime runtime so only the upcoming refresh triggers persistence.
+    await backend.listAvailableModels()
+    holdPersist = true
+
+    const sawTransientEnabled: boolean[] = []
+    const refreshPromise = backend.refreshModelCatalog!({ force: true })
+
+    // Poll while refresh HTTP response is arriving and while persistCatalogSettings is blocked.
+    let polling = true
+    const poller = (async () => {
+      while (polling) {
+        const models = await backend.listAvailableModels()
+        if (models.some((m) => m.id === 'claude-zero-flash-new')) {
+          sawTransientEnabled.push(true)
+        }
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    })()
+
+    await persistSeen
+    // Even while persistCatalogSettings is paused mid-refresh, releasing lets completion proceed.
+    releasePersist()
+    const status = await refreshPromise
+    polling = false
+    await poller
+
+    expect(status.state).toBe('ready')
+    expect(sawTransientEnabled).toEqual([])
+    expect(catalogEventObservedDisabled).toBe(true)
+    expect((await backend.listAvailableModels()).some((m) => m.id === 'claude-zero-flash-new')).toBe(false)
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-zero-flash-new')?.disabled).toBe(true)
+  })
+
+  it('preserves reappearance stability, user-enabled stability, independent chatDisabledModels, and concurrent user toggles', async () => {
+    delete process.env.PI_OFFLINE
+    const profileDir = await makeTempDir('opengit-reappear-concurrent-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+
+    let phase: 'v1' | 'v2_drop' | 'v3_reappear' | 'v4_concurrent' = 'v1'
+    let holdV4 = false
+    let v4Started!: () => void
+    const v4Seen = new Promise<void>((resolve) => {
+      v4Started = resolve
+    })
+    let releaseV4!: () => void
+    const v4Gate = new Promise<void>((resolve) => {
+      releaseV4 = resolve
+    })
+
+    const server = await startStandInCatalogServer(async (providerId, _req, res) => {
+      if (providerId !== 'anthropic') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      if (phase === 'v4_concurrent' && holdV4) {
+        holdV4 = false
+        v4Started()
+        await v4Gate
+      }
+      const models =
+        phase === 'v1'
+          ? [makeAnthropicCatalogModel('claude-a', 'Claude A'), makeAnthropicCatalogModel('claude-b', 'Claude B')]
+          : phase === 'v2_drop'
+            ? [makeAnthropicCatalogModel('claude-a', 'Claude A')]
+            : phase === 'v3_reappear'
+              ? [makeAnthropicCatalogModel('claude-a', 'Claude A'), makeAnthropicCatalogModel('claude-b', 'Claude B')]
+              : [
+                  makeAnthropicCatalogModel('claude-a', 'Claude A'),
+                  makeAnthropicCatalogModel('claude-b', 'Claude B'),
+                  makeAnthropicCatalogModel('claude-c-concurrent', 'Claude C Concurrent'),
+                ]
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': FUTURE_LAST_MODIFIED,
+        etag: `"${phase}"`,
+      })
+      res.end(JSON.stringify(models))
+    })
+
+    const settings = createSettingsHarness(profileDir, {
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+      defaultModel: null,
+      chatModel: null,
+      knownBuiltinModels: ['anthropic/claude-a'],
+      chatDisabledModels: ['anthropic/claude-a'],
+    })
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: settings.get(),
+      catalogBaseUrl: server.url,
+      persistCatalogSettings: settings.persistCatalogSettings,
+      readLatestSettings: settings.readLatestSettings,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    // v1: claude-b is newly discovered and auto-disabled; chatDisabledModels on claude-a remains independent.
+    await backend.refreshModelCatalog!({ force: true })
+    expect((await backend.listAvailableModels()).map((m) => m.id)).toEqual(['claude-a'])
+    expect((await backend.listChatModels()).map((m) => m.id)).toEqual([])
+    expect(settings.get().disabledModels).toContain('anthropic/claude-b')
+    expect(settings.get().disabledModels).not.toContain('anthropic/claude-a')
+    expect(settings.get().chatDisabledModels).toEqual(['anthropic/claude-a'])
+
+    // User enables claude-b (removing it from disabledModels).
+    const afterEnable = await settings.updateUserAi({
+      disabledModels: (settings.get().disabledModels ?? []).filter((k) => k !== 'anthropic/claude-b'),
+    })
+    await backend.syncSettings(afterEnable)
+    expect((await backend.listAvailableModels()).map((m) => m.id)).toEqual(['claude-a', 'claude-b'])
+    expect((await backend.listChatModels()).map((m) => m.id)).toEqual(['claude-b'])
+
+    // v2: claude-b temporarily disappears from catalog -> key MUST remain in knownBuiltinModels.
+    phase = 'v2_drop'
+    await backend.refreshModelCatalog!({ force: true })
+    expect(settings.get().knownBuiltinModels).toContain('anthropic/claude-b')
+
+    // v3: claude-b reappears -> NOT treated as new or auto-disabled!
+    phase = 'v3_reappear'
+    await backend.refreshModelCatalog!({ force: true })
+    expect(settings.get().disabledModels ?? []).not.toContain('anthropic/claude-b')
+    expect((await backend.listAvailableModels()).map((m) => m.id)).toEqual(['claude-a', 'claude-b'])
+
+    // v4: Concurrent user toggle (disabling claude-a) while catalog refresh discovers claude-c-concurrent.
+    phase = 'v4_concurrent'
+    holdV4 = true
+    const v4Promise = backend.refreshModelCatalog!({ force: true })
+    await v4Seen
+    const userToggled = await settings.updateUserAi({
+      disabledModels: [...(settings.get().disabledModels ?? []), 'anthropic/claude-a'],
+    })
+    await backend.syncSettings(userToggled)
+    releaseV4()
+    const v4Status = await v4Promise
+    expect(v4Status.state).toBe('ready')
+
+    // Neither user's disable of claude-a nor auto-disable of claude-c-concurrent was clobbered!
+    expect(settings.get().disabledModels).toContain('anthropic/claude-a')
+    expect(settings.get().disabledModels).toContain('anthropic/claude-c-concurrent')
+    expect((await backend.listAvailableModels()).map((m) => m.id)).toEqual(['claude-b'])
+  })
+
+  it('degrades gracefully when persistence fails, when selected defaultModel is disabled, and in live chat sessions', async () => {
+    delete process.env.PI_OFFLINE
+    const profileDir = await makeTempDir('opengit-fallback-errors-')
+    const agentDir = path.join(profileDir, 'agent-runtime')
+    const cwd = await makeTempDir('opengit-fallback-cwd-')
+
+    const server = await startStandInCatalogServer((providerId, _req, res) => {
+      if (providerId === 'anthropic') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'last-modified': FUTURE_LAST_MODIFIED,
+          etag: '"err-persist-v1"',
+        })
+        res.end(
+          JSON.stringify([
+            makeAnthropicCatalogModel('claude-primary', 'Claude Primary'),
+            makeAnthropicCatalogModel('claude-fallback', 'Claude Fallback'),
+            makeAnthropicCatalogModel('claude-new-on-disk-err', 'Claude New On Disk Err'),
+          ]),
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    let failPersist = true
+    let persistedAi: AiSettings = {
+      providers: [{ id: 'anthropic', name: 'Anthropic', kind: 'builtin', enabled: true, apiKey: 'sk-ant', models: [] }],
+      defaultModel: { provider: 'anthropic', id: 'claude-primary' },
+      chatModel: null,
+      knownBuiltinModels: ['anthropic/claude-primary', 'anthropic/claude-fallback'],
+    }
+
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: persistedAi,
+      catalogBaseUrl: server.url,
+      persistCatalogSettings: async (mutate) => {
+        if (failPersist) throw new Error('simulated settings write EACCES')
+        const next = mutate(persistedAi)
+        if (next) persistedAi = next
+        return persistedAi
+      },
+      readLatestSettings: async () => persistedAi,
+    })
+    cleanups.push(async () => backend.shutdown())
+
+    // Refresh survives persistence failure and still excludes newly discovered model in memory.
+    const status = await backend.refreshModelCatalog!({ force: true })
+    expect(status.state).toBe('ready')
+    expect((await backend.listAvailableModels()).map((m) => m.id)).toEqual(['claude-primary', 'claude-fallback'])
+    expect((await backend.listManageableModels!()).find((m) => m.id === 'claude-new-on-disk-err')?.disabled).toBe(true)
+
+    // Start a live chat session on claude-primary.
+    const session = await backend.createChatSession({
+      cwd,
+      preferredModel: { provider: 'anthropic', id: 'claude-primary' },
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => session.dispose())
+    expect(session.model?.id).toBe('claude-primary')
+
+    // Reject switching live session to a globally disabled model.
+    await expect(session.setModel('anthropic', 'claude-new-on-disk-err')).rejects.toThrow(/disabled/i)
+
+    // Disabling defaultModel preserves the stored defaultModel reference while resolveModel falls back
+    // and live idle sessions report activeModel === null then switch away on syncModel.
+    failPersist = false
+    persistedAi = {
+      ...persistedAi,
+      knownBuiltinModels: ['anthropic/claude-primary', 'anthropic/claude-fallback', 'anthropic/claude-new-on-disk-err'],
+      disabledModels: ['anthropic/claude-primary', 'anthropic/claude-new-on-disk-err'],
+    }
+    await backend.syncSettings(persistedAi)
+
+    // Stored defaultModel reference is untouched, yet resolveModel falls back to claude-fallback.
+    expect(persistedAi.defaultModel).toEqual({ provider: 'anthropic', id: 'claude-primary' })
+    expect((await backend.resolveModel())?.id).toBe('claude-fallback')
+    // Live session no longer exposes globally disabled activeModel and switches away on syncModel().
+    expect(session.model).toBeNull()
+    expect(session.reasoningEffort).toBe('off')
+    await session.syncModel(null)
+    expect(session.model?.id).toBe('claude-fallback')
   })
 })

@@ -31,6 +31,8 @@ export interface AiContext {
   backend: AiBackend
   loadSettings: () => Promise<AppSettings>
   saveSettings: (settings: AppSettings) => Promise<void>
+  /** Optional serialized updater backed by the main settings write queue + change broadcast. */
+  updateAiSettings?: (ai: AiSettings) => Promise<AppSettings>
 }
 
 async function openRepository(repoPath: string): Promise<core.Repo> {
@@ -560,6 +562,11 @@ export function createAiApi(context: AiContext): AiApi {
 
     listModels: () => context.backend.listAvailableModels(),
 
+    listManageableModels: () =>
+      context.backend.listManageableModels
+        ? context.backend.listManageableModels()
+        : context.backend.listAvailableModels(),
+
     async fetchModels(provider) {
       const baseUrl = provider.baseUrl?.trim()
       if (!baseUrl) throw new Error('This provider has no base URL to ask for its model list.')
@@ -607,6 +614,11 @@ export function createAiApi(context: AiContext): AiApi {
     },
 
     async updateSettings(ai) {
+      if (context.updateAiSettings) {
+        const saved = await context.updateAiSettings(ai)
+        await context.backend.syncSettings(saved.ai)
+        return
+      }
       const settings = await context.loadSettings()
       await context.saveSettings({ ...settings, ai })
       await context.backend.syncSettings(ai)

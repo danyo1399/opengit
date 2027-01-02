@@ -987,8 +987,13 @@ export interface AiApi {
   getCatalogRefreshStatus(): Promise<AiCatalogRefreshStatus>
   /** Force a bounded refresh of configured built-in Pi SDK provider catalogs. */
   refreshModelCatalog(): Promise<AiCatalogRefreshStatus>
-  /** All models currently usable from the app's configured providers. */
+  /** All enabled models currently usable from the app's configured providers. */
   listModels(): Promise<AgentModelInfo[]>
+  /**
+   * Unfiltered management list of all configured models (including globally disabled ones),
+   * annotated with `disabled` and `isBuiltinCatalog` for Preferences › AI.
+   */
+  listManageableModels(): Promise<AgentModelInfo[]>
   /**
    * Lists the models an endpoint offers by asking it (GET {baseUrl}/models),
    * so the user never has to remember a model ID. Used from Preferences › AI.

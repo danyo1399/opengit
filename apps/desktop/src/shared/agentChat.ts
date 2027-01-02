@@ -530,6 +530,10 @@ export interface AgentModelInfo {
   reasoning?: boolean
   /** Supported reasoning effort levels for this model when `reasoning` is true. */
   reasoningLevels?: AiReasoningEffort[]
+  /** True when the model is globally disabled (populated by management-list APIs such as Preferences › AI). */
+  disabled?: boolean
+  /** True when this entry originates from a built-in Pi provider catalog rather than a custom or user-added model. */
+  isBuiltinCatalog?: boolean
 }
 
 /** Where a diff snippet attached to chat came from. */

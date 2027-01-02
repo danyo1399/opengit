@@ -37,6 +37,7 @@ import {
   effectiveChatReasoningEffort,
   effectivePiShellTool,
   isChatModelDisabled,
+  isModelDisabled,
   validReasoningEffort,
 } from '../shared/settings'
 import type { AiModelRef, AiPromptFeatureKey, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents } from '../shared/types'
@@ -1245,7 +1246,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     const candidates: Array<AiModelRef | null | undefined> = [preferredChatModelRef(), aiSettings?.defaultModel]
     for (const ref of candidates) {
       if (!ref) continue
-      if (aiSettings && isChatModelDisabled(aiSettings, ref)) continue
+      if (aiSettings && (isModelDisabled(aiSettings, ref) || isChatModelDisabled(aiSettings, ref))) continue
       const match = models.find((model) => model.provider === ref.provider && model.id === ref.id)
       if (match) return match
     }

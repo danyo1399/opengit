@@ -132,9 +132,20 @@ Built-in Pi SDK providers restore their last cached catalog from the active
 profile's `agent-runtime/models-store.json` at startup (including offline,
 without touching `~/.pi/agent`) and refresh configured built-in provider
 catalogs in the background through Pi's `ModelRuntime` with bounded timeouts
-while keeping custom-provider discovery unchanged. **Preferences › AI** exposes
-a manual **Refresh catalog** action that forces a fresh catalog check alongside
-non-blocking refresh status, retains the previous cached or bundled catalog on
+while keeping custom-provider discovery unchanged. Each profile tracks a
+persisted known built-in model baseline alongside a global per-profile disabled
+model set in `settings.json`: existing models on rollout and initial models
+when a built-in provider is first configured are seeded enabled, while newly
+discovered built-in catalog models (from remote catalog refreshes or
+bundled/cached Pi SDK upgrades, including offline) are auto-disabled by default
+and excluded from selectable Pi model pickers (default model, Agent chat, Bots,
+and Bot templates) and automatic resolution until explicitly enabled in
+**Preferences › AI** (with custom-provider models, user-added models under
+built-in providers, and CLI harness models exempt, and Agent-chat-specific
+exclusions kept independent). **Preferences › AI** exposes a manual **Refresh
+catalog** action that forces a fresh catalog check alongside non-blocking
+refresh status, displays all configured models (including disabled ones) with
+live enable/disable controls, retains the previous cached or bundled catalog on
 failure or timeout, updates Preferences, Agent chat, and Bots live, and
 preserves provider overrides (`baseUrl`, custom HTTP headers), user-added
 models, and custom endpoints across refreshes and restarts

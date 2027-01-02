@@ -6,7 +6,7 @@ import type { OpenGitApi, RepoApi } from '../shared/api'
 import type { EventMap, EventPattern, EventTopic } from '../shared/events'
 import type { AiSettings, AppSettings, GitStatus } from '../shared/types'
 import { MIN_GIT_VERSION } from '../shared/gitStatus'
-import { isProviderUsable, LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
+import { isProviderUsable, LIVE_SERVER_PREFERRED_PORT, mergeSettings } from '../shared/settings'
 import { createAiApi } from './ai'
 import { hydrateBotActivityEntries } from './activity'
 import { createAppApi } from './appApi'
@@ -71,7 +71,7 @@ import { createJobsService, NonRetryableJobError, type JobsService } from './job
 import { createWorkflowsService, type WorkflowsService } from './workflows'
 import { createAssignIssueToAgentSeed, registerWorkflowCapabilityTools } from './systemWorkflows'
 import { registerWorkflowBotTools } from './workflowBotTools'
-import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
+import { applyWindowTheme, applyZoom, loadSettings, mutateSettings, saveSettings } from './settings'
 import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit } from './tooling'
 import { installMenu } from './menu'
@@ -441,12 +441,43 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     initialSettings.ai.providers.filter((p) => p.kind === 'builtin' && isProviderUsable(p)).map((p) => p.id),
   )
   let chatRef: ReturnType<typeof createAgentChatApi> | null = null
+  let updaterRef: UpdaterHandle | null = null
+  const handleSettingsChanged = (settings: AppSettings): void => {
+    currentTheme = settings.theme
+    currentNotificationCategories = settings.notificationCategories
+    botsRef?.syncNotificationCategories(settings.notificationCategories)
+    applyWindowTheme(settings.theme)
+    setExtendedActivityLog(settings.extendedActivityLog)
+    applyZoom(settings.zoom)
+    chatRef?.setAccess(settings.agents.chatAccess)
+    cliAgentsService.setRecordingEnabled(settings.agents.recordConversations)
+    liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
+    updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
+    const nextIgnoredPatternsKey = settings.agents.ignoredArtifactPatterns.join('\0')
+    if (nextIgnoredPatternsKey !== lastIgnoredPatternsKey) {
+      lastIgnoredPatternsKey = nextIgnoredPatternsKey
+      checkoutCache.invalidateAll()
+    }
+    events.publish('settings.changed', settings)
+  }
   const aiBackend = createPiBackend({
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
     initialSettings: initialSettings.ai,
     readGitHubIssue: (repoPath, number) => github.viewIssue(repoPath, number),
     ...(catalogBaseUrl ? { catalogBaseUrl } : {}),
     ...(catalogRefreshTimeoutMs !== undefined ? { catalogRefreshTimeoutMs } : {}),
+    persistCatalogSettings: async (mutate) => {
+      const { settings, changed } = await mutateSettings((current) => {
+        const nextAi = mutate(current.ai)
+        if (!nextAi) return null
+        return mergeSettings(current, { ai: nextAi })
+      })
+      if (changed) {
+        handleSettingsChanged(settings)
+      }
+      return settings.ai
+    },
+    readLatestSettings: async () => (await loadSettings()).ai,
     onCatalogChanged: (payload) => {
       events.publish('ai.catalog', payload)
       if (payload.catalogChanged) {
@@ -521,7 +552,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     onChanged: (sessions) => events.publish('savedAgentSessions.changed', { sessions }),
   })
-  let updaterRef: UpdaterHandle | null = null
   const windowManager = options.windowManager
   const app = createAppApi({
     repos,
@@ -546,24 +576,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     closeCurrentWindow: () => {
       windowManager?.closeCurrentWindow()
     },
-    onSettingsChanged: (settings: AppSettings) => {
-      currentTheme = settings.theme
-      currentNotificationCategories = settings.notificationCategories
-      botsRef?.syncNotificationCategories(settings.notificationCategories)
-      applyWindowTheme(settings.theme)
-      setExtendedActivityLog(settings.extendedActivityLog)
-      applyZoom(settings.zoom)
-      chat.setAccess(settings.agents.chatAccess)
-      cliAgentsService.setRecordingEnabled(settings.agents.recordConversations)
-      liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
-      updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
-      const nextIgnoredPatternsKey = settings.agents.ignoredArtifactPatterns.join('\0')
-      if (nextIgnoredPatternsKey !== lastIgnoredPatternsKey) {
-        lastIgnoredPatternsKey = nextIgnoredPatternsKey
-        checkoutCache.invalidateAll()
-      }
-      events.publish('settings.changed', settings)
-    },
+    onSettingsChanged: handleSettingsChanged,
     updater: {
       getState: () => updaterRef!.getState(),
       setAutoUpdate: (enabled) => updaterRef!.setAutoUpdate(enabled),
@@ -594,7 +607,24 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   mcpRef = mcp
   const trello = createTrelloApi()
-  const aiApi = createAiApi({ backend: aiBackend, loadSettings, saveSettings })
+  const aiApi = createAiApi({
+    backend: aiBackend,
+    loadSettings,
+    saveSettings,
+    updateAiSettings: async (nextAi) => {
+      const { settings } = await mutateSettings((current) => {
+        const mergedAi: AiSettings = {
+          ...nextAi,
+          ...(nextAi.knownBuiltinModels === undefined && current.ai.knownBuiltinModels !== undefined
+            ? { knownBuiltinModels: current.ai.knownBuiltinModels }
+            : {}),
+        }
+        return mergeSettings(current, { ai: mergedAi })
+      })
+      handleSettingsChanged(settings)
+      return settings
+    },
+  })
   const getProfileIdentity = () => {
     const profile = activeProfile()
     return {
@@ -913,10 +943,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         }
       },
       updateSettings: async (patch) => {
-        const settings = await app.updateSettings(patch)
+        let settings = await app.updateSettings(patch)
         if (patch.gitPath !== undefined) await configureGit(settings.gitPath, { refreshPath: true, broadcast: true })
         if (patch.ai !== undefined) {
           await aiBackend.syncSettings(settings.ai)
+          settings = await loadSettings()
           await chat.syncSettings(settings.ai)
           await bots.syncSettings(settings.ai)
           refreshNewlyEnabledBuiltinCatalogs(settings.ai)
@@ -948,9 +979,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       ...aiApi,
       updateSettings: async (nextAi) => {
         await aiApi.updateSettings(nextAi)
-        await chat.syncSettings(nextAi)
-        await bots.syncSettings(nextAi)
-        refreshNewlyEnabledBuiltinCatalogs(nextAi)
+        const latest = await loadSettings()
+        await chat.syncSettings(latest.ai)
+        await bots.syncSettings(latest.ai)
+        refreshNewlyEnabledBuiltinCatalogs(latest.ai)
       },
     },
     terminal: terminal.api,
