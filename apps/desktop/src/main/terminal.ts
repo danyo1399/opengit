@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, statSync } from 'node:fs'
+import { chmodSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
 import type { TerminalAgentOpenOptions, TerminalApi, TerminalHandle } from '../shared/api'
-import { buildResumeSessionCommand, buildSessionCommand } from '../shared/agents'
+import { buildResumeSessionCommand, buildSessionCommand, shellQuote } from '../shared/agents'
 import { ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV } from '../shared/antigravityVersion'
 import { buildCliAgentLaunchConfig, type CliAgentLaunchConfig } from '../shared/cliAgents'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
@@ -23,6 +24,13 @@ export const DEFAULT_RUN_WHEN_READY_SETTLE_MS = 150
 export const DEFAULT_PROMPT_SUBMIT_DELAY_MS = 40
 export const DEFAULT_HIDDEN_PTY_SCROLLBACK_BYTES = 512 * 1024
 export const DEFAULT_HIDDEN_PTY_KILL_ESCALATION_MS = 3_000
+/**
+ * Maximum UTF-8 byte length written inline to a POSIX PTY startup command.
+ * macOS/BSD canonical TTY input queues (`MAX_CANON` / `TTYHOG`) silently
+ * truncate single lines longer than 1024 bytes when written before an
+ * interactive shell's line editor (e.g. zsh ZLE) enters raw mode.
+ */
+export const MAX_INLINE_PTY_COMMAND_BYTES = 768
 
 /**
  * Hidden PTY session owned internally by a subsystem (e.g. persistent CLI-backed bots)
@@ -302,6 +310,8 @@ export interface RunWhenReadyHandle {
 
 interface Session {
   pty: IPty
+  /** Login shell executable path used for this terminal session. */
+  shell: string
   /** Output not sent yet. It goes out in batches, so a flood is not one message per byte. */
   pending: string[]
   timer: NodeJS.Timeout | null
@@ -313,6 +323,50 @@ interface Session {
   cleanupTimers: Set<NodeJS.Timeout>
   /** Whether the shell has already emitted at least one byte of output (prompt ready). */
   hasOutput: boolean
+}
+
+export interface PreparedPtyStartupCommand {
+  /** Shell command line to write into the PTY. */
+  command: string
+  /** Temporary script file staged for over-length POSIX commands; unlink if cancelled before write. */
+  stagedFile?: string
+}
+
+/**
+ * Prepare a shell startup command for `runWhenReady`. On POSIX shells, commands
+ * exceeding `MAX_INLINE_PTY_COMMAND_BYTES` are written to a `0o600` temporary
+ * script that deletes itself when sourced so the PTY write stays safely below
+ * macOS/BSD's 1024-byte canonical TTY input queue limit (`MAX_CANON`).
+ */
+export function preparePtyStartupCommand(
+  command: string,
+  options?: {
+    shell?: string
+    platform?: string
+    baseTmpDir?: string
+  },
+): PreparedPtyStartupCommand {
+  const platform = options?.platform ?? process.platform
+  if (platform === 'win32' || Buffer.byteLength(command, 'utf8') <= MAX_INLINE_PTY_COMMAND_BYTES) {
+    return { command }
+  }
+  const dir = options?.baseTmpDir ?? tmpdir()
+  const scriptPath = path.join(dir, `opengit-cmd-${randomUUID()}.sh`)
+  const quotedPath = shellQuote(scriptPath)
+  const shellName = options?.shell ? path.basename(options.shell).toLowerCase() : ''
+  const isFish = shellName === 'fish'
+  const cleanupLine = isFish
+    ? `rm -f ${quotedPath} 2>/dev/null; or true`
+    : `rm -f ${quotedPath} 2>/dev/null || true`
+  const scriptBody = `${cleanupLine}\n${command}\n`
+  try {
+    writeFileSync(scriptPath, scriptBody, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    const invoke = isFish ? `source ${quotedPath}` : `. ${quotedPath}`
+    return { command: invoke, stagedFile: scriptPath }
+  } catch (error) {
+    log.warn('failed to stage long PTY startup command; writing inline', { error })
+    return { command }
+  }
 }
 
 const sessions = new Map<string, Session>()
@@ -690,7 +744,8 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
         cancel: () => undefined,
       }
     }
-    return scheduleRunWhenReady(
+    const prepared = preparePtyStartupCommand(command, { shell: session.shell })
+    const handle = scheduleRunWhenReady(
       {
         hasOutput: session.hasOutput,
         isLive: () => sessions.get(id) === session,
@@ -716,9 +771,29 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           session.cleanupTimers.delete(timer)
         },
       },
-      command,
+      prepared.command,
       opts,
     )
+    if (!prepared.stagedFile) return handle
+    const stagedFile = prepared.stagedFile
+    const cleanupStaged = () => {
+      try {
+        unlinkSync(stagedFile)
+      } catch {
+        // Already unlinked by the shell or absent.
+      }
+    }
+    const promise = handle.promise.catch((error) => {
+      cleanupStaged()
+      throw error
+    })
+    return {
+      promise,
+      cancel: () => {
+        handle.cancel()
+        cleanupStaged()
+      },
+    }
   }
 
   const writePrompt = async (
@@ -793,6 +868,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
         log.info('terminal opened', { id, pid: pty.pid, shell: file, args, cwd, cols: size?.cols, rows: size?.rows, agent: agent ? { hooks: agent.hooks, harnessId: agent.harnessId } : undefined })
         const session: Session = {
           pty,
+          shell: file,
           pending: [],
           timer: null,
           dataListeners: new Set(),

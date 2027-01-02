@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createElement } from 'react'
@@ -50,7 +50,8 @@ import { shouldNotifyAgentExit } from '../src/shared/notifications'
 import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
 import { customTerminalLabel } from '../src/shared/terminals'
-import { stageSessionFiles } from '../src/main/sessionFiles'
+import { needsPromptFile, PROMPT_FILE_LIMIT, stageSessionFiles } from '../src/main/sessionFiles'
+import { MAX_INLINE_PTY_COMMAND_BYTES, preparePtyStartupCommand } from '../src/main/terminal'
 
 /**
  * A folder of stand-ins for the agents, as the real ones exist: executables on
@@ -603,6 +604,56 @@ describe('session attachments, prompt files, and agent launch options', () => {
       expect(readFileSync(multi.promptFile!, 'utf8')).toBe(multi.prompt)
       expect(multi.prompt).toContain('Inspect screenshot')
       expect(multi.prompt).toContain(multi.attachments[0].path)
+
+      // Single-line prompts exceeding PROMPT_FILE_LIMIT (in chars or UTF-8 bytes) or containing \r stage to prompt.txt.
+      expect(needsPromptFile('a'.repeat(PROMPT_FILE_LIMIT))).toBe(false)
+      expect(needsPromptFile('a'.repeat(PROMPT_FILE_LIMIT + 1))).toBe(true)
+      expect(needsPromptFile('🎉'.repeat(70))).toBe(true) // 140 UTF-16 code units, 280 UTF-8 bytes
+      expect(needsPromptFile('line1\rline2')).toBe(true)
+
+      const longSingleLine = 'x'.repeat(PROMPT_FILE_LIMIT + 50)
+      const stagedLong = await stageSessionFiles({ prompt: longSingleLine, attachments: [], inlinePaths: 'all' }, base)
+      expect(stagedLong.promptFile).toBeDefined()
+      expect(readFileSync(stagedLong.promptFile!, 'utf8')).toBe(longSingleLine)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('stages over-length POSIX PTY startup commands via a self-cleaning 0600 script below macOS MAX_CANON (1024B)', () => {
+    const base = mkdtempSync(join(tmpdir(), 'opengit-pty-cmd-'))
+    try {
+      const shortCmd = `echo ${'a'.repeat(100)}`
+      expect(preparePtyStartupCommand(shortCmd, { shell: '/bin/zsh', platform: 'darwin', baseTmpDir: base })).toEqual({
+        command: shortCmd,
+      })
+
+      const marker = 'END_MARKER_OK'
+      const longCmd = `printf '%s:%s' '${'A'.repeat(1_400)}' '${marker}'`
+      expect(Buffer.byteLength(longCmd, 'utf8')).toBeGreaterThan(1024)
+
+      // Windows leaves long commands inline (no POSIX dot-sourcing).
+      expect(preparePtyStartupCommand(longCmd, { shell: 'powershell.exe', platform: 'win32', baseTmpDir: base })).toEqual({
+        command: longCmd,
+      })
+
+      // POSIX (zsh/bash/sh) stages into a 0o600 script and runs `. <quoted-path>`.
+      const stagedPosix = preparePtyStartupCommand(longCmd, { shell: '/bin/zsh', platform: 'darwin', baseTmpDir: base })
+      expect(stagedPosix.stagedFile).toBeDefined()
+      expect(stagedPosix.command.startsWith('. ')).toBe(true)
+      expect(Buffer.byteLength(stagedPosix.command, 'utf8')).toBeLessThan(MAX_INLINE_PTY_COMMAND_BYTES)
+      if (process.platform !== 'win32') {
+        expect(statSync(stagedPosix.stagedFile!).mode & 0o777).toBe(0o600)
+        const out = execFileSync('/bin/sh', ['-c', stagedPosix.command], { encoding: 'utf8' })
+        expect(out).toBe(`${'A'.repeat(1_400)}:${marker}`)
+        expect(existsSync(stagedPosix.stagedFile!)).toBe(false)
+      }
+
+      // Fish uses `source` and fish-compatible cleanup.
+      const stagedFish = preparePtyStartupCommand(longCmd, { shell: '/opt/homebrew/bin/fish', platform: 'darwin', baseTmpDir: base })
+      expect(stagedFish.stagedFile).toBeDefined()
+      expect(stagedFish.command.startsWith('source ')).toBe(true)
+      expect(readFileSync(stagedFish.stagedFile!, 'utf8')).toContain('; or true')
     } finally {
       rmSync(base, { recursive: true, force: true })
     }

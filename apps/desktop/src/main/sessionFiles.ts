@@ -5,7 +5,7 @@ import path from 'node:path'
 import { formatPromptWithAttachments, type SessionAttachment } from '../shared/agents'
 import type { StagedAttachmentInput, StagedSessionFiles } from '../shared/api'
 
-const PROMPT_FILE_LIMIT = 256
+export const PROMPT_FILE_LIMIT = 256
 
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/png': '.png',
@@ -38,8 +38,13 @@ function uniqueFilename(filename: string, used: Set<string>): string {
   return candidate
 }
 
-function needsPromptFile(prompt: string): boolean {
-  return prompt.includes('\n') || prompt.includes('\r') || prompt.length > PROMPT_FILE_LIMIT
+export function needsPromptFile(prompt: string): boolean {
+  return (
+    prompt.includes('\n') ||
+    prompt.includes('\r') ||
+    prompt.length > PROMPT_FILE_LIMIT ||
+    Buffer.byteLength(prompt, 'utf8') > PROMPT_FILE_LIMIT
+  )
 }
 
 /**

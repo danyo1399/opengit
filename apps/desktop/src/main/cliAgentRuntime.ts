@@ -88,6 +88,7 @@ import { collectKnownRepositories, normalizeFsPathKey, resolveEffectiveDefaultBr
 import type { RepoPinsStore } from './repoPins'
 import type { RepoManager } from './repos'
 import type { SavedAgentSessionsStore } from './savedAgentSessions'
+import { needsPromptFile } from './sessionFiles'
 import type { TerminalController } from './terminal'
 import type { ToolContext } from './toolCatalog'
 
@@ -2014,7 +2015,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     let promptFile = input.promptFile
     let stagedAttachments = input.attachments ? [...input.attachments] : []
 
-    if (!promptFile && (rawTask.includes('\n') || rawTask.length > 2_000)) {
+    if (!promptFile && needsPromptFile(rawTask)) {
       const staged = await deps.terminal.api
         .stageSessionFiles({
           prompt: rawTask,

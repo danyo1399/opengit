@@ -18,6 +18,7 @@ import { createGitApi } from '../src/main/git'
 import { createRepoPinsStore } from '../src/main/repoPins'
 import { RepoManager } from '../src/main/repos'
 import { createSavedAgentSessionsStore } from '../src/main/savedAgentSessions'
+import { stageSessionFiles } from '../src/main/sessionFiles'
 import {
   captureLaunchConfigForTerminal,
   formatPtyPromptPayload,
@@ -81,7 +82,7 @@ afterEach(async () => {
 /** Fake in-memory terminal controller that feeds `CliAgentTerminalHooks` and captures PTY writes. */
 function createFakeTerminalController(
   cliAgents: ReturnType<typeof createCliAgentsService>,
-  options?: { deferRunWhenReady?: boolean; platform?: string },
+  options?: { deferRunWhenReady?: boolean; platform?: string; stageBaseDir?: string },
 ) {
   let seq = 0
   const sessions = new Map<
@@ -180,10 +181,13 @@ function createFakeTerminalController(
         cliAgents.terminalHooks.handleTerminalClosed(id)
       },
       clipboardFiles: async () => [],
-      stageSessionFiles: async (input: { prompt?: string }) => ({
-        attachments: [],
-        prompt: input.prompt ?? '',
-      }),
+      stageSessionFiles: async (input: { prompt?: string; attachments?: []; inlinePaths?: 'none' | 'non-images' | 'all' }) =>
+        options?.stageBaseDir
+          ? stageSessionFiles(input, options.stageBaseDir)
+          : {
+              attachments: [],
+              prompt: input.prompt ?? '',
+            },
     },
     isLive: (id: string) => sessions.has(id),
     runWhenReady(id: string, command: string, opts?: { fallbackMs?: number; settleMs?: number }) {
@@ -260,6 +264,7 @@ async function createRuntimeHarness(options?: {
   repoDir?: string
   deferRunWhenReady?: boolean
   platform?: string
+  stageRealPromptFiles?: boolean
   timings?: {
     runWhenReadyFallbackMs?: number
     runWhenReadySettleMs?: number
@@ -282,6 +287,7 @@ async function createRuntimeHarness(options?: {
   const terminal = createFakeTerminalController(cliAgents, {
     deferRunWhenReady: options?.deferRunWhenReady,
     platform: options?.platform,
+    ...(options?.stageRealPromptFiles ? { stageBaseDir: path.join(dataDir, 'staged-session-files') } : {}),
   })
   const repos = new RepoManager(() => undefined)
   const git = createGitApi({ repos, onProgress: () => undefined })
@@ -3980,5 +3986,53 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
       code: 'agent_unavailable',
       message: expect.stringContaining('1.6.9'),
     })
+  })
+
+  it('stages single-line initial tasks over 256 bytes into a prompt file so startup commands stay below macOS 1024-byte MAX_CANON', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      stageRealPromptFiles: true,
+      settingsPatch: {
+        agents: {
+          configs: {
+            antigravity: {
+              allowAllTools: true,
+              defaultModel: 'gemini-4-neon',
+            },
+          },
+        },
+      },
+    })
+    const longSingleLineTask =
+      'READ-ONLY investigation for GitHub issue #245: add board-defined colored labels assignable to cards. ' +
+      'Inspect the repository in this new worktree without editing files and produce a concrete implementation proposal covering: ' +
+      '(1) current architecture and exact problems; (2) affected files and symbols across shared validation, SQLite schema migration and replay, ' +
+      'services, tools, IPC, REST/SSE, Desktop and Remote Web UI, and specs; (3) coordination with sibling migrations and UI tokens; ' +
+      '(4) comprehensive unit, migration, and E2E test plan and commands; (5) rollback and risk mitigation notes.'
+    expect(longSingleLineTask.includes('\n')).toBe(false)
+    expect(longSingleLineTask.length).toBeGreaterThan(256)
+    expect(longSingleLineTask.length).toBeLessThan(2_000)
+
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+        reasoningEffort: 'high',
+        task: longSingleLineTask,
+      },
+      { kind: 'owner' },
+    )
+
+    const session = h.terminal.sessions.get(started.terminalId)
+    expect(session?.startupCommands).toHaveLength(1)
+    const writtenCmd = session!.startupCommands[0]
+    expect(writtenCmd).toContain('--prompt-interactive "$(cat \'')
+    expect(writtenCmd).not.toContain('(5) rollback and risk mitigation notes.')
+    expect(Buffer.byteLength(writtenCmd, 'utf8')).toBeLessThan(1024)
+
+    const promptPathMatch = writtenCmd.match(/\$\(cat '([^']+)'\)/)
+    expect(promptPathMatch?.[1]).toBeTruthy()
+    expect(await fs.readFile(promptPathMatch![1], 'utf8')).toBe(longSingleLineTask)
   })
 })
