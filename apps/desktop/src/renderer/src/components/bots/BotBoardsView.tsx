@@ -24,6 +24,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
   Kanban,
   LoaderCircle,
   MessageSquare,
@@ -53,6 +54,7 @@ import {
   type BotTeamCardHistoryPage,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardWatcher,
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
@@ -123,6 +125,22 @@ function AssigneePill({ assignee }: { assignee: ProjectedTeamCardAssignee }) {
       title={assignee.deleted ? `${assignee.displayName} (deleted)` : `${assignee.displayName} (${assignee.mention})`}
     >
       <User className="og-cards-icon-xs" aria-hidden />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+function WatcherPill({ watcher }: { watcher: ProjectedTeamCardWatcher }) {
+  const label = watcher.deleted ? `${watcher.displayName} (deleted)` : watcher.mention
+  return (
+    <span
+      className={cx('og-cards-watcher-pill', watcher.deleted && 'og-cards-watcher-pill--deleted')}
+      data-testid="card-detail-watcher-pill"
+      data-bot-id={watcher.botId}
+      data-deleted={watcher.deleted ? 'true' : 'false'}
+      title={watcher.deleted ? `${watcher.displayName} (deleted)` : `${watcher.displayName} (${watcher.mention})`}
+    >
+      <Eye className="og-cards-icon-xs" aria-hidden />
       <span>{label}</span>
     </span>
   )
@@ -1290,6 +1308,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                                   <span>{card.commentCount}</span>
                                 </span>
                               )}
+                              {card.watchers.length > 0 && (
+                                <span
+                                  className="og-cards-meta-item og-cards-watcher-count"
+                                  title={`${card.watchers.length} ${card.watchers.length === 1 ? 'watcher' : 'watchers'}: ${card.watchers.map((w) => (w.deleted ? `${w.displayName} (deleted)` : w.mention)).join(', ')}`}
+                                  data-testid="card-watcher-count"
+                                >
+                                  <Eye className="og-cards-icon-xs" aria-hidden />
+                                  <span>{card.watchers.length}</span>
+                                </span>
+                              )}
                               {card.assignees.map((a) => (
                                 <AssigneePill key={a.botId} assignee={a} />
                               ))}
@@ -1976,6 +2004,23 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                             <AssigneePill key={a.botId} assignee={a} />
                           ))}
                         </div>
+                      )}
+                    </div>
+
+                    {/* Read-only Watchers roster */}
+                    <div className="og-cards-watchers-section" data-testid="card-detail-watchers">
+                      <span className="og-cards-watchers-label">
+                        <Eye className="og-cards-icon-xs" aria-hidden />
+                        <span>Watchers ({cardDetail.watchers.length})</span>
+                      </span>
+                      {cardDetail.watchers.length > 0 ? (
+                        <div className="og-cards-watchers-list">
+                          {cardDetail.watchers.map((w) => (
+                            <WatcherPill key={w.botId} watcher={w} />
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="og-cards-watchers-empty">No watchers</span>
                       )}
                     </div>
 

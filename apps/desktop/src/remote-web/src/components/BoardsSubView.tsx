@@ -24,6 +24,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
   Kanban,
   LoaderCircle,
   MessageSquare,
@@ -52,6 +53,7 @@ import {
   type BotTeamCardHistoryPage,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardWatcher,
 } from '@shared/bots'
 import type { RemoteWebBotSummary } from '@shared/remoteWeb'
 import { cx } from '@renderer/util/cx'
@@ -123,6 +125,22 @@ function AssigneePill({ assignee }: { assignee: ProjectedTeamCardAssignee }) {
       title={assignee.deleted ? `${assignee.displayName} (deleted)` : `${assignee.displayName} (${assignee.mention})`}
     >
       <User className="rw-icon-xs" aria-hidden />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+function WatcherPill({ watcher }: { watcher: ProjectedTeamCardWatcher }) {
+  const label = watcher.deleted ? `${watcher.displayName} (deleted)` : watcher.mention
+  return (
+    <span
+      className={cx('rw-cards-watcher-pill', watcher.deleted && 'rw-cards-watcher-pill--deleted')}
+      data-testid="card-detail-watcher-pill"
+      data-bot-id={watcher.botId}
+      data-deleted={watcher.deleted ? 'true' : 'false'}
+      title={watcher.deleted ? `${watcher.displayName} (deleted)` : `${watcher.displayName} (${watcher.mention})`}
+    >
+      <Eye className="rw-icon-xs" aria-hidden />
       <span>{label}</span>
     </span>
   )
@@ -1341,6 +1359,16 @@ export function BoardsSubView({
                                   <span>{card.commentCount}</span>
                                 </span>
                               )}
+                              {card.watchers.length > 0 && (
+                                <span
+                                  className="rw-cards-meta-item rw-cards-watcher-count"
+                                  title={`${card.watchers.length} ${card.watchers.length === 1 ? 'watcher' : 'watchers'}: ${card.watchers.map((w) => (w.deleted ? `${w.displayName} (deleted)` : w.mention)).join(', ')}`}
+                                  data-testid="card-watcher-count"
+                                >
+                                  <Eye className="rw-icon-xs" aria-hidden />
+                                  <span>{card.watchers.length}</span>
+                                </span>
+                              )}
                               {card.assignees.map((a) => (
                                 <AssigneePill key={a.botId} assignee={a} />
                               ))}
@@ -2020,6 +2048,22 @@ export function BoardsSubView({
                             <AssigneePill key={a.botId} assignee={a} />
                           ))}
                         </div>
+                      )}
+                    </div>
+
+                    <div className="rw-cards-watchers-section" data-testid="card-detail-watchers">
+                      <span className="rw-cards-watchers-label">
+                        <Eye className="rw-icon-xs" aria-hidden />
+                        <span>Watchers ({cardDetail.watchers.length})</span>
+                      </span>
+                      {cardDetail.watchers.length > 0 ? (
+                        <div className="rw-cards-watchers-list">
+                          {cardDetail.watchers.map((w) => (
+                            <WatcherPill key={w.botId} watcher={w} />
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="rw-cards-watchers-empty">No watchers</span>
                       )}
                     </div>
 

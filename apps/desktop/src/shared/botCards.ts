@@ -7,9 +7,11 @@
  * Pure module free of Node, Electron, and DOM APIs so it can be shared between
  * main-process services, Desktop renderer, Remote Web, and unit tests.
  */
+import type { MessageChainMeta } from './agentChat'
+import type { BotQueuedLineage } from './botMetrics'
 import { resolveTeamMemberAttribution, type ProjectedTeamMemberIdentity } from './botTeams'
 
-/** All 20 canonical Team Cards bot tool names (verb-first). */
+/** All 22 canonical Team Cards bot tool names (verb-first). */
 export const BOT_TEAM_CARD_TOOL_NAMES = [
   // Discovery / read (all team members)
   'list_team_boards',
@@ -34,6 +36,8 @@ export const BOT_TEAM_CARD_TOOL_NAMES = [
   'move_team_card',
   'set_team_card_archived',
   'add_team_card_comment',
+  'watch_team_card',
+  'unwatch_team_card',
 ] as const
 
 export type BotTeamCardToolName = (typeof BOT_TEAM_CARD_TOOL_NAMES)[number]
@@ -102,11 +106,18 @@ export const BOT_CARD_DESCRIPTION_MAX_BYTES = 32 * 1024
 export const BOT_CARD_MAX_LABELS = 20
 export const BOT_CARD_LABEL_MAX_CHARS = 40
 export const BOT_CARD_MAX_ASSIGNEES = 20
+export const BOT_CARD_MAX_WATCHERS = 50
 export const BOT_CARD_COMMENT_MAX_BYTES = 16 * 1024
 export const BOT_CARD_LIST_DEFAULT_LIMIT = 50
 export const BOT_CARD_LIST_MAX_LIMIT = 100
 export const BOT_CARD_HISTORY_DEFAULT_LIMIT = 50
 export const BOT_CARD_HISTORY_MAX_LIMIT = 100
+
+/** Origin `source` tag stamped on `MessageOrigin` for Team Card watcher wakes. */
+export const TEAM_CARD_WATCH_ORIGIN_SOURCE = 'team-card-watch'
+
+/** Maximum total UTF-8 characters for one formatted Team Card watcher wake message. */
+export const MAX_TEAM_CARD_WAKE_CHARS = 12_000
 
 /** Default rank gap between adjacent ordered columns or cards. */
 export const BOT_CARD_RANK_STEP = 1024
@@ -331,6 +342,8 @@ export const BOT_TEAM_CARD_EVENT_TYPES = [
   'card.moved',
   'card.archived',
   'card.restored',
+  'card.watch_added',
+  'card.watch_removed',
   'comment.added',
 ] as const
 
@@ -363,6 +376,14 @@ export interface ProjectedTeamCardActor {
 export interface ProjectedTeamCardAssignee {
   botId: string
   nameAtAssign: string
+  displayName: string
+  slug: string | null
+  mention: string
+  deleted: boolean
+}
+
+export interface ProjectedTeamCardWatcher {
+  botId: string
   displayName: string
   slug: string | null
   mention: string
@@ -407,6 +428,21 @@ export function projectTeamCardAssignee(
   return {
     botId,
     nameAtAssign,
+    displayName: attr.displayName,
+    slug: attr.slug,
+    mention: attr.mention,
+    deleted: attr.deleted,
+  }
+}
+
+export function projectTeamCardWatcher(
+  botId: string,
+  nameAtWatch: string,
+  currentNameById: ReadonlyMap<string, string>,
+): ProjectedTeamCardWatcher {
+  const attr = resolveTeamMemberAttribution(botId, nameAtWatch, currentNameById)
+  return {
+    botId,
     displayName: attr.displayName,
     slug: attr.slug,
     mention: attr.mention,
@@ -602,6 +638,17 @@ export interface CardRestoredPayload {
   rebalancedRanks?: Record<string, number>
 }
 
+export interface CardWatchAddedPayload {
+  botId: string
+  nameAtWatch: string
+}
+
+export interface CardWatchRemovedPayload {
+  botId: string
+  nameAtWatch: string
+  reason?: 'unwatched' | 'bot_deleted'
+}
+
 export interface CommentAddedPayload {
   commentId: string
   body: string
@@ -626,6 +673,8 @@ export interface BotTeamCardPayloadMap {
   'card.moved': CardMovedPayload
   'card.archived': CardArchivedPayload
   'card.restored': CardRestoredPayload
+  'card.watch_added': CardWatchAddedPayload
+  'card.watch_removed': CardWatchRemovedPayload
   'comment.added': CommentAddedPayload
 }
 
@@ -719,6 +768,14 @@ export interface BotTeamCardAssigneeRecord {
   assignedAt: number
 }
 
+export interface BotTeamCardWatcherRecord {
+  teamId: string
+  cardId: string
+  botId: string
+  nameAtWatch: string
+  watchedAt: number
+}
+
 export interface BotTeamCardCommentRecord {
   id: string
   teamId: string
@@ -743,6 +800,8 @@ export interface ReplayedTeamCardsState {
   cardLabels: Record<string, string[]>
   /** Keyed by `cardId` -> ordered assignees sorted by `assignedAt ASC, botId ASC`. */
   assignees: Record<string, BotTeamCardAssigneeRecord[]>
+  /** Keyed by `cardId` -> ordered watchers sorted by `watchedAt ASC, botId ASC`. */
+  watchers: Record<string, BotTeamCardWatcherRecord[]>
   /** Keyed by `cardId` -> chronological comments sorted by `createdAt ASC, id ASC`. */
   comments: Record<string, BotTeamCardCommentRecord[]>
 }
@@ -815,6 +874,7 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
     cards: {},
     cardLabels: {},
     assignees: {},
+    watchers: {},
     comments: {},
   }
 
@@ -1080,6 +1140,7 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
             assignedAt: ev.at,
           }))
           .sort((a, b) => a.assignedAt - b.assignedAt || compareBinaryString(a.botId, b.botId))
+        state.watchers[cardId] = []
         state.comments[cardId] = []
         const col = state.columns[columnId]
         if (col) {
@@ -1194,6 +1255,32 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
         }
         const board = state.boards[card.boardId]
         if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'card.watch_added': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        const existing = [...(state.watchers[card.id] ?? [])]
+        if (!existing.some((w) => w.botId === ev.payload.botId)) {
+          existing.push({
+            teamId: ev.teamId,
+            cardId: card.id,
+            botId: ev.payload.botId,
+            nameAtWatch: ev.payload.nameAtWatch,
+            watchedAt: ev.at,
+          })
+          existing.sort((a, b) => a.watchedAt - b.watchedAt || compareBinaryString(a.botId, b.botId))
+          state.watchers[card.id] = existing
+        }
+        break
+      }
+
+      case 'card.watch_removed': {
+        const card = ev.cardId ? state.cards[ev.cardId] : undefined
+        if (!card) break
+        const existing = state.watchers[card.id] ?? []
+        state.watchers[card.id] = existing.filter((w) => w.botId !== ev.payload.botId)
         break
       }
 
@@ -1458,6 +1545,8 @@ export interface BotTeamCardSummary {
   hasDescription: boolean
   labels: BotTeamCardLabelSnapshot[]
   assignees: ProjectedTeamCardAssignee[]
+  watchers: ProjectedTeamCardWatcher[]
+  isWatching: boolean
   commentCount: number
   archived: boolean
   version: number
@@ -1514,6 +1603,8 @@ export interface BotTeamCardDetail {
   description: string
   labels: BotTeamCardLabelSnapshot[]
   assignees: ProjectedTeamCardAssignee[]
+  watchers: ProjectedTeamCardWatcher[]
+  isWatching: boolean
   comments: BotTeamCardCommentView[]
   commentCount: number
   archived: boolean
@@ -1718,6 +1809,7 @@ export type BotTeamCardErrorCode =
   | 'column_not_empty'
   | 'last_active_column'
   | 'column_archived'
+  | 'card_archived'
   | 'board_archived'
   | 'limit_exceeded'
 
@@ -1854,6 +1946,23 @@ export function formatTeamCardEventSummary(
         return `Restored card "${ev.payload.title}" into "${colLabel(ev.payload.toColumnId)}"`
       }
       return `Restored card "${ev.payload.title}"`
+    case 'card.watch_added': {
+      const targetLabel = memberLabel(ev.payload.botId, ev.payload.nameAtWatch)
+      if (ev.actorKind === 'bot' && ev.actorBotId === ev.payload.botId) {
+        return 'Started watching card'
+      }
+      return `Added watcher ${targetLabel}`
+    }
+    case 'card.watch_removed': {
+      const targetLabel = memberLabel(ev.payload.botId, ev.payload.nameAtWatch)
+      if (ev.payload.reason === 'bot_deleted') {
+        return `Removed watcher ${targetLabel} (bot deleted)`
+      }
+      if (ev.actorKind === 'bot' && ev.actorBotId === ev.payload.botId) {
+        return 'Stopped watching card'
+      }
+      return `Removed watcher ${targetLabel}`
+    }
     case 'comment.added': {
       const snippet = ev.payload.body.replace(/\s+/g, ' ').trim()
       const preview = snippet.length > 100 ? `${snippet.slice(0, 99)}…` : snippet
@@ -1946,4 +2055,398 @@ export function resolveVerticalCardMoveAnchor(
   if (targetIdx < 0 || targetIdx >= visibleCards.length) return null
   const sibling = visibleCards[targetIdx]
   return direction === 'up' ? { beforeId: sibling.id } : { afterId: sibling.id }
+}
+
+/* ========================================================================== *
+ * Extensible durable Team Card notification outbox & wake payload helpers    *
+ * (carries #246 watch wakes and designed for #247 mentions & #248 reminders) *
+ * ========================================================================== */
+
+export const BOT_TEAM_CARD_NOTIFICATION_REASONS = ['watch', 'mention', 'reminder'] as const
+
+export type BotTeamCardNotificationReason = (typeof BOT_TEAM_CARD_NOTIFICATION_REASONS)[number]
+
+export type BotTeamCardNotificationStatus = 'pending' | 'delivered' | 'dropped'
+
+export interface BotTeamCardWakeActorSnapshot {
+  kind: BotTeamCardActorKind
+  botId: string | null
+  displayName: string
+  mention: string | null
+  deleted: boolean
+}
+
+export interface BotTeamCardWakeAssigneeSnapshot {
+  botId: string
+  displayName: string
+  mention: string
+  deleted: boolean
+}
+
+export interface BotTeamCardWakeSnapshot {
+  cardId: string
+  title: string
+  boardId: string
+  boardName: string
+  columnId: string
+  columnName: string
+  labels: BotTeamCardLabelSnapshot[]
+  assignees: BotTeamCardWakeAssigneeSnapshot[]
+  archived: boolean
+  version: number
+}
+
+export interface BotTeamCardWakeChangeDetail {
+  summary: string
+  titleDiff?: BotCardFieldDiff<string>
+  descriptionDiff?: {
+    oldPreview: string
+    newPreview: string
+    truncated: boolean
+  }
+  labelsDiff?: {
+    added: Array<BotTeamCardLabelSnapshot | string>
+    removed: Array<BotTeamCardLabelSnapshot | string>
+  }
+  assigneesDiff?: {
+    added: BotTeamCardWakeAssigneeSnapshot[]
+    removed: BotTeamCardWakeAssigneeSnapshot[]
+  }
+  move?: {
+    fromColumnId: string
+    fromColumnName: string
+    toColumnId: string
+    toColumnName: string
+  }
+  comment?: {
+    commentId: string
+    body: string
+    truncated: boolean
+  }
+}
+
+/**
+ * Serializable, bounded notification item stored in `bot_team_card_notifications.payload_json`
+ * and coalesced inside `BotInboxItem.teamCardWatchEvents`.
+ */
+export interface BotTeamCardWakeItem {
+  /** Deterministic per-(team, recipient) dedupe key (e.g. `evt:<teamEventSeq>`). */
+  sourceKey: string
+  teamId: string
+  boardId: string
+  boardName: string
+  columnId: string | null
+  columnName: string | null
+  cardId: string
+  cardTitle: string
+  teamEventSeq: number | null
+  eventType: BotTeamCardEventType
+  reasons: BotTeamCardNotificationReason[]
+  at: number
+  actor: BotTeamCardWakeActorSnapshot
+  card: BotTeamCardWakeSnapshot
+  change: BotTeamCardWakeChangeDetail
+  /** Optional chain metadata carried from the acting bot's turn for hop/cycle enforcement. */
+  chain?: MessageChainMeta
+  /** Optional correlation/causation lineage preserved across durable outbox & inbox restarts. */
+  lineage?: BotQueuedLineage
+}
+
+/** Raw row record from `bot_team_card_notifications`. */
+export interface BotTeamCardNotificationRecord {
+  id: number
+  teamId: string
+  boardId: string
+  cardId: string
+  recipientBotId: string
+  sourceKey: string
+  teamEventSeq: number | null
+  eventType: BotTeamCardEventType
+  reasons: BotTeamCardNotificationReason[]
+  payload: BotTeamCardWakeItem
+  chain: MessageChainMeta | null
+  lineage: BotQueuedLineage | null
+  status: BotTeamCardNotificationStatus
+  statusReason: string | null
+  inboxMessageId: string | null
+  createdAt: number
+  deliveredAt: number | null
+}
+
+/** Default per-field preview cap for description diffs & comments inside a wake item. */
+export const MAX_TEAM_CARD_WAKE_FIELD_PREVIEW_CHARS = 800
+
+const WAKE_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+// eslint-disable-next-line no-control-regex
+const WAKE_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+export function sanitizeTeamCardWakeText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(WAKE_ANSI_ESCAPE_RE, '').replace(WAKE_CONTROL_CHARS_RE, '')
+}
+
+export function boundTeamCardWakePreview(
+  text: string,
+  maxChars = MAX_TEAM_CARD_WAKE_FIELD_PREVIEW_CHARS,
+): { text: string; truncated: boolean } {
+  const cleaned = sanitizeTeamCardWakeText(text).trim()
+  if (cleaned.length <= maxChars) {
+    return { text: cleaned, truncated: false }
+  }
+  return {
+    text: `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`,
+    truncated: true,
+  }
+}
+
+export function mergeCardNotificationReasons(
+  ...reasonLists: ReadonlyArray<readonly BotTeamCardNotificationReason[] | undefined>
+): BotTeamCardNotificationReason[] {
+  const present = new Set<BotTeamCardNotificationReason>()
+  for (const list of reasonLists) {
+    if (!list) continue
+    for (const r of list) {
+      if (r === 'watch' || r === 'mention' || r === 'reminder') {
+        present.add(r)
+      }
+    }
+  }
+  return BOT_TEAM_CARD_NOTIFICATION_REASONS.filter((r) => present.has(r))
+}
+
+/**
+ * Combine chain metadata from coalesced card notifications without weakening loop guards:
+ * retains the strictest hop depth (`max(hops)`) and preserves every unique path across
+ * coalesced chains via `coalescedPaths` so directed-edge cycle checks see all prior edges.
+ */
+export function selectStrictestChainMeta(
+  chains: ReadonlyArray<MessageChainMeta | null | undefined>,
+): MessageChainMeta | undefined {
+  const valid = chains.filter(
+    (c): c is MessageChainMeta =>
+      Boolean(c && typeof c.chainId === 'string' && c.chainId.trim() && Array.isArray(c.path)),
+  )
+  if (valid.length === 0) return undefined
+
+  let strictest = valid[0]
+  for (let i = 1; i < valid.length; i++) {
+    const candidate = valid[i]
+    if (
+      candidate.hops > strictest.hops ||
+      (candidate.hops === strictest.hops && candidate.path.length > strictest.path.length)
+    ) {
+      strictest = candidate
+    }
+  }
+
+  const primaryKey = strictest.path.join('\u0000')
+  const seenPaths = new Set<string>([primaryKey])
+  const extraPaths: string[][] = []
+  for (const c of valid) {
+    const allPaths = [c.path, ...(c.coalescedPaths ?? [])]
+    for (const p of allPaths) {
+      if (!Array.isArray(p) || p.length === 0) continue
+      const key = p.join('\u0000')
+      if (!seenPaths.has(key)) {
+        seenPaths.add(key)
+        extraPaths.push([...p])
+      }
+    }
+  }
+
+  return {
+    chainId: strictest.chainId,
+    hops: strictest.hops,
+    path: [...strictest.path],
+    ...(extraPaths.length > 0 ? { coalescedPaths: extraPaths } : {}),
+  }
+}
+
+export function isBotTeamCardWakeItem(value: unknown): value is BotTeamCardWakeItem {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  return (
+    typeof rec.sourceKey === 'string' &&
+    rec.sourceKey.length > 0 &&
+    typeof rec.teamId === 'string' &&
+    rec.teamId.length > 0 &&
+    typeof rec.boardId === 'string' &&
+    typeof rec.cardId === 'string' &&
+    rec.cardId.length > 0 &&
+    typeof rec.eventType === 'string' &&
+    Array.isArray(rec.reasons) &&
+    typeof rec.at === 'number' &&
+    Boolean(rec.card && typeof rec.card === 'object') &&
+    Boolean(rec.change && typeof rec.change === 'object')
+  )
+}
+
+function truncateSingleLine(text: string, maxChars: number): string {
+  const cleaned = sanitizeTeamCardWakeText(text).replace(/\s+/g, ' ').trim()
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+function formatWakeActor(actor: BotTeamCardWakeActorSnapshot): string {
+  if (actor.kind === 'user') return actor.displayName || 'You'
+  if (actor.deleted) return `${actor.displayName} (deleted)`
+  return actor.mention ? `${actor.mention} (${actor.displayName})` : actor.displayName
+}
+
+function formatWakeLabelEntry(entry: BotTeamCardLabelSnapshot | string): string {
+  if (typeof entry === 'string') return entry
+  return `${entry.name} (${entry.color})`
+}
+
+function formatWakeAssigneeEntry(entry: BotTeamCardWakeAssigneeSnapshot): string {
+  return entry.deleted ? `${entry.displayName} (deleted)` : entry.mention
+}
+
+export function formatTeamCardWatchOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
+  if (items.length === 0) return 'Card watch'
+  const uniqueCards = new Set(items.map((i) => i.cardId))
+  if (items.length === 1) {
+    return `Card watch: ${truncateSingleLine(items[0].cardTitle || items[0].cardId, 60)}`
+  }
+  if (uniqueCards.size === 1) {
+    const title = truncateSingleLine(items[items.length - 1].cardTitle || items[0].cardId, 48)
+    return `Card watch: ${title} (${items.length} updates)`
+  }
+  return `Card watch (${items.length} updates across ${uniqueCards.size} cards)`
+}
+
+function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
+  lines: string[]
+  truncatedDetails: boolean
+} {
+  let truncatedDetails = false
+  const seqTag = item.teamEventSeq !== null ? `#${item.teamEventSeq}` : item.sourceKey
+  const reasonsTag = item.reasons.length > 0 ? item.reasons.join(', ') : 'watch'
+  const lines: string[] = [
+    `- Event: \`${item.eventType}\` (${seqTag}, reason: ${reasonsTag}) at ${new Date(item.at).toISOString()}`,
+    `- Actor: ${formatWakeActor(item.actor)}`,
+    `- Board: "${truncateSingleLine(item.boardName, 80)}" [\`${item.boardId}\`] · Column: "${truncateSingleLine(item.card.columnName, 80)}" [\`${item.card.columnId}\`]`,
+    `- Card snapshot: "${truncateSingleLine(item.card.title, 120)}" [\`${item.card.cardId}\`] (v${item.card.version}${item.card.archived ? ', archived' : ''})`,
+  ]
+  if (item.card.labels.length > 0) {
+    lines.push(`- Labels: ${item.card.labels.map(formatWakeLabelEntry).join(', ')}`)
+  } else {
+    lines.push('- Labels: none')
+  }
+  if (item.card.assignees.length > 0) {
+    lines.push(`- Assignees: ${item.card.assignees.map(formatWakeAssigneeEntry).join(', ')}`)
+  } else {
+    lines.push('- Assignees: none')
+  }
+  lines.push(`- Summary: ${sanitizeTeamCardWakeText(item.change.summary)}`)
+
+  if (item.change.titleDiff) {
+    lines.push(
+      `- Title diff: "${truncateSingleLine(item.change.titleDiff.old, 120)}" -> "${truncateSingleLine(item.change.titleDiff.new, 120)}"`,
+    )
+  }
+  if (item.change.descriptionDiff) {
+    if (item.change.descriptionDiff.truncated) truncatedDetails = true
+    lines.push(
+      `- Description old preview: ${item.change.descriptionDiff.oldPreview ? sanitizeTeamCardWakeText(item.change.descriptionDiff.oldPreview) : '(empty)'}`,
+    )
+    lines.push(
+      `- Description new preview: ${item.change.descriptionDiff.newPreview ? sanitizeTeamCardWakeText(item.change.descriptionDiff.newPreview) : '(empty)'}`,
+    )
+  }
+  if (item.change.labelsDiff) {
+    if (item.change.labelsDiff.added.length > 0) {
+      lines.push(
+        `- Labels added: ${item.change.labelsDiff.added.map(formatWakeLabelEntry).join(', ')}`,
+      )
+    }
+    if (item.change.labelsDiff.removed.length > 0) {
+      lines.push(
+        `- Labels removed: ${item.change.labelsDiff.removed.map(formatWakeLabelEntry).join(', ')}`,
+      )
+    }
+  }
+  if (item.change.assigneesDiff) {
+    if (item.change.assigneesDiff.added.length > 0) {
+      lines.push(
+        `- Assignees added: ${item.change.assigneesDiff.added.map(formatWakeAssigneeEntry).join(', ')}`,
+      )
+    }
+    if (item.change.assigneesDiff.removed.length > 0) {
+      lines.push(
+        `- Assignees removed: ${item.change.assigneesDiff.removed.map(formatWakeAssigneeEntry).join(', ')}`,
+      )
+    }
+  }
+  if (item.change.move) {
+    lines.push(
+      `- Move: "${truncateSingleLine(item.change.move.fromColumnName, 80)}" [\`${item.change.move.fromColumnId}\`] -> "${truncateSingleLine(item.change.move.toColumnName, 80)}" [\`${item.change.move.toColumnId}\`]`,
+    )
+  }
+  if (item.change.comment) {
+    if (item.change.comment.truncated) truncatedDetails = true
+    lines.push(
+      `- Comment [\`${item.change.comment.commentId}\`] by ${formatWakeActor(item.actor)}:\n  ${sanitizeTeamCardWakeText(item.change.comment.body).replace(/\n/g, '\n  ')}`,
+    )
+  }
+
+  return { lines, truncatedDetails }
+}
+
+const TRUNCATION_POINTER_NOTE =
+  '\n\n[truncated — call `get_team_card` or `get_team_card_history` to inspect full card details and history]'
+
+/**
+ * Format one or more coalesced Team Card watcher notifications in ascending
+ * sequence/creation order into a bounded wake prompt (≤ `MAX_TEAM_CARD_WAKE_CHARS`).
+ */
+export function formatTeamCardWatchWakeMessage(
+  items: readonly BotTeamCardWakeItem[],
+  maxChars = MAX_TEAM_CARD_WAKE_CHARS,
+): string {
+  if (items.length === 0) return ''
+  const ordered = [...items].sort((a, b) => {
+    const seqA = a.teamEventSeq ?? Number.MAX_SAFE_INTEGER
+    const seqB = b.teamEventSeq ?? Number.MAX_SAFE_INTEGER
+    return seqA - seqB || a.at - b.at || compareBinaryString(a.sourceKey, b.sourceKey)
+  })
+
+  let anyTruncatedDetails = false
+  let raw: string
+
+  if (ordered.length === 1) {
+    const item = ordered[0]
+    const { lines, truncatedDetails } = formatSingleCardWakeBlock(item)
+    anyTruncatedDetails = truncatedDetails
+    raw = [
+      `Watched team card updated: "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`,
+      '',
+      ...lines,
+    ].join('\n')
+  } else {
+    const uniqueCards = new Set(ordered.map((i) => i.cardId))
+    const header =
+      uniqueCards.size === 1
+        ? `${ordered.length} watched card updates on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
+        : `${ordered.length} watched team card updates across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
+
+    const sections = ordered.map((item, idx) => {
+      const { lines, truncatedDetails } = formatSingleCardWakeBlock(item)
+      if (truncatedDetails) anyTruncatedDetails = true
+      return `### ${idx + 1}. "${truncateSingleLine(item.card.title, 100)}" [\`${item.cardId}\`] — \`${item.eventType}\`\n${lines.join('\n')}`
+    })
+    raw = `${header}\n\n${sections.join('\n\n')}`
+  }
+
+  const sanitized = sanitizeTeamCardWakeText(raw)
+  const detailHint = anyTruncatedDetails
+    ? '\n\nNote: Some details were truncated. Call `get_team_card` or `get_team_card_history` for the full text.'
+    : ''
+
+  const withHint = `${sanitized}${detailHint}`
+  if (withHint.length <= maxChars) {
+    return withHint
+  }
+
+  const sliceBudget = Math.max(1, maxChars - TRUNCATION_POINTER_NOTE.length)
+  return `${sanitized.slice(0, sliceBudget).trimEnd()}${TRUNCATION_POINTER_NOTE}`
 }

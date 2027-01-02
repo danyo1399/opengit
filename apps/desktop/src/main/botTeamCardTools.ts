@@ -1,10 +1,10 @@
 /**
- * 20 verb-first Team Cards / Boards bot tools registered identically into:
+ * 22 verb-first Team Cards / Boards bot tools registered identically into:
  * - per-session Pi `BotToolRegistry`, and
  * - workspace `sharedCatalog` (exposed to CLI-backed bots via the MCP bridge).
  *
  * Actor identity is derived strictly from `ctx.botId` (never from tool args).
- * All 20 tools use `category: 'communication'`, `scope: 'bot'`, `botEligible: true`,
+ * All 22 tools use `category: 'communication'`, `scope: 'bot'`, `botEligible: true`,
  * `workflowEligible: false`, and `approval: 'none'`.
  */
 import {
@@ -30,6 +30,7 @@ import {
   type BotTeamCardDetail,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardWatcher,
 } from '../shared/botCards'
 import type { BotTeamCardsService } from './botTeamCards'
 import type { BotTool, BotToolContext, BotToolRegistry, BotToolResult } from './botToolRegistry'
@@ -87,6 +88,10 @@ function formatAssigneeChip(a: ProjectedTeamCardAssignee): string {
   return a.deleted ? `${a.displayName} (deleted)` : `${a.mention} (${a.displayName})`
 }
 
+function formatWatcherChip(w: ProjectedTeamCardWatcher): string {
+  return w.deleted ? `${w.displayName} (deleted)` : `${w.mention} (${w.displayName})`
+}
+
 function formatCardSummaryLine(card: BotTeamCardSummary): string {
   const parts: string[] = [`- [${card.id}] "${card.title}" (v${card.version})`]
   if (card.archived) parts.push('[archived]')
@@ -96,6 +101,11 @@ function formatCardSummaryLine(card: BotTeamCardSummary): string {
   }
   if (card.assignees.length > 0) {
     parts.push(`assignees: ${card.assignees.map(formatAssigneeChip).join(', ')}`)
+  }
+  if (card.watchers.length > 0) {
+    parts.push(
+      `${card.watchers.length} watcher${card.watchers.length === 1 ? '' : 's'}${card.isWatching ? ' (watching)' : ''}`,
+    )
   }
   if (card.commentCount > 0) {
     parts.push(`${card.commentCount} comment${card.commentCount === 1 ? '' : 's'}`)
@@ -163,6 +173,11 @@ function formatCardDetailText(card: BotTeamCardDetail): string {
   if (card.assignees.length > 0) {
     lines.push(
       `Assignees: ${card.assignees.map((a) => `${formatAssigneeChip(a)} [${a.botId}]`).join(', ')}`,
+    )
+  }
+  if (card.watchers.length > 0) {
+    lines.push(
+      `Watchers (${card.watchers.length}${card.isWatching ? ', you are watching' : ''}): ${card.watchers.map((w) => `${formatWatcherChip(w)} [${w.botId}]`).join(', ')}`,
     )
   }
   if (card.description) {
@@ -1430,7 +1445,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     workflowEligible: false,
     promptSnippet: 'Append a Markdown comment to a team card',
     description:
-      `Append a Markdown comment (≤${BOT_CARD_COMMENT_MAX_BYTES} bytes) to a card in your team’s Cards app. Does not post to team chat or wake other bots. Accepts optional expectedVersion.`,
+      `Append a Markdown comment (≤${BOT_CARD_COMMENT_MAX_BYTES} bytes) to a card in your team’s Cards app. Does not post to team chat; wakes other bots watching the card. Accepts optional expectedVersion.`,
     parameters: {
       type: 'object',
       properties: {
@@ -1467,6 +1482,82 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
   }
 
+  const watchTeamCardTool: BotTool = {
+    name: 'watch_team_card',
+    label: 'Watch team card',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Subscribe to durable inbox wake notifications for changes on a team card',
+    description:
+      'Subscribe to watch an active card on an active board in your team’s Cards app. You will receive durable self-suppressed inbox wakes whenever another team member or the user updates, moves, archives, restores, or comments on the card. Idempotent if already watching; rejects archived cards or archived boards.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Card ID to watch.' },
+      },
+      required: ['cardId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return `watch_team_card ${typeof p.cardId === 'string' ? p.cardId : ''}`.trim()
+    },
+    handler(ctx, args) {
+      return runBotTool(ctx, () => {
+        const p = parseArgsObject(args, ['cardId'])
+        const result = teamCards.watchCard(botCaller(ctx), requireStringArg(p, 'cardId'))
+        const verb = result.changed ? 'Now watching' : 'Already watching'
+        return {
+          text: `${verb} card "${result.card.title}" [${result.card.id}] (${result.card.watchers.length} watcher${result.card.watchers.length === 1 ? '' : 's'}).`,
+          details: result as unknown as Record<string, unknown>,
+        }
+      })
+    },
+  }
+
+  const unwatchTeamCardTool: BotTool = {
+    name: 'unwatch_team_card',
+    label: 'Unwatch team card',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Unsubscribe from inbox wake notifications for a team card',
+    description:
+      'Unsubscribe from watching a card in your team’s Cards app so future changes no longer wake you. Allowed on both active and archived cards/boards; idempotent if not currently watching.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Card ID to unwatch.' },
+      },
+      required: ['cardId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return `unwatch_team_card ${typeof p.cardId === 'string' ? p.cardId : ''}`.trim()
+    },
+    handler(ctx, args) {
+      return runBotTool(ctx, () => {
+        const p = parseArgsObject(args, ['cardId'])
+        const result = teamCards.unwatchCard(botCaller(ctx), requireStringArg(p, 'cardId'))
+        const verb = result.changed ? 'Stopped watching' : 'Not watching'
+        return {
+          text: `${verb} card "${result.card.title}" [${result.card.id}] (${result.card.watchers.length} watcher${result.card.watchers.length === 1 ? '' : 's'}).`,
+          details: result as unknown as Record<string, unknown>,
+        }
+      })
+    },
+  }
+
   return [
     listTeamBoardsTool,
     getTeamBoardTool,
@@ -1488,10 +1579,12 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     moveTeamCardTool,
     setTeamCardArchivedTool,
     addTeamCardCommentTool,
+    watchTeamCardTool,
+    unwatchTeamCardTool,
   ]
 }
 
-/** Register all 20 Team Cards bot tools into a `BotToolRegistry` or workspace `ToolCatalog`. */
+/** Register all 22 Team Cards bot tools into a `BotToolRegistry` or workspace `ToolCatalog`. */
 export function registerTeamCardBotTools(
   registry: BotToolRegistry,
   options: RegisterTeamCardBotToolsOptions,

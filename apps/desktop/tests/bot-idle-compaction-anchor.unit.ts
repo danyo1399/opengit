@@ -422,8 +422,8 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
 
     const migrated = openBotsDb(dbPath)
     cleanups.push(() => migrated.close())
-    expect(BOTS_SCHEMA_VERSION).toBe(40)
-    expect(migrated.getSchemaVersion()).toBe(40)
+    expect(BOTS_SCHEMA_VERSION).toBe(41)
+    expect(migrated.getSchemaVersion()).toBe(41)
 
     const active = migrated.getBot('bot-aaaaaaaaaa')
     const fresh = migrated.getBot('bot-bbbbbbbbbb')

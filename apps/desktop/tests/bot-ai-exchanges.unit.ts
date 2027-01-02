@@ -329,7 +329,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(40)
+    expect(BOTS_SCHEMA_VERSION).toBe(41)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -1572,7 +1572,7 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(40)
+    expect(db.getSchemaVersion()).toBe(41)
     expect(db.getAiExchange('legacy-v38')?.httpHeaders).toBeNull()
     expect('httpHeaders' in db.listAiExchangeSummaries()[0]).toBe(false)
 

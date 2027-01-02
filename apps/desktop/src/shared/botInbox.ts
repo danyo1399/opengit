@@ -18,6 +18,7 @@ import type {
   MessageQuote,
 } from './agentChat'
 import { CLI_AGENT_WATCH_ORIGIN_SOURCE, type CliAgentWatchWakeItem } from './cliAgentWatches'
+import { TEAM_CARD_WATCH_ORIGIN_SOURCE, type BotTeamCardWakeItem } from './botCards'
 import type { BotQueuedLineage } from './botMetrics'
 
 /** Durable queue name in `opengit.sqlite` (`queue_messages.queue`). */
@@ -39,7 +40,14 @@ export function parseBotInboxPartitionKey(partitionKey: string | null | undefine
 }
 
 /** High-level classification of inbound prompts unified through `bot.inbox`. */
-export type BotInboxPromptKind = 'user' | 'bot' | 'routine' | 'background-job' | 'cli-agent-watch' | 'system'
+export type BotInboxPromptKind =
+  | 'user'
+  | 'bot'
+  | 'routine'
+  | 'background-job'
+  | 'cli-agent-watch'
+  | 'team-card-watch'
+  | 'system'
 
 /**
  * Structured reference to an attachment carried by a queued inbox prompt.
@@ -135,6 +143,8 @@ export interface BotInboxItem {
   backgroundJobCompletions?: BotInboxBackgroundWakeItem[]
   /** Coalesced CLI agent watch wake events when `kind === 'cli-agent-watch'`. */
   cliAgentWatchEvents?: CliAgentWatchWakeItem[]
+  /** Coalesced Team Card watcher/mention/reminder wake events when `kind === 'team-card-watch'`. */
+  teamCardWatchEvents?: BotTeamCardWakeItem[]
   /** Coalesced informational team member settle wake entries when `origin.source === 'team-settle'`. */
   teamSettleEvents?: BotInboxTeamSettleItem[]
   /** Correlation/causation lineage preserved across durable inbox queuing and restarts (metrics metadata only). */
@@ -173,6 +183,7 @@ export function isBotInboxItem(value: unknown): value is BotInboxItem {
     rec.kind !== 'routine' &&
     rec.kind !== 'background-job' &&
     rec.kind !== 'cli-agent-watch' &&
+    rec.kind !== 'team-card-watch' &&
     rec.kind !== 'system'
   ) {
     return false
@@ -301,6 +312,7 @@ export function inboxPromptKindFromOrigin(origin?: MessageOrigin): BotInboxPromp
   if (origin.source === 'routine') return 'routine'
   if (origin.source === 'background-job') return 'background-job'
   if (origin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE) return 'cli-agent-watch'
+  if (origin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE) return 'team-card-watch'
   return 'system'
 }
 
@@ -323,6 +335,9 @@ export function formatQueuedOriginLabel(origin?: MessageOrigin): string {
   }
   if (origin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE) {
     return origin.label?.trim() || 'CLI agent'
+  }
+  if (origin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE) {
+    return origin.label?.trim() || 'Card watch'
   }
   return origin.label?.trim() || 'System'
 }

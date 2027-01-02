@@ -3927,6 +3927,15 @@ export function renderBotTurnInstructions(
           'Follow the outcome-specific next steps in the wake message: act directly on the final assistant response when completed, inform the user (or stop) when waiting on interactive approval (do not use `send_cli_agent_message` to answer approval prompts), surface failures without silently retrying, inspect/resume ended sessions if appropriate, or inspect / re-register `watch_cli_agent` on timeout instead of polling `wait_cli_agent`. Only call `read_cli_agent_messages` when you need full transcript or debugging details.',
         ].join('\n'),
       )
+    } else if (bot.activeSystemOrigin.source === 'team-card-watch') {
+      sections.push(
+        [
+          '## Active turn: team card watcher notification (informational)',
+          'This is an informational card watcher notification with NO `respond_to_team_message` obligation.',
+          'Review the card snapshot and change details in the wake message. Call `get_team_card` or `get_team_card_history` only if you need full description, comments, or truncated details.',
+          'Act on the change cleanly or finish normally without unnecessary follow-up edits or team messages.',
+        ].join('\n'),
+      )
     } else if (bot.activeSystemOrigin.source === 'routine') {
       sections.push(
         [

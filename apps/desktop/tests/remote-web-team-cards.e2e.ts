@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createBotsApi } from '../src/main/bots'
-import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import { createEventBus } from '../src/main/events'
 import { createPiBackend } from '../src/main/piBackend'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
@@ -42,10 +42,11 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
           chatDisabledModels: [],
         },
       })
+      const sharedCatalog = new BotToolRegistry()
       const botsMgr = createBotsApi({
         backend,
         dataDir: () => dataDir,
-        toolCatalog: new BotToolRegistry(),
+        toolCatalog: sharedCatalog,
         eventBus,
       })
       cleanups.push(() => botsMgr.shutdown())
@@ -464,6 +465,84 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       await expect
         .poll(async () => await page.getByTestId('boards-card').count())
         .toBeGreaterThanOrEqual(2)
+
+      // 5f. Card watchers live SSE sync & read-only roster (#246)
+      const syncCardId = await page
+        .getByTestId('boards-card')
+        .filter({ hasText: 'Verify SSE live sync' })
+        .getAttribute('data-card-id')
+      expect(syncCardId).toMatch(/^crd-/)
+
+      await page
+        .getByTestId('boards-card')
+        .filter({ hasText: 'Verify SSE live sync' })
+        .getByTestId('boards-card-open-btn')
+        .click()
+      const rwWatchDialog = page.getByTestId('card-detail-dialog')
+      await rwWatchDialog.waitFor()
+      await rwWatchDialog.getByTestId('card-detail-watchers').filter({ hasText: 'No watchers' }).waitFor()
+      expect(await rwWatchDialog.getByTestId('card-detail-watchers').locator('button').count()).toBe(0)
+
+      // Invoke real watch_team_card tool registered in sharedCatalog for sub-bot -> SSE updates open Card Detail & card face live!
+      const watchToolEntry = sharedCatalog.get('watch_team_card')
+      expect(watchToolEntry?.kind).toBe('custom')
+      if (watchToolEntry?.kind === 'custom') {
+        const res = await watchToolEntry.tool.handler(
+          {
+            actor: { kind: 'bot', botId: 'sub-worker-rw' },
+            botId: 'sub-worker-rw',
+            profileIdentity: defaultBotProfileIdentity(),
+            emit: () => {},
+          },
+          { cardId: syncCardId! },
+        )
+        expect(res.isError).toBeUndefined()
+      }
+
+      await rwWatchDialog.getByTestId('card-detail-watchers').filter({ hasText: 'Watchers (1)' }).waitFor()
+      await rwWatchDialog.getByTestId('card-detail-watcher-pill').filter({ hasText: '@rw-worker' }).waitFor()
+
+      // Verify REST GET /api/bots/:botId/cards/:cardId exposes watchers & isWatching: false for owner
+      const watchRestRes = await restCall('GET', `/api/bots/${leader.id}/cards/${syncCardId}`)
+      expect(watchRestRes.status).toBe(200)
+      expect(watchRestRes.json.isWatching).toBe(false)
+      expect(watchRestRes.json.watchers).toEqual([
+        expect.objectContaining({ botId: 'sub-worker-rw', mention: '@rw-worker', deleted: false }),
+      ])
+
+      await rwWatchDialog.getByTestId('card-detail-close-btn').click()
+      await page
+        .getByTestId('boards-card')
+        .filter({ hasText: 'Verify SSE live sync' })
+        .getByTestId('card-watcher-count')
+        .filter({ hasText: '1' })
+        .waitFor()
+
+      // Unwatch via real unwatch_team_card tool -> SSE clears card face watcher count live!
+      const unwatchToolEntry = sharedCatalog.get('unwatch_team_card')
+      expect(unwatchToolEntry?.kind).toBe('custom')
+      if (unwatchToolEntry?.kind === 'custom') {
+        const res = await unwatchToolEntry.tool.handler(
+          {
+            actor: { kind: 'bot', botId: 'sub-worker-rw' },
+            botId: 'sub-worker-rw',
+            profileIdentity: defaultBotProfileIdentity(),
+            emit: () => {},
+          },
+          { cardId: syncCardId! },
+        )
+        expect(res.isError).toBeUndefined()
+      }
+      await expect
+        .poll(
+          async () =>
+            await page
+              .getByTestId('boards-card')
+              .filter({ hasText: 'Verify SSE live sync' })
+              .getByTestId('card-watcher-count')
+              .count(),
+        )
+        .toBe(0)
 
       expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
 

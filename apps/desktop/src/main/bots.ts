@@ -6,7 +6,7 @@
  * At most one live agent session runs per bot, created lazily on its first message
  * with the bot ID linked as the pi SDK session ID.
  */
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { generateSlug as generateCoolnameSlug } from './coolname'
@@ -300,6 +300,15 @@ import {
   formatCliAgentWatchWakeMessage,
   type CliAgentWatchWakeItem,
 } from '../shared/cliAgentWatches'
+import {
+  TEAM_CARD_WATCH_ORIGIN_SOURCE,
+  compareBinaryString,
+  formatTeamCardWatchOriginLabel,
+  formatTeamCardWatchWakeMessage,
+  mergeCardNotificationReasons,
+  selectStrictestChainMeta,
+  type BotTeamCardWakeItem,
+} from '../shared/botCards'
 import {
   formatBackgroundJobWakeMessage,
   type BotBackgroundWakeItem,
@@ -964,6 +973,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     keptQueued: number
     pruned: number
   }
+  /** Drain and reconcile pending durable Team Card notification outbox rows into `bot.inbox`. */
+  reconcileTeamCardNotifications: () => Promise<{
+    recipients: number
+    delivered: number
+    dropped: number
+  }>
   /** Read the current profile-level user context (`{ name, timezone, aboutMe }`). */
   getUserContext: () => UserContextSettings
   /** Read the current profile-level bot message collapse line threshold (`0` = unlimited). */
@@ -2182,6 +2197,51 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           error,
         })
       }
+    },
+    getBotTurnContext: (botId) => {
+      const live = resolvedLive.get(botId.trim())
+      if (!live || live.disposed) return null
+      return {
+        activeChain: live.activeChain ?? null,
+        activeLineage: live.activeLineage ?? null,
+      }
+    },
+    evaluateWatcherChain: ({ actorBotId, recipientBotId, activeChain }) =>
+      communicationGuard.evaluateChainOnly({
+        senderBotId: actorBotId,
+        targetBotId: recipientBotId,
+        activeChain,
+        allowDirectContinuation: false,
+      }),
+    onNotificationsSuppressed: (suppressed) => {
+      const ts = now()
+      for (const item of suppressed) {
+        log.warn('team card watcher wake suppressed by loop guard', {
+          teamId: item.teamId,
+          boardId: item.boardId,
+          cardId: item.cardId,
+          eventSeq: item.eventSeq,
+          eventType: item.eventType,
+          actorBotId: item.actorBotId,
+          recipientBotId: item.recipientBotId,
+          code: item.code,
+          reason: item.reason,
+        })
+        recordActivity({
+          scope: 'bot',
+          botId: item.actorBotId,
+          repoPath: null,
+          at: ts,
+          label: `Card watcher wake suppressed (${item.code})`,
+          detail: `card ${item.cardId} #${item.eventSeq} -> ${item.recipientBotId}: ${item.reason}`,
+          durationMs: 0,
+          ok: false,
+          error: item.reason,
+        })
+      }
+    },
+    onNotificationsEnqueued: (recipientBotIds) => {
+      scheduleTeamCardOutboxDrain(recipientBotIds)
     },
   })
 
@@ -4460,6 +4520,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       fallbackTrigger = 'cli_agent_watch'
       const firstWatch = item.cliAgentWatchEvents?.[0]
       if (firstWatch) fallbackRef = `watch:${firstWatch.watchId}/agent:${firstWatch.cliAgentId}`
+    } else if (item.kind === 'team-card-watch' || origin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE) {
+      fallbackCause = 'team_card_watch'
+      fallbackTrigger = 'team_card_watch'
+      const firstCardWatch = item.teamCardWatchEvents?.[0]
+      if (firstCardWatch) {
+        fallbackRef = `card:${firstCardWatch.cardId}/evt:${firstCardWatch.teamEventSeq ?? firstCardWatch.sourceKey}`
+      }
     } else if (origin.source === 'team-settle' || origin.source === 'channel-settle' || origin.source === 'sub-bot-settle') {
       fallbackCause = 'sub_bot_settle'
     }
@@ -7975,6 +8042,315 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function mergeTeamCardWakeItems(
+    existing: readonly BotTeamCardWakeItem[],
+    incoming: readonly BotTeamCardWakeItem[],
+  ): BotTeamCardWakeItem[] {
+    const byKey = new Map<string, BotTeamCardWakeItem>()
+    for (const item of [...existing, ...incoming]) {
+      const key = `${item.teamId}:${item.sourceKey}`
+      const prev = byKey.get(key)
+      if (!prev) {
+        byKey.set(key, {
+          ...item,
+          reasons: mergeCardNotificationReasons(item.reasons),
+        })
+      } else {
+        const mergedReasons = mergeCardNotificationReasons(prev.reasons, item.reasons)
+        const strictestChain = selectStrictestChainMeta([prev.chain, item.chain])
+        byKey.set(key, {
+          ...prev,
+          ...item,
+          reasons: mergedReasons,
+          ...(strictestChain ? { chain: strictestChain } : {}),
+          ...(prev.lineage || item.lineage ? { lineage: prev.lineage ?? item.lineage } : {}),
+        })
+      }
+    }
+    return [...byKey.values()].sort((a, b) => {
+      const seqA = a.teamEventSeq ?? Number.MAX_SAFE_INTEGER
+      const seqB = b.teamEventSeq ?? Number.MAX_SAFE_INTEGER
+      return seqA - seqB || a.at - b.at || compareBinaryString(a.sourceKey, b.sourceKey)
+    })
+  }
+
+  function buildTeamCardWakeCauseRef(items: readonly BotTeamCardWakeItem[]): string {
+    if (items.length === 1) {
+      const first = items[0]
+      return `card:${first.cardId}/evt:${first.teamEventSeq ?? first.sourceKey}`
+    }
+    return `cards:${items.map((i) => `${i.cardId}:${i.teamEventSeq ?? i.sourceKey}`).join(',')}`
+  }
+
+  function buildTeamCardWakeDedupeKey(botId: string, items: readonly BotTeamCardWakeItem[]): string {
+    const raw = items.map((i) => `${i.teamId}:${i.sourceKey}`).join('|')
+    if (raw.length <= 120) {
+      return `bot-inbox-team-card-watch:${botId}:${raw}`
+    }
+    const digest = createHash('sha256').update(raw).digest('hex').slice(0, 32)
+    return `bot-inbox-team-card-watch:${botId}:sha256:${digest}`
+  }
+
+  function tryCoalesceTeamCardWatchWakeInDurableInbox(
+    botId: string,
+    items: readonly BotTeamCardWakeItem[],
+  ): { coalesced: true; inboxId: string } | { coalesced: false } {
+    if (closed || items.length === 0) return { coalesced: false }
+    const queuedForBot = inboxQueues
+      .peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 200,
+      })
+      .filter(
+        (msg) =>
+          isBotInboxItem(msg.payload) &&
+          msg.payload.kind === 'team-card-watch' &&
+          Array.isArray(msg.payload.teamCardWatchEvents),
+      )
+
+    const existing = queuedForBot[0]
+    if (!existing) return { coalesced: false }
+
+    const updated = inboxQueues.updateQueuedMessage<BotInboxItem>(
+      BOT_INBOX_QUEUE_NAME,
+      existing.id,
+      (current) => {
+        if (!isBotInboxItem(current.payload) || !Array.isArray(current.payload.teamCardWatchEvents)) {
+          return null
+        }
+        const merged = mergeTeamCardWakeItems(current.payload.teamCardWatchEvents, items)
+        if (merged.length === 0) return null
+        const origin: MessageOrigin = {
+          kind: 'system',
+          source: TEAM_CARD_WATCH_ORIGIN_SOURCE,
+          label: formatTeamCardWatchOriginLabel(merged),
+          teamId: merged[0].teamId,
+        }
+        const text = formatTeamCardWatchWakeMessage(merged)
+        const strictestChain = selectStrictestChainMeta([
+          current.payload.chain,
+          ...merged.map((m) => m.chain),
+        ])
+        const mergedLineage =
+          current.payload.lineage ?? merged.find((item) => item.lineage)?.lineage
+        return {
+          payload: {
+            ...current.payload,
+            origin,
+            text,
+            teamCardWatchEvents: merged,
+            ...(strictestChain ? { chain: strictestChain } : {}),
+            ...(mergedLineage
+              ? {
+                  lineage: {
+                    ...mergedLineage,
+                    causeKind: 'team_card_watch',
+                    causeRef: sanitizeCauseRef(buildTeamCardWakeCauseRef(merged)),
+                  },
+                }
+              : {}),
+          },
+        }
+      },
+    )
+    if (!updated) return { coalesced: false }
+
+    const projected = projectInboxMessageToQueued(botId, updated, tryEnsureDb())
+    emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+    return { coalesced: true, inboxId: updated.id }
+  }
+
+  const teamCardOutboxInFlight = new Set<string>()
+  const teamCardOutboxDirty = new Set<string>()
+
+  async function reconcileTeamCardOutboxForBot(
+    botId: string,
+  ): Promise<{ delivered: number; dropped: number }> {
+    const trimmedBotId = botId.trim()
+    if (!trimmedBotId || closed) return { delivered: 0, dropped: 0 }
+    if (teamCardOutboxInFlight.has(trimmedBotId)) {
+      teamCardOutboxDirty.add(trimmedBotId)
+      return { delivered: 0, dropped: 0 }
+    }
+    teamCardOutboxInFlight.add(trimmedBotId)
+    let delivered = 0
+    let dropped = 0
+    try {
+      while (!closed) {
+        teamCardOutboxDirty.delete(trimmedBotId)
+        const store = tryEnsureDb()
+        if (!store || !inboxQueues.getCore()) {
+          // Leave rows pending in `bots.sqlite` for startup/later reconciliation.
+          break
+        }
+        const pending = store.teamCards.listPendingNotificationsForRecipient(trimmedBotId, 100)
+        if (pending.length === 0) break
+
+        const pendingIds = pending.map((row) => row.id)
+        const record = store.getBot(trimmedBotId)
+        if (!record || deletingBots.has(trimmedBotId)) {
+          dropped += store.teamCards.markNotificationsDropped(
+            pendingIds,
+            `Bot "${trimmedBotId}" no longer exists.`,
+            now(),
+          )
+          continue
+        }
+
+        const { models, defaultModel, cliHarnesses } = await currentModels()
+        if (closed) break
+        const freshStore = tryEnsureDb()
+        if (!freshStore || !inboxQueues.getCore()) break
+        const freshRecord = freshStore.getBot(trimmedBotId)
+        if (!freshRecord || deletingBots.has(trimmedBotId)) {
+          dropped += freshStore.teamCards.markNotificationsDropped(
+            pendingIds,
+            `Bot "${trimmedBotId}" no longer exists.`,
+            now(),
+          )
+          continue
+        }
+
+        const resolvedModel = resolveModelForRecord(freshRecord, models, defaultModel, cliHarnesses)
+        if (!resolvedModel) {
+          const reason =
+            freshRecord.backend === 'cli-agent'
+              ? (resolveCliHarnessInfoForRecord(freshRecord, cliHarnesses).reason ??
+                `Bot "${freshRecord.name}" CLI harness is unavailable.`)
+              : `Bot "${freshRecord.name}" has no AI model configured.`
+          dropped += freshStore.teamCards.markNotificationsDropped(pendingIds, reason, now())
+          continue
+        }
+
+        const items = mergeTeamCardWakeItems([], pending.map((row) => row.payload))
+        if (items.length === 0) {
+          dropped += freshStore.teamCards.markNotificationsDropped(
+            pendingIds,
+            'Empty card notification batch.',
+            now(),
+          )
+          continue
+        }
+
+        // Coalesce into an already-queued `team-card-watch` inbox item if one is waiting
+        // behind an active turn, compaction, or future disabled-bot gate.
+        const coalesced = tryCoalesceTeamCardWatchWakeInDurableInbox(trimmedBotId, items)
+        if (coalesced.coalesced) {
+          delivered += freshStore.teamCards.markNotificationsDelivered(
+            pendingIds,
+            coalesced.inboxId,
+            now(),
+          )
+          if (pending.length < 100 && !teamCardOutboxDirty.has(trimmedBotId)) break
+          continue
+        }
+
+        const origin: MessageOrigin = {
+          kind: 'system',
+          source: TEAM_CARD_WATCH_ORIGIN_SOURCE,
+          label: formatTeamCardWatchOriginLabel(items),
+          teamId: items[0].teamId,
+        }
+        const text = formatTeamCardWatchWakeMessage(items)
+        const strictestChain = selectStrictestChainMeta(items.map((item) => item.chain))
+        const primaryLineage = items.find((item) => item.lineage)?.lineage
+        const wakeLineage: BotQueuedLineage | undefined = primaryLineage
+          ? {
+              ...primaryLineage,
+              causeKind: 'team_card_watch',
+              causeRef: sanitizeCauseRef(buildTeamCardWakeCauseRef(items)),
+            }
+          : undefined
+
+        const inboxItem: BotInboxItem = {
+          version: BOT_INBOX_PAYLOAD_VERSION,
+          botId: trimmedBotId,
+          kind: 'team-card-watch',
+          text,
+          origin,
+          teamCardWatchEvents: items,
+          ...(strictestChain ? { chain: strictestChain } : {}),
+          ...(wakeLineage ? { lineage: wakeLineage } : {}),
+          createdAt: now(),
+        }
+        const dedupeKey = buildTeamCardWakeDedupeKey(trimmedBotId, items)
+
+        let markedCount = 0
+        try {
+          const delivery = await enqueueInboxItemAndMaybeDispatch(trimmedBotId, inboxItem, {
+            dedupeKey,
+            allowQueueWhenBusy: true,
+            onEnqueued: (inboxId) => {
+              markedCount +=
+                tryEnsureDb()?.teamCards.markNotificationsDelivered(pendingIds, inboxId, now()) ?? 0
+            },
+          })
+          // Idempotent fallback if `onEnqueued` did not mark all rows.
+          markedCount +=
+            tryEnsureDb()?.teamCards.markNotificationsDelivered(
+              pendingIds,
+              delivery.inboxId,
+              now(),
+            ) ?? 0
+          delivered += markedCount
+        } catch (error) {
+          // Leave outbox rows `pending` for retry on transient `opengit.sqlite` / shutdown errors.
+          log.warn('failed to bridge team card watcher outbox rows to bot.inbox', {
+            botId: trimmedBotId,
+            count: pendingIds.length,
+            error,
+          })
+          break
+        }
+
+        if (pending.length < 100 && !teamCardOutboxDirty.has(trimmedBotId)) break
+      }
+    } finally {
+      teamCardOutboxInFlight.delete(trimmedBotId)
+      if (!closed && teamCardOutboxDirty.has(trimmedBotId)) {
+        teamCardOutboxDirty.delete(trimmedBotId)
+        scheduleTeamCardOutboxDrain([trimmedBotId])
+      }
+    }
+    return { delivered, dropped }
+  }
+
+  function scheduleTeamCardOutboxDrain(recipientBotIds: readonly string[]): void {
+    if (closed || recipientBotIds.length === 0) return
+    const unique = [...new Set(recipientBotIds.map((id) => id.trim()).filter(Boolean))]
+    for (const recipientId of unique) {
+      void trackBackgroundTask(
+        reconcileTeamCardOutboxForBot(recipientId).catch((error: unknown) => {
+          log.warn('team card outbox drain failed', { botId: recipientId, error })
+        }),
+        recipientId,
+      )
+    }
+  }
+
+  async function reconcileTeamCardNotifications(): Promise<{
+    recipients: number
+    delivered: number
+    dropped: number
+  }> {
+    if (closed) return { recipients: 0, delivered: 0, dropped: 0 }
+    const store = tryEnsureDb()
+    if (!store || !inboxQueues.getCore()) {
+      return { recipients: 0, delivered: 0, dropped: 0 }
+    }
+    const recipients = store.teamCards.listPendingNotificationRecipients()
+    let delivered = 0
+    let dropped = 0
+    for (const recipientId of recipients) {
+      if (closed) break
+      const res = await reconcileTeamCardOutboxForBot(recipientId)
+      delivered += res.delivered
+      dropped += res.dropped
+    }
+    return { recipients: recipients.length, delivered, dropped }
+  }
+
   function hasQueuedRoutinePrompt(botId: string, routineId: string): boolean {
     const messages = listDurableInboxMessagesForBot(botId)
     return messages.some((msg) => {
@@ -10422,7 +10798,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit(session, { type: 'queued_removed', id: delivered.inboxId })
       const currentIsBudgetExemptSystem =
         session.activeOrigin?.kind === 'system' &&
-        (session.activeOrigin.source === 'routine' || session.activeOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE)
+        (session.activeOrigin.source === 'routine' ||
+          session.activeOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE ||
+          session.activeOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE)
       const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
       const deliveredExternal = delivered.item.origin?.kind === 'bot' || delivered.item.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
@@ -10553,8 +10931,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const isRoutineOrigin = settledOrigin?.kind === 'system' && settledOrigin.source === 'routine'
       const isWatchOrigin =
         settledOrigin?.kind === 'system' && settledOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE
+      const isTeamCardWatchOrigin =
+        settledOrigin?.kind === 'system' && settledOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE
       if (
-        (settledOrigin?.kind === 'bot' || (settledOrigin?.kind === 'system' && !isRoutineOrigin && !isWatchOrigin)) &&
+        (settledOrigin?.kind === 'bot' ||
+          (settledOrigin?.kind === 'system' && !isRoutineOrigin && !isWatchOrigin && !isTeamCardWatchOrigin)) &&
         !event.aborted
       ) {
         const turnTokens =
@@ -12933,6 +13314,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })
         }
 
+        const prevTeamCardSeq =
+          !isRootBot && existing.parentBotId && !closed && db
+            ? store.teamCards.getLatestSeq(existing.parentBotId)
+            : 0
+
         const homeDir = botHomeDir(botId)
         await withAgentsMdLock(botId, async () => {
           if (closed || !db) return
@@ -12941,6 +13327,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           compactionAttemptedAnchorByBot.delete(botId)
           pendingCacheMarkersByBot.delete(botId)
         })
+
+        // Emit live Team Cards events for any `card.watch_removed` cleanup events appended during sub-bot deletion.
+        if (!isRootBot && existing.parentBotId && !closed && db && !deletingBots.has(existing.parentBotId)) {
+          try {
+            const watchRemovedEvents = store.teamCards.listEventsAfterSeq(
+              existing.parentBotId,
+              prevTeamCardSeq,
+            )
+            for (const ev of watchRemovedEvents) {
+              if (ev.type !== 'card.watch_removed') continue
+              emitAppEvent('bots:team-cards', {
+                teamId: ev.teamId,
+                seq: ev.seq,
+                type: ev.type,
+                boardId: ev.boardId,
+                cardId: ev.cardId,
+                at: ev.at,
+              })
+            }
+          } catch (error) {
+            log.debug('failed to emit bots:team-cards watch cleanup events after sub-bot deletion', {
+              botId: existing.id,
+              teamId: existing.parentBotId,
+              error,
+            })
+          }
+        }
 
         // Deleting an individual team member appends `bot.left` to its leader's team while retaining team history.
         if (!isRootBot && existing.parentBotId && !closed && db && !deletingBots.has(existing.parentBotId)) {
@@ -15676,6 +16089,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     .catch((error: unknown) => {
       log.warn('startup AGENTS.md refresh failed', { error })
     })
+    .then(async () => {
+      await reconcileTeamCardNotifications()
+    })
+    .catch((error: unknown) => {
+      log.warn('startup team card notification reconciliation failed', { error })
+    })
 
   return {
     api,
@@ -15750,6 +16169,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     isInboxItemQueued,
     cancelWaitTarget,
     reconcileWaitTasksOnStartup,
+    reconcileTeamCardNotifications,
     getUserContext: () => ({ ...userContext }),
     getMessageCollapseMaxLines: () => botsSettings.messageCollapseMaxLines,
     getActiveShellTool: activeShellTool,

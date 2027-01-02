@@ -137,12 +137,16 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
       let toolStep = 0
+      let watchStep = 0
+      let unwatchStep = 0
       const ai = await startStandinAiServer((req) => {
         if (req.lastUser.includes('Create sprint board')) {
           if (toolStep === 0) {
             toolStep = 1
             expect(req.toolNames).toContain('create_team_board')
             expect(req.toolNames).toContain('list_team_boards')
+            expect(req.toolNames).toContain('watch_team_card')
+            expect(req.toolNames).toContain('unwatch_team_card')
             return {
               type: 'tool_call',
               id: 'call-board-1',
@@ -151,6 +155,32 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
             }
           }
           return 'Created Sprint Alpha board.'
+        }
+        const unwatchMatch = /\bUNWATCH_CARD:([a-z0-9-]+)/i.exec(req.lastUser)
+        if (unwatchMatch) {
+          if (unwatchStep === 0) {
+            unwatchStep = 1
+            return {
+              type: 'tool_call',
+              id: 'call-unwatch-1',
+              name: 'unwatch_team_card',
+              args: { cardId: unwatchMatch[1] },
+            }
+          }
+          return 'Stopped watching card.'
+        }
+        const watchMatch = /\bWATCH_CARD:([a-z0-9-]+)/i.exec(req.lastUser)
+        if (watchMatch) {
+          if (watchStep === 0) {
+            watchStep = 1
+            return {
+              type: 'tool_call',
+              id: 'call-watch-1',
+              name: 'watch_team_card',
+              args: { cardId: watchMatch[1] },
+            }
+          }
+          return 'Now watching card.'
         }
         return 'OK'
       })
@@ -259,10 +289,14 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
 
       await labelMgr.getByTestId('board-labels-close-btn').click()
 
-      // 4. Open Card Detail dialog -> Edit description & select board labels -> Add comment -> Check Activity history
+      // 4. Open Card Detail dialog -> verify read-only Watchers roster -> Edit description & select board labels -> Add comment -> Check Activity history
+      const movedCardId = await movedCard.getAttribute('data-card-id')
+      expect(movedCardId).toMatch(/^crd-/)
       await movedCard.getByTestId('boards-card-open-btn').click()
       const dialog = botsPage.getByTestId('card-detail-dialog')
       await dialog.waitFor()
+      await dialog.getByTestId('card-detail-watchers').filter({ hasText: 'No watchers' }).waitFor()
+      expect(await dialog.getByTestId('card-detail-watchers').locator('button').count()).toBe(0)
 
       await dialog.getByTestId('card-detail-edit-btn').click()
       await dialog.getByTestId('card-edit-description-input').fill('**Markdown** spec verified.')
@@ -373,6 +407,44 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
         .poll(async () => await todoCol.getByTestId('boards-card').nth(0).textContent())
         .toContain('Match Second')
       await botsPage.getByTestId('boards-search-input').fill('')
+
+      // 6. Card watchers E2E (#246): bot calls watch_team_card -> card face count badge + read-only roster -> unwatch_team_card clears roster
+      await botsPage.getByTestId('boards-back-btn').click()
+      await botsPage.getByTestId('bot-input').fill(`WATCH_CARD:${movedCardId}`)
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
+        .getByTestId('bot-message-assistant')
+        .filter({ hasText: 'Now watching card.' })
+        .waitFor({ timeout: 20_000 })
+
+      await botsPage.getByTestId('bot-boards-toggle').click()
+      await botsPage.getByTestId('bot-boards-view').waitFor()
+      const watchedFace = botsPage.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
+      await watchedFace.getByTestId('card-watcher-count').filter({ hasText: '1' }).waitFor()
+      await watchedFace.getByTestId('boards-card-open-btn').click()
+      const watchDialog = botsPage.getByTestId('card-detail-dialog')
+      await watchDialog.waitFor()
+      await watchDialog.getByTestId('card-detail-watchers').filter({ hasText: 'Watchers (1)' }).waitFor()
+      await watchDialog.getByTestId('card-detail-watcher-pill').filter({ hasText: '@cards-leader' }).waitFor()
+      expect(await watchDialog.getByTestId('card-detail-watchers').locator('button').count()).toBe(0)
+      await watchDialog.getByTestId('card-tab-history').click()
+      await watchDialog.getByTestId('card-history-item').filter({ hasText: 'Started watching card' }).waitFor()
+      expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
+      await watchDialog.getByTestId('card-detail-close-btn').click()
+
+      await botsPage.getByTestId('boards-back-btn').click()
+      await botsPage.getByTestId('bot-input').fill(`UNWATCH_CARD:${movedCardId}`)
+      await botsPage.getByTestId('bot-input').press('Enter')
+      await botsPage
+        .getByTestId('bot-message-assistant')
+        .filter({ hasText: 'Stopped watching card.' })
+        .waitFor({ timeout: 20_000 })
+
+      await botsPage.getByTestId('bot-boards-toggle').click()
+      await botsPage.getByTestId('bot-boards-view').waitFor()
+      const unwatchedFace = botsPage.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
+      await expect.poll(async () => await unwatchedFace.getByTestId('card-watcher-count').count()).toBe(0)
+      expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
     },
   )
 })

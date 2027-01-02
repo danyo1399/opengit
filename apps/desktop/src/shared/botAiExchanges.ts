@@ -1201,13 +1201,15 @@ function classifyOriginFromMessageAndMeta(
       ? 'background-job'
       : lower.includes('cli agent')
         ? 'cli-agent-watch'
-        : lower.startsWith('team') || lower.startsWith('channel')
-          ? 'team-settle'
-          : lower.includes('sub-bot')
-            ? 'sub-bot-settle'
-            : lower.includes('routine')
-              ? 'routine'
-              : 'system'
+        : lower.startsWith('card watch')
+          ? 'team-card-watch'
+          : lower.startsWith('team') || lower.startsWith('channel')
+            ? 'team-settle'
+            : lower.includes('sub-bot')
+              ? 'sub-bot-settle'
+              : lower.includes('routine')
+                ? 'routine'
+                : 'system'
     return {
       kind: 'system',
       originKind,
@@ -1256,11 +1258,13 @@ function classifyOriginFromMessageAndMeta(
           ? 'Background job'
           : originKind === 'cli-agent-watch'
             ? 'CLI agent'
-            : originKind === 'team-settle'
-              ? 'Team settle'
-              : originKind === 'sub-bot-settle'
-                ? 'Sub-bot settle'
-                : 'System')
+            : originKind === 'team-card-watch'
+              ? 'Card watch'
+              : originKind === 'team-settle'
+                ? 'Team settle'
+                : originKind === 'sub-bot-settle'
+                  ? 'Sub-bot settle'
+                  : 'System')
     return {
       kind: 'system',
       originKind,
@@ -1279,6 +1283,8 @@ function formatSystemTriggerLabel(originKind?: string): string {
       return 'Background job wake'
     case 'cli-agent-watch':
       return 'CLI agent watch wake'
+    case 'team-card-watch':
+      return 'Card watch wake'
     case 'team-settle':
     case 'channel-settle':
       return 'Team settle wake'

@@ -341,6 +341,101 @@ export class BotCommunicationGuard {
   }
 
   /**
+   * Budget-free chain-only hop depth and directed-edge cycle guard (used by
+   * zero-budget cascades such as Team Card watcher wakes).
+   *
+   * Never checks or mutates hourly call/token budgets, defaults to
+   * `allowDirectContinuation: false` (so `A -> B -> A` is allowed within `maxHops`
+   * while `A -> B -> A -> B` ping-pong is stopped), and inspects any coalesced
+   * paths preserved on `activeChain.coalescedPaths` so coalescing cannot weaken
+   * cycle detection.
+   */
+  evaluateChainOnly(input: {
+    senderBotId: string
+    targetBotId: string
+    activeChain?: MessageChainMeta | null
+    allowDirectContinuation?: boolean
+    prefix?: string
+  }):
+    | { allowed: true; nextChain: MessageChainMeta }
+    | { allowed: false; code: 'self_message' | 'depth_cap' | 'cycle_detected'; reason: string } {
+    const senderBotId = input.senderBotId.trim()
+    const targetBotId = input.targetBotId.trim()
+    const prefix = input.prefix ?? 'Card watcher notification suppressed'
+    const allowDirectContinuation = input.allowDirectContinuation ?? false
+
+    if (!senderBotId || !targetBotId) {
+      return {
+        allowed: false,
+        code: 'self_message',
+        reason: `${prefix}: both actor and recipient bot IDs are required.`,
+      }
+    }
+    if (senderBotId === targetBotId) {
+      return {
+        allowed: false,
+        code: 'self_message',
+        reason: `${prefix}: a bot cannot wake itself.`,
+      }
+    }
+
+    const activeChain = input.activeChain ?? null
+    let chainId: string
+    let basePath: string[]
+    let nextHops: number
+    if (activeChain) {
+      chainId = activeChain.chainId
+      basePath =
+        activeChain.path.length > 0 && activeChain.path[activeChain.path.length - 1] === senderBotId
+          ? [...activeChain.path]
+          : [...activeChain.path, senderBotId]
+      nextHops = activeChain.hops + 1
+    } else {
+      chainId = randomUUID()
+      basePath = [senderBotId]
+      nextHops = 1
+    }
+    const nextPath = [...basePath, targetBotId]
+
+    if (this._maxHops > 0 && nextHops > this._maxHops) {
+      return {
+        allowed: false,
+        code: 'depth_cap',
+        reason: `${prefix}: maximum chain depth of ${this._maxHops} ${this._maxHops === 1 ? 'hop' : 'hops'} reached.`,
+      }
+    }
+
+    const isDirectBackAndForth =
+      allowDirectContinuation && basePath.length >= 2 && basePath[basePath.length - 2] === targetBotId
+    if (!isDirectBackAndForth) {
+      const pathsToCheck = [basePath, ...(activeChain?.coalescedPaths ?? [])]
+      for (const candidatePath of pathsToCheck) {
+        for (let i = 0; i < candidatePath.length - 1; i++) {
+          if (candidatePath[i] === senderBotId && candidatePath[i + 1] === targetBotId) {
+            return {
+              allowed: false,
+              code: 'cycle_detected',
+              reason: `${prefix}: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      allowed: true,
+      nextChain: {
+        chainId,
+        hops: nextHops,
+        path: nextPath,
+        ...(activeChain?.coalescedPaths && activeChain.coalescedPaths.length > 0
+          ? { coalescedPaths: activeChain.coalescedPaths.map((p) => [...p]) }
+          : {}),
+      },
+    }
+  }
+
+  /**
    * Read-only multi-recipient guard evaluation for team fan-out posts; never mutates the usage ledger.
    * Evaluates fan-out cap, per-recipient hop depth & cycle checks (`allowDirectContinuation: true` by default),
    * and aggregate sender call (N recipients) + token (N × estimatedTokensPerTarget) budgets atomically.

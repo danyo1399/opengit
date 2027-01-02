@@ -9,6 +9,7 @@
  * active-member assignee resolution (with deleted-member snapshot preservation),
  * degraded-DB guards, and minimal sanitized `bots:team-cards` live invalidation broadcasts.
  */
+import type { MessageChainMeta } from '../shared/agentChat'
 import {
   BOT_BOARD_DESCRIPTION_MAX_BYTES,
   BOT_BOARD_NAME_MAX_CHARS,
@@ -22,6 +23,7 @@ import {
   formatTeamCardEventSummary,
   projectTeamCardActor,
   projectTeamCardAssignee,
+  projectTeamCardWatcher,
   validateCardLabelIds,
   validateCardLabels,
   validateMarkdownBoundedText,
@@ -45,6 +47,7 @@ import {
   type BotTeamCardHistoryPage,
   type BotTeamCardLabelSnapshot,
   type BotTeamCardSummary,
+  type BotTeamCardWatcherRecord,
   type BotTeamCardsListPage,
   type BotTeamCardsLiveEventPayload,
   type BotTeamBoardsListResult,
@@ -69,16 +72,27 @@ import {
   type UpdateTeamColumnInput,
   type UpdateTeamLabelInput,
 } from '../shared/botCards'
+import type { BotTurnLineage } from '../shared/botMetrics'
 import {
   matchBotCandidatesByRef,
   parseBotTargetInput,
 } from '../shared/botHandles'
 import { listTeamMembers, resolveBotTeamId } from '../shared/botTeams'
 import type { BotRecord, BotsDb } from './botsDb'
+import type {
+  SuppressedTeamCardNotification,
+  TeamCardNotificationGuardDecision,
+  TeamCardNotificationTxContext,
+} from './botTeamCardsDb'
 
 export type BotTeamCardsCaller =
   | { kind: 'bot'; callerBotId: string }
   | { kind: 'user'; teamId: string; userName?: string }
+
+export interface BotTeamCardsTurnContext {
+  activeChain?: MessageChainMeta | null
+  activeLineage?: BotTurnLineage | null
+}
 
 export interface BotTeamCardsServiceOptions {
   /** Return active `BotsDb` handle, or `null` when unavailable/degraded. */
@@ -87,6 +101,18 @@ export interface BotTeamCardsServiceOptions {
   now?: () => number
   /** Optional live-event callback emitted after committed mutations. */
   onEvent?: (payload: BotTeamCardsLiveEventPayload) => void
+  /** Optional live turn context lookup for bot callers (Pi & CLI MCP). */
+  getBotTurnContext?: (botId: string) => BotTeamCardsTurnContext | null
+  /** Optional budget-free chain/hop/cycle evaluator for bot-caused watcher notifications. */
+  evaluateWatcherChain?: (input: {
+    actorBotId: string
+    recipientBotId: string
+    activeChain?: MessageChainMeta | null
+  }) => TeamCardNotificationGuardDecision
+  /** Optional callback triggered after commit when outbox notifications were enqueued for recipients. */
+  onNotificationsEnqueued?: (recipientBotIds: readonly string[]) => void
+  /** Optional callback triggered after commit when watcher notifications were suppressed by hop/cycle guards. */
+  onNotificationsSuppressed?: (suppressed: readonly SuppressedTeamCardNotification[]) => void
 }
 
 export interface BotTeamCardsService {
@@ -158,6 +184,14 @@ export interface BotTeamCardsService {
     cardId: string,
     input: AddTeamCardCommentInput,
   ): { comment: BotTeamCardCommentView; card: BotTeamCardDetail }
+  watchCard(
+    caller: BotTeamCardsCaller,
+    cardId: string,
+  ): { card: BotTeamCardDetail; changed: boolean }
+  unwatchCard(
+    caller: BotTeamCardsCaller,
+    cardId: string,
+  ): { card: BotTeamCardDetail; changed: boolean }
 }
 
 interface ResolvedTeamContext {
@@ -279,6 +313,42 @@ export function createBotTeamCardsService(
     })
   }
 
+  function buildNotificationContext(ctx: ResolvedTeamContext): TeamCardNotificationTxContext {
+    if (ctx.actor.actorKind !== 'bot' || !ctx.actor.actorBotId) {
+      return { currentNameById: ctx.currentNameById }
+    }
+    const actorBotId = ctx.actor.actorBotId
+    const turnCtx = options.getBotTurnContext?.(actorBotId) ?? null
+    const activeChain = turnCtx?.activeChain ?? null
+    const activeLineage = turnCtx?.activeLineage ?? null
+    return {
+      currentNameById: ctx.currentNameById,
+      activeLineage,
+      ...(options.evaluateWatcherChain
+        ? {
+            evaluateWatcherGuard: (recipientBotId: string) =>
+              options.evaluateWatcherChain!({
+                actorBotId,
+                recipientBotId,
+                activeChain,
+              }),
+          }
+        : {}),
+    }
+  }
+
+  function dispatchPostCommitNotifications(result: {
+    enqueuedRecipientBotIds?: string[]
+    suppressedNotifications?: SuppressedTeamCardNotification[]
+  }): void {
+    if (result.suppressedNotifications && result.suppressedNotifications.length > 0) {
+      options.onNotificationsSuppressed?.(result.suppressedNotifications)
+    }
+    if (result.enqueuedRecipientBotIds && result.enqueuedRecipientBotIds.length > 0) {
+      options.onNotificationsEnqueued?.(result.enqueuedRecipientBotIds)
+    }
+  }
+
   function toBoardSummary(
     board: BotTeamBoardRecord,
     counts: { columnCount: number; activeColumnCount: number; cardCount: number; activeCardCount: number },
@@ -306,9 +376,14 @@ export function createBotTeamCardsService(
     },
     labels: BotTeamCardLabelSnapshot[],
     assignees: BotTeamCardAssigneeRecord[],
+    watchers: BotTeamCardWatcherRecord[],
     commentCount: number,
     currentNameById: ReadonlyMap<string, string>,
+    viewerBotId: string | null,
   ): BotTeamCardSummary {
+    const projectedWatchers = watchers.map((w) =>
+      projectTeamCardWatcher(w.botId, w.nameAtWatch, currentNameById),
+    )
     return {
       id: card.id,
       teamId: card.teamId,
@@ -321,6 +396,8 @@ export function createBotTeamCardsService(
       assignees: assignees.map((a) =>
         projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameById),
       ),
+      watchers: projectedWatchers,
+      isWatching: viewerBotId ? projectedWatchers.some((w) => w.botId === viewerBotId) : false,
       commentCount,
       archived: card.archived,
       version: card.version,
@@ -351,6 +428,7 @@ export function createBotTeamCardsService(
     const allCardCountByCol = new Map<string, number>()
     const archivedCards: BotTeamCardSummary[] = []
 
+    const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
     for (const row of allCards) {
       allCardCountByCol.set(
         row.card.columnId,
@@ -360,8 +438,10 @@ export function createBotTeamCardsService(
         row.card,
         row.labels,
         row.assignees,
+        row.watchers,
         row.commentCount,
         ctx.currentNameById,
+        viewerBotId,
       )
       if (row.card.archived) {
         archivedCards.push(summary)
@@ -405,7 +485,12 @@ export function createBotTeamCardsService(
     const col = ctx.db.teamCards.getColumn(ctx.teamId, card.columnId)
     const labels = ctx.db.teamCards.getCardLabels(ctx.teamId, card.id)
     const assignees = ctx.db.teamCards.getCardAssignees(ctx.teamId, card.id)
+    const watchers = ctx.db.teamCards.getCardWatchers(ctx.teamId, card.id)
     const comments = ctx.db.teamCards.listCardComments(ctx.teamId, card.id)
+    const projectedWatchers = watchers.map((w) =>
+      projectTeamCardWatcher(w.botId, w.nameAtWatch, ctx.currentNameById),
+    )
+    const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
     return {
       id: card.id,
       teamId: card.teamId,
@@ -420,6 +505,8 @@ export function createBotTeamCardsService(
       assignees: assignees.map((a) =>
         projectTeamCardAssignee(a.botId, a.nameAtAssign, ctx.currentNameById),
       ),
+      watchers: projectedWatchers,
+      isWatching: viewerBotId ? projectedWatchers.some((w) => w.botId === viewerBotId) : false,
       comments: comments.map((c) => ({
         id: c.id,
         teamId: c.teamId,
@@ -638,10 +725,19 @@ export function createBotTeamCardsService(
         offset: offsetOpt,
       })
 
+      const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
       return {
         teamId: ctx.teamId,
         cards: page.rows.map((r) =>
-          toCardSummary(r.card, r.labels, r.assignees, r.commentCount, ctx.currentNameById),
+          toCardSummary(
+            r.card,
+            r.labels,
+            r.assignees,
+            r.watchers,
+            r.commentCount,
+            ctx.currentNameById,
+            viewerBotId,
+          ),
         ),
         total: page.total,
         hasMore: page.hasMore,
@@ -1049,6 +1145,7 @@ export function createBotTeamCardsService(
         labelId: trimmedLabelId,
         actor: ctx.actor,
         expectedVersion,
+        notificationContext: buildNotificationContext(ctx),
         at: now(),
       })
       // Emit a single board-scoped invalidation at the highest committed seq
@@ -1061,6 +1158,7 @@ export function createBotTeamCardsService(
         cardId: null,
         at: result.event.at,
       })
+      dispatchPostCommitNotifications(result)
       return result.data
     },
 
@@ -1309,10 +1407,12 @@ export function createBotTeamCardsService(
         labelNames,
         nextAssignees,
         expectedVersion,
+        notificationContext: buildNotificationContext(ctx),
         at: now(),
       })
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
+        dispatchPostCommitNotifications(result)
       }
       return buildCardDetail(ctx, trimmedId)
     },
@@ -1341,9 +1441,11 @@ export function createBotTeamCardsService(
         },
         expectedVersion,
         expectedColumnVersion,
+        notificationContext: buildNotificationContext(ctx),
         at: now(),
       })
       emitLiveEvent(result.event)
+      dispatchPostCommitNotifications(result)
       return buildCardDetail(ctx, result.data.card.id)
     },
 
@@ -1370,10 +1472,12 @@ export function createBotTeamCardsService(
         archived: input.archived,
         targetColumnId,
         expectedVersion,
+        notificationContext: buildNotificationContext(ctx),
         at: now(),
       })
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
+        dispatchPostCommitNotifications(result)
       }
       return buildCardDetail(ctx, trimmedId)
     },
@@ -1397,9 +1501,11 @@ export function createBotTeamCardsService(
         actor: ctx.actor,
         body: bodyCheck.value,
         expectedVersion,
+        notificationContext: buildNotificationContext(ctx),
         at: now(),
       })
       emitLiveEvent(result.event)
+      dispatchPostCommitNotifications(result)
       const detail = buildCardDetail(ctx, result.data.card.id)
       const comment = detail.comments.find((c) => c.id === result.data.comment.id) ?? {
         id: result.data.comment.id,
@@ -1411,6 +1517,57 @@ export function createBotTeamCardsService(
         createdAt: result.data.comment.createdAt,
       }
       return { comment, card: detail }
+    },
+
+    watchCard(caller, cardId) {
+      if (caller.kind !== 'bot') {
+        throw new BotTeamCardError(
+          'forbidden',
+          'Only active team bots may watch cards.',
+        )
+      }
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+
+      const result = ctx.db.teamCards.watchCard({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        actor: ctx.actor,
+        botId: ctx.actor.actorBotId!,
+        nameAtWatch: ctx.actor.actorNameAtEvent,
+        at: now(),
+      })
+      const changed = !('unchanged' in result)
+      if (changed) {
+        emitLiveEvent(result.event)
+      }
+      return { card: buildCardDetail(ctx, trimmedId), changed }
+    },
+
+    unwatchCard(caller, cardId) {
+      if (caller.kind !== 'bot') {
+        throw new BotTeamCardError(
+          'forbidden',
+          'Only active team bots may unwatch cards.',
+        )
+      }
+      const ctx = resolveContext(caller, 'write', false)
+      const trimmedId = typeof cardId === 'string' ? cardId.trim() : ''
+      if (!trimmedId) throw new BotTeamCardError('invalid_input', 'cardId is required.')
+
+      const result = ctx.db.teamCards.unwatchCard({
+        teamId: ctx.teamId,
+        cardId: trimmedId,
+        actor: ctx.actor,
+        botId: ctx.actor.actorBotId!,
+        at: now(),
+      })
+      const changed = !('unchanged' in result)
+      if (changed) {
+        emitLiveEvent(result.event)
+      }
+      return { card: buildCardDetail(ctx, trimmedId), changed }
     },
   }
 }

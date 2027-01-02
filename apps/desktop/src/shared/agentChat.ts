@@ -143,6 +143,8 @@ export interface MessageChainMeta {
   chainId: string
   hops: number
   path: string[]
+  /** Optional additional paths preserved when multiple wakes coalesce so loop guards cannot weaken. */
+  coalescedPaths?: string[][]
 }
 
 /** Sanitized Web Push dispatch summary attached to a `notify_user` notification (never contains endpoints or keys). */

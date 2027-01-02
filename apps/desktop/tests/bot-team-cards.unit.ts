@@ -345,7 +345,20 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     })
     expect(card1Moved.columnId).toBe(doingCol.id)
 
-    // 11. comment.added (by bot and by human user)
+    // 11. card.watch_added + card.watch_removed (do not bump card version or emit notifications)
+    const verBeforeWatch = card1Moved.version
+    const watched = service.watchCard(memberCaller, card1.id)
+    expect(watched.changed).toBe(true)
+    expect(watched.card.version).toBe(verBeforeWatch)
+    expect(watched.card.isWatching).toBe(true)
+    expect(watched.card.watchers.map((w) => w.botId)).toEqual([memberA1.id])
+    const unwatched = service.unwatchCard(memberCaller, card1.id)
+    expect(unwatched.changed).toBe(true)
+    expect(unwatched.card.version).toBe(verBeforeWatch)
+    expect(unwatched.card.isWatching).toBe(false)
+    expect(unwatched.card.watchers).toEqual([])
+
+    // 12. comment.added (by bot and by human user)
     service.addComment(memberCaller, card1.id, { body: 'Event schema merged.' })
     service.addComment(userCaller, card1.id, { body: 'Looks great!' })
 
@@ -532,11 +545,11 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     )
   })
 
-  it('enforces team isolation, leader-only board/column/label permissions, non-spoofable actor attribution, and all 20 tools', async () => {
+  it('enforces team isolation, leader-only board/column/label permissions, non-spoofable actor attribution, and all 22 tools', async () => {
     const { registry, leaderA, memberA1, leaderB, memberB1 } = await createTestHarness()
 
-    // Verify exact 20 tools registered with required metadata
-    expect(BOT_TEAM_CARD_TOOL_NAMES).toHaveLength(20)
+    // Verify exact 22 tools registered with required metadata
+    expect(BOT_TEAM_CARD_TOOL_NAMES).toHaveLength(22)
     for (const name of BOT_TEAM_CARD_TOOL_NAMES) {
       const tool = registry.get(name)
       expect(tool, `missing tool ${name}`).toBeDefined()
@@ -785,7 +798,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     }
   })
 
-  it('registers all 20 tools in workspace sharedCatalog (CLI MCP bridge) and keeps AGENTS.md <= 275 words', async () => {
+  it('registers all 22 tools in workspace sharedCatalog (CLI MCP bridge) and keeps AGENTS.md <= 275 words', async () => {
     const dir = await makeTempDir()
     const sharedCatalog = new BotToolRegistry()
     const botsMgr = createBotsApi({
@@ -819,8 +832,8 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expect(words.length).toBeLessThanOrEqual(275)
   })
 
-  it('upgrades a real v37 bots.sqlite database cleanly to v40', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(40)
+  it('upgrades a real v37 bots.sqlite database cleanly to v41', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(41)
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'v37.sqlite')
 
@@ -843,7 +856,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
     const upgraded = openBotsDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(40)
+    expect(upgraded.getSchemaVersion()).toBe(41)
     expect(upgraded.getBot('existing-leader')?.name).toBe('Existing Leader')
 
     const svc = createBotTeamCardsService({ getDb: () => upgraded })
@@ -1036,7 +1049,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expect(resolveVerticalCardMoveAnchor(visibleCards, cardB.id, 'down')).toBeNull()
   })
 
-  it('rejects defined malformed tool arguments and executes all 20 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
+  it('rejects defined malformed tool arguments and executes all 22 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
     const dir = await makeTempDir()
     const { db, service, registry, leaderA, memberA1 } = await createTestHarness()
 
@@ -1821,7 +1834,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       // Upgrade via openBotsDb -> runs v40 migration!
       const migrated = openBotsDb(dbPath)
       closeables.push(() => migrated.close())
-      expect(migrated.getSchemaVersion()).toBe(40)
+      expect(migrated.getSchemaVersion()).toBe(41)
 
       // labels_json column is dropped
       const checkRaw = openSqliteConnection(dbPath)
@@ -1894,6 +1907,559 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
       migrated.teamCards.rebuildProjectionsFromEvents('mig-leader')
       expect(migrated.teamCards.readProjectionSnapshot('mig-leader')).toEqual(replayed)
+    }
+  })
+})
+
+describe('Team Card Watchers, Outbox, Migrations v40->v41 & Shared Helpers (#246)', () => {
+  it('enforces watcher CRUD, idempotency, 50-watcher cap, archived card/board rules, team isolation, and DTO projection', async () => {
+    const { db, service, registry, leaderA, memberA1, memberA2, leaderB } =
+      await createTestHarness()
+    const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
+    const member1Caller = { kind: 'bot' as const, callerBotId: memberA1.id }
+    const member2Caller = { kind: 'bot' as const, callerBotId: memberA2.id }
+    const userCaller = { kind: 'user' as const, teamId: leaderA.id, userName: 'Owner' }
+    const foreignCaller = { kind: 'bot' as const, callerBotId: leaderB.id }
+
+    const board = service.createBoard(leaderCaller, { name: 'Watch Board' })
+    const [todo] = board.columns
+    const card = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Watched Card',
+    })
+    const initialVersion = card.version
+
+    // User caller cannot watch/unwatch directly in v1
+    expect(() => service.watchCard(userCaller, card.id)).toThrow(BotTeamCardError)
+    try {
+      service.watchCard(userCaller, card.id)
+    } catch (err) {
+      expect((err as BotTeamCardError).code).toBe('forbidden')
+    }
+    expect(() => service.unwatchCard(userCaller, card.id)).toThrow(BotTeamCardError)
+
+    // Foreign team / peer rejected with not_found (zero leakage)
+    for (const toolName of ['watch_team_card', 'unwatch_team_card'] as const) {
+      const res = await invokeTool(registry, leaderB.id, toolName, { cardId: card.id })
+      expect(res.isError).toBe(true)
+      expect((res.details as { code?: string }).code).toBe('not_found')
+    }
+    expect(() => service.watchCard(foreignCaller, card.id)).toThrow(BotTeamCardError)
+
+    // Active team members watch via Pi tool & service; idempotent repeat produces no duplicate event
+    const watchRes1 = await invokeTool(registry, memberA1.id, 'watch_team_card', { cardId: card.id })
+    expect(watchRes1.isError).toBeUndefined()
+    const seqAfterWatch1 = db.teamCards.getLatestSeq(leaderA.id)
+
+    const watchResRepeat = service.watchCard(member1Caller, card.id)
+    expect(watchResRepeat.changed).toBe(false)
+    expect(db.teamCards.getLatestSeq(leaderA.id)).toBe(seqAfterWatch1)
+
+    // Second member watches; version stays untouched
+    const watchRes2 = service.watchCard(member2Caller, card.id)
+    expect(watchRes2.changed).toBe(true)
+    expect(watchRes2.card.version).toBe(initialVersion)
+
+    // Read DTOs expose resolved watchers + viewer-specific isWatching (false for user)
+    const asMember1 = service.getCard(member1Caller, card.id)
+    expect(asMember1.isWatching).toBe(true)
+    expect(asMember1.watchers).toHaveLength(2)
+    expect(asMember1.watchers[0]).toMatchObject({
+      botId: memberA1.id,
+      displayName: memberA1.name,
+      deleted: false,
+    })
+    expect(asMember1.watchers[0].mention).toMatch(/^@/)
+
+    const asLeader = service.getCard(leaderCaller, card.id)
+    expect(asLeader.isWatching).toBe(false)
+    expect(asLeader.watchers).toHaveLength(2)
+
+    const asUser = service.getCard(userCaller, card.id)
+    expect(asUser.isWatching).toBe(false)
+    expect(asUser.watchers).toHaveLength(2)
+
+    const listedAsMember1 = service.listCards(member1Caller, { boardId: board.board.id })
+    expect(listedAsMember1.cards[0].isWatching).toBe(true)
+    expect(listedAsMember1.cards[0].watchers).toHaveLength(2)
+
+    const boardAsUser = service.getBoard(userCaller, board.board.id)
+    expect(boardAsUser.columns[0].cards[0].isWatching).toBe(false)
+    expect(boardAsUser.columns[0].cards[0].watchers).toHaveLength(2)
+
+    // Watch/unwatch never enqueue notifications
+    expect(db.teamCards.listNotificationsForTeam(leaderA.id)).toEqual([])
+
+    // Archived card rejects watch_team_card with `card_archived`, allows unwatch_team_card, and preserves remaining watchers on restore
+    service.setCardArchived(leaderCaller, card.id, { archived: true })
+    try {
+      service.watchCard(leaderCaller, card.id)
+      expect.unreachable('should reject watching archived card')
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotTeamCardError)
+      expect((err as BotTeamCardError).code).toBe('card_archived')
+    }
+
+    const unwatchArchived = service.unwatchCard(member2Caller, card.id)
+    expect(unwatchArchived.changed).toBe(true)
+    expect(unwatchArchived.card.watchers.map((w) => w.botId)).toEqual([memberA1.id])
+
+    // Idempotent unwatch when not watching appends zero events
+    const seqBeforeNoopUnwatch = db.teamCards.getLatestSeq(leaderA.id)
+    const noopUnwatch = service.unwatchCard(member2Caller, card.id)
+    expect(noopUnwatch.changed).toBe(false)
+    expect(db.teamCards.getLatestSeq(leaderA.id)).toBe(seqBeforeNoopUnwatch)
+
+    // Restore card -> memberA1 is still watching!
+    const restored = service.setCardArchived(leaderCaller, card.id, { archived: false })
+    expect(restored.watchers.map((w) => w.botId)).toEqual([memberA1.id])
+
+    // Archived board rejects watch_team_card with `board_archived`, allows unwatch_team_card
+    service.setBoardArchived(leaderCaller, board.board.id, { archived: true })
+    try {
+      service.watchCard(member2Caller, card.id)
+      expect.unreachable('should reject watching card on archived board')
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotTeamCardError)
+      expect((err as BotTeamCardError).code).toBe('board_archived')
+    }
+    const unwatchOnArchivedBoard = service.unwatchCard(member1Caller, card.id)
+    expect(unwatchOnArchivedBoard.changed).toBe(true)
+    expect(unwatchOnArchivedBoard.card.watchers).toEqual([])
+    service.setBoardArchived(leaderCaller, board.board.id, { archived: false })
+
+    // Enforce BOT_CARD_MAX_WATCHERS = 50 cap
+    const extraBots: Array<ReturnType<typeof seedBot>> = []
+    for (let i = 0; i < 51; i++) {
+      extraBots.push(seedBot(db, { id: `watcher-cap-${i}`, name: `Watcher ${i}`, parentBotId: leaderA.id }))
+    }
+    for (let i = 0; i < 50; i++) {
+      const res = service.watchCard({ kind: 'bot', callerBotId: extraBots[i].id }, card.id)
+      expect(res.changed).toBe(true)
+    }
+    try {
+      service.watchCard({ kind: 'bot', callerBotId: extraBots[50].id }, card.id)
+      expect.unreachable('should reject 51st watcher')
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotTeamCardError)
+      expect((err as BotTeamCardError).code).toBe('limit_exceeded')
+    }
+  })
+
+  it('enqueues self-suppressed outbox rows on notifying events (including deleteLabel multi-card fan-out) and never on non-notifying events', async () => {
+    const { db, service, leaderA, memberA1, memberA2 } = await createTestHarness()
+    const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
+    const member1Caller = { kind: 'bot' as const, callerBotId: memberA1.id }
+    const member2Caller = { kind: 'bot' as const, callerBotId: memberA2.id }
+    const userCaller = { kind: 'user' as const, teamId: leaderA.id, userName: 'Owner' }
+    const teamSeqBefore = db.getTeamLatestSeq(leaderA.id)
+
+    const board = service.createBoard(leaderCaller, { name: 'Notify Board' })
+    const [todo, doing] = board.columns
+    const lbl = service.createLabel(leaderCaller, board.board.id, { name: 'Backend', color: 'blue' })
+    const card1 = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Active Card',
+      labelIds: [lbl.id],
+    })
+    const card2 = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: todo.id,
+      title: 'Archived Card',
+      labelIds: [lbl.id],
+    })
+
+    // Both memberA1 and memberA2 watch card1; memberA1 watches card2
+    service.watchCard(member1Caller, card1.id)
+    service.watchCard(member2Caller, card1.id)
+    service.watchCard(member1Caller, card2.id)
+
+    // Non-notifying mutations: board/column/label update
+    service.updateBoard(leaderCaller, board.board.id, { description: 'Updated desc' })
+    service.updateLabel(leaderCaller, lbl.id, { name: 'API' })
+    expect(db.teamCards.listNotificationsForTeam(leaderA.id)).toEqual([])
+
+    // Self-change suppression: memberA1 updates card1 -> ONLY memberA2 notified (NOT memberA1!)
+    service.updateCard(member1Caller, card1.id, { title: 'Active Card v2', description: 'New details' })
+    const afterUpdate = db.teamCards.listNotificationsForTeam(leaderA.id)
+    expect(afterUpdate).toHaveLength(1)
+    expect(afterUpdate[0].recipientBotId).toBe(memberA2.id)
+    expect(afterUpdate[0].eventType).toBe('card.updated')
+    expect(afterUpdate[0].reasons).toEqual(['watch'])
+    expect(afterUpdate[0].payload.card.labels).toEqual([{ id: lbl.id, name: 'API', color: 'blue' }])
+    expect(afterUpdate[0].payload.change.titleDiff).toEqual({
+      old: 'Active Card',
+      new: 'Active Card v2',
+    })
+
+    // User-origin move notifies BOTH watchers
+    service.moveCard(userCaller, card1.id, { columnId: doing.id })
+    const moveNotifs = db.teamCards
+      .listNotificationsForTeam(leaderA.id)
+      .filter((n) => n.eventType === 'card.moved')
+    expect(moveNotifs.map((n) => n.recipientBotId).sort()).toEqual([memberA1.id, memberA2.id].sort())
+    expect(moveNotifs[0].payload.change.move).toMatchObject({
+      fromColumnName: 'To do',
+      toColumnName: 'Doing',
+    })
+
+    // Comment by memberA2 notifies ONLY memberA1
+    service.addComment(member2Caller, card1.id, { body: 'Ready for review.' })
+    const commentNotifs = db.teamCards
+      .listNotificationsForTeam(leaderA.id)
+      .filter((n) => n.eventType === 'comment.added')
+    expect(commentNotifs).toHaveLength(1)
+    expect(commentNotifs[0].recipientBotId).toBe(memberA1.id)
+    expect(commentNotifs[0].payload.change.comment?.body).toBe('Ready for review.')
+
+    // Commit-time recipient snapshot: memberA2 unwatches card1 -> previously committed rows stay; future edits skip memberA2
+    service.unwatchCard(member2Caller, card1.id)
+    expect(
+      db.teamCards.listNotificationsForTeam(leaderA.id, { recipientBotId: memberA2.id }),
+    ).toHaveLength(2)
+
+    // Archive + restore card2 by leader -> notifies memberA1 for both card.archived & card.restored
+    service.setCardArchived(leaderCaller, card2.id, { archived: true })
+    const archivedNotifs = db.teamCards
+      .listNotificationsForTeam(leaderA.id)
+      .filter((n) => n.eventType === 'card.archived')
+    expect(archivedNotifs).toHaveLength(1)
+    expect(archivedNotifs[0].recipientBotId).toBe(memberA1.id)
+
+    // Keep card2 archived and delete board label `lbl` -> MUST fan out card.updated notifications for BOTH active card1 AND archived card2!
+    service.deleteLabel(leaderCaller, lbl.id)
+    const labelDeleteNotifs = db.teamCards
+      .listNotificationsForTeam(leaderA.id)
+      .filter((n) => n.eventType === 'card.updated' && n.payload.change.labelsDiff?.removed.length === 1)
+    expect(labelDeleteNotifs).toHaveLength(2)
+    expect(labelDeleteNotifs.map((n) => n.cardId).sort()).toEqual([card1.id, card2.id].sort())
+    expect(labelDeleteNotifs.every((n) => n.recipientBotId === memberA1.id)).toBe(true)
+
+    // Restore card2 -> notifies memberA1
+    service.setCardArchived(leaderCaller, card2.id, { archived: false })
+    expect(
+      db.teamCards.listNotificationsForTeam(leaderA.id).filter((n) => n.eventType === 'card.restored'),
+    ).toHaveLength(1)
+
+    // Zero bot_team_events chat rows emitted across all card/watcher/notification operations
+    expect(db.getTeamLatestSeq(leaderA.id)).toBe(teamSeqBefore)
+  })
+
+  it('preserves 100% replay parity and drops pending outbox rows on sub-bot deletion, and cascades everything on leader deletion', async () => {
+    const { db, service, leaderA, memberA1, memberA2 } = await createTestHarness()
+    const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
+    const member1Caller = { kind: 'bot' as const, callerBotId: memberA1.id }
+    const member2Caller = { kind: 'bot' as const, callerBotId: memberA2.id }
+
+    const board = service.createBoard(leaderCaller, { name: 'Cleanup Board' })
+    const card = service.createCard(leaderCaller, {
+      boardId: board.board.id,
+      columnId: board.columns[0].id,
+      title: 'Cleanup Card',
+    })
+    service.watchCard(member1Caller, card.id)
+    service.watchCard(member2Caller, card.id)
+    service.updateCard(leaderCaller, card.id, { title: 'Trigger Outbox' })
+
+    expect(db.teamCards.listPendingNotificationsForRecipient(memberA1.id)).toHaveLength(1)
+    expect(db.teamCards.listPendingNotificationsForRecipient(memberA2.id)).toHaveLength(1)
+
+    // Delete individual sub-bot memberA1 while leader survives
+    const deleted = db.deleteBot(memberA1.id)
+    expect(deleted).toBe(true)
+
+    // memberA1 removed from watchers; card.watch_removed (reason: 'bot_deleted') appended; no new notification triggered; memberA1 pending outbox dropped!
+    expect(db.teamCards.getCardWatchers(leaderA.id, card.id).map((w) => w.botId)).toEqual([memberA2.id])
+    expect(db.teamCards.listPendingNotificationsForRecipient(memberA1.id)).toEqual([])
+    expect(db.teamCards.listPendingNotificationsForRecipient(memberA2.id)).toHaveLength(1)
+
+    const allEvents = db.teamCards.listAllEvents(leaderA.id)
+    const watchRemoved = allEvents.find(
+      (e) => e.type === 'card.watch_removed' && e.payload.botId === memberA1.id,
+    )
+    expect(watchRemoved).toBeDefined()
+    expect(watchRemoved?.type === 'card.watch_removed' && watchRemoved.payload.reason).toBe('bot_deleted')
+
+    // 100% deterministic replay & rebuild parity after sub-bot deletion!
+    const liveSnap = db.teamCards.readProjectionSnapshot(leaderA.id)
+    const replayed = replayTeamCardEvents(allEvents)
+    expect(liveSnap).toEqual(replayed)
+    db.teamCards.rebuildProjectionsFromEvents(leaderA.id)
+    expect(db.teamCards.readProjectionSnapshot(leaderA.id)).toEqual(replayed)
+
+    // Deleting team leader cascades ALL team card tables including watchers & notifications
+    expect(db.deleteBot(leaderA.id)).toBe(true)
+    expect(db.teamCards.listAllEvents(leaderA.id)).toEqual([])
+    expect(db.teamCards.listPendingNotificationsForRecipient(memberA2.id)).toEqual([])
+  })
+
+  it('bounds wake prompt to <= 12,000 chars with get_team_card pointer and formats legacy/v40 label diffs cleanly', async () => {
+    const {
+      MAX_TEAM_CARD_WAKE_CHARS,
+      formatTeamCardWatchWakeMessage,
+      selectStrictestChainMeta,
+    } = await import('../src/shared/botCards')
+
+    const longItems = Array.from({ length: 12 }, (_, idx) => ({
+      sourceKey: `evt:${idx + 1}`,
+      teamId: 'team-1',
+      boardId: 'brd-1',
+      boardName: 'Main Board',
+      columnId: 'col-1',
+      columnName: 'Doing',
+      cardId: `crd-${idx + 1}`,
+      cardTitle: `Card ${idx + 1}`,
+      teamEventSeq: idx + 1,
+      eventType: 'comment.added' as const,
+      reasons: ['watch' as const],
+      at: 1_700_000_000_000 + idx * 1000,
+      actor: { kind: 'bot' as const, botId: 'bot-a', displayName: 'Alice', mention: '@alice', deleted: false },
+      card: {
+        cardId: `crd-${idx + 1}`,
+        title: `Card ${idx + 1}`,
+        boardId: 'brd-1',
+        boardName: 'Main Board',
+        columnId: 'col-1',
+        columnName: 'Doing',
+        labels: [{ id: 'lbl-1', name: 'Urgent', color: 'red' as const }],
+        assignees: [],
+        archived: false,
+        version: 2,
+      },
+      change: {
+        summary: 'Commented',
+        labelsDiff: {
+          added: [{ id: 'lbl-1', name: 'Urgent', color: 'red' as const }, 'LegacyTag'],
+          removed: [],
+        },
+        comment: {
+          commentId: `cmt-${idx + 1}`,
+          body: 'X'.repeat(1800),
+          truncated: true,
+        },
+      },
+    }))
+
+    const formatted = formatTeamCardWatchWakeMessage(longItems)
+    expect(formatted.length).toBeLessThanOrEqual(MAX_TEAM_CARD_WAKE_CHARS)
+    expect(formatted).toContain('get_team_card')
+    expect(formatted).toContain('get_team_card_history')
+    expect(formatted).toContain('Urgent (red)')
+    expect(formatted).toContain('LegacyTag')
+
+    // Strictest chain selection retains highest hops + union of coalesced paths
+    const mergedChain = selectStrictestChainMeta([
+      { chainId: 'c1', hops: 1, path: ['bot-a', 'bot-c'] },
+      { chainId: 'c2', hops: 3, path: ['bot-x', 'bot-y', 'bot-z', 'bot-c'] },
+    ])
+    expect(mergedChain?.chainId).toBe('c2')
+    expect(mergedChain?.hops).toBe(3)
+    expect(mergedChain?.path).toEqual(['bot-x', 'bot-y', 'bot-z', 'bot-c'])
+    expect(mergedChain?.coalescedPaths).toEqual([['bot-a', 'bot-c']])
+  })
+
+  it('enforces budget-free chain-only hop & directed-edge cycle checks even when hourly budgets are exhausted', async () => {
+    const { BotCommunicationGuard } = await import('../src/main/botCommunication')
+    const guard = new BotCommunicationGuard({
+      maxHops: 4,
+      maxCallsPerHour: 1,
+      maxTokensPerHour: 10,
+    })
+
+    // Exhaust hourly call & token budget on bot-a
+    const used = guard.checkAndRecordCall({
+      senderBotId: 'bot-a',
+      targetBotId: 'bot-z',
+      estimatedTokens: 10,
+    })
+    expect(used.allowed).toBe(true)
+    expect(guard.getUsage('bot-a').remainingCalls).toBe(0)
+    expect(guard.getUsage('bot-a').remainingTokens).toBe(0)
+
+    // Budget-free evaluateChainOnly STILL allows A -> B -> A and charges ZERO calls/tokens
+    const hop1 = guard.evaluateChainOnly({ senderBotId: 'bot-a', targetBotId: 'bot-b' })
+    expect(hop1.allowed).toBe(true)
+    if (!hop1.allowed) return
+    expect(hop1.nextChain.hops).toBe(1)
+
+    const hop2 = guard.evaluateChainOnly({
+      senderBotId: 'bot-b',
+      targetBotId: 'bot-a',
+      activeChain: hop1.nextChain,
+    })
+    expect(hop2.allowed).toBe(true)
+    if (!hop2.allowed) return
+    expect(hop2.nextChain.hops).toBe(2)
+
+    // A -> B -> A -> B is stopped by directed-edge cycle detection (allowDirectContinuation: false)
+    const hop3Cycle = guard.evaluateChainOnly({
+      senderBotId: 'bot-a',
+      targetBotId: 'bot-b',
+      activeChain: hop2.nextChain,
+    })
+    expect(hop3Cycle.allowed).toBe(false)
+    if (!hop3Cycle.allowed) {
+      expect(hop3Cycle.code).toBe('cycle_detected')
+    }
+
+    // Also respects coalescedPaths from merged wakes
+    const coalescedBlock = guard.evaluateChainOnly({
+      senderBotId: 'bot-a',
+      targetBotId: 'bot-b',
+      activeChain: {
+        chainId: 'merged',
+        hops: 2,
+        path: ['bot-x', 'bot-y', 'bot-a'],
+        coalescedPaths: [['bot-a', 'bot-b']],
+      },
+    })
+    expect(coalescedBlock.allowed).toBe(false)
+    if (!coalescedBlock.allowed) {
+      expect(coalescedBlock.code).toBe('cycle_detected')
+    }
+
+    // Depth cap (maxHops = 2) blocks 3rd hop; maxHops = 0 is unlimited
+    guard.setMaxHops(2)
+    const depthBlocked = guard.evaluateChainOnly({
+      senderBotId: 'bot-a',
+      targetBotId: 'bot-c',
+      activeChain: hop2.nextChain,
+    })
+    expect(depthBlocked.allowed).toBe(false)
+    if (!depthBlocked.allowed) expect(depthBlocked.code).toBe('depth_cap')
+
+    guard.setMaxHops(0)
+    const unlimitedOk = guard.evaluateChainOnly({
+      senderBotId: 'bot-a',
+      targetBotId: 'bot-c',
+      activeChain: hop2.nextChain,
+    })
+    expect(unlimitedOk.allowed).toBe(true)
+
+    // Usage counters remain completely untouched by evaluateChainOnly
+    expect(guard.getUsage('bot-a').callsUsed).toBe(1)
+    expect(guard.getUsage('bot-a').tokensUsed).toBe(10)
+  })
+
+  it('verifies shared inbox, notifications, idle-compaction anchor, metrics, AI inspector, and turn-instructions contracts for team-card-watch', async () => {
+    const {
+      BOT_INBOX_PAYLOAD_VERSION,
+      formatQueuedOriginLabel,
+      inboxPromptKindFromOrigin,
+      isBotInboxItem,
+    } = await import('../src/shared/botInbox')
+    const { classifyBotCompletionCategory } = await import('../src/shared/notifications')
+    const {
+      TEAM_CARD_WATCH_ORIGIN_SOURCE,
+      renderBotTurnInstructions,
+      resetsIdleCompactionAnchor,
+    } = await import('../src/shared/bots')
+    const {
+      BOT_ROOT_TRIGGER_KINDS,
+      BOT_TURN_CAUSE_KINDS,
+      formatCauseKindLabel,
+      formatTriggerKindLabel,
+    } = await import('../src/shared/botMetrics')
+    const { deriveBotAiExchangeTrigger } = await import('../src/shared/botAiExchanges')
+
+    const origin = {
+      kind: 'system' as const,
+      source: TEAM_CARD_WATCH_ORIGIN_SOURCE,
+      label: 'Card watch: Ship #246',
+      teamId: 'team-1',
+    }
+    expect(inboxPromptKindFromOrigin(origin)).toBe('team-card-watch')
+    expect(formatQueuedOriginLabel(origin)).toBe('Card watch: Ship #246')
+    expect(
+      isBotInboxItem({
+        version: BOT_INBOX_PAYLOAD_VERSION,
+        botId: 'bot-1',
+        kind: 'team-card-watch',
+        text: 'Watched team card updated',
+        origin,
+        createdAt: 1000,
+      }),
+    ).toBe(true)
+    expect(classifyBotCompletionCategory(origin, false)).toBe('automated-completion')
+    expect(classifyBotCompletionCategory(origin, true)).toBe('system-warning-error')
+    expect(resetsIdleCompactionAnchor(origin)).toBe(false)
+
+    expect(BOT_TURN_CAUSE_KINDS).toContain('team_card_watch')
+    expect(BOT_ROOT_TRIGGER_KINDS).toContain('team_card_watch')
+    expect(formatCauseKindLabel('team_card_watch')).toBe('Team card watch')
+    expect(formatTriggerKindLabel('team_card_watch')).toBe('Team card watch')
+
+    const turnInstructions = renderBotTurnInstructions({
+      activeSystemOrigin: origin,
+    })
+    expect(turnInstructions).toContain('informational card watcher notification')
+    expect(turnInstructions).toContain('NO `respond_to_team_message` obligation')
+    expect(turnInstructions).toContain('get_team_card')
+    expect(turnInstructions).not.toContain('read_team')
+
+    const trigger = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: [
+        {
+          id: 'msg-1',
+          index: 0,
+          role: 'user',
+          rawText: '[System message (Card watch: Ship #246):]\nWatched team card updated',
+          blocks: [
+            {
+              kind: 'text',
+              text: '[System message (Card watch: Ship #246):]\nWatched team card updated',
+              chars: 66,
+              estTokens: 17,
+            },
+          ],
+          totalChars: 70,
+          estTokens: 17,
+        },
+      ],
+      activeOrigin: origin,
+    })
+    expect(trigger.label).toBe('Card watch wake')
+  })
+
+  it('upgrades real v38, v39, and v40 bots.sqlite databases cleanly to v41 with watcher and outbox tables', async () => {
+    for (const startVersion of [38, 39, 40]) {
+      const dir = await makeTempDir()
+      const dbPath = path.join(dir, `v${startVersion}-to-v41.sqlite`)
+      const raw = openSqliteConnection(dbPath)
+      configureSqliteConnection(raw)
+      migrateDatabase(raw, {
+        name: 'bots',
+        migrations: BOTS_MIGRATIONS.filter((m) => m.version <= startVersion),
+      })
+      raw
+        .prepare(
+          `INSERT INTO bots (
+            id, name, parent_bot_id, group_id, created_at, updated_at, about, instructions,
+            backend, model, reasoning_effort, settings, mcp_servers, pi_session_file, greeted, unread, pinned,
+            avatar_kind, avatar_color, avatar_emoji, avatar_image_version
+          ) VALUES (?, ?, NULL, NULL, 100, 100, 'About', '', 'pi', NULL, 'medium', '{}', '[]', NULL, 0, 0, 0, 'emoji', 'blue', '🤖', NULL)`,
+        )
+        .run('mig-v41-leader', 'Leader')
+      raw.close()
+
+      const upgraded = openBotsDb(dbPath)
+      closeables.push(() => upgraded.close())
+      expect(upgraded.getSchemaVersion()).toBe(41)
+
+      const svc = createBotTeamCardsService({ getDb: () => upgraded })
+      const leaderCaller = { kind: 'bot' as const, callerBotId: 'mig-v41-leader' }
+      const b = svc.createBoard(leaderCaller, { name: `From v${startVersion}` })
+      const c = svc.createCard(leaderCaller, {
+        boardId: b.board.id,
+        columnId: b.columns[0].id,
+        title: 'Post-v41 Card',
+      })
+      const w = svc.watchCard(leaderCaller, c.id)
+      expect(w.changed).toBe(true)
+      expect(w.card.watchers).toHaveLength(1)
     }
   })
 })

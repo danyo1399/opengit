@@ -434,7 +434,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 40
+export const BOTS_SCHEMA_VERSION = 41
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -4353,6 +4353,51 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 41,
+    description: 'Add team card watchers projection and extensible card notification outbox tables',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_team_card_watchers (
+          team_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          card_id TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          bot_id TEXT NOT NULL,
+          name_at_watch TEXT NOT NULL,
+          watched_at INTEGER NOT NULL,
+          PRIMARY KEY (card_id, bot_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_watchers_team_card
+          ON bot_team_card_watchers(team_id, card_id, watched_at ASC, bot_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_watchers_team_bot
+          ON bot_team_card_watchers(team_id, bot_id);
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          team_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id TEXT NOT NULL,
+          card_id TEXT NOT NULL,
+          recipient_bot_id TEXT NOT NULL,
+          source_key TEXT NOT NULL,
+          team_event_seq INTEGER,
+          event_type TEXT NOT NULL,
+          reasons_json TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          chain_json TEXT,
+          lineage_json TEXT,
+          status TEXT NOT NULL DEFAULT 'pending',
+          status_reason TEXT,
+          inbox_message_id TEXT,
+          created_at INTEGER NOT NULL,
+          delivered_at INTEGER,
+          UNIQUE (team_id, recipient_bot_id, source_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_notifications_pending
+          ON bot_team_card_notifications(status, recipient_bot_id, created_at ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_notifications_team_recipient
+          ON bot_team_card_notifications(team_id, recipient_bot_id, status);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -6463,6 +6508,69 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           }
 
           let deletedTarget = false
+          const isIndividualSubBotDelete =
+            targetRow.parent_bot_id !== null && targetRow.parent_bot_id !== undefined
+          if (isIndividualSubBotDelete) {
+            const parentTeamId = String(targetRow.parent_bot_id)
+            const subBotName = String(targetRow.name ?? id)
+            const watchedRows = db
+              .prepare(
+                `SELECT w.team_id, w.card_id, w.bot_id, w.name_at_watch, c.board_id, c.column_id
+                 FROM bot_team_card_watchers w
+                 JOIN bot_team_cards c ON c.id = w.card_id AND c.team_id = w.team_id
+                 WHERE w.team_id = ? AND w.bot_id = ?
+                 ORDER BY w.card_id ASC`,
+              )
+              .all(parentTeamId, id) as Array<{
+              team_id: string
+              card_id: string
+              bot_id: string
+              name_at_watch: string
+              board_id: string
+              column_id: string
+            }>
+            if (watchedRows.length > 0) {
+              const deletedAt = Date.now()
+              const seqRow = db
+                .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_team_card_events WHERE team_id = ?')
+                .get(parentTeamId) as { max_seq?: number } | undefined
+              let nextSeq = Number(seqRow?.max_seq ?? 0)
+              const stmtDeleteWatcherRow = db.prepare(
+                'DELETE FROM bot_team_card_watchers WHERE team_id = ? AND card_id = ? AND bot_id = ?',
+              )
+              const stmtInsertWatchRemovedEvent = db.prepare(`
+                INSERT INTO bot_team_card_events (
+                  team_id, seq, type, actor_kind, actor_bot_id, actor_name_at_event,
+                  board_id, column_id, card_id, payload, at
+                ) VALUES (?, ?, 'card.watch_removed', 'bot', ?, ?, ?, ?, ?, ?, ?)
+              `)
+              for (const w of watchedRows) {
+                stmtDeleteWatcherRow.run(parentTeamId, w.card_id, id)
+                nextSeq += 1
+                stmtInsertWatchRemovedEvent.run(
+                  parentTeamId,
+                  nextSeq,
+                  id,
+                  subBotName,
+                  w.board_id,
+                  w.column_id,
+                  w.card_id,
+                  JSON.stringify({
+                    botId: id,
+                    nameAtWatch: w.name_at_watch || subBotName,
+                    reason: 'bot_deleted',
+                  }),
+                  deletedAt,
+                )
+              }
+            }
+            // Drop any undelivered card notification outbox rows targeting the deleted sub-bot.
+            db.prepare(
+              `DELETE FROM bot_team_card_notifications
+               WHERE recipient_bot_id = ? AND status = 'pending'`,
+            ).run(id)
+          }
+
           for (const targetId of idsToDelete) {
             // Delete team events explicitly before bot delete so AFTER DELETE FTS5 trigger always runs.
             stmtDeleteTeamEventsForTeam.run(targetId)

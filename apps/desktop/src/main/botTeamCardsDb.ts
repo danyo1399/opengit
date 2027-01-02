@@ -10,20 +10,27 @@
  *    strict lockstep with `replayTeamCardEvents`.
  */
 import { randomBytes } from 'node:crypto'
+import type { MessageChainMeta } from '../shared/agentChat'
 import {
   BOT_BOARD_DEFAULT_COLUMN_NAMES,
   BOT_BOARD_MAX_COLUMNS,
   BOT_BOARD_MAX_LABELS,
+  BOT_CARD_MAX_WATCHERS,
   BOT_CARD_RANK_STEP,
   BOT_TEAM_MAX_BOARDS,
   BotTeamCardError,
+  boundTeamCardWakePreview,
   clampTeamCardsHistoryLimit,
   clampTeamCardsListLimit,
   compareBinaryString,
   computeRelativeRank,
+  formatTeamCardEventSummary,
   isValidBotCardColorToken,
   isValidBotTeamCardEventType,
+  mergeCardNotificationReasons,
   pickDefaultBoardLabelColor,
+  projectTeamCardActor,
+  projectTeamCardAssignee,
   replayTeamCardEvents,
   type BotCardColorToken,
   type BotCardMoveAnchor,
@@ -37,13 +44,25 @@ import {
   type BotTeamCardEvent,
   type BotTeamCardEventType,
   type BotTeamCardLabelSnapshot,
+  type BotTeamCardNotificationReason,
+  type BotTeamCardNotificationRecord,
+  type BotTeamCardNotificationStatus,
   type BotTeamCardPayloadMap,
   type BotTeamCardRecord,
+  type BotTeamCardWakeChangeDetail,
+  type BotTeamCardWakeItem,
+  type BotTeamCardWatcherRecord,
   type InitialBoardColumnSpec,
   type ListTeamCardsOptions,
   type ReplayedTeamCardsState,
   type StoredCardAssigneeSnapshot,
 } from '../shared/botCards'
+import {
+  createChildQueuedLineage,
+  parseBotQueuedLineage,
+  type BotQueuedLineage,
+  type BotTurnLineage,
+} from '../shared/botMetrics'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 
 function generateEntityId(prefix: 'brd' | 'col' | 'crd' | 'cmt' | 'lbl'): string {
@@ -70,12 +89,40 @@ export interface RawCardListRow {
   card: BotTeamCardRecord
   labels: BotTeamCardLabelSnapshot[]
   assignees: BotTeamCardAssigneeRecord[]
+  watchers: BotTeamCardWatcherRecord[]
   commentCount: number
+}
+
+export interface TeamCardNotificationGuardDecision {
+  allowed: boolean
+  nextChain?: MessageChainMeta | null
+  code?: 'depth_cap' | 'cycle_detected' | 'self_message'
+  reason?: string
+}
+
+export interface SuppressedTeamCardNotification {
+  teamId: string
+  boardId: string
+  cardId: string
+  eventSeq: number
+  eventType: BotTeamCardEventType
+  actorBotId: string
+  recipientBotId: string
+  code: 'depth_cap' | 'cycle_detected' | 'self_message'
+  reason: string
+}
+
+export interface TeamCardNotificationTxContext {
+  currentNameById: ReadonlyMap<string, string>
+  activeLineage?: BotTurnLineage | null
+  evaluateWatcherGuard?: (recipientBotId: string) => TeamCardNotificationGuardDecision
 }
 
 export interface TeamCardMutationResult<T> {
   event: BotTeamCardEvent
   data: T
+  enqueuedRecipientBotIds?: string[]
+  suppressedNotifications?: SuppressedTeamCardNotification[]
 }
 
 export interface DeleteLabelMutationResult {
@@ -86,11 +133,14 @@ export interface DeleteLabelMutationResult {
     deletedLabel: BotTeamBoardLabelRecord
     affectedCardIds: string[]
   }
+  enqueuedRecipientBotIds?: string[]
+  suppressedNotifications?: SuppressedTeamCardNotification[]
 }
 
 export interface BotTeamCardsDb {
   getLatestSeq(teamId: string): number
   listAllEvents(teamId: string): BotTeamCardEvent[]
+  listEventsAfterSeq(teamId: string, afterSeq: number): BotTeamCardEvent[]
   readProjectionSnapshot(teamId: string): ReplayedTeamCardsState
   rebuildProjectionsFromEvents(teamId: string): ReplayedTeamCardsState
 
@@ -109,6 +159,7 @@ export interface BotTeamCardsDb {
   getCard(teamId: string, cardId: string): BotTeamCardRecord | null
   getCardLabels(teamId: string, cardId: string): BotTeamCardLabelSnapshot[]
   getCardAssignees(teamId: string, cardId: string): BotTeamCardAssigneeRecord[]
+  getCardWatchers(teamId: string, cardId: string): BotTeamCardWatcherRecord[]
   listCardComments(teamId: string, cardId: string): BotTeamCardCommentRecord[]
   listCardHistory(
     teamId: string,
@@ -209,6 +260,7 @@ export interface BotTeamCardsDb {
     labelId: string
     actor: BotTeamCardActor
     expectedVersion?: number
+    notificationContext?: TeamCardNotificationTxContext
     at: number
   }): DeleteLabelMutationResult
 
@@ -237,6 +289,7 @@ export interface BotTeamCardsDb {
     labelNames?: string[]
     nextAssignees?: StoredCardAssigneeSnapshot[]
     expectedVersion?: number
+    notificationContext?: TeamCardNotificationTxContext
     at: number
   }):
     | TeamCardMutationResult<{ card: BotTeamCardRecord; labels: BotTeamCardLabelSnapshot[]; assignees: BotTeamCardAssigneeRecord[] }>
@@ -250,6 +303,7 @@ export interface BotTeamCardsDb {
     anchor?: BotCardMoveAnchor
     expectedVersion?: number
     expectedColumnVersion?: number
+    notificationContext?: TeamCardNotificationTxContext
     at: number
   }): TeamCardMutationResult<{ card: BotTeamCardRecord }>
 
@@ -260,6 +314,7 @@ export interface BotTeamCardsDb {
     archived: boolean
     targetColumnId?: string
     expectedVersion?: number
+    notificationContext?: TeamCardNotificationTxContext
     at: number
   }): TeamCardMutationResult<{ card: BotTeamCardRecord }> | { unchanged: true; card: BotTeamCardRecord }
 
@@ -269,8 +324,40 @@ export interface BotTeamCardsDb {
     actor: BotTeamCardActor
     body: string
     expectedVersion?: number
+    notificationContext?: TeamCardNotificationTxContext
     at: number
   }): TeamCardMutationResult<{ comment: BotTeamCardCommentRecord; card: BotTeamCardRecord }>
+
+  watchCard(input: {
+    teamId: string
+    cardId: string
+    actor: BotTeamCardActor
+    botId: string
+    nameAtWatch: string
+    at: number
+  }):
+    | TeamCardMutationResult<{ card: BotTeamCardRecord; watchers: BotTeamCardWatcherRecord[] }>
+    | { unchanged: true; card: BotTeamCardRecord; watchers: BotTeamCardWatcherRecord[] }
+
+  unwatchCard(input: {
+    teamId: string
+    cardId: string
+    actor: BotTeamCardActor
+    botId: string
+    at: number
+  }):
+    | TeamCardMutationResult<{ card: BotTeamCardRecord; watchers: BotTeamCardWatcherRecord[] }>
+    | { unchanged: true; card: BotTeamCardRecord; watchers: BotTeamCardWatcherRecord[] }
+
+  listPendingNotificationRecipients(): string[]
+  listPendingNotificationsForRecipient(recipientBotId: string, limit?: number): BotTeamCardNotificationRecord[]
+  listNotificationsForTeam(
+    teamId: string,
+    options?: { recipientBotId?: string; status?: BotTeamCardNotificationStatus },
+  ): BotTeamCardNotificationRecord[]
+  markNotificationsDelivered(ids: readonly number[], inboxMessageId: string, deliveredAt: number): number
+  markNotificationsDropped(ids: readonly number[], reason: string, droppedAt: number): number
+  deletePendingNotificationsForRecipient(recipientBotId: string): number
 }
 
 export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
@@ -285,6 +372,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
   `)
   const stmtListAllEvents = db.prepare(
     'SELECT * FROM bot_team_card_events WHERE team_id = ? ORDER BY seq ASC',
+  )
+  const stmtListEventsAfterSeq = db.prepare(
+    'SELECT * FROM bot_team_card_events WHERE team_id = ? AND seq > ? ORDER BY seq ASC',
   )
 
   const stmtInsertBoard = db.prepare(`
@@ -426,6 +516,55 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     'SELECT * FROM bot_team_card_assignees WHERE team_id = ? AND card_id = ? ORDER BY assigned_at ASC, bot_id ASC',
   )
 
+  const stmtInsertWatcher = db.prepare(`
+    INSERT OR IGNORE INTO bot_team_card_watchers (team_id, card_id, bot_id, name_at_watch, watched_at)
+    VALUES (?, ?, ?, ?, ?)
+  `)
+  const stmtDeleteWatcher = db.prepare(
+    'DELETE FROM bot_team_card_watchers WHERE team_id = ? AND card_id = ? AND bot_id = ?',
+  )
+  const stmtGetWatcher = db.prepare(
+    'SELECT * FROM bot_team_card_watchers WHERE team_id = ? AND card_id = ? AND bot_id = ?',
+  )
+  const stmtListCardWatchers = db.prepare(
+    'SELECT * FROM bot_team_card_watchers WHERE team_id = ? AND card_id = ? ORDER BY watched_at ASC, bot_id ASC',
+  )
+  const stmtCountCardWatchers = db.prepare(
+    'SELECT COUNT(*) AS count FROM bot_team_card_watchers WHERE team_id = ? AND card_id = ?',
+  )
+
+  const stmtGetNotificationByKey = db.prepare(
+    'SELECT * FROM bot_team_card_notifications WHERE team_id = ? AND recipient_bot_id = ? AND source_key = ?',
+  )
+  const stmtInsertNotification = db.prepare(`
+    INSERT INTO bot_team_card_notifications (
+      team_id, board_id, card_id, recipient_bot_id, source_key, team_event_seq,
+      event_type, reasons_json, payload_json, chain_json, lineage_json,
+      status, status_reason, inbox_message_id, created_at, delivered_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)
+  `)
+  const stmtUpdatePendingNotification = db.prepare(`
+    UPDATE bot_team_card_notifications
+    SET reasons_json = ?, payload_json = ?, chain_json = ?, lineage_json = ?
+    WHERE id = ? AND status = 'pending'
+  `)
+  const stmtListPendingRecipients = db.prepare(`
+    SELECT DISTINCT recipient_bot_id
+    FROM bot_team_card_notifications
+    WHERE status = 'pending'
+    ORDER BY recipient_bot_id ASC
+  `)
+  const stmtListPendingForRecipient = db.prepare(`
+    SELECT *
+    FROM bot_team_card_notifications
+    WHERE status = 'pending' AND recipient_bot_id = ?
+    ORDER BY COALESCE(team_event_seq, 0) ASC, created_at ASC, id ASC
+    LIMIT ?
+  `)
+  const stmtDeletePendingForRecipient = db.prepare(
+    `DELETE FROM bot_team_card_notifications WHERE recipient_bot_id = ? AND status = 'pending'`,
+  )
+
   const stmtInsertComment = db.prepare(`
     INSERT INTO bot_team_card_comments (
       id, team_id, board_id, card_id, author_kind, author_bot_id, author_name_at_event, body, created_at
@@ -547,6 +686,280 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       nameAtAssign: String(row.name_at_assign ?? ''),
       assignedAt: Number(row.assigned_at),
     }
+  }
+
+  function rowToWatcher(row: Record<string, unknown>): BotTeamCardWatcherRecord {
+    return {
+      teamId: String(row.team_id),
+      cardId: String(row.card_id),
+      botId: String(row.bot_id),
+      nameAtWatch: String(row.name_at_watch ?? ''),
+      watchedAt: Number(row.watched_at),
+    }
+  }
+
+  function rowToNotification(row: Record<string, unknown>): BotTeamCardNotificationRecord {
+    let reasons: BotTeamCardNotificationReason[] = ['watch']
+    try {
+      const parsed = JSON.parse(String(row.reasons_json ?? '["watch"]'))
+      if (Array.isArray(parsed)) {
+        const merged = mergeCardNotificationReasons(parsed as BotTeamCardNotificationReason[])
+        if (merged.length > 0) reasons = merged
+      }
+    } catch {
+      reasons = ['watch']
+    }
+
+    let payload: BotTeamCardWakeItem
+    try {
+      payload = JSON.parse(String(row.payload_json ?? '{}')) as BotTeamCardWakeItem
+    } catch {
+      payload = {
+        sourceKey: String(row.source_key ?? ''),
+        teamId: String(row.team_id),
+        boardId: String(row.board_id),
+        boardName: String(row.board_id),
+        columnId: null,
+        columnName: null,
+        cardId: String(row.card_id),
+        cardTitle: String(row.card_id),
+        teamEventSeq: row.team_event_seq != null ? Number(row.team_event_seq) : null,
+        eventType: isValidBotTeamCardEventType(row.event_type) ? row.event_type : 'card.updated',
+        reasons,
+        at: Number(row.created_at),
+        actor: { kind: 'user', botId: null, displayName: 'You', mention: null, deleted: false },
+        card: {
+          cardId: String(row.card_id),
+          title: String(row.card_id),
+          boardId: String(row.board_id),
+          boardName: String(row.board_id),
+          columnId: '',
+          columnName: '',
+          labels: [],
+          assignees: [],
+          archived: false,
+          version: 1,
+        },
+        change: { summary: 'Updated card' },
+      }
+    }
+
+    let chain: MessageChainMeta | null = null
+    if (typeof row.chain_json === 'string' && row.chain_json) {
+      try {
+        const parsed = JSON.parse(row.chain_json) as MessageChainMeta
+        if (parsed && typeof parsed.chainId === 'string' && Array.isArray(parsed.path)) {
+          chain = parsed
+        }
+      } catch {
+        chain = null
+      }
+    }
+
+    let lineage: BotQueuedLineage | null = null
+    if (typeof row.lineage_json === 'string' && row.lineage_json) {
+      try {
+        lineage = parseBotQueuedLineage(JSON.parse(row.lineage_json)) ?? null
+      } catch {
+        lineage = null
+      }
+    }
+
+    const rawStatus = String(row.status ?? 'pending')
+    const status: BotTeamCardNotificationStatus =
+      rawStatus === 'delivered' || rawStatus === 'dropped' ? rawStatus : 'pending'
+
+    return {
+      id: Number(row.id),
+      teamId: String(row.team_id),
+      boardId: String(row.board_id),
+      cardId: String(row.card_id),
+      recipientBotId: String(row.recipient_bot_id),
+      sourceKey: String(row.source_key),
+      teamEventSeq: row.team_event_seq != null ? Number(row.team_event_seq) : null,
+      eventType: isValidBotTeamCardEventType(row.event_type) ? row.event_type : 'card.updated',
+      reasons,
+      payload: {
+        ...payload,
+        reasons,
+        ...(chain ? { chain } : {}),
+        ...(lineage ? { lineage } : {}),
+      },
+      chain,
+      lineage,
+      status,
+      statusReason: row.status_reason != null ? String(row.status_reason) : null,
+      inboxMessageId: row.inbox_message_id != null ? String(row.inbox_message_id) : null,
+      createdAt: Number(row.created_at),
+      deliveredAt: row.delivered_at != null ? Number(row.delivered_at) : null,
+    }
+  }
+
+  function enqueueWatcherNotificationsInTx(input: {
+    event: BotTeamCardEvent
+    board: BotTeamBoardRecord
+    card: BotTeamCardRecord
+    columnName: string
+    labels: readonly BotTeamCardLabelSnapshot[]
+    assignees: readonly BotTeamCardAssigneeRecord[]
+    change: BotTeamCardWakeChangeDetail
+    notificationContext?: TeamCardNotificationTxContext
+  }): { enqueuedRecipientBotIds: string[]; suppressedNotifications: SuppressedTeamCardNotification[] } {
+    const watchers = stmtListCardWatchers
+      .all(input.event.teamId, input.card.id)
+      .map(rowToWatcher)
+    if (watchers.length === 0) {
+      return { enqueuedRecipientBotIds: [], suppressedNotifications: [] }
+    }
+
+    const currentNameById = input.notificationContext?.currentNameById ?? new Map<string, string>()
+    const projectedActor = projectTeamCardActor(
+      {
+        actorKind: input.event.actorKind,
+        actorBotId: input.event.actorBotId,
+        actorNameAtEvent: input.event.actorNameAtEvent,
+      },
+      currentNameById,
+    )
+    const projectedAssignees = input.assignees.map((a) => {
+      const p = projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameById)
+      return {
+        botId: p.botId,
+        displayName: p.displayName,
+        mention: p.mention,
+        deleted: p.deleted,
+      }
+    })
+
+    const sourceKey = `evt:${input.event.seq}`
+    const enqueuedRecipientBotIds: string[] = []
+    const suppressedNotifications: SuppressedTeamCardNotification[] = []
+
+    for (const watcher of watchers) {
+      // Self-change suppression: never notify the acting bot for its own mutation.
+      if (input.event.actorKind === 'bot' && input.event.actorBotId === watcher.botId) {
+        continue
+      }
+
+      let nextChain: MessageChainMeta | null = null
+      if (
+        input.event.actorKind === 'bot' &&
+        input.event.actorBotId &&
+        input.notificationContext?.evaluateWatcherGuard
+      ) {
+        const decision = input.notificationContext.evaluateWatcherGuard(watcher.botId)
+        if (!decision.allowed) {
+          suppressedNotifications.push({
+            teamId: input.event.teamId,
+            boardId: input.board.id,
+            cardId: input.card.id,
+            eventSeq: input.event.seq,
+            eventType: input.event.type,
+            actorBotId: input.event.actorBotId,
+            recipientBotId: watcher.botId,
+            code: decision.code ?? 'cycle_detected',
+            reason: decision.reason ?? 'Watcher notification suppressed by loop guard.',
+          })
+          continue
+        }
+        nextChain = decision.nextChain ?? null
+      }
+
+      const queuedLineage: BotQueuedLineage | null =
+        input.event.actorKind === 'bot'
+          ? createChildQueuedLineage({
+              parent: input.notificationContext?.activeLineage,
+              parentBotId: input.event.actorBotId,
+              parentBotName: projectedActor.displayName,
+              causeKind: 'team_card_watch',
+              causeRef: `card:${input.card.id}/evt:${input.event.seq}`,
+              fallbackTriggerKind: 'team_card_watch',
+              now: input.event.at,
+            })
+          : null
+
+      const wakeItem: BotTeamCardWakeItem = {
+        sourceKey,
+        teamId: input.event.teamId,
+        boardId: input.board.id,
+        boardName: input.board.name,
+        columnId: input.card.columnId,
+        columnName: input.columnName,
+        cardId: input.card.id,
+        cardTitle: input.card.title,
+        teamEventSeq: input.event.seq,
+        eventType: input.event.type,
+        reasons: ['watch'],
+        at: input.event.at,
+        actor: {
+          kind: projectedActor.kind,
+          botId: projectedActor.botId,
+          displayName: projectedActor.displayName,
+          mention: projectedActor.mention,
+          deleted: projectedActor.deleted,
+        },
+        card: {
+          cardId: input.card.id,
+          title: input.card.title,
+          boardId: input.board.id,
+          boardName: input.board.name,
+          columnId: input.card.columnId,
+          columnName: input.columnName,
+          labels: input.labels.map((l) => ({ ...l })),
+          assignees: projectedAssignees,
+          archived: input.card.archived,
+          version: input.card.version,
+        },
+        change: input.change,
+        ...(nextChain ? { chain: nextChain } : {}),
+        ...(queuedLineage ? { lineage: queuedLineage } : {}),
+      }
+
+      const existingRow = stmtGetNotificationByKey.get(
+        input.event.teamId,
+        watcher.botId,
+        sourceKey,
+      ) as Record<string, unknown> | undefined
+      if (existingRow) {
+        if (String(existingRow.status ?? 'pending') === 'pending') {
+          let existingReasons: BotTeamCardNotificationReason[] = []
+          try {
+            const parsed = JSON.parse(String(existingRow.reasons_json ?? '[]'))
+            if (Array.isArray(parsed)) existingReasons = parsed as BotTeamCardNotificationReason[]
+          } catch {
+            existingReasons = []
+          }
+          const mergedReasons = mergeCardNotificationReasons(existingReasons, ['watch'])
+          const mergedPayload: BotTeamCardWakeItem = { ...wakeItem, reasons: mergedReasons }
+          stmtUpdatePendingNotification.run(
+            JSON.stringify(mergedReasons),
+            JSON.stringify(mergedPayload),
+            nextChain ? JSON.stringify(nextChain) : (existingRow.chain_json ?? null),
+            queuedLineage ? JSON.stringify(queuedLineage) : (existingRow.lineage_json ?? null),
+            Number(existingRow.id),
+          )
+          enqueuedRecipientBotIds.push(watcher.botId)
+        }
+      } else {
+        stmtInsertNotification.run(
+          input.event.teamId,
+          input.board.id,
+          input.card.id,
+          watcher.botId,
+          sourceKey,
+          input.event.seq,
+          input.event.type,
+          JSON.stringify(['watch']),
+          JSON.stringify(wakeItem),
+          nextChain ? JSON.stringify(nextChain) : null,
+          queuedLineage ? JSON.stringify(queuedLineage) : null,
+          input.event.at,
+        )
+        enqueuedRecipientBotIds.push(watcher.botId)
+      }
+    }
+
+    return { enqueuedRecipientBotIds, suppressedNotifications }
   }
 
   function rowToComment(row: Record<string, unknown>): BotTeamCardCommentRecord {
@@ -710,6 +1123,19 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       else assigneesByCard.set(rec.cardId, [rec])
     }
 
+    const watcherRows = db
+      .prepare(
+        `SELECT * FROM bot_team_card_watchers WHERE team_id = ? AND card_id IN (${placeholders}) ORDER BY watched_at ASC, bot_id ASC`,
+      )
+      .all(teamId, ...cardIds)
+    const watchersByCard = new Map<string, BotTeamCardWatcherRecord[]>()
+    for (const row of watcherRows) {
+      const rec = rowToWatcher(row)
+      const list = watchersByCard.get(rec.cardId)
+      if (list) list.push(rec)
+      else watchersByCard.set(rec.cardId, [rec])
+    }
+
     const commentCountRows = db
       .prepare(
         `SELECT card_id, COUNT(*) AS count FROM bot_team_card_comments WHERE team_id = ? AND card_id IN (${placeholders}) GROUP BY card_id`,
@@ -724,6 +1150,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       card,
       labels: labelsByCard.get(card.id) ?? [],
       assignees: assigneesByCard.get(card.id) ?? [],
+      watchers: watchersByCard.get(card.id) ?? [],
       commentCount: commentCountByCard.get(card.id) ?? 0,
     }))
   }
@@ -779,6 +1206,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       return stmtListAllEvents.all(teamId).map(rowToEvent)
     },
 
+    listEventsAfterSeq(teamId, afterSeq) {
+      return stmtListEventsAfterSeq.all(teamId, afterSeq).map(rowToEvent)
+    },
+
     readProjectionSnapshot(teamId) {
       const latestSeq = Number(stmtLatestSeq.get(teamId)?.max_seq ?? 0)
       const boardRows = db
@@ -807,6 +1238,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           'SELECT * FROM bot_team_card_assignees WHERE team_id = ? ORDER BY assigned_at ASC, bot_id ASC',
         )
         .all(teamId)
+      const watcherRows = db
+        .prepare(
+          'SELECT * FROM bot_team_card_watchers WHERE team_id = ? ORDER BY watched_at ASC, bot_id ASC',
+        )
+        .all(teamId)
       const commentRows = db
         .prepare(
           'SELECT * FROM bot_team_card_comments WHERE team_id = ? ORDER BY created_at ASC, id ASC',
@@ -822,6 +1258,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         cards: {},
         cardLabels: {},
         assignees: {},
+        watchers: {},
         comments: {},
       }
       for (const r of boardRows) {
@@ -841,6 +1278,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         state.cards[card.id] = card
         state.cardLabels[card.id] = []
         state.assignees[card.id] = []
+        state.watchers[card.id] = []
         state.comments[card.id] = []
       }
       for (const r of cardLabelRows) {
@@ -853,6 +1291,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         const a = rowToAssignee(r)
         const list = state.assignees[a.cardId] ?? (state.assignees[a.cardId] = [])
         list.push(a)
+      }
+      for (const r of watcherRows) {
+        const w = rowToWatcher(r)
+        const list = state.watchers[w.cardId] ?? (state.watchers[w.cardId] = [])
+        list.push(w)
       }
       for (const r of commentRows) {
         const c = rowToComment(r)
@@ -870,6 +1313,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           const replayed = replayTeamCardEvents(events)
 
           db.prepare('DELETE FROM bot_team_card_comments WHERE team_id = ?').run(teamId)
+          db.prepare('DELETE FROM bot_team_card_watchers WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_card_assignees WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_card_labels WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_cards WHERE team_id = ?').run(teamId)
@@ -945,6 +1389,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           for (const list of Object.values(replayed.assignees)) {
             for (const a of list) {
               stmtInsertAssignee.run(a.teamId, a.cardId, a.botId, a.nameAtAssign, a.assignedAt)
+            }
+          }
+          for (const list of Object.values(replayed.watchers)) {
+            for (const w of list) {
+              stmtInsertWatcher.run(w.teamId, w.cardId, w.botId, w.nameAtWatch, w.watchedAt)
             }
           }
           for (const list of Object.values(replayed.comments)) {
@@ -1140,6 +1589,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
     getCardAssignees(teamId, cardId) {
       return stmtListCardAssignees.all(teamId, cardId).map(rowToAssignee)
+    },
+
+    getCardWatchers(teamId, cardId) {
+      return stmtListCardWatchers.all(teamId, cardId).map(rowToWatcher)
     },
 
     listCardComments(teamId, cardId) {
@@ -2097,11 +2550,15 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
 
           let lastEvent: BotTeamCardEvent = deletedEvent
+          const enqueuedRecipientSet = new Set<string>()
+          const allSuppressed: SuppressedTeamCardNotification[] = []
+          const boardColumns = stmtListBoardColumns.all(input.teamId, board.id).map(rowToColumn)
+          const columnNameById = new Map<string, string>(boardColumns.map((c) => [c.id, c.name]))
           for (const card of affectedCards) {
             const oldSnapshots = oldSnapshotsByCard.get(card.id) ?? []
             const newSnapshots = oldSnapshots.filter((l) => l.id !== current.id)
             stmtBumpCardVersion.run(input.at, input.teamId, card.id)
-            lastEvent = appendEventInTx({
+            const cardUpdatedEvent = appendEventInTx({
               teamId: input.teamId,
               type: 'card.updated',
               actor: input.actor,
@@ -2122,6 +2579,39 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               },
               at: input.at,
             })
+            lastEvent = cardUpdatedEvent
+
+            const updatedCard: BotTeamCardRecord = {
+              ...card,
+              version: card.version + 1,
+              updatedAt: input.at,
+            }
+            const cardAssignees = stmtListCardAssignees
+              .all(input.teamId, card.id)
+              .map(rowToAssignee)
+            const notifyRes = enqueueWatcherNotificationsInTx({
+              event: cardUpdatedEvent,
+              board,
+              card: updatedCard,
+              columnName: columnNameById.get(card.columnId) ?? card.columnId,
+              labels: newSnapshots,
+              assignees: cardAssignees,
+              change: {
+                summary: formatTeamCardEventSummary(cardUpdatedEvent, {
+                  columnNameById,
+                  currentNameById: input.notificationContext?.currentNameById,
+                }),
+                labelsDiff: {
+                  added: [],
+                  removed: [deletedSnapshot],
+                },
+              },
+              notificationContext: input.notificationContext,
+            })
+            for (const recipientId of notifyRes.enqueuedRecipientBotIds) {
+              enqueuedRecipientSet.add(recipientId)
+            }
+            allSuppressed.push(...notifyRes.suppressedNotifications)
           }
 
           return {
@@ -2131,6 +2621,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               deletedLabel: current,
               affectedCardIds,
             },
+            enqueuedRecipientBotIds: [...enqueuedRecipientSet],
+            suppressedNotifications: allSuppressed,
           }
         },
         'IMMEDIATE',
@@ -2418,19 +2910,87 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           const finalAssignees = stmtListCardAssignees
             .all(input.teamId, current.id)
             .map(rowToAssignee)
+          const updatedCard: BotTeamCardRecord = {
+            ...current,
+            title: nextTitle,
+            description: nextDescription,
+            version: nextVersion,
+            updatedAt: input.at,
+          }
+          const boardRowForNotify = stmtGetBoard.get(input.teamId, current.boardId)
+          const colRowForNotify = stmtGetColumn.get(input.teamId, current.columnId)
+          const boardForNotify = boardRowForNotify
+            ? rowToBoard(boardRowForNotify)
+            : ({
+                id: current.boardId,
+                teamId: input.teamId,
+                name: current.boardId,
+                description: '',
+                color: null,
+                archived: false,
+                version: 1,
+                createdAt: input.at,
+                updatedAt: input.at,
+                archivedAt: null,
+              } satisfies BotTeamBoardRecord)
+          const colNameForNotify = colRowForNotify ? rowToColumn(colRowForNotify).name : current.columnId
+          const currentNameMap = input.notificationContext?.currentNameById ?? new Map<string, string>()
+          const changeDetail: BotTeamCardWakeChangeDetail = {
+            summary: formatTeamCardEventSummary(event, {
+              columnNameById: new Map([[current.columnId, colNameForNotify]]),
+              currentNameById: currentNameMap,
+            }),
+          }
+          if (changes.title) {
+            changeDetail.titleDiff = { old: changes.title.old, new: changes.title.new }
+          }
+          if (changes.description) {
+            const oldB = boundTeamCardWakePreview(changes.description.old)
+            const newB = boundTeamCardWakePreview(changes.description.new)
+            changeDetail.descriptionDiff = {
+              oldPreview: oldB.text,
+              newPreview: newB.text,
+              truncated: oldB.truncated || newB.truncated,
+            }
+          }
+          if (changes.labels) {
+            changeDetail.labelsDiff = {
+              added: [...changes.labels.added],
+              removed: [...changes.labels.removed],
+            }
+          }
+          if (changes.assignees) {
+            changeDetail.assigneesDiff = {
+              added: changes.assignees.added.map((a) => {
+                const p = projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameMap)
+                return { botId: p.botId, displayName: p.displayName, mention: p.mention, deleted: p.deleted }
+              }),
+              removed: changes.assignees.removed.map((a) => {
+                const p = projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameMap)
+                return { botId: p.botId, displayName: p.displayName, mention: p.mention, deleted: p.deleted }
+              }),
+            }
+          }
+          const notifyRes = enqueueWatcherNotificationsInTx({
+            event,
+            board: boardForNotify,
+            card: updatedCard,
+            columnName: colNameForNotify,
+            labels: nextLabels,
+            assignees: finalAssignees,
+            change: changeDetail,
+            notificationContext: input.notificationContext,
+          })
+
           return {
             event,
             data: {
-              card: {
-                ...current,
-                title: nextTitle,
-                description: nextDescription,
-                version: nextVersion,
-                updatedAt: input.at,
-              },
+              card: updatedCard,
               labels: nextLabels,
               assignees: finalAssignees,
             },
+            enqueuedRecipientBotIds: notifyRes.enqueuedRecipientBotIds,
+            suppressedNotifications: notifyRes.suppressedNotifications,
           }
         },
         'IMMEDIATE',
@@ -2565,17 +3125,54 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           }
           stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
 
+          const movedCard: BotTeamCardRecord = {
+            ...current,
+            columnId: targetCol.id,
+            rank: placement.rank,
+            version: nextVersion,
+            updatedAt: input.at,
+          }
+          const fromColRow = stmtGetColumn.get(input.teamId, current.columnId)
+          const fromColName = fromColRow ? rowToColumn(fromColRow).name : current.columnId
+          const colMap = new Map<string, string>([
+            [current.columnId, fromColName],
+            [targetCol.id, targetCol.name],
+          ])
+          const movedLabels = stmtListCardLabelsResolved
+            .all(input.teamId, current.id)
+            .map(rowToCardLabelSnapshot)
+          const movedAssignees = stmtListCardAssignees
+            .all(input.teamId, current.id)
+            .map(rowToAssignee)
+          const notifyRes = enqueueWatcherNotificationsInTx({
+            event,
+            board,
+            card: movedCard,
+            columnName: targetCol.name,
+            labels: movedLabels,
+            assignees: movedAssignees,
+            change: {
+              summary: formatTeamCardEventSummary(event, {
+                columnNameById: colMap,
+                currentNameById: input.notificationContext?.currentNameById,
+              }),
+              move: {
+                fromColumnId: current.columnId,
+                fromColumnName: fromColName,
+                toColumnId: targetCol.id,
+                toColumnName: targetCol.name,
+              },
+            },
+            notificationContext: input.notificationContext,
+          })
+
           return {
             event,
             data: {
-              card: {
-                ...current,
-                columnId: targetCol.id,
-                rank: placement.rank,
-                version: nextVersion,
-                updatedAt: input.at,
-              },
+              card: movedCard,
             },
+            enqueuedRecipientBotIds: notifyRes.enqueuedRecipientBotIds,
+            suppressedNotifications: notifyRes.suppressedNotifications,
           }
         },
         'IMMEDIATE',
@@ -2631,17 +3228,58 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             )
             stmtBumpColumnVersion.run(input.at, input.teamId, current.columnId)
             stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
+            const archivedCard: BotTeamCardRecord = {
+              ...current,
+              archived: true,
+              archivedAt: input.at,
+              version: nextVersion,
+              updatedAt: input.at,
+            }
+            const boardRow = stmtGetBoard.get(input.teamId, current.boardId)
+            const colRow = stmtGetColumn.get(input.teamId, current.columnId)
+            const colName = colRow ? rowToColumn(colRow).name : current.columnId
+            const boardObj = boardRow
+              ? rowToBoard(boardRow)
+              : ({
+                  id: current.boardId,
+                  teamId: input.teamId,
+                  name: current.boardId,
+                  description: '',
+                  color: null,
+                  archived: false,
+                  version: 1,
+                  createdAt: input.at,
+                  updatedAt: input.at,
+                  archivedAt: null,
+                } satisfies BotTeamBoardRecord)
+            const cardLabels = stmtListCardLabelsResolved
+              .all(input.teamId, current.id)
+              .map(rowToCardLabelSnapshot)
+            const cardAssignees = stmtListCardAssignees
+              .all(input.teamId, current.id)
+              .map(rowToAssignee)
+            const notifyRes = enqueueWatcherNotificationsInTx({
+              event,
+              board: boardObj,
+              card: archivedCard,
+              columnName: colName,
+              labels: cardLabels,
+              assignees: cardAssignees,
+              change: {
+                summary: formatTeamCardEventSummary(event, {
+                  columnNameById: new Map([[current.columnId, colName]]),
+                  currentNameById: input.notificationContext?.currentNameById,
+                }),
+              },
+              notificationContext: input.notificationContext,
+            })
             return {
               event,
               data: {
-                card: {
-                  ...current,
-                  archived: true,
-                  archivedAt: input.at,
-                  version: nextVersion,
-                  updatedAt: input.at,
-                },
+                card: archivedCard,
               },
+              enqueuedRecipientBotIds: notifyRes.enqueuedRecipientBotIds,
+              suppressedNotifications: notifyRes.suppressedNotifications,
             }
           }
 
@@ -2719,19 +3357,58 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           )
           stmtBumpColumnVersion.run(input.at, input.teamId, targetCol.id)
           stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
+          const restoredCard: BotTeamCardRecord = {
+            ...current,
+            columnId: targetCol.id,
+            rank: placement.rank,
+            archived: false,
+            archivedAt: null,
+            version: nextVersion,
+            updatedAt: input.at,
+          }
+          const boardRow = stmtGetBoard.get(input.teamId, current.boardId)
+          const boardObj = boardRow
+            ? rowToBoard(boardRow)
+            : ({
+                id: current.boardId,
+                teamId: input.teamId,
+                name: current.boardId,
+                description: '',
+                color: null,
+                archived: false,
+                version: 1,
+                createdAt: input.at,
+                updatedAt: input.at,
+                archivedAt: null,
+              } satisfies BotTeamBoardRecord)
+          const cardLabels = stmtListCardLabelsResolved
+            .all(input.teamId, current.id)
+            .map(rowToCardLabelSnapshot)
+          const cardAssignees = stmtListCardAssignees
+            .all(input.teamId, current.id)
+            .map(rowToAssignee)
+          const notifyRes = enqueueWatcherNotificationsInTx({
+            event,
+            board: boardObj,
+            card: restoredCard,
+            columnName: targetCol.name,
+            labels: cardLabels,
+            assignees: cardAssignees,
+            change: {
+              summary: formatTeamCardEventSummary(event, {
+                columnNameById: new Map([[targetCol.id, targetCol.name]]),
+                currentNameById: input.notificationContext?.currentNameById,
+              }),
+            },
+            notificationContext: input.notificationContext,
+          })
           return {
             event,
             data: {
-              card: {
-                ...current,
-                columnId: targetCol.id,
-                rank: placement.rank,
-                archived: false,
-                archivedAt: null,
-                version: nextVersion,
-                updatedAt: input.at,
-              },
+              card: restoredCard,
             },
+            enqueuedRecipientBotIds: notifyRes.enqueuedRecipientBotIds,
+            suppressedNotifications: notifyRes.suppressedNotifications,
           }
         },
         'IMMEDIATE',
@@ -2796,16 +3473,243 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             body: input.body,
             createdAt: input.at,
           }
+          const updatedCard: BotTeamCardRecord = { ...current, updatedAt: input.at }
+          const boardRow = stmtGetBoard.get(input.teamId, current.boardId)
+          const colRow = stmtGetColumn.get(input.teamId, current.columnId)
+          const colName = colRow ? rowToColumn(colRow).name : current.columnId
+          const boardObj = boardRow
+            ? rowToBoard(boardRow)
+            : ({
+                id: current.boardId,
+                teamId: input.teamId,
+                name: current.boardId,
+                description: '',
+                color: null,
+                archived: false,
+                version: 1,
+                createdAt: input.at,
+                updatedAt: input.at,
+                archivedAt: null,
+              } satisfies BotTeamBoardRecord)
+          const cardLabels = stmtListCardLabelsResolved
+            .all(input.teamId, current.id)
+            .map(rowToCardLabelSnapshot)
+          const cardAssignees = stmtListCardAssignees
+            .all(input.teamId, current.id)
+            .map(rowToAssignee)
+          const boundedComment = boundTeamCardWakePreview(input.body, 2_000)
+          const notifyRes = enqueueWatcherNotificationsInTx({
+            event,
+            board: boardObj,
+            card: updatedCard,
+            columnName: colName,
+            labels: cardLabels,
+            assignees: cardAssignees,
+            change: {
+              summary: formatTeamCardEventSummary(event, {
+                columnNameById: new Map([[current.columnId, colName]]),
+                currentNameById: input.notificationContext?.currentNameById,
+              }),
+              comment: {
+                commentId,
+                body: boundedComment.text,
+                truncated: boundedComment.truncated,
+              },
+            },
+            notificationContext: input.notificationContext,
+          })
           return {
             event,
             data: {
               comment,
-              card: { ...current, updatedAt: input.at },
+              card: updatedCard,
+            },
+            enqueuedRecipientBotIds: notifyRes.enqueuedRecipientBotIds,
+            suppressedNotifications: notifyRes.suppressedNotifications,
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+
+    watchCard(input) {
+      return withTransaction(
+        db,
+        () => {
+          const cardRow = stmtGetCard.get(input.teamId, input.cardId)
+          if (!cardRow) {
+            throw new BotTeamCardError('not_found', `Card "${input.cardId}" was not found.`)
+          }
+          const card = rowToCard(cardRow)
+          const boardRow = stmtGetBoard.get(input.teamId, card.boardId)
+          if (!boardRow) {
+            throw new BotTeamCardError('not_found', `Board "${card.boardId}" was not found.`)
+          }
+          const board = rowToBoard(boardRow)
+          if (board.archived) {
+            throw new BotTeamCardError(
+              'board_archived',
+              `Board "${board.name}" is archived. Restore the board before watching cards on it.`,
+            )
+          }
+          if (card.archived) {
+            throw new BotTeamCardError(
+              'card_archived',
+              `Card "${card.title}" is archived. Restore the card before watching it.`,
+            )
+          }
+
+          const existingWatcher = stmtGetWatcher.get(input.teamId, card.id, input.botId)
+          if (existingWatcher) {
+            const watchers = stmtListCardWatchers.all(input.teamId, card.id).map(rowToWatcher)
+            return { unchanged: true as const, card, watchers }
+          }
+
+          const countRow = stmtCountCardWatchers.get(input.teamId, card.id)
+          const watcherCount = Number(countRow?.count ?? 0)
+          if (watcherCount >= BOT_CARD_MAX_WATCHERS) {
+            throw new BotTeamCardError(
+              'limit_exceeded',
+              `Card "${card.title}" already has the maximum of ${BOT_CARD_MAX_WATCHERS} watchers.`,
+            )
+          }
+
+          const event = appendEventInTx({
+            teamId: input.teamId,
+            type: 'card.watch_added',
+            actor: input.actor,
+            boardId: card.boardId,
+            columnId: card.columnId,
+            cardId: card.id,
+            payload: {
+              botId: input.botId,
+              nameAtWatch: input.nameAtWatch,
+            },
+            at: input.at,
+          })
+
+          stmtInsertWatcher.run(input.teamId, card.id, input.botId, input.nameAtWatch, input.at)
+          const watchers = stmtListCardWatchers.all(input.teamId, card.id).map(rowToWatcher)
+          return {
+            event,
+            data: {
+              card,
+              watchers,
             },
           }
         },
         'IMMEDIATE',
       )
+    },
+
+    unwatchCard(input) {
+      return withTransaction(
+        db,
+        () => {
+          const cardRow = stmtGetCard.get(input.teamId, input.cardId)
+          if (!cardRow) {
+            throw new BotTeamCardError('not_found', `Card "${input.cardId}" was not found.`)
+          }
+          const card = rowToCard(cardRow)
+          // Unwatching is always allowed on archived cards and archived boards so bots can opt out cleanly.
+          const existingRow = stmtGetWatcher.get(input.teamId, card.id, input.botId)
+          if (!existingRow) {
+            const watchers = stmtListCardWatchers.all(input.teamId, card.id).map(rowToWatcher)
+            return { unchanged: true as const, card, watchers }
+          }
+          const existing = rowToWatcher(existingRow)
+
+          const event = appendEventInTx({
+            teamId: input.teamId,
+            type: 'card.watch_removed',
+            actor: input.actor,
+            boardId: card.boardId,
+            columnId: card.columnId,
+            cardId: card.id,
+            payload: {
+              botId: input.botId,
+              nameAtWatch: existing.nameAtWatch,
+              reason: 'unwatched',
+            },
+            at: input.at,
+          })
+
+          stmtDeleteWatcher.run(input.teamId, card.id, input.botId)
+          const watchers = stmtListCardWatchers.all(input.teamId, card.id).map(rowToWatcher)
+          return {
+            event,
+            data: {
+              card,
+              watchers,
+            },
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+
+    listPendingNotificationRecipients() {
+      return stmtListPendingRecipients
+        .all()
+        .map((r) => String(r.recipient_bot_id))
+        .filter(Boolean)
+    },
+
+    listPendingNotificationsForRecipient(recipientBotId, limit = 100) {
+      const clamped = Math.max(1, Math.min(500, Math.floor(limit)))
+      return stmtListPendingForRecipient.all(recipientBotId, clamped).map(rowToNotification)
+    },
+
+    listNotificationsForTeam(teamId, options) {
+      const clauses = ['team_id = ?']
+      const params: unknown[] = [teamId]
+      if (options?.recipientBotId) {
+        clauses.push('recipient_bot_id = ?')
+        params.push(options.recipientBotId)
+      }
+      if (options?.status) {
+        clauses.push('status = ?')
+        params.push(options.status)
+      }
+      return db
+        .prepare(
+          `SELECT * FROM bot_team_card_notifications
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY COALESCE(team_event_seq, 0) ASC, created_at ASC, id ASC`,
+        )
+        .all(...params)
+        .map(rowToNotification)
+    },
+
+    markNotificationsDelivered(ids, inboxMessageId, deliveredAt) {
+      if (ids.length === 0) return 0
+      const placeholders = ids.map(() => '?').join(', ')
+      const res = db
+        .prepare(
+          `UPDATE bot_team_card_notifications
+           SET status = 'delivered', status_reason = NULL, inbox_message_id = ?, delivered_at = ?
+           WHERE status = 'pending' AND id IN (${placeholders})`,
+        )
+        .run(inboxMessageId, deliveredAt, ...ids)
+      return Number(res.changes ?? 0)
+    },
+
+    markNotificationsDropped(ids, reason, droppedAt) {
+      if (ids.length === 0) return 0
+      const placeholders = ids.map(() => '?').join(', ')
+      const res = db
+        .prepare(
+          `UPDATE bot_team_card_notifications
+           SET status = 'dropped', status_reason = ?, delivered_at = ?
+           WHERE status = 'pending' AND id IN (${placeholders})`,
+        )
+        .run(reason, droppedAt, ...ids)
+      return Number(res.changes ?? 0)
+    },
+
+    deletePendingNotificationsForRecipient(recipientBotId) {
+      const res = stmtDeletePendingForRecipient.run(recipientBotId)
+      return Number(res.changes ?? 0)
     },
   }
 }

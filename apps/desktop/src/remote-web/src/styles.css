@@ -7405,6 +7405,59 @@ body,
   font-style: italic;
 }
 
+.rw-cards-watcher-count {
+  color: var(--text-muted);
+}
+
+.rw-cards-watchers-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+}
+
+.rw-cards-watchers-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.rw-cards-watchers-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.rw-cards-watcher-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  color: var(--text);
+}
+
+.rw-cards-watcher-pill--deleted {
+  opacity: 0.72;
+  font-style: italic;
+}
+
+.rw-cards-watchers-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .rw-cards-badge {
   display: inline-flex;
   align-items: center;

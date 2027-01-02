@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#ai", "#tools", "#skills", "#sqlite", "#migrations", "#retention", "#settings", "#ux"]
 created: 2026-12-27
-updated: 2027-01-01
+updated: 2027-01-02
 related: [docs/specs/bots/bots.md, docs/specs/bots/dedicated-bots-window.md, docs/specs/bots/skill-library.md, docs/specs/bots/ai-request-inspector.md, docs/specs/bots/routines.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/background-tool-execution.md, docs/specs/app/sqlite-migrations.md]
 ---
 
@@ -37,7 +37,7 @@ This spec defines lightweight local AI usage and cost metric recording (independ
 
 ## Functional requirements
 
-- **FR-1** — Every bot turn must carry shared correlation and causation lineage metadata: opaque `traceId` (shared by one root request/trigger and all descendants), unique `turnId`, nullable `parentTurnId` (and parent bot snapshot when delegated), `causeKind` (`user_prompt`, `bot_message`, `sub_bot_settle`, `routine`, `background_job`, `cli_agent_watch`, `queued_followup`, `steer`, or `system`), bounded/redacted `causeRef`, `triggerKind`, and non-negative `delegationDepth`.
+- **FR-1** — Every bot turn must carry shared correlation and causation lineage metadata: opaque `traceId` (shared by one root request/trigger and all descendants), unique `turnId`, nullable `parentTurnId` (and parent bot snapshot when delegated), `causeKind` (`user_prompt`, `bot_message`, `sub_bot_settle`, `routine`, `background_job`, `cli_agent_watch`, `team_card_watch`, `queued_followup`, `steer`, or `system`), bounded/redacted `causeRef`, `triggerKind` (`user`, `routine`, `background_job`, `cli_agent_watch`, `team_card_watch`, or `system`), and non-negative `delegationDepth`.
 - **FR-2** — Turn boundaries must follow active bot execution cleanly:
   - One turn covers an active bot run from prompt dispatch through settle, so all tool-loop exchanges, compactions, and HTTP retries within that run share the same `turnId` and `traceId`.
   - Steered prompts delivered during an active run remain part of that active turn (preserving `traceId` and `turnId` while incrementing the turn's steer count).
@@ -47,7 +47,8 @@ This spec defines lightweight local AI usage and cost metric recording (independ
   - Sub-bot settle notifications must wake the parent bot preserving the root `traceId` and linking `parentTurnId` to the settled child turn with `causeKind = 'sub_bot_settle'`.
   - Scheduled routine fires must start a new root trace (`causeKind = 'routine'`); manual routine runs invoked by a bot turn must link to the invoking bot turn; routine retries (including across restarts) must preserve the original run's `traceId` and lineage attribution.
   - Background-job registration (`run_in_background`) and CLI agent watch registration (`watch_cli_agent`) must capture the registering turn's `traceId` and `turnId` in durable state so completion, cancellation, and timeout wakes create linked descendant turns (`causeKind = 'background_job'` or `'cli_agent_watch'`).
-  - Lineage must persist through durable per-bot inbox (`bot.inbox`) items, routine runs, background job payloads/wakes, and CLI agent watch records so app restarts and queued delivery neither lose nor duplicate linkage.
+  - Substantive Team Card mutations caused by a bot turn (via Pi or CLI MCP tools) must capture the acting turn's lineage into the durable card notification outbox so watcher wakes create linked descendant turns (`causeKind = 'team_card_watch'`) preserving upstream `traceId` and `triggerKind`, while user-initiated card mutations start fresh watcher roots (`causeKind = 'team_card_watch'`, `triggerKind = 'team_card_watch'`).
+  - Lineage must persist through durable per-bot inbox (`bot.inbox`) items, routine runs, background job payloads/wakes, CLI agent watch records, and Team Card notification outbox rows so app restarts and queued delivery neither lose nor duplicate linkage.
 - **FR-4** — Every bot-scoped AI model exchange (`chat`, `compaction`, and `image_description` helpers) must record a lightweight metric entry whenever metrics recording is enabled, even when full AI request/response capture is disabled:
   - Identity and execution metadata: opaque exchange ID, source, start/completion timestamps, bot ID and name snapshot, `traceId`, `turnId`, provider, model, API protocol, reasoning level, status (`ok`, `error`, or `aborted`), duration, HTTP attempt count, bounded message and tool counts, and optional error category with credential-redacted bounded error message.
   - Normalized token usage: input, output, cache-read, cache-write, reasoning, and total tokens with `usageSource` (`provider`, `estimated`, or `partial`). When provider usage is omitted, fallback `chars ÷ 4` estimates must be flagged explicitly as `estimated`.
