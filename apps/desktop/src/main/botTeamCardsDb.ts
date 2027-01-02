@@ -13,18 +13,22 @@ import { randomBytes } from 'node:crypto'
 import {
   BOT_BOARD_DEFAULT_COLUMN_NAMES,
   BOT_BOARD_MAX_COLUMNS,
+  BOT_BOARD_MAX_LABELS,
   BOT_CARD_RANK_STEP,
   BOT_TEAM_MAX_BOARDS,
   BotTeamCardError,
   clampTeamCardsHistoryLimit,
   clampTeamCardsListLimit,
+  compareBinaryString,
   computeRelativeRank,
   isValidBotCardColorToken,
   isValidBotTeamCardEventType,
+  pickDefaultBoardLabelColor,
   replayTeamCardEvents,
   type BotCardColorToken,
   type BotCardMoveAnchor,
   type BotTeamBoardColumnRecord,
+  type BotTeamBoardLabelRecord,
   type BotTeamBoardRecord,
   type BotTeamCardActor,
   type BotTeamCardActorKind,
@@ -32,6 +36,7 @@ import {
   type BotTeamCardCommentRecord,
   type BotTeamCardEvent,
   type BotTeamCardEventType,
+  type BotTeamCardLabelSnapshot,
   type BotTeamCardPayloadMap,
   type BotTeamCardRecord,
   type InitialBoardColumnSpec,
@@ -41,7 +46,7 @@ import {
 } from '../shared/botCards'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 
-function generateEntityId(prefix: 'brd' | 'col' | 'crd' | 'cmt'): string {
+function generateEntityId(prefix: 'brd' | 'col' | 'crd' | 'cmt' | 'lbl'): string {
   return `${prefix}-${randomBytes(6).toString('hex')}`
 }
 
@@ -49,15 +54,8 @@ function parseColorToken(raw: unknown): BotCardColorToken | null {
   return isValidBotCardColorToken(raw) ? raw : null
 }
 
-function parseLabelsJson(raw: unknown): string[] {
-  if (typeof raw !== 'string' || !raw.trim()) return []
-  try {
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter((x): x is string => typeof x === 'string')
-  } catch {
-    return []
-  }
+function parseRequiredColorToken(raw: unknown): BotCardColorToken {
+  return isValidBotCardColorToken(raw) ? raw : 'slate'
 }
 
 export interface RawBoardWithCounts {
@@ -70,6 +68,7 @@ export interface RawBoardWithCounts {
 
 export interface RawCardListRow {
   card: BotTeamCardRecord
+  labels: BotTeamCardLabelSnapshot[]
   assignees: BotTeamCardAssigneeRecord[]
   commentCount: number
 }
@@ -77,6 +76,16 @@ export interface RawCardListRow {
 export interface TeamCardMutationResult<T> {
   event: BotTeamCardEvent
   data: T
+}
+
+export interface DeleteLabelMutationResult {
+  event: BotTeamCardEvent<'label.deleted'>
+  /** Highest committed event in the transaction (last `card.updated` or `label.deleted` if 0 cards affected). */
+  lastEvent: BotTeamCardEvent
+  data: {
+    deletedLabel: BotTeamBoardLabelRecord
+    affectedCardIds: string[]
+  }
 }
 
 export interface BotTeamCardsDb {
@@ -90,12 +99,15 @@ export interface BotTeamCardsDb {
   getBoardWithCounts(teamId: string, boardId: string): RawBoardWithCounts | null
   listColumnsForBoard(teamId: string, boardId: string, options?: { includeArchived?: boolean }): BotTeamBoardColumnRecord[]
   getColumn(teamId: string, columnId: string): BotTeamBoardColumnRecord | null
+  listLabelsForBoard(teamId: string, boardId: string): BotTeamBoardLabelRecord[]
+  getLabel(teamId: string, labelId: string): BotTeamBoardLabelRecord | null
   listCardsForBoard(teamId: string, boardId: string, options?: { includeArchived?: boolean }): RawCardListRow[]
   listCards(
     teamId: string,
     options?: ListTeamCardsOptions,
   ): { rows: RawCardListRow[]; total: number; offset: number; limit: number; hasMore: boolean }
   getCard(teamId: string, cardId: string): BotTeamCardRecord | null
+  getCardLabels(teamId: string, cardId: string): BotTeamCardLabelSnapshot[]
   getCardAssignees(teamId: string, cardId: string): BotTeamCardAssigneeRecord[]
   listCardComments(teamId: string, cardId: string): BotTeamCardCommentRecord[]
   listCardHistory(
@@ -173,6 +185,33 @@ export interface BotTeamCardsDb {
     at: number
   }): TeamCardMutationResult<{ column: BotTeamBoardColumnRecord; board: BotTeamBoardRecord }> | { unchanged: true; column: BotTeamBoardColumnRecord; board: BotTeamBoardRecord }
 
+  createLabel(input: {
+    teamId: string
+    boardId: string
+    actor: BotTeamCardActor
+    name: string
+    color?: BotCardColorToken
+    at: number
+  }): TeamCardMutationResult<{ label: BotTeamBoardLabelRecord }>
+
+  updateLabel(input: {
+    teamId: string
+    labelId: string
+    actor: BotTeamCardActor
+    name?: string
+    color?: BotCardColorToken
+    expectedVersion?: number
+    at: number
+  }): TeamCardMutationResult<{ label: BotTeamBoardLabelRecord }> | { unchanged: true; label: BotTeamBoardLabelRecord }
+
+  deleteLabel(input: {
+    teamId: string
+    labelId: string
+    actor: BotTeamCardActor
+    expectedVersion?: number
+    at: number
+  }): DeleteLabelMutationResult
+
   createCard(input: {
     teamId: string
     boardId: string
@@ -180,12 +219,13 @@ export interface BotTeamCardsDb {
     actor: BotTeamCardActor
     title: string
     description: string
-    labels: string[]
+    labelIds?: string[]
+    labelNames?: string[]
     assignees: StoredCardAssigneeSnapshot[]
     anchor?: BotCardMoveAnchor
     expectedVersion?: number
     at: number
-  }): TeamCardMutationResult<{ card: BotTeamCardRecord; assignees: BotTeamCardAssigneeRecord[] }>
+  }): TeamCardMutationResult<{ card: BotTeamCardRecord; labels: BotTeamCardLabelSnapshot[]; assignees: BotTeamCardAssigneeRecord[] }>
 
   updateCard(input: {
     teamId: string
@@ -193,11 +233,14 @@ export interface BotTeamCardsDb {
     actor: BotTeamCardActor
     title?: string
     description?: string
-    labels?: string[]
+    labelIds?: string[]
+    labelNames?: string[]
     nextAssignees?: StoredCardAssigneeSnapshot[]
     expectedVersion?: number
     at: number
-  }): TeamCardMutationResult<{ card: BotTeamCardRecord; assignees: BotTeamCardAssigneeRecord[] }> | { unchanged: true; card: BotTeamCardRecord; assignees: BotTeamCardAssigneeRecord[] }
+  }):
+    | TeamCardMutationResult<{ card: BotTeamCardRecord; labels: BotTeamCardLabelSnapshot[]; assignees: BotTeamCardAssigneeRecord[] }>
+    | { unchanged: true; card: BotTeamCardRecord; labels: BotTeamCardLabelSnapshot[]; assignees: BotTeamCardAssigneeRecord[] }
 
   moveCard(input: {
     teamId: string
@@ -293,11 +336,37 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     'UPDATE bot_team_board_columns SET version = version + 1, updated_at = ? WHERE team_id = ? AND id = ?',
   )
 
+  const stmtInsertBoardLabel = db.prepare(`
+    INSERT INTO bot_team_board_labels (
+      id, team_id, board_id, name, color, version, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtGetBoardLabel = db.prepare(
+    'SELECT * FROM bot_team_board_labels WHERE team_id = ? AND id = ?',
+  )
+  const stmtListBoardLabels = db.prepare(
+    'SELECT * FROM bot_team_board_labels WHERE team_id = ? AND board_id = ? ORDER BY created_at ASC, id ASC',
+  )
+  const stmtFindBoardLabelByLowerName = db.prepare(
+    'SELECT * FROM bot_team_board_labels WHERE team_id = ? AND board_id = ? AND LOWER(name) = LOWER(?)',
+  )
+  const stmtFindOtherBoardLabelByLowerName = db.prepare(
+    'SELECT * FROM bot_team_board_labels WHERE team_id = ? AND board_id = ? AND LOWER(name) = LOWER(?) AND id != ?',
+  )
+  const stmtUpdateBoardLabel = db.prepare(`
+    UPDATE bot_team_board_labels
+    SET name = ?, color = ?, version = ?, updated_at = ?
+    WHERE team_id = ? AND id = ?
+  `)
+  const stmtDeleteBoardLabel = db.prepare(
+    'DELETE FROM bot_team_board_labels WHERE team_id = ? AND id = ?',
+  )
+
   const stmtInsertCard = db.prepare(`
     INSERT INTO bot_team_cards (
-      id, team_id, board_id, column_id, rank, title, description, labels_json,
+      id, team_id, board_id, column_id, rank, title, description,
       archived, version, created_at, updated_at, archived_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetCard = db.prepare(
     'SELECT * FROM bot_team_cards WHERE team_id = ? AND id = ?',
@@ -310,16 +379,41 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
   )
   const stmtUpdateCard = db.prepare(`
     UPDATE bot_team_cards
-    SET column_id = ?, rank = ?, title = ?, description = ?, labels_json = ?,
+    SET column_id = ?, rank = ?, title = ?, description = ?,
         archived = ?, version = ?, updated_at = ?, archived_at = ?
     WHERE team_id = ? AND id = ?
   `)
+  const stmtBumpCardVersion = db.prepare(
+    'UPDATE bot_team_cards SET version = version + 1, updated_at = ? WHERE team_id = ? AND id = ?',
+  )
   const stmtSetCardRank = db.prepare(
     'UPDATE bot_team_cards SET rank = ? WHERE team_id = ? AND id = ?',
   )
   const stmtTouchCardUpdatedAt = db.prepare(
     'UPDATE bot_team_cards SET updated_at = ? WHERE team_id = ? AND id = ?',
   )
+
+  const stmtInsertCardLabel = db.prepare(`
+    INSERT OR IGNORE INTO bot_team_card_labels (team_id, board_id, card_id, label_id)
+    VALUES (?, ?, ?, ?)
+  `)
+  const stmtDeleteCardLabel = db.prepare(
+    'DELETE FROM bot_team_card_labels WHERE team_id = ? AND card_id = ? AND label_id = ?',
+  )
+  const stmtListCardLabelsResolved = db.prepare(`
+    SELECT bl.id, bl.name, bl.color
+    FROM bot_team_card_labels cl
+    JOIN bot_team_board_labels bl ON bl.id = cl.label_id AND bl.team_id = cl.team_id
+    WHERE cl.team_id = ? AND cl.card_id = ?
+    ORDER BY bl.created_at ASC, bl.id ASC
+  `)
+  const stmtListCardsWithLabel = db.prepare(`
+    SELECT c.*
+    FROM bot_team_cards c
+    JOIN bot_team_card_labels cl ON cl.card_id = c.id AND cl.team_id = c.team_id
+    WHERE cl.team_id = ? AND cl.label_id = ?
+    ORDER BY c.created_at ASC, c.id ASC
+  `)
 
   const stmtInsertAssignee = db.prepare(`
     INSERT OR IGNORE INTO bot_team_card_assignees (team_id, card_id, bot_id, name_at_assign, assigned_at)
@@ -407,6 +501,27 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     }
   }
 
+  function rowToBoardLabel(row: Record<string, unknown>): BotTeamBoardLabelRecord {
+    return {
+      id: String(row.id),
+      teamId: String(row.team_id),
+      boardId: String(row.board_id),
+      name: String(row.name),
+      color: parseRequiredColorToken(row.color),
+      version: Number(row.version ?? 1),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+
+  function rowToCardLabelSnapshot(row: Record<string, unknown>): BotTeamCardLabelSnapshot {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      color: parseRequiredColorToken(row.color),
+    }
+  }
+
   function rowToCard(row: Record<string, unknown>): BotTeamCardRecord {
     return {
       id: String(row.id),
@@ -416,7 +531,6 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       rank: Number(row.rank),
       title: String(row.title),
       description: String(row.description ?? ''),
-      labels: parseLabelsJson(row.labels_json),
       archived: Number(row.archived ?? 0) !== 0,
       version: Number(row.version ?? 1),
       createdAt: Number(row.created_at),
@@ -491,7 +605,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
   function checkExpectedVersion(
     expectedVersion: number | undefined,
-    entityType: 'board' | 'column' | 'card',
+    entityType: 'board' | 'column' | 'card' | 'label',
     entityId: string,
     currentVersion: number,
     currentState: Record<string, unknown>,
@@ -515,10 +629,74 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     }
   }
 
+  function resolveBoardLabelsInTx(
+    teamId: string,
+    boardId: string,
+    labelIds?: readonly string[],
+    labelNames?: readonly string[],
+  ): BotTeamCardLabelSnapshot[] {
+    if (labelIds === undefined && labelNames === undefined) return []
+    const boardLabels = stmtListBoardLabels.all(teamId, boardId).map(rowToBoardLabel)
+    const chosen: BotTeamBoardLabelRecord[] = []
+    const seen = new Set<string>()
+
+    if (labelIds !== undefined) {
+      const byId = new Map(boardLabels.map((l) => [l.id, l]))
+      for (const rawId of labelIds) {
+        const found = byId.get(rawId)
+        if (!found) {
+          throw new BotTeamCardError(
+            'invalid_input',
+            `Label "${rawId}" does not exist on board "${boardId}".`,
+          )
+        }
+        if (seen.has(found.id)) continue
+        seen.add(found.id)
+        chosen.push(found)
+      }
+    } else if (labelNames !== undefined) {
+      const byLower = new Map(boardLabels.map((l) => [l.name.toLowerCase(), l]))
+      for (const rawName of labelNames) {
+        const found = byLower.get(rawName.toLowerCase())
+        if (!found) {
+          throw new BotTeamCardError(
+            'invalid_input',
+            `Unknown board label "${rawName}". Create the label on the board first using create_team_label.`,
+          )
+        }
+        if (seen.has(found.id)) continue
+        seen.add(found.id)
+        chosen.push(found)
+      }
+    }
+
+    chosen.sort((a, b) => a.createdAt - b.createdAt || compareBinaryString(a.id, b.id))
+    return chosen.map((l) => ({ id: l.id, name: l.name, color: l.color }))
+  }
+
   function attachCardMeta(teamId: string, cards: BotTeamCardRecord[]): RawCardListRow[] {
     if (cards.length === 0) return []
     const cardIds = cards.map((c) => c.id)
     const placeholders = cardIds.map(() => '?').join(', ')
+
+    const labelRows = db
+      .prepare(
+        `SELECT cl.card_id, bl.id, bl.name, bl.color
+         FROM bot_team_card_labels cl
+         JOIN bot_team_board_labels bl ON bl.id = cl.label_id AND bl.team_id = cl.team_id
+         WHERE cl.team_id = ? AND cl.card_id IN (${placeholders})
+         ORDER BY bl.created_at ASC, bl.id ASC`,
+      )
+      .all(teamId, ...cardIds)
+    const labelsByCard = new Map<string, BotTeamCardLabelSnapshot[]>()
+    for (const row of labelRows) {
+      const cardId = String(row.card_id)
+      const snap = rowToCardLabelSnapshot(row)
+      const list = labelsByCard.get(cardId)
+      if (list) list.push(snap)
+      else labelsByCard.set(cardId, [snap])
+    }
+
     const assigneeRows = db
       .prepare(
         `SELECT * FROM bot_team_card_assignees WHERE team_id = ? AND card_id IN (${placeholders}) ORDER BY assigned_at ASC, bot_id ASC`,
@@ -544,6 +722,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
     return cards.map((card) => ({
       card,
+      labels: labelsByCard.get(card.id) ?? [],
       assignees: assigneesByCard.get(card.id) ?? [],
       commentCount: commentCountByCard.get(card.id) ?? 0,
     }))
@@ -608,8 +787,20 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       const colRows = db
         .prepare('SELECT * FROM bot_team_board_columns WHERE team_id = ?')
         .all(teamId)
+      const labelRows = db
+        .prepare('SELECT * FROM bot_team_board_labels WHERE team_id = ?')
+        .all(teamId)
       const cardRows = db
         .prepare('SELECT * FROM bot_team_cards WHERE team_id = ?')
+        .all(teamId)
+      const cardLabelRows = db
+        .prepare(
+          `SELECT cl.card_id, cl.label_id
+           FROM bot_team_card_labels cl
+           JOIN bot_team_board_labels bl ON bl.id = cl.label_id AND bl.team_id = cl.team_id
+           WHERE cl.team_id = ?
+           ORDER BY bl.created_at ASC, bl.id ASC`,
+        )
         .all(teamId)
       const assigneeRows = db
         .prepare(
@@ -627,7 +818,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         latestSeq,
         boards: {},
         columns: {},
+        labels: {},
         cards: {},
+        cardLabels: {},
         assignees: {},
         comments: {},
       }
@@ -639,11 +832,22 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         const c = rowToColumn(r)
         state.columns[c.id] = c
       }
+      for (const r of labelRows) {
+        const l = rowToBoardLabel(r)
+        state.labels[l.id] = l
+      }
       for (const r of cardRows) {
         const card = rowToCard(r)
         state.cards[card.id] = card
+        state.cardLabels[card.id] = []
         state.assignees[card.id] = []
         state.comments[card.id] = []
+      }
+      for (const r of cardLabelRows) {
+        const cardId = String(r.card_id)
+        const labelId = String(r.label_id)
+        const list = state.cardLabels[cardId] ?? (state.cardLabels[cardId] = [])
+        list.push(labelId)
       }
       for (const r of assigneeRows) {
         const a = rowToAssignee(r)
@@ -667,7 +871,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
           db.prepare('DELETE FROM bot_team_card_comments WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_card_assignees WHERE team_id = ?').run(teamId)
+          db.prepare('DELETE FROM bot_team_card_labels WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_cards WHERE team_id = ?').run(teamId)
+          db.prepare('DELETE FROM bot_team_board_labels WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_board_columns WHERE team_id = ?').run(teamId)
           db.prepare('DELETE FROM bot_team_boards WHERE team_id = ?').run(teamId)
 
@@ -700,6 +906,18 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               col.archivedAt,
             )
           }
+          for (const lbl of Object.values(replayed.labels)) {
+            stmtInsertBoardLabel.run(
+              lbl.id,
+              lbl.teamId,
+              lbl.boardId,
+              lbl.name,
+              lbl.color,
+              lbl.version,
+              lbl.createdAt,
+              lbl.updatedAt,
+            )
+          }
           for (const card of Object.values(replayed.cards)) {
             stmtInsertCard.run(
               card.id,
@@ -709,13 +927,20 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               card.rank,
               card.title,
               card.description,
-              JSON.stringify(card.labels),
               card.archived ? 1 : 0,
               card.version,
               card.createdAt,
               card.updatedAt,
               card.archivedAt,
             )
+          }
+          for (const [cardId, labelIds] of Object.entries(replayed.cardLabels)) {
+            const card = replayed.cards[cardId]
+            if (!card) continue
+            for (const labelId of labelIds) {
+              if (!replayed.labels[labelId]) continue
+              stmtInsertCardLabel.run(card.teamId, card.boardId, cardId, labelId)
+            }
           }
           for (const list of Object.values(replayed.assignees)) {
             for (const a of list) {
@@ -799,6 +1024,15 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       return row ? rowToColumn(row) : null
     },
 
+    listLabelsForBoard(teamId, boardId) {
+      return stmtListBoardLabels.all(teamId, boardId).map(rowToBoardLabel)
+    },
+
+    getLabel(teamId, labelId) {
+      const row = stmtGetBoardLabel.get(teamId, labelId)
+      return row ? rowToBoardLabel(row) : null
+    },
+
     listCardsForBoard(teamId, boardId, options) {
       const rows = options?.includeArchived
         ? db
@@ -845,9 +1079,30 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         )
         params.push(options.assigneeBotId)
       }
+      if (options?.labelId && options.labelId.trim()) {
+        clauses.push(
+          'EXISTS (SELECT 1 FROM bot_team_card_labels cl WHERE cl.team_id = c.team_id AND cl.card_id = c.id AND cl.label_id = ?)',
+        )
+        params.push(options.labelId.trim())
+      } else if (options?.label && options.label.trim()) {
+        clauses.push(
+          `EXISTS (
+            SELECT 1 FROM bot_team_card_labels cl
+            JOIN bot_team_board_labels bl ON bl.id = cl.label_id AND bl.team_id = cl.team_id
+            WHERE cl.team_id = c.team_id AND cl.card_id = c.id AND LOWER(bl.name) = LOWER(?)
+          )`,
+        )
+        params.push(options.label.trim())
+      }
       if (options?.query && options.query.trim()) {
         const needle = `%${options.query.trim().toLowerCase()}%`
-        clauses.push('(LOWER(c.title) LIKE ? OR LOWER(c.description) LIKE ? OR LOWER(c.labels_json) LIKE ?)')
+        clauses.push(
+          `(LOWER(c.title) LIKE ? OR LOWER(c.description) LIKE ? OR EXISTS (
+            SELECT 1 FROM bot_team_card_labels cl
+            JOIN bot_team_board_labels bl ON bl.id = cl.label_id AND bl.team_id = cl.team_id
+            WHERE cl.team_id = c.team_id AND cl.card_id = c.id AND LOWER(bl.name) LIKE ?
+          ))`,
+        )
         params.push(needle, needle, needle)
       }
 
@@ -862,15 +1117,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         .all(...params)
         .map(rowToCard)
 
-      const labelFilter = options?.label?.trim().toLowerCase() || ''
-      const filtered = labelFilter
-        ? allMatchingRows.filter((card) =>
-            card.labels.some((lbl) => lbl.toLowerCase() === labelFilter),
-          )
-        : allMatchingRows
-
-      const total = filtered.length
-      const pageCards = filtered.slice(offset, offset + limit)
+      const total = allMatchingRows.length
+      const pageCards = allMatchingRows.slice(offset, offset + limit)
       const rows = attachCardMeta(teamId, pageCards)
       return {
         rows,
@@ -884,6 +1132,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     getCard(teamId, cardId) {
       const row = stmtGetCard.get(teamId, cardId)
       return row ? rowToCard(row) : null
+    },
+
+    getCardLabels(teamId, cardId) {
+      return stmtListCardLabelsResolved.all(teamId, cardId).map(rowToCardLabelSnapshot)
     },
 
     getCardAssignees(teamId, cardId) {
@@ -1597,6 +1849,294 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       )
     },
 
+    createLabel(input) {
+      return withTransaction(
+        db,
+        () => {
+          const boardRow = stmtGetBoard.get(input.teamId, input.boardId)
+          if (!boardRow) {
+            throw new BotTeamCardError('not_found', `Board "${input.boardId}" was not found.`)
+          }
+          const board = rowToBoard(boardRow)
+          if (board.archived) {
+            throw new BotTeamCardError(
+              'board_archived',
+              `Board "${board.name}" is archived. Restore the board before creating labels.`,
+            )
+          }
+
+          const existingLabels = stmtListBoardLabels
+            .all(input.teamId, board.id)
+            .map(rowToBoardLabel)
+          if (existingLabels.length >= BOT_BOARD_MAX_LABELS) {
+            throw new BotTeamCardError(
+              'limit_exceeded',
+              `Board "${board.name}" already has the maximum of ${BOT_BOARD_MAX_LABELS} labels. Delete an unused label before creating a new one.`,
+            )
+          }
+
+          const duplicate = stmtFindBoardLabelByLowerName.get(input.teamId, board.id, input.name)
+          if (duplicate) {
+            throw new BotTeamCardError(
+              'label_name_conflict',
+              `Board "${board.name}" already has a label named "${String(duplicate.name)}". Label names must be unique per board (case-insensitive).`,
+            )
+          }
+
+          const color: BotCardColorToken =
+            input.color ?? pickDefaultBoardLabelColor(existingLabels.map((l) => l.color))
+          const labelId = generateEntityId('lbl')
+
+          const event = appendEventInTx({
+            teamId: input.teamId,
+            type: 'label.created',
+            actor: input.actor,
+            boardId: board.id,
+            columnId: null,
+            cardId: null,
+            payload: {
+              labelId,
+              name: input.name,
+              color,
+            },
+            at: input.at,
+          })
+
+          stmtInsertBoardLabel.run(
+            labelId,
+            input.teamId,
+            board.id,
+            input.name,
+            color,
+            1,
+            input.at,
+            input.at,
+          )
+          stmtTouchBoardUpdatedAt.run(input.at, input.teamId, board.id)
+
+          const label: BotTeamBoardLabelRecord = {
+            id: labelId,
+            teamId: input.teamId,
+            boardId: board.id,
+            name: input.name,
+            color,
+            version: 1,
+            createdAt: input.at,
+            updatedAt: input.at,
+          }
+          return { event, data: { label } }
+        },
+        'IMMEDIATE',
+      )
+    },
+
+    updateLabel(input) {
+      return withTransaction(
+        db,
+        () => {
+          const labelRow = stmtGetBoardLabel.get(input.teamId, input.labelId)
+          if (!labelRow) {
+            throw new BotTeamCardError('not_found', `Label "${input.labelId}" was not found.`)
+          }
+          const current = rowToBoardLabel(labelRow)
+          const boardRow = stmtGetBoard.get(input.teamId, current.boardId)
+          if (!boardRow) {
+            throw new BotTeamCardError('not_found', `Board "${current.boardId}" was not found.`)
+          }
+          const board = rowToBoard(boardRow)
+
+          checkExpectedVersion(input.expectedVersion, 'label', current.id, current.version, {
+            id: current.id,
+            boardId: current.boardId,
+            name: current.name,
+            color: current.color,
+            version: current.version,
+          })
+
+          if (board.archived) {
+            throw new BotTeamCardError(
+              'board_archived',
+              `Board "${board.name}" is archived. Restore the board before editing labels.`,
+            )
+          }
+
+          const nextName = input.name !== undefined ? input.name : current.name
+          const nextColor = input.color !== undefined ? input.color : current.color
+
+          if (input.name !== undefined) {
+            const conflict = stmtFindOtherBoardLabelByLowerName.get(
+              input.teamId,
+              current.boardId,
+              nextName,
+              current.id,
+            )
+            if (conflict) {
+              throw new BotTeamCardError(
+                'label_name_conflict',
+                `Board "${board.name}" already has a label named "${String(conflict.name)}". Label names must be unique per board (case-insensitive).`,
+              )
+            }
+          }
+
+          const changes: BotTeamCardPayloadMap['label.updated']['changes'] = {}
+          if (nextName !== current.name) changes.name = { old: current.name, new: nextName }
+          if (nextColor !== current.color) changes.color = { old: current.color, new: nextColor }
+
+          if (Object.keys(changes).length === 0) {
+            return { unchanged: true as const, label: current }
+          }
+
+          const event = appendEventInTx({
+            teamId: input.teamId,
+            type: 'label.updated',
+            actor: input.actor,
+            boardId: current.boardId,
+            columnId: null,
+            cardId: null,
+            payload: {
+              labelId: current.id,
+              changes,
+            },
+            at: input.at,
+          })
+
+          const nextVersion = current.version + 1
+          stmtUpdateBoardLabel.run(
+            nextName,
+            nextColor,
+            nextVersion,
+            input.at,
+            input.teamId,
+            current.id,
+          )
+          stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
+
+          return {
+            event,
+            data: {
+              label: {
+                ...current,
+                name: nextName,
+                color: nextColor,
+                version: nextVersion,
+                updatedAt: input.at,
+              },
+            },
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+
+    deleteLabel(input) {
+      return withTransaction(
+        db,
+        () => {
+          const labelRow = stmtGetBoardLabel.get(input.teamId, input.labelId)
+          if (!labelRow) {
+            throw new BotTeamCardError('not_found', `Label "${input.labelId}" was not found.`)
+          }
+          const current = rowToBoardLabel(labelRow)
+          const boardRow = stmtGetBoard.get(input.teamId, current.boardId)
+          if (!boardRow) {
+            throw new BotTeamCardError('not_found', `Board "${current.boardId}" was not found.`)
+          }
+          const board = rowToBoard(boardRow)
+
+          checkExpectedVersion(input.expectedVersion, 'label', current.id, current.version, {
+            id: current.id,
+            boardId: current.boardId,
+            name: current.name,
+            color: current.color,
+            version: current.version,
+          })
+
+          if (board.archived) {
+            throw new BotTeamCardError(
+              'board_archived',
+              `Board "${board.name}" is archived. Restore the board before deleting labels.`,
+            )
+          }
+
+          const affectedCards = stmtListCardsWithLabel
+            .all(input.teamId, current.id)
+            .map(rowToCard)
+          const affectedCardIds = affectedCards.map((c) => c.id)
+
+          const deletedSnapshot: BotTeamCardLabelSnapshot = {
+            id: current.id,
+            name: current.name,
+            color: current.color,
+          }
+
+          const oldSnapshotsByCard = new Map<string, BotTeamCardLabelSnapshot[]>()
+          for (const card of affectedCards) {
+            oldSnapshotsByCard.set(
+              card.id,
+              stmtListCardLabelsResolved.all(input.teamId, card.id).map(rowToCardLabelSnapshot),
+            )
+          }
+
+          // Cascades `bot_team_card_labels` rows for this label.
+          stmtDeleteBoardLabel.run(input.teamId, current.id)
+
+          const deletedEvent = appendEventInTx({
+            teamId: input.teamId,
+            type: 'label.deleted',
+            actor: input.actor,
+            boardId: current.boardId,
+            columnId: null,
+            cardId: null,
+            payload: {
+              labelId: current.id,
+              label: deletedSnapshot,
+              affectedCardIds,
+            },
+            at: input.at,
+          })
+          stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
+
+          let lastEvent: BotTeamCardEvent = deletedEvent
+          for (const card of affectedCards) {
+            const oldSnapshots = oldSnapshotsByCard.get(card.id) ?? []
+            const newSnapshots = oldSnapshots.filter((l) => l.id !== current.id)
+            stmtBumpCardVersion.run(input.at, input.teamId, card.id)
+            lastEvent = appendEventInTx({
+              teamId: input.teamId,
+              type: 'card.updated',
+              actor: input.actor,
+              boardId: card.boardId,
+              columnId: card.columnId,
+              cardId: card.id,
+              payload: {
+                changes: {
+                  labels: {
+                    added: [],
+                    removed: [deletedSnapshot],
+                    old: oldSnapshots,
+                    new: newSnapshots,
+                    oldLabelIds: oldSnapshots.map((l) => l.id),
+                    newLabelIds: newSnapshots.map((l) => l.id),
+                  },
+                },
+              },
+              at: input.at,
+            })
+          }
+
+          return {
+            event: deletedEvent,
+            lastEvent,
+            data: {
+              deletedLabel: current,
+              affectedCardIds,
+            },
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+
     createCard(input) {
       return withTransaction(
         db,
@@ -1638,6 +2178,14 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             )
           }
 
+          const resolvedLabels = resolveBoardLabelsInTx(
+            input.teamId,
+            board.id,
+            input.labelIds,
+            input.labelNames,
+          )
+          const resolvedLabelIds = resolvedLabels.map((l) => l.id)
+
           const activeCards = stmtListActiveColumnCards
             .all(input.teamId, col.id)
             .map(rowToCard)
@@ -1661,7 +2209,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             payload: {
               title: input.title,
               description: input.description,
-              labels: [...input.labels],
+              labelIds: resolvedLabelIds,
+              labels: resolvedLabels,
               assignees: input.assignees.map((a) => ({
                 botId: a.botId,
                 nameAtAssign: a.nameAtAssign,
@@ -1687,13 +2236,15 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             input.title,
             input.description,
-            JSON.stringify(input.labels),
             0,
             1,
             input.at,
             input.at,
             null,
           )
+          for (const lbl of resolvedLabels) {
+            stmtInsertCardLabel.run(input.teamId, board.id, cardId, lbl.id)
+          }
           const assigneeRecords: BotTeamCardAssigneeRecord[] = []
           for (const a of input.assignees) {
             stmtInsertAssignee.run(input.teamId, cardId, a.botId, a.nameAtAssign, input.at)
@@ -1705,7 +2256,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               assignedAt: input.at,
             })
           }
-          assigneeRecords.sort((a, b) => a.assignedAt - b.assignedAt || a.botId.localeCompare(b.botId))
+          assigneeRecords.sort((a, b) => a.assignedAt - b.assignedAt || compareBinaryString(a.botId, b.botId))
 
           stmtBumpColumnVersion.run(input.at, input.teamId, col.id)
           stmtTouchBoardUpdatedAt.run(input.at, input.teamId, board.id)
@@ -1718,14 +2269,13 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             rank: placement.rank,
             title: input.title,
             description: input.description,
-            labels: [...input.labels],
             archived: false,
             version: 1,
             createdAt: input.at,
             updatedAt: input.at,
             archivedAt: null,
           }
-          return { event, data: { card, assignees: assigneeRecords } }
+          return { event, data: { card, labels: resolvedLabels, assignees: assigneeRecords } }
         },
         'IMMEDIATE',
       )
@@ -1740,6 +2290,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             throw new BotTeamCardError('not_found', `Card "${input.cardId}" was not found.`)
           }
           const current = rowToCard(cardRow)
+          const currentLabels = stmtListCardLabelsResolved
+            .all(input.teamId, current.id)
+            .map(rowToCardLabelSnapshot)
           const currentAssignees = stmtListCardAssignees
             .all(input.teamId, current.id)
             .map(rowToAssignee)
@@ -1749,7 +2302,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             boardId: current.boardId,
             columnId: current.columnId,
             title: current.title,
-            labels: current.labels,
+            labels: currentLabels,
+            labelIds: currentLabels.map((l) => l.id),
             assigneeBotIds: currentAssignees.map((a) => a.botId),
             archived: current.archived,
             version: current.version,
@@ -1759,27 +2313,34 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           const nextTitle = input.title !== undefined ? input.title : current.title
           const nextDescription =
             input.description !== undefined ? input.description : current.description
-          const nextLabels = input.labels !== undefined ? input.labels : current.labels
 
           if (nextTitle !== current.title) changes.title = { old: current.title, new: nextTitle }
           if (nextDescription !== current.description) {
             changes.description = { old: current.description, new: nextDescription }
           }
 
-          if (input.labels !== undefined) {
-            const oldLower = new Set(current.labels.map((l) => l.toLowerCase()))
-            const newLower = new Set(nextLabels.map((l) => l.toLowerCase()))
-            const added = nextLabels.filter((l) => !oldLower.has(l.toLowerCase()))
-            const removed = current.labels.filter((l) => !newLower.has(l.toLowerCase()))
-            const exactSame =
-              current.labels.length === nextLabels.length &&
-              current.labels.every((l, idx) => l === nextLabels[idx])
-            if (!exactSame) {
+          let nextLabels = currentLabels
+          let addedLabels: BotTeamCardLabelSnapshot[] = []
+          let removedLabels: BotTeamCardLabelSnapshot[] = []
+          if (input.labelIds !== undefined || input.labelNames !== undefined) {
+            nextLabels = resolveBoardLabelsInTx(
+              input.teamId,
+              current.boardId,
+              input.labelIds,
+              input.labelNames,
+            )
+            const currentIdSet = new Set(currentLabels.map((l) => l.id))
+            const nextIdSet = new Set(nextLabels.map((l) => l.id))
+            addedLabels = nextLabels.filter((l) => !currentIdSet.has(l.id))
+            removedLabels = currentLabels.filter((l) => !nextIdSet.has(l.id))
+            if (addedLabels.length > 0 || removedLabels.length > 0) {
               changes.labels = {
-                added,
-                removed,
-                old: [...current.labels],
-                new: [...nextLabels],
+                added: addedLabels,
+                removed: removedLabels,
+                old: currentLabels,
+                new: nextLabels,
+                oldLabelIds: currentLabels.map((l) => l.id),
+                newLabelIds: nextLabels.map((l) => l.id),
               }
             }
           }
@@ -1808,7 +2369,12 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           }
 
           if (Object.keys(changes).length === 0) {
-            return { unchanged: true as const, card: current, assignees: currentAssignees }
+            return {
+              unchanged: true as const,
+              card: current,
+              labels: currentLabels,
+              assignees: currentAssignees,
+            }
           }
 
           const event = appendEventInTx({
@@ -1828,7 +2394,6 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             current.rank,
             nextTitle,
             nextDescription,
-            JSON.stringify(nextLabels),
             current.archived ? 1 : 0,
             nextVersion,
             input.at,
@@ -1836,6 +2401,12 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             input.teamId,
             current.id,
           )
+          for (const rem of removedLabels) {
+            stmtDeleteCardLabel.run(input.teamId, current.id, rem.id)
+          }
+          for (const add of addedLabels) {
+            stmtInsertCardLabel.run(input.teamId, current.boardId, current.id, add.id)
+          }
           for (const rem of removedAssignees) {
             stmtDeleteAssignee.run(input.teamId, current.id, rem.botId)
           }
@@ -1854,10 +2425,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 ...current,
                 title: nextTitle,
                 description: nextDescription,
-                labels: [...nextLabels],
                 version: nextVersion,
                 updatedAt: input.at,
               },
+              labels: nextLabels,
               assignees: finalAssignees,
             },
           }
@@ -1981,7 +2552,6 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             current.title,
             current.description,
-            JSON.stringify(current.labels),
             0,
             nextVersion,
             input.at,
@@ -2052,7 +2622,6 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               current.rank,
               current.title,
               current.description,
-              JSON.stringify(current.labels),
               1,
               nextVersion,
               input.at,
@@ -2141,7 +2710,6 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             current.title,
             current.description,
-            JSON.stringify(current.labels),
             0,
             nextVersion,
             input.at,

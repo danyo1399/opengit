@@ -10,6 +10,7 @@ import type { AgentModelInfo } from '../src/shared/agentChat'
 import {
   BOT_BOARD_DEFAULT_COLUMN_NAMES,
   BOT_BOARD_MAX_COLUMNS,
+  BOT_BOARD_MAX_LABELS,
   BOT_CARD_COLOR_TOKENS,
   BOT_CARD_MAX_LABELS,
   BOT_TEAM_CARD_EVENT_TYPES,
@@ -17,10 +18,13 @@ import {
   BOT_TEAM_MAX_BOARDS,
   BotTeamCardError,
   computeRelativeRank,
+  formatTeamCardEventSummary,
   getBotCardLabelColorToken,
+  pickDefaultBoardLabelColor,
   reconcileCardDetailRefresh,
   replayTeamCardEvents,
   resolveVerticalCardMoveAnchor,
+  validateCardLabelIds,
   validateCardLabels,
   type BotTeamCardDetail,
   type BotTeamCardEvent,
@@ -35,7 +39,7 @@ import { createBotTeamCardsService } from '../src/main/botTeamCards'
 import { registerTeamCardBotTools } from '../src/main/botTeamCardTools'
 import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import { migrateDatabase } from '../src/main/db/migrator'
-import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
+import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 
 const tempDirs: string[] = []
 const closeables: Array<() => void> = []
@@ -189,7 +193,7 @@ async function invokeTool(
 }
 
 describe('Team Cards / Boards domain, replay, concurrency, authorization, and tools (#240)', () => {
-  it('replays all 15 event types deterministically and matches live SQLite projection tables identically', async () => {
+  it('replays all runtime event types deterministically and matches live SQLite projection tables identically', async () => {
     const { db, service, leaderA, memberA1, memberA2, events } = await createTestHarness()
     const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
     const memberCaller = { kind: 'bot' as const, callerBotId: memberA1.id }
@@ -258,17 +262,59 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     })
     expect(restoredCol.archived).toBe(false)
 
-    // 8. card.created (by sub-bot member with @slug assignee)
+    // 7b. Board labels: label.created, label.updated, label.deleted (board.version unchanged!)
+    const boardVersionBeforeLabels = service.getBoard(leaderCaller, boardDetail.board.id).board.version
+    const lblBackend = service.createLabel(leaderCaller, boardDetail.board.id, {
+      name: 'backend',
+      color: 'blue',
+    })
+    const lblP1 = service.createLabel(leaderCaller, boardDetail.board.id, {
+      name: 'P1',
+      color: 'red',
+    })
+    const lblSqlite = service.createLabel(leaderCaller, boardDetail.board.id, {
+      name: 'sqlite',
+      color: 'green',
+    })
+    const lblTemp = service.createLabel(leaderCaller, boardDetail.board.id, {
+      name: 'temp',
+    })
+    const lblTempUpdated = service.updateLabel(leaderCaller, lblTemp.id, {
+      name: 'temporary',
+      color: 'amber',
+      expectedVersion: lblTemp.version,
+    })
+    expect(lblTempUpdated.version).toBe(2)
+    expect(service.getBoard(leaderCaller, boardDetail.board.id).board.version).toBe(
+      boardVersionBeforeLabels,
+    )
+
+    // 8. card.created (by sub-bot member with board labelIds + @slug assignee)
     const card1 = service.createCard(memberCaller, {
       boardId: boardDetail.board.id,
       columnId: todoCol.id,
       title: 'Implement event log',
       description: '## Details\n\nWrite `bot_team_card_events`.',
-      labels: ['backend', 'P1'],
+      labelIds: [lblBackend.id, lblP1.id, lblTempUpdated.id],
       assigneeBotIds: ['@qa-helper', memberA2.id],
     })
     expect(card1.assignees.map((a) => a.botId).sort()).toEqual([memberA1.id, memberA2.id].sort())
     expect(card1.assignees.find((a) => a.botId === memberA1.id)?.mention).toBe('@qa-helper')
+    expect(card1.labels.map((l) => l.name)).toEqual(['backend', 'P1', 'temporary'])
+
+    // Deleting lblTemp detaches it from card1, bumps card1 version, and emits 1 board-scoped live event
+    const liveCountBeforeDelete = events.length
+    const deletedRes = service.deleteLabel(leaderCaller, lblTempUpdated.id, {
+      expectedVersion: lblTempUpdated.version,
+    })
+    expect(deletedRes.affectedCardIds).toEqual([card1.id])
+    expect(events.length).toBe(liveCountBeforeDelete + 1)
+    expect(events.at(-1)?.type).toBe('label.deleted')
+    expect(events.at(-1)?.cardId).toBeNull()
+
+    const card1AfterDelete = service.getCard(leaderCaller, card1.id)
+    expect(card1AfterDelete.version).toBe(2)
+    expect(card1AfterDelete.labels.map((l) => l.id)).toEqual([lblBackend.id, lblP1.id])
 
     const card2 = service.createCard(userCaller, {
       boardId: boardDetail.board.id,
@@ -277,15 +323,18 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       position: 'start',
     })
 
-    // 9. card.updated (labels + assignees delta)
+    // 9. card.updated (labels via legacy case-insensitive names + assignees delta)
     const card1Updated = service.updateCard(memberCaller, card1.id, {
       title: 'Implement event log & projections',
-      labels: ['backend', 'sqlite'],
+      labels: ['BACKEND', 'sqlite'],
       removeAssigneeBotIds: [memberA2.id],
-      expectedVersion: card1.version,
+      expectedVersion: card1AfterDelete.version,
     })
-    expect(card1Updated.version).toBe(2)
-    expect(card1Updated.labels).toEqual(['backend', 'sqlite'])
+    expect(card1Updated.version).toBe(3)
+    expect(card1Updated.labels).toEqual([
+      { id: lblBackend.id, name: 'backend', color: 'blue' },
+      { id: lblSqlite.id, name: 'sqlite', color: 'green' },
+    ])
     expect(card1Updated.assignees.map((a) => a.botId)).toEqual([memberA1.id])
 
     // 10. card.moved (cross-column)
@@ -325,11 +374,12 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     })
     expect(boardRestored.archived).toBe(false)
 
-    // Verify all 15 event types were recorded
+    // Verify all runtime event types (every event type except migration-only `board.labels_migrated`) were recorded
     const allEvents = db.teamCards.listAllEvents(leaderA.id)
     const recordedTypes = new Set(allEvents.map((e) => e.type))
     for (const expectedType of BOT_TEAM_CARD_EVENT_TYPES) {
-      expect(recordedTypes.has(expectedType)).toBe(true)
+      if (expectedType === 'board.labels_migrated') continue
+      expect(recordedTypes.has(expectedType), `missing event type ${expectedType}`).toBe(true)
     }
 
     // Verify exact live projection === pure replayTeamCardEvents(allEvents)
@@ -341,11 +391,10 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     db.teamCards.rebuildProjectionsFromEvents(leaderA.id)
     expect(db.teamCards.readProjectionSnapshot(leaderA.id)).toEqual(replayed)
 
-    // Verify zero bot_team_events chat rows were created by card mutations!
+    // Verify zero bot_team_events chat rows were created by card/label mutations!
     expect(db.getTeamLatestSeq(leaderA.id)).toBe(teamSeqBefore)
 
-    // Verify live broadcast events matched committed sequence count
-    expect(events.length).toBe(allEvents.length)
+    // Verify latest broadcast event carries the highest committed seq
     expect(events.at(-1)?.seq).toBe(allEvents.at(-1)?.seq)
   })
 
@@ -483,11 +532,11 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     )
   })
 
-  it('enforces team isolation, leader-only board/column permissions, non-spoofable actor attribution, and all 17 tools', async () => {
+  it('enforces team isolation, leader-only board/column/label permissions, non-spoofable actor attribution, and all 20 tools', async () => {
     const { registry, leaderA, memberA1, leaderB, memberB1 } = await createTestHarness()
 
-    // Verify exact 17 tools registered with required metadata
-    expect(BOT_TEAM_CARD_TOOL_NAMES).toHaveLength(17)
+    // Verify exact 20 tools registered with required metadata
+    expect(BOT_TEAM_CARD_TOOL_NAMES).toHaveLength(20)
     for (const name of BOT_TEAM_CARD_TOOL_NAMES) {
       const tool = registry.get(name)
       expect(tool, `missing tool ${name}`).toBeDefined()
@@ -516,7 +565,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       }
     }
 
-    // Leader creates board
+    // Leader creates board & board label
     const createRes = await invokeTool(registry, leaderA.id, 'create_team_board', {
       name: 'Alpha Board',
       color: 'green',
@@ -525,7 +574,15 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     const createdBoardId = (createRes.details as { board: { id: string } }).board.id
     const todoColId = (createRes.details as { columns: Array<{ id: string }> }).columns[0].id
 
-    // Non-leader sub-bot CANNOT manage boards/columns
+    const qaLabelRes = await invokeTool(registry, leaderA.id, 'create_team_label', {
+      boardId: createdBoardId,
+      name: 'qa',
+      color: 'teal',
+    })
+    expect(qaLabelRes.isError).toBeFalsy()
+    const qaLabelId = (qaLabelRes.details as { id: string }).id
+
+    // Non-leader sub-bot CANNOT manage boards/columns/labels
     for (const [toolName, args] of [
       ['create_team_board', { name: 'Unauthorized' }],
       ['update_team_board', { boardId: createdBoardId, name: 'Hacked' }],
@@ -534,34 +591,42 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       ['update_team_column', { columnId: todoColId, name: 'Nope' }],
       ['move_team_column', { columnId: todoColId, position: 'end' }],
       ['set_team_column_archived', { columnId: todoColId, archived: true }],
+      ['create_team_label', { boardId: createdBoardId, name: 'Nope' }],
+      ['update_team_label', { labelId: qaLabelId, name: 'Nope' }],
+      ['delete_team_label', { labelId: qaLabelId }],
     ] as const) {
       const res = await invokeTool(registry, memberA1.id, toolName, args as Record<string, unknown>)
       expect(res.isError).toBe(true)
       expect((res.details as { code?: string })?.code).toBe('forbidden')
     }
 
-    // Sub-bot CAN read boards and create/update/comment on cards
+    // Sub-bot CAN read boards and create/update/comment on cards using board labels
     const cardRes = await invokeTool(registry, memberA1.id, 'create_team_card', {
       boardId: createdBoardId,
       columnId: todoColId,
       title: 'Sub-bot task',
       description: 'Full markdown body',
-      labels: ['qa'],
+      labelIds: [qaLabelId],
       assigneeBotIds: ['@qa-helper'],
     })
     expect(cardRes.isError).toBeFalsy()
     const cardId = (cardRes.details as { id: string }).id
 
-    // get_team_board omits full description and exposes hasDescription: true
+    // get_team_board includes board labels in creation order and omits full description
     const boardRead = await invokeTool(registry, memberA1.id, 'get_team_board', {
       boardId: createdBoardId,
     })
     expect(boardRead.isError).toBeFalsy()
-    const compactCard = (
-      boardRead.details as { columns: Array<{ cards: Array<Record<string, unknown>> }> }
-    ).columns[0].cards[0]
+    const boardReadDetails = boardRead.details as {
+      labels: Array<{ id: string; name: string; color: string }>
+      columns: Array<{ cards: Array<Record<string, unknown>> }>
+    }
+    expect(boardReadDetails.labels).toHaveLength(1)
+    expect(boardReadDetails.labels[0]).toMatchObject({ id: qaLabelId, name: 'qa', color: 'teal' })
+    const compactCard = boardReadDetails.columns[0].cards[0]
     expect(compactCard.hasDescription).toBe(true)
     expect('description' in compactCard).toBe(false)
+    expect(compactCard.labels).toEqual([{ id: qaLabelId, name: 'qa', color: 'teal' }])
 
     // Foreign team leader and foreign team member get generic not_found with zero data leakage
     for (const outsiderId of [leaderB.id, memberB1.id]) {
@@ -581,6 +646,13 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       })
       expect(mRes.isError).toBe(true)
       expect((mRes.details as { code?: string })?.code).toBe('not_found')
+
+      // Foreign labelId filter returns empty results with zero leakage
+      const lRes = await invokeTool(registry, outsiderId, 'list_team_cards', {
+        labelId: qaLabelId,
+      })
+      expect(lRes.isError).toBeFalsy()
+      expect((lRes.details as { cards: unknown[] }).cards).toEqual([])
     }
 
     // Card history records canonical actorBotId from ctx.botId (memberA1)
@@ -659,16 +731,29 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     }
 
     const board = service.createBoard(leaderCaller, { name: 'Bounds' })
-    // Reject > 20 labels
-    const tooManyLabels = Array.from({ length: BOT_CARD_MAX_LABELS + 1 }, (_, i) => `lbl-${i}`)
+    // Reject > 20 labels per card (using real board label IDs)
+    const createdLabelIds: string[] = []
+    for (let i = 0; i < BOT_CARD_MAX_LABELS + 1; i++) {
+      createdLabelIds.push(
+        service.createLabel(leaderCaller, board.board.id, { name: `lbl-${i}` }).id,
+      )
+    }
     expect(() =>
       service.createCard(leaderCaller, {
         boardId: board.board.id,
         columnId: board.columns[0].id,
         title: 'Labels overflow',
-        labels: tooManyLabels,
+        labelIds: createdLabelIds,
       }),
     ).toThrow(/at most 20 labels/i)
+
+    // Max active labels per board (50)
+    for (let i = createdLabelIds.length; i < BOT_BOARD_MAX_LABELS; i++) {
+      service.createLabel(leaderCaller, board.board.id, { name: `lbl-${i}` })
+    }
+    expect(() =>
+      service.createLabel(leaderCaller, board.board.id, { name: 'Overflow Label' }),
+    ).toThrow(/maximum of 50 labels/i)
 
     // Max active columns (30)
     for (let i = 3; i < BOT_BOARD_MAX_COLUMNS; i++) {
@@ -700,7 +785,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     }
   })
 
-  it('registers all 17 tools in workspace sharedCatalog (CLI MCP bridge) and keeps AGENTS.md <= 275 words', async () => {
+  it('registers all 20 tools in workspace sharedCatalog (CLI MCP bridge) and keeps AGENTS.md <= 275 words', async () => {
     const dir = await makeTempDir()
     const sharedCatalog = new BotToolRegistry()
     const botsMgr = createBotsApi({
@@ -734,8 +819,8 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expect(words.length).toBeLessThanOrEqual(275)
   })
 
-  it('upgrades a real v37 bots.sqlite database cleanly to v38', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(39)
+  it('upgrades a real v37 bots.sqlite database cleanly to v40', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(40)
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'v37.sqlite')
 
@@ -758,12 +843,13 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
     const upgraded = openBotsDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(39)
+    expect(upgraded.getSchemaVersion()).toBe(40)
     expect(upgraded.getBot('existing-leader')?.name).toBe('Existing Leader')
 
     const svc = createBotTeamCardsService({ getDb: () => upgraded })
     const board = svc.createBoard({ kind: 'user', teamId: 'existing-leader' }, { name: 'Migrated Board' })
     expect(board.columns).toHaveLength(3)
+    expect(board.labels).toEqual([])
   })
 
   it('sorts same-millisecond comments by createdAt then id identically to SQLite projections (finding #1)', async () => {
@@ -878,7 +964,10 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       title: 'Alpha Two',
     })
 
-    // Finding #2: live refresh while editing must NOT overwrite unsaved drafts or editBaseVersion
+    // Finding #2: live refresh while editing must NOT overwrite unsaved drafts or editBaseVersion,
+    // while pruning any live-deleted board label IDs from cardLabelIdsDraft!
+    const lblKeep = service.createLabel(leaderCaller, board.board.id, { name: 'Keep', color: 'blue' })
+    const lblDelete = service.createLabel(leaderCaller, board.board.id, { name: 'RemoveMe', color: 'red' })
     const remoteUpdated: BotTeamCardDetail = service.updateCard(leaderCaller, cardA.id, {
       title: 'Alpha Remote v2',
       description: 'Updated remotely',
@@ -887,7 +976,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     const unsavedDraft = {
       title: 'My Unsaved Draft Title',
       description: 'Unsaved markdown draft',
-      labelsText: 'urgent',
+      labelIds: [lblKeep.id, lblDelete.id],
       assigneeBotIds: [leaderA.id],
     }
     const whileEditing = reconcileCardDetailRefresh({
@@ -895,8 +984,12 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       editing: true,
       currentDraft: unsavedDraft,
       editBaseVersion: 1,
+      validBoardLabelIds: new Set([lblKeep.id]),
     })
-    expect(whileEditing.draft).toEqual(unsavedDraft)
+    expect(whileEditing.draft).toEqual({
+      ...unsavedDraft,
+      labelIds: [lblKeep.id],
+    })
     expect(whileEditing.editBaseVersion).toBe(1)
     expect(whileEditing.remoteChangedWhileEditing).toBe(true)
     expect(whileEditing.cardDetail.version).toBe(2)
@@ -915,8 +1008,10 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       editing: false,
       currentDraft: unsavedDraft,
       editBaseVersion: null,
+      validBoardLabelIds: new Set([lblKeep.id]),
     })
     expect(whileViewing.draft.title).toBe('Alpha Remote v2')
+    expect(whileViewing.draft.labelIds).toEqual([])
     expect(whileViewing.editBaseVersion).toBeNull()
     expect(whileViewing.remoteChangedWhileEditing).toBe(false)
 
@@ -941,7 +1036,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expect(resolveVerticalCardMoveAnchor(visibleCards, cardB.id, 'down')).toBeNull()
   })
 
-  it('rejects defined malformed tool arguments and executes all 17 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
+  it('rejects defined malformed tool arguments and executes all 20 tools over real CLI MCP bridge (findings #3 & #6)', async () => {
     const dir = await makeTempDir()
     const { db, service, registry, leaderA, memberA1 } = await createTestHarness()
 
@@ -1019,7 +1114,15 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expect(deniedBoardCall.result?.isError).toBe(true)
     expect(deniedBoardCall.result?.content?.[0]?.text).toMatch(/team leader/i)
 
-    // Sub-bot creates card via MCP bridge
+    // Leader creates board label 'mcp' via MCP bridge before sub-bot assigns it
+    const mcpLabelCall = await rpc(leaderSession, 'tools/call', {
+      name: 'create_team_label',
+      arguments: { boardId, name: 'mcp', color: 'purple' },
+    })
+    expect(mcpLabelCall.result?.isError).toBeFalsy()
+    const mcpLabelId = db.teamCards.listLabelsForBoard(leaderA.id, boardId)[0].id
+
+    // Sub-bot creates card via MCP bridge using legacy labels alias
     const cardCall = await rpc(memberSession, 'tools/call', {
       name: 'create_team_card',
       arguments: {
@@ -1059,7 +1162,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
         name: 'create_team_column',
         args: { boardId, name: 'Bad Pos Col', position: 'middle' },
       },
-      // Non-array labels (string and null) and non-string array entries must NOT be silently dropped!
+      // Non-array labelIds / labels and non-string entries must NOT be silently dropped!
       {
         session: memberSession,
         name: 'create_team_card',
@@ -1073,7 +1176,22 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       {
         session: memberSession,
         name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Null LabelIds', labelIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Both Labels', labelIds: [mcpLabelId], labels: ['mcp'] },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
         args: { boardId, columnId: todoColId, title: 'Numeric Label Entry', labels: [123] },
+      },
+      {
+        session: memberSession,
+        name: 'create_team_card',
+        args: { boardId, columnId: todoColId, title: 'Numeric LabelId Entry', labelIds: [123] },
       },
       {
         session: memberSession,
@@ -1085,7 +1203,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
         name: 'create_team_card',
         args: { boardId, columnId: todoColId, title: 'Null Assignee Entry', assigneeBotIds: [null] },
       },
-      // Non-array / null labels & assignees on update_team_card must NOT clear existing data!
+      // Non-array / null labels & labelIds & assignees on update_team_card must NOT clear existing data!
       {
         session: memberSession,
         name: 'update_team_card',
@@ -1094,7 +1212,22 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       {
         session: memberSession,
         name: 'update_team_card',
+        args: { cardId, labelIds: null },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, labelIds: [mcpLabelId], labels: ['mcp'] },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
         args: { cardId, labels: [42] },
+      },
+      {
+        session: memberSession,
+        name: 'update_team_card',
+        args: { cardId, labelIds: [42] },
       },
       {
         session: memberSession,
@@ -1132,6 +1265,12 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
         name: 'list_team_boards',
         args: { includeArchived: 'true' },
       },
+      // Supplying both labelId and label filter must be rejected!
+      {
+        session: memberSession,
+        name: 'list_team_cards',
+        args: { labelId: mcpLabelId, label: 'mcp' },
+      },
       // Unknown/spoofed parameter must be rejected!
       {
         session: memberSession,
@@ -1163,13 +1302,16 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     // Zero events were appended by any of the malformed calls, and existing labels/assignees remain intact!
     expect(db.teamCards.getLatestSeq(leaderA.id)).toBe(seqBeforeInvalid)
     const intactCard = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
-    expect(intactCard.labels).toEqual(['mcp'])
+    expect(intactCard.labels).toEqual([{ id: mcpLabelId, name: 'mcp', color: 'purple' }])
     expect(intactCard.assignees.map((a) => a.botId)).toEqual([memberA1.id])
 
     // 4. Direct service & validator consistency: null fails with invalid_input, explicit [] clears cleanly
     expect(validateCardLabels(undefined)).toEqual({ ok: true, value: [] })
     expect(validateCardLabels([])).toEqual({ ok: true, value: [] })
     expect(validateCardLabels(null).ok).toBe(false)
+    expect(validateCardLabelIds(undefined)).toEqual({ ok: true, value: [] })
+    expect(validateCardLabelIds([])).toEqual({ ok: true, value: [] })
+    expect(validateCardLabelIds(null).ok).toBe(false)
 
     const expectServiceInvalid = (fn: () => unknown) => {
       try {
@@ -1193,6 +1335,14 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       service.createCard({ kind: 'user', teamId: leaderA.id }, {
         boardId,
         columnId: todoColId,
+        title: 'Direct null labelIds',
+        labelIds: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.createCard({ kind: 'user', teamId: leaderA.id }, {
+        boardId,
+        columnId: todoColId,
         title: 'Direct null assignees',
         assigneeBotIds: null as unknown as string[],
       }),
@@ -1200,6 +1350,11 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     expectServiceInvalid(() =>
       service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
         labels: null as unknown as string[],
+      }),
+    )
+    expectServiceInvalid(() =>
+      service.updateCard({ kind: 'user', teamId: leaderA.id }, cardId, {
+        labelIds: null as unknown as string[],
       }),
     )
     expectServiceInvalid(() =>
@@ -1220,7 +1375,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
     // Still intact after direct service rejections
     const stillIntact = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
-    expect(stillIntact.labels).toEqual(['mcp'])
+    expect(stillIntact.labels).toEqual([{ id: mcpLabelId, name: 'mcp', color: 'purple' }])
     expect(stillIntact.assignees.map((a) => a.botId)).toEqual([memberA1.id])
 
     // Explicit empty arrays [] still work on create_team_card and clear labels/assignees on update_team_card
@@ -1230,7 +1385,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
         boardId,
         columnId: todoColId,
         title: 'Explicit Empty Arrays',
-        labels: [],
+        labelIds: [],
         assigneeBotIds: [],
       },
     })
@@ -1240,7 +1395,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       name: 'update_team_card',
       arguments: {
         cardId,
-        labels: [],
+        labelIds: [],
         assigneeBotIds: [],
         expectedVersion: stillIntact.version,
       },
@@ -1249,5 +1404,496 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
     const clearedCard = service.getCard({ kind: 'user', teamId: leaderA.id }, cardId)
     expect(clearedCard.labels).toEqual([])
     expect(clearedCard.assignees).toEqual([])
+  })
+
+  it('supports board label CRUD, default color cycling/wrap, uniqueness, archived-board guards, optimistic concurrency, atomic deletion across active & archived cards, legacy-name resolution, and EXISTS query search (#245)', async () => {
+    const { db, service, events, leaderA, memberA1 } = await createTestHarness()
+    const leaderCaller = { kind: 'bot' as const, callerBotId: leaderA.id }
+    const memberCaller = { kind: 'bot' as const, callerBotId: memberA1.id }
+
+    const board1 = service.createBoard(leaderCaller, { name: 'Board One' })
+    const board2 = service.createBoard(leaderCaller, { name: 'Board Two' })
+
+    // 1. Default color cycling across all 10 tokens then deterministic wrap mod 10
+    const createdColors: string[] = []
+    for (let i = 0; i < 12; i++) {
+      const lbl = service.createLabel(leaderCaller, board1.board.id, { name: `Auto ${i}` })
+      expect(lbl.id).toMatch(/^lbl-[0-9a-f]{12}$/)
+      createdColors.push(lbl.color)
+    }
+    expect(createdColors.slice(0, 10)).toEqual([...BOT_CARD_COLOR_TOKENS])
+    expect(createdColors[10]).toBe(BOT_CARD_COLOR_TOKENS[10 % 10])
+    expect(createdColors[11]).toBe(BOT_CARD_COLOR_TOKENS[11 % 10])
+    expect(pickDefaultBoardLabelColor([])).toBe('slate')
+
+    // Clean up auto labels to test explicit lifecycle cleanly
+    for (const lbl of service.getBoard(leaderCaller, board1.board.id).labels) {
+      service.deleteLabel(leaderCaller, lbl.id)
+    }
+
+    // 2. Uniqueness (case-insensitive per board), same name allowed on another board, case-only self-rename allowed
+    const bugLabel = service.createLabel(leaderCaller, board1.board.id, {
+      name: 'Bug',
+      color: 'red',
+    })
+    const featLabel = service.createLabel(leaderCaller, board1.board.id, {
+      name: 'Feature',
+      color: 'green',
+    })
+    const otherBoardBug = service.createLabel(leaderCaller, board2.board.id, {
+      name: 'Bug',
+      color: 'orange',
+    })
+    expect(otherBoardBug.boardId).toBe(board2.board.id)
+
+    try {
+      service.createLabel(leaderCaller, board1.board.id, { name: '  BUG  ', color: 'blue' })
+      expect.unreachable('duplicate case-insensitive name should fail')
+    } catch (err) {
+      expect((err as BotTeamCardError).code).toBe('label_name_conflict')
+    }
+
+    // Case-only rename on self succeeds; renaming to another existing label fails
+    const bugLower = service.updateLabel(leaderCaller, bugLabel.id, {
+      name: 'bug',
+      expectedVersion: bugLabel.version,
+    })
+    expect(bugLower.name).toBe('bug')
+    expect(bugLower.version).toBe(2)
+
+    try {
+      service.updateLabel(leaderCaller, bugLower.id, {
+        name: 'FEATURE',
+        expectedVersion: bugLower.version,
+      })
+      expect.unreachable('conflicting rename should fail')
+    } catch (err) {
+      expect((err as BotTeamCardError).code).toBe('label_name_conflict')
+    }
+
+    // Stale expectedVersion on updateLabel and deleteLabel returns conflict.entityType === 'label'
+    try {
+      service.updateLabel(leaderCaller, bugLower.id, {
+        color: 'pink',
+        expectedVersion: 1,
+      })
+      expect.unreachable('stale expectedVersion on updateLabel should fail')
+    } catch (err) {
+      const cardErr = err as BotTeamCardError
+      expect(cardErr.code).toBe('version_conflict')
+      expect(cardErr.conflict?.entityType).toBe('label')
+      expect(cardErr.conflict?.currentVersion).toBe(2)
+    }
+
+    try {
+      service.deleteLabel(leaderCaller, bugLower.id, { expectedVersion: 1 })
+      expect.unreachable('stale expectedVersion on deleteLabel should fail')
+    } catch (err) {
+      const cardErr = err as BotTeamCardError
+      expect(cardErr.code).toBe('version_conflict')
+      expect(cardErr.conflict?.entityType).toBe('label')
+      expect(cardErr.conflict?.currentVersion).toBe(2)
+    }
+
+    // 3. Reject assigning foreign-board label ID, unknown ID, or unknown legacy label name (no auto-creation!)
+    try {
+      service.createCard(memberCaller, {
+        boardId: board1.board.id,
+        columnId: board1.columns[0].id,
+        title: 'Cross-board label',
+        labelIds: [otherBoardBug.id],
+      })
+      expect.unreachable('cross-board labelId should fail')
+    } catch (err) {
+      expect((err as BotTeamCardError).code).toBe('invalid_input')
+    }
+
+    try {
+      service.createCard(memberCaller, {
+        boardId: board1.board.id,
+        columnId: board1.columns[0].id,
+        title: 'Unknown legacy label',
+        labels: ['does-not-exist'],
+      })
+      expect.unreachable('unknown legacy label name should fail')
+    } catch (err) {
+      expect((err as BotTeamCardError).code).toBe('invalid_input')
+    }
+    expect(service.getBoard(leaderCaller, board1.board.id).labels).toHaveLength(2)
+
+    // 4. Assign labels to active and archived cards on board1 + active card on board2
+    const activeCard = service.createCard(memberCaller, {
+      boardId: board1.board.id,
+      columnId: board1.columns[0].id,
+      title: 'Fix crash',
+      labelIds: [bugLower.id, featLabel.id],
+    })
+    const archivedCard = service.createCard(memberCaller, {
+      boardId: board1.board.id,
+      columnId: board1.columns[0].id,
+      title: 'Old archived crash',
+      labels: ['BUG'],
+    })
+    service.setCardArchived(memberCaller, archivedCard.id, { archived: true })
+    const board2Card = service.createCard(memberCaller, {
+      boardId: board2.board.id,
+      columnId: board2.columns[0].id,
+      title: 'Board 2 bug',
+      labelIds: [otherBoardBug.id],
+    })
+
+    // Rename bugLower -> 'Defect' (orange) -> immediately reflected on cards & EXISTS query search!
+    const renamedDefect = service.updateLabel(leaderCaller, bugLower.id, {
+      name: 'Defect',
+      color: 'orange',
+      expectedVersion: bugLower.version,
+    })
+    expect(service.getCard(memberCaller, activeCard.id).labels[0]).toEqual({
+      id: bugLower.id,
+      name: 'Defect',
+      color: 'orange',
+    })
+
+    // EXISTS query matches new name 'defect', does NOT match old name 'bug' on board1, and NEVER matches raw label ID!
+    const searchNew = service.listCards(memberCaller, { boardId: board1.board.id, query: 'defect' })
+    expect(searchNew.cards.map((c) => c.id)).toEqual([activeCard.id])
+    const searchRawId = service.listCards(memberCaller, {
+      boardId: board1.board.id,
+      query: bugLower.id,
+    })
+    expect(searchRawId.cards).toEqual([])
+
+    // Cross-board legacy `label` filter matches across boards in the same team; `labelId` matches exact label
+    service.updateLabel(leaderCaller, otherBoardBug.id, { name: 'Defect' })
+    const crossBoardByName = service.listCards(memberCaller, { label: 'DEFECT' })
+    expect(crossBoardByName.cards.map((c) => c.id).sort()).toEqual(
+      [activeCard.id, board2Card.id].sort(),
+    )
+    const exactById = service.listCards(memberCaller, { labelId: renamedDefect.id })
+    expect(exactById.cards.map((c) => c.id)).toEqual([activeCard.id])
+
+    // 5. Deleting a label atomically detaches from BOTH active AND archived cards, bumps versions, appends per-card card.updated, emits 1 board-scoped live event
+    const eventsBeforeDelete = events.length
+    const activeVerBefore = service.getCard(leaderCaller, activeCard.id).version
+    const archivedVerBefore = service.getCard(leaderCaller, archivedCard.id).version
+
+    const delRes = service.deleteLabel(leaderCaller, renamedDefect.id, {
+      expectedVersion: renamedDefect.version,
+    })
+    expect(delRes.affectedCardIds.sort()).toEqual([activeCard.id, archivedCard.id].sort())
+    expect(events.length).toBe(eventsBeforeDelete + 1)
+    expect(events.at(-1)).toMatchObject({
+      teamId: leaderA.id,
+      type: 'label.deleted',
+      boardId: board1.board.id,
+      cardId: null,
+      seq: db.teamCards.getLatestSeq(leaderA.id),
+    })
+
+    const activeAfter = service.getCard(leaderCaller, activeCard.id)
+    const archivedAfter = service.getCard(leaderCaller, archivedCard.id)
+    expect(activeAfter.version).toBe(activeVerBefore + 1)
+    expect(archivedAfter.version).toBe(archivedVerBefore + 1)
+    expect(activeAfter.labels.map((l) => l.id)).toEqual([featLabel.id])
+    expect(archivedAfter.labels).toEqual([])
+
+    // Card history shows removed label name cleanly
+    const hist = service.getCardHistory(leaderCaller, activeCard.id)
+    expect(hist.events.at(-1)?.summary).toContain('removed labels: Defect')
+
+    // Zero dangling links & 100% replay + rebuild parity
+    const replayed = replayTeamCardEvents(db.teamCards.listAllEvents(leaderA.id))
+    expect(db.teamCards.readProjectionSnapshot(leaderA.id)).toEqual(replayed)
+    db.teamCards.rebuildProjectionsFromEvents(leaderA.id)
+    expect(db.teamCards.readProjectionSnapshot(leaderA.id)).toEqual(replayed)
+
+    // 6. Archived board rejects create/update/delete label with board_archived while retaining read access
+    service.setBoardArchived(leaderCaller, board1.board.id, { archived: true })
+    expect(service.getBoard(leaderCaller, board1.board.id).labels.map((l) => l.id)).toEqual([
+      featLabel.id,
+    ])
+    for (const fn of [
+      () => service.createLabel(leaderCaller, board1.board.id, { name: 'Archived Create' }),
+      () => service.updateLabel(leaderCaller, featLabel.id, { name: 'Archived Rename' }),
+      () => service.deleteLabel(leaderCaller, featLabel.id),
+    ]) {
+      try {
+        fn()
+        expect.unreachable('label mutation on archived board should fail')
+      } catch (err) {
+        expect((err as BotTeamCardError).code).toBe('board_archived')
+      }
+    }
+  })
+
+  it('migrates v38 and v39 databases with legacy labels_json (>50 labels, active & archived cards) to v40 with 100% deterministic replay parity and legacy history rendering (#245)', async () => {
+    for (const fromVersion of [38, 39] as const) {
+      const dir = await makeTempDir(`opengit-v${fromVersion}-to-v40-`)
+      const dbPath = path.join(dir, `bots-v${fromVersion}.sqlite`)
+
+      const raw = openSqliteConnection(dbPath)
+      configureSqliteConnection(raw)
+      migrateDatabase(raw, {
+        name: 'bots',
+        migrations: BOTS_MIGRATIONS.filter((m) => m.version <= fromVersion),
+      })
+
+      // Seed a leader bot and a board with pre-v40 events + legacy labels_json (including >50 distinct labels on board 2)
+      const t0 = 1_700_000_000_000
+      raw
+        .prepare(
+          `INSERT INTO bots (
+            id, name, parent_bot_id, group_id, created_at, updated_at, about, instructions,
+            backend, model, reasoning_effort, settings, mcp_servers, pi_session_file, greeted, unread, pinned,
+            avatar_kind, avatar_color, avatar_emoji, avatar_image_version
+          ) VALUES ('mig-leader', 'Migration Leader', NULL, NULL, ?, ?, '', '', 'pi', NULL, 'medium', '{}', '[]', NULL, 0, 0, 0, 'emoji', 'blue', '🤖', NULL)`,
+        )
+        .run(t0, t0)
+
+      // Board 1: case-insensitive dedupe across active + archived cards + legacy string card.updated history
+      const b1At = t0 + 10
+      const c1At = t0 + 20
+      const c1UpdatedAt = t0 + 30
+      const c2At = t0 + 40
+      const c2ArchivedAt = t0 + 50
+      raw
+        .prepare(
+          `INSERT INTO bot_team_boards (id, team_id, name, description, color, archived, version, created_at, updated_at, archived_at)
+           VALUES ('brd-mig-1', 'mig-leader', 'Legacy Board', '', 'teal', 0, 1, ?, ?, NULL)`,
+        )
+        .run(b1At, c2ArchivedAt)
+      raw
+        .prepare(
+          `INSERT INTO bot_team_board_columns (id, team_id, board_id, name, rank, color, archived, version, created_at, updated_at, archived_at)
+           VALUES ('col-mig-1', 'mig-leader', 'brd-mig-1', 'To do', 1024, NULL, 0, 4, ?, ?, NULL)`,
+        )
+        .run(b1At, c2ArchivedAt)
+      raw
+        .prepare(
+          `INSERT INTO bot_team_cards (id, team_id, board_id, column_id, rank, title, description, labels_json, archived, version, created_at, updated_at, archived_at)
+           VALUES ('crd-mig-1', 'mig-leader', 'brd-mig-1', 'col-mig-1', 1024, 'Active Legacy Card', '', ?, 0, 2, ?, ?, NULL)`,
+        )
+        .run(JSON.stringify(['Bug', 'Frontend']), c1At, c1UpdatedAt)
+      raw
+        .prepare(
+          `INSERT INTO bot_team_cards (id, team_id, board_id, column_id, rank, title, description, labels_json, archived, version, created_at, updated_at, archived_at)
+           VALUES ('crd-mig-2', 'mig-leader', 'brd-mig-1', 'col-mig-1', 2048, 'Archived Legacy Card', '', ?, 1, 2, ?, ?, ?)`,
+        )
+        .run(JSON.stringify(['bug', 'Urgent']), c2At, c2ArchivedAt, c2ArchivedAt)
+
+      // Matching pre-v40 events for Board 1
+      const insertEv = raw.prepare(`
+        INSERT INTO bot_team_card_events (team_id, seq, type, actor_kind, actor_bot_id, actor_name_at_event, board_id, column_id, card_id, payload, at)
+        VALUES ('mig-leader', ?, ?, 'bot', 'mig-leader', 'Migration Leader', ?, ?, ?, ?, ?)
+      `)
+      insertEv.run(
+        1,
+        'board.created',
+        'brd-mig-1',
+        null,
+        null,
+        JSON.stringify({
+          name: 'Legacy Board',
+          description: '',
+          color: 'teal',
+          columns: [{ id: 'col-mig-1', name: 'To do', rank: 1024, color: null }],
+        }),
+        b1At,
+      )
+      insertEv.run(
+        2,
+        'card.created',
+        'brd-mig-1',
+        'col-mig-1',
+        'crd-mig-1',
+        JSON.stringify({
+          title: 'Active Legacy Card',
+          description: '',
+          labels: ['Bug', 'OldTag'],
+          assignees: [],
+          rank: 1024,
+        }),
+        c1At,
+      )
+      insertEv.run(
+        3,
+        'card.updated',
+        'brd-mig-1',
+        'col-mig-1',
+        'crd-mig-1',
+        JSON.stringify({
+          changes: {
+            labels: {
+              added: ['Frontend'],
+              removed: ['OldTag'],
+              old: ['Bug', 'OldTag'],
+              new: ['Bug', 'Frontend'],
+            },
+          },
+        }),
+        c1UpdatedAt,
+      )
+      insertEv.run(
+        4,
+        'card.created',
+        'brd-mig-1',
+        'col-mig-1',
+        'crd-mig-2',
+        JSON.stringify({
+          title: 'Archived Legacy Card',
+          description: '',
+          labels: ['bug', 'Urgent'],
+          assignees: [],
+          rank: 2048,
+        }),
+        c2At,
+      )
+      insertEv.run(
+        5,
+        'card.archived',
+        'brd-mig-1',
+        'col-mig-1',
+        'crd-mig-2',
+        JSON.stringify({ title: 'Archived Legacy Card', columnId: 'col-mig-1' }),
+        c2ArchivedAt,
+      )
+
+      // Board 2: >50 distinct legacy labels across 3 cards (55 distinct labels preserved without data loss!)
+      const b2At = t0 + 100
+      raw
+        .prepare(
+          `INSERT INTO bot_team_boards (id, team_id, name, description, color, archived, version, created_at, updated_at, archived_at)
+           VALUES ('brd-mig-2', 'mig-leader', 'Many Labels Board', '', NULL, 0, 1, ?, ?, NULL)`,
+        )
+        .run(b2At, b2At + 30)
+      raw
+        .prepare(
+          `INSERT INTO bot_team_board_columns (id, team_id, board_id, name, rank, color, archived, version, created_at, updated_at, archived_at)
+           VALUES ('col-mig-2', 'mig-leader', 'brd-mig-2', 'To do', 1024, NULL, 0, 4, ?, ?, NULL)`,
+        )
+        .run(b2At, b2At + 30)
+      insertEv.run(
+        6,
+        'board.created',
+        'brd-mig-2',
+        null,
+        null,
+        JSON.stringify({
+          name: 'Many Labels Board',
+          description: '',
+          color: null,
+          columns: [{ id: 'col-mig-2', name: 'To do', rank: 1024, color: null }],
+        }),
+        b2At,
+      )
+      const slices = [
+        Array.from({ length: 20 }, (_, i) => `Legacy-${i}`),
+        Array.from({ length: 20 }, (_, i) => `Legacy-${20 + i}`),
+        Array.from({ length: 15 }, (_, i) => `Legacy-${40 + i}`),
+      ]
+      slices.forEach((lblSlice, idx) => {
+        const cid = `crd-many-${idx + 1}`
+        const cat = b2At + (idx + 1) * 10
+        raw
+          .prepare(
+            `INSERT INTO bot_team_cards (id, team_id, board_id, column_id, rank, title, description, labels_json, archived, version, created_at, updated_at, archived_at)
+             VALUES (?, 'mig-leader', 'brd-mig-2', 'col-mig-2', ?, ?, '', ?, 0, 1, ?, ?, NULL)`,
+          )
+          .run(cid, (idx + 1) * 1024, `Card ${idx + 1}`, JSON.stringify(lblSlice), cat, cat)
+        insertEv.run(
+          7 + idx,
+          'card.created',
+          'brd-mig-2',
+          'col-mig-2',
+          cid,
+          JSON.stringify({
+            title: `Card ${idx + 1}`,
+            description: '',
+            labels: lblSlice,
+            assignees: [],
+            rank: (idx + 1) * 1024,
+          }),
+          cat,
+        )
+      })
+      raw.close()
+
+      // Upgrade via openBotsDb -> runs v40 migration!
+      const migrated = openBotsDb(dbPath)
+      closeables.push(() => migrated.close())
+      expect(migrated.getSchemaVersion()).toBe(40)
+
+      // labels_json column is dropped
+      const checkRaw = openSqliteConnection(dbPath)
+      try {
+        expect(hasColumn(checkRaw, 'bot_team_cards', 'labels_json')).toBe(false)
+      } finally {
+        checkRaw.close()
+      }
+
+      const svc = createBotTeamCardsService({ getDb: () => migrated })
+      const caller = { kind: 'bot' as const, callerBotId: 'mig-leader' }
+
+      // Board 1: 3 deduplicated labels retaining first-seen casing ('Bug', 'Frontend', 'Urgent') and deterministic legacy colors
+      const b1 = svc.getBoard(caller, 'brd-mig-1', { includeArchived: true })
+      expect(b1.board.version).toBe(1)
+      expect(b1.board.updatedAt).toBe(c2ArchivedAt)
+      expect(b1.labels.map((l) => l.name).sort()).toEqual(['Bug', 'Frontend', 'Urgent'])
+      for (const lbl of b1.labels) {
+        expect(lbl.color).toBe(getBotCardLabelColorToken(lbl.name))
+      }
+
+      // Active & archived card assignments preserved, card versions & updatedAt untouched!
+      const c1 = svc.getCard(caller, 'crd-mig-1')
+      const c2 = svc.getCard(caller, 'crd-mig-2')
+      expect(c1.version).toBe(2)
+      expect(c1.updatedAt).toBe(c1UpdatedAt)
+      expect(c1.labels.map((l) => l.name).sort()).toEqual(['Bug', 'Frontend'])
+      expect(c2.version).toBe(2)
+      expect(c2.updatedAt).toBe(c2ArchivedAt)
+      expect(c2.labels.map((l) => l.name).sort()).toEqual(['Bug', 'Urgent'])
+
+      // Legacy pre-v40 card history renders cleanly without crashing!
+      const c1Hist = svc.getCardHistory(caller, 'crd-mig-1')
+      expect(c1Hist.events).toHaveLength(2)
+      expect(c1Hist.events[1].summary).toContain('added labels: Frontend')
+      expect(c1Hist.events[1].summary).toContain('removed labels: OldTag')
+
+      // Migration events attributed to actor_kind='user', actor_name_at_event='System migration'
+      const allEvs = migrated.teamCards.listAllEvents('mig-leader')
+      const migEvs = allEvs.filter(
+        (e) => (e.type === 'label.created' && e.payload.migrated) || e.type === 'board.labels_migrated',
+      )
+      expect(migEvs.length).toBeGreaterThan(0)
+      for (const mev of migEvs) {
+        expect(mev.actorKind).toBe('user')
+        expect(mev.actorBotId).toBeNull()
+        expect(mev.actorNameAtEvent).toBe('System migration')
+        expect(formatTeamCardEventSummary(mev)).toBeTruthy()
+      }
+
+      // Board 2: all 55 legacy labels preserved without data loss, while creating a 56th is blocked until count < 50!
+      const b2 = svc.getBoard(caller, 'brd-mig-2')
+      expect(b2.labels).toHaveLength(55)
+      expect(() => svc.createLabel(caller, 'brd-mig-2', { name: 'One Too Many' })).toThrow(
+        /maximum of 50 labels/i,
+      )
+
+      // Post-migration writes work seamlessly alongside migrated events
+      const postLbl = svc.createLabel(caller, 'brd-mig-1', { name: 'PostMig', color: 'indigo' })
+      svc.updateCard(caller, 'crd-mig-1', {
+        labelIds: [...c1.labels.map((l) => l.id), postLbl.id],
+        expectedVersion: c1.version,
+      })
+
+      // 100% deterministic replayTeamCardEvents + rebuildProjectionsFromEvents parity across mixed pre-v40 + migration + post-v40 stream!
+      const mixedEvents = migrated.teamCards.listAllEvents('mig-leader')
+      const liveSnap = migrated.teamCards.readProjectionSnapshot('mig-leader')
+      const replayed = replayTeamCardEvents(mixedEvents)
+      expect(liveSnap).toEqual(replayed)
+
+      migrated.teamCards.rebuildProjectionsFromEvents('mig-leader')
+      expect(migrated.teamCards.readProjectionSnapshot('mig-leader')).toEqual(replayed)
+    }
   })
 })

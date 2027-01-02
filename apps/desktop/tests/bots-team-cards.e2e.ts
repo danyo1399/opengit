@@ -230,17 +230,73 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       const movedCard = doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
       await movedCard.waitFor()
 
-      // 4. Open Card Detail dialog -> Edit description & labels -> Add comment -> Check Activity history
+      // 3b. Define board labels in the Board Label Manager (strict CSP palette tokens, zero inline styles)
+      await botsPage.getByTestId('boards-labels-btn').click()
+      const labelMgr = botsPage.getByTestId('board-labels-dialog')
+      await labelMgr.waitFor()
+
+      await labelMgr.getByTestId('board-label-create-name').fill('Frontend')
+      await labelMgr.getByTestId('cards-color-blue').click()
+      await labelMgr.getByTestId('board-label-create-submit').click()
+      await labelMgr.getByTestId('board-label-row').filter({ hasText: 'Frontend' }).waitFor()
+
+      await labelMgr.getByTestId('board-label-create-name').fill('Release')
+      await labelMgr.getByTestId('cards-color-orange').click()
+      await labelMgr.getByTestId('board-label-create-submit').click()
+      await labelMgr.getByTestId('board-label-row').filter({ hasText: 'Release' }).waitFor()
+
+      // Rename & recolor 'Frontend' -> 'UI' (purple)
+      const frontendRow = labelMgr.getByTestId('board-label-row').filter({ hasText: 'Frontend' })
+      const frontendLabelId = await frontendRow.getAttribute('data-label-id')
+      expect(frontendLabelId).toMatch(/^lbl-/)
+      const editingRow = labelMgr.locator(`[data-testid="board-label-row"][data-label-id="${frontendLabelId}"]`)
+      await editingRow.getByTestId('board-label-edit-btn').click()
+      await editingRow.getByTestId('board-label-edit-name').fill('UI')
+      await editingRow.getByTestId('cards-color-purple').click()
+      await editingRow.getByTestId('board-label-edit-save').click()
+      await labelMgr.getByTestId('board-label-row').filter({ hasText: 'UI' }).waitFor()
+      const uiLabelId = frontendLabelId
+
+      await labelMgr.getByTestId('board-labels-close-btn').click()
+
+      // 4. Open Card Detail dialog -> Edit description & select board labels -> Add comment -> Check Activity history
       await movedCard.getByTestId('boards-card-open-btn').click()
       const dialog = botsPage.getByTestId('card-detail-dialog')
       await dialog.waitFor()
 
       await dialog.getByTestId('card-detail-edit-btn').click()
       await dialog.getByTestId('card-edit-description-input').fill('**Markdown** spec verified.')
-      await dialog.getByTestId('card-edit-labels-input').fill('frontend, release')
+
+      // Open Board Label Manager FROM Card Edit -> must stack ABOVE card-detail-dialog and be interactive!
+      await dialog.getByTestId('card-edit-manage-labels-btn').click()
+      const nestedLabelMgr = botsPage.getByTestId('board-labels-dialog')
+      await nestedLabelMgr.waitFor()
+      await nestedLabelMgr.getByTestId('board-label-create-name').fill('TopLayer')
+      await nestedLabelMgr.getByTestId('cards-color-green').click()
+      await nestedLabelMgr.getByTestId('board-label-create-submit').click()
+      await nestedLabelMgr.getByTestId('board-label-row').filter({ hasText: 'TopLayer' }).waitFor()
+
+      // Escape must close ONLY the Label Manager first while keeping Card Detail open in edit mode
+      await botsPage.keyboard.press('Escape')
+      await expect.poll(async () => await botsPage.getByTestId('board-labels-dialog').count()).toBe(0)
+      expect(await dialog.isVisible()).toBe(true)
+      expect(await dialog.getByTestId('card-edit-save-btn').isVisible()).toBe(true)
+
+      await dialog.getByTestId('card-label-option').filter({ hasText: 'UI' }).click()
+      await dialog.getByTestId('card-label-option').filter({ hasText: 'Release' }).click()
+      await dialog.getByTestId('card-label-option').filter({ hasText: 'TopLayer' }).click()
       await dialog.getByTestId('card-edit-save-btn').click()
 
       await dialog.getByTestId('card-detail-description').filter({ hasText: 'Markdown spec verified.' }).waitFor()
+      expect(
+        await dialog.getByTestId('card-detail-label-pill').filter({ hasText: 'UI' }).getAttribute('data-label-color'),
+      ).toBe('purple')
+      expect(
+        await dialog.getByTestId('card-detail-label-pill').filter({ hasText: 'Release' }).getAttribute('data-label-color'),
+      ).toBe('orange')
+      expect(
+        await dialog.getByTestId('card-detail-label-pill').filter({ hasText: 'TopLayer' }).getAttribute('data-label-color'),
+      ).toBe('green')
 
       await dialog.getByTestId('card-comment-input').fill('All acceptance criteria checked.')
       await dialog.getByTestId('card-comment-submit').click()
@@ -275,6 +331,24 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
 
       await botsPage.getByTestId('archived-card-restore-btn').first().click()
       await doingCol.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' }).waitFor()
+
+      // Filter by board label ID & verify card face pills + label deletion detachment
+      await botsPage.getByTestId('boards-label-filter').selectOption(uiLabelId!)
+      await expect.poll(async () => await doingCol.getByTestId('boards-card').count()).toBe(1)
+      await botsPage.getByTestId('boards-label-filter').selectOption('')
+
+      await botsPage.getByTestId('boards-labels-btn').click()
+      const mgrDelete = botsPage.getByTestId('board-labels-dialog')
+      await mgrDelete.waitFor()
+      await mgrDelete.getByTestId('board-label-row').filter({ hasText: 'Release' }).getByTestId('board-label-delete-btn').click()
+      await expect.poll(async () => await mgrDelete.getByTestId('board-label-row').count()).toBe(2)
+      await mgrDelete.getByTestId('board-labels-close-btn').click()
+      await expect
+        .poll(async () => await movedCard.getByTestId('card-label-pill').count())
+        .toBe(2)
+
+      // Zero inline styles remain after all label manager / picker / pill interactions
+      expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
 
       // Finding #5 regression: vertical Move Down under active filter targets next visible card across hidden sibling
       await todoCol.getByTestId('column-add-card-btn').click()

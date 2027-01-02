@@ -32,6 +32,7 @@ import {
   RefreshCw,
   Search,
   Tag,
+  Trash2,
   User,
   X,
 } from 'lucide-react'
@@ -39,12 +40,13 @@ import {
   BOT_CARD_COLORS,
   cardDetailToEditDraft,
   formatBotMessageTime,
-  getBotCardLabelColorToken,
+  pickDefaultBoardLabelColor,
   reconcileCardDetailRefresh,
   resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
   type BotTeamBoardColumnView,
   type BotTeamBoardDetail,
+  type BotTeamBoardLabelView,
   type BotTeamBoardSummary,
   type BotTeamCardDetail,
   type BotTeamCardHistoryPage,
@@ -65,26 +67,30 @@ function ColorTokenPicker({
   value,
   onChange,
   label,
+  allowNone = true,
 }: {
   value: BotCardColorToken | null
   onChange: (next: BotCardColorToken | null) => void
   label: string
+  allowNone?: boolean
 }) {
   return (
     <div className="rw-cards-palette" role="radiogroup" aria-label={label}>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={value === null}
-        className={cx(
-          'rw-cards-swatch rw-cards-swatch--none',
-          value === null && 'rw-cards-swatch--active',
-        )}
-        onClick={() => onChange(null)}
-        data-testid="cards-color-none"
-      >
-        None
-      </button>
+      {allowNone && (
+        <button
+          type="button"
+          role="radio"
+          aria-checked={value === null}
+          className={cx(
+            'rw-cards-swatch rw-cards-swatch--none',
+            value === null && 'rw-cards-swatch--active',
+          )}
+          onClick={() => onChange(null)}
+          data-testid="cards-color-none"
+        >
+          None
+        </button>
+      )}
       {BOT_CARD_COLORS.map((c) => (
         <button
           key={c.id}
@@ -171,6 +177,16 @@ export function BoardsSubView({
   const [colColorInput, setColColorInput] = useState<BotCardColorToken | null>(null)
   const [colSaving, setColSaving] = useState(false)
 
+  // Label manager dialog
+  const [labelManagerOpen, setLabelManagerOpen] = useState(false)
+  const [labelManagerError, setLabelManagerError] = useState<string | null>(null)
+  const [newLabelName, setNewLabelName] = useState('')
+  const [newLabelColor, setNewLabelColor] = useState<BotCardColorToken>('slate')
+  const [labelSaving, setLabelSaving] = useState(false)
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null)
+  const [editLabelName, setEditLabelName] = useState('')
+  const [editLabelColor, setEditLabelColor] = useState<BotCardColorToken>('slate')
+
   // Quick-add card
   const [addingCardColId, setAddingCardColId] = useState<string | null>(null)
   const [newCardTitle, setNewCardTitle] = useState('')
@@ -187,7 +203,7 @@ export function BoardsSubView({
   const [cardEditing, setCardEditing] = useState(false)
   const [cardTitleDraft, setCardTitleDraft] = useState('')
   const [cardDescDraft, setCardDescDraft] = useState('')
-  const [cardLabelsDraft, setCardLabelsDraft] = useState('')
+  const [cardLabelIdsDraft, setCardLabelIdsDraft] = useState<string[]>([])
   const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
   const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null)
   const [remoteChangedWhileEditing, setRemoteChangedWhileEditing] = useState(false)
@@ -203,8 +219,12 @@ export function BoardsSubView({
 
   const selectedBoardIdRef = useRef(selectedBoardId)
   selectedBoardIdRef.current = selectedBoardId
+  const boardDetailRef = useRef(boardDetail)
+  boardDetailRef.current = boardDetail
   const openCardIdRef = useRef(openCardId)
   openCardIdRef.current = openCardId
+  const cardDetailRef = useRef(cardDetail)
+  cardDetailRef.current = cardDetail
   const cardEditingRef = useRef(cardEditing)
   cardEditingRef.current = cardEditing
   const editBaseVersionRef = useRef(editBaseVersion)
@@ -212,19 +232,19 @@ export function BoardsSubView({
   const cardDraftRef = useRef({
     title: cardTitleDraft,
     description: cardDescDraft,
-    labelsText: cardLabelsDraft,
+    labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
   })
   cardDraftRef.current = {
     title: cardTitleDraft,
     description: cardDescDraft,
-    labelsText: cardLabelsDraft,
+    labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
   }
   const lastHandledCardsRevisionRef = useRef(cardsRevision)
 
   const loadBoardsAndSelected = useCallback(
-    async (opts?: { preferredBoardId?: string | null; silent?: boolean }) => {
+    async (opts?: { preferredBoardId?: string | null; silent?: boolean }): Promise<BotTeamBoardDetail | null> => {
       if (!opts?.silent) setLoading(true)
       setError(null)
       try {
@@ -233,7 +253,7 @@ export function BoardsSubView({
         if (res.degraded) {
           setBoardDetail(null)
           setError('Bots database is in degraded mode; team boards are temporarily unavailable.')
-          return
+          return null
         }
         const preferred =
           opts?.preferredBoardId !== undefined ? opts.preferredBoardId : selectedBoardIdRef.current
@@ -247,11 +267,13 @@ export function BoardsSubView({
             includeArchived: showArchived,
           })
           setBoardDetail(detail)
-        } else {
-          setBoardDetail(null)
+          return detail
         }
+        setBoardDetail(null)
+        return null
       } catch (err) {
         setError(formatError(err))
+        return null
       } finally {
         setLoading(false)
       }
@@ -260,22 +282,38 @@ export function BoardsSubView({
   )
 
   const loadCardDetailAndHistory = useCallback(
-    async (cardId: string, opts?: { isLiveRefresh?: boolean }) => {
+    async (
+      cardId: string,
+      opts?: {
+        isLiveRefresh?: boolean
+        validBoardLabelsForBoard?: { boardId: string; labelIds: ReadonlySet<string> }
+      },
+    ) => {
       if (!opts?.isLiveRefresh) setCardLoading(true)
       try {
         const detail = await remoteApi.getTeamCard(bot.id, cardId)
+        const validBoardLabelIds =
+          opts?.validBoardLabelsForBoard && opts.validBoardLabelsForBoard.boardId === detail.boardId
+            ? opts.validBoardLabelsForBoard.labelIds
+            : boardDetailRef.current?.board.id === detail.boardId
+              ? new Set(boardDetailRef.current.labels.map((l) => l.id))
+              : undefined
         const reconciled = reconcileCardDetailRefresh({
           incoming: detail,
           editing: Boolean(opts?.isLiveRefresh && cardEditingRef.current),
           currentDraft: cardDraftRef.current,
           editBaseVersion: editBaseVersionRef.current,
+          validBoardLabelIds,
         })
         setCardDetail(reconciled.cardDetail)
         if (!opts?.isLiveRefresh || !cardEditingRef.current) {
           setCardTitleDraft(reconciled.draft.title)
           setCardDescDraft(reconciled.draft.description)
-          setCardLabelsDraft(reconciled.draft.labelsText)
+          setCardLabelIdsDraft(reconciled.draft.labelIds)
           setCardAssigneesDraft(reconciled.draft.assigneeBotIds)
+        } else {
+          // Prune live-deleted board label IDs even while editing without clobbering other unsaved fields.
+          setCardLabelIdsDraft(reconciled.draft.labelIds)
         }
         setEditBaseVersion(reconciled.editBaseVersion)
         setRemoteChangedWhileEditing(reconciled.remoteChangedWhileEditing)
@@ -304,6 +342,9 @@ export function BoardsSubView({
     lastHandledCardsRevisionRef.current = useRemoteBots.getState().teamCardsRevisionByTeam[bot.id] ?? 0
     setSelectedBoardId(null)
     setBoardDetail(null)
+    setLabelManagerOpen(false)
+    setLabelManagerError(null)
+    setEditingLabelId(null)
     setOpenCardId(null)
     setCardDetail(null)
     setCardEditing(false)
@@ -316,6 +357,20 @@ export function BoardsSubView({
     setActionError(null)
   }, [bot.id])
 
+  // Keep label filter, edited label row, and active card label draft consistent when board labels change
+  useEffect(() => {
+    if (!boardDetail) return
+    const validIds = new Set(boardDetail.labels.map((l) => l.id))
+    setLabelFilter((prev) => (prev && !validIds.has(prev) ? '' : prev))
+    setEditingLabelId((prev) => (prev && !validIds.has(prev) ? null : prev))
+    if (cardDetailRef.current?.boardId === boardDetail.board.id) {
+      setCardLabelIdsDraft((prev) => {
+        const pruned = prev.filter((id) => validIds.has(id))
+        return pruned.length === prev.length ? prev : pruned
+      })
+    }
+  }, [boardDetail])
+
   useEffect(() => {
     void loadBoardsAndSelected()
   }, [loadBoardsAndSelected])
@@ -324,17 +379,33 @@ export function BoardsSubView({
   useEffect(() => {
     if (cardsRevision === 0 || cardsRevision === lastHandledCardsRevisionRef.current) return
     lastHandledCardsRevisionRef.current = cardsRevision
-    void loadBoardsAndSelectedRef.current({ silent: true })
-    const currentOpenCardId = openCardIdRef.current
-    if (currentOpenCardId) {
-      void loadCardDetailAndHistoryRef.current(currentOpenCardId, { isLiveRefresh: true })
-    }
+    void (async () => {
+      const refreshedBoard = await loadBoardsAndSelectedRef.current({ silent: true })
+      const currentOpenCardId = openCardIdRef.current
+      if (currentOpenCardId) {
+        const validBoardLabelsForBoard = refreshedBoard
+          ? {
+              boardId: refreshedBoard.board.id,
+              labelIds: new Set(refreshedBoard.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistoryRef.current(currentOpenCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    })()
   }, [cardsRevision])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (openCardId) {
+      if (labelManagerOpen) {
+        e.stopPropagation()
+        setLabelManagerOpen(false)
+        setLabelManagerError(null)
+        setEditingLabelId(null)
+      } else if (openCardId) {
         e.stopPropagation()
         setOpenCardId(null)
         setCardDetail(null)
@@ -351,29 +422,16 @@ export function BoardsSubView({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openCardId, colDialog, boardDialogMode])
+  }, [labelManagerOpen, openCardId, colDialog, boardDialogMode])
 
-  const allLabelsOnBoard = useMemo(() => {
-    const set = new Set<string>()
-    if (boardDetail) {
-      for (const col of boardDetail.columns) {
-        for (const card of col.cards) {
-          for (const lbl of card.labels) set.add(lbl)
-        }
-      }
-      for (const card of boardDetail.archivedCards) {
-        for (const lbl of card.labels) set.add(lbl)
-      }
-    }
-    return [...set].sort((a, b) => a.localeCompare(b))
-  }, [boardDetail])
+  const boardLabels = useMemo(() => boardDetail?.labels ?? [], [boardDetail])
 
   const cardMatchesFilters = useCallback(
     (card: BotTeamCardSummary): boolean => {
       const q = searchQuery.trim().toLowerCase()
       if (q) {
         const hitTitle = card.title.toLowerCase().includes(q)
-        const hitLabel = card.labels.some((l) => l.toLowerCase().includes(q))
+        const hitLabel = card.labels.some((l) => l.name.toLowerCase().includes(q))
         const hitAssignee = card.assignees.some(
           (a) =>
             a.displayName.toLowerCase().includes(q) || a.mention.toLowerCase().includes(q),
@@ -381,7 +439,7 @@ export function BoardsSubView({
         if (!hitTitle && !hitLabel && !hitAssignee) return false
       }
       if (assigneeFilter && !card.assignees.some((a) => a.botId === assigneeFilter)) return false
-      if (labelFilter && !card.labels.some((l) => l.toLowerCase() === labelFilter.toLowerCase())) {
+      if (labelFilter && !card.labels.some((l) => l.id === labelFilter)) {
         return false
       }
       return true
@@ -661,6 +719,133 @@ export function BoardsSubView({
     void loadCardDetailAndHistory(cardId)
   }
 
+  const openLabelManager = () => {
+    if (!boardDetail) return
+    setNewLabelName('')
+    setNewLabelColor(pickDefaultBoardLabelColor(boardDetail.labels.map((l) => l.color)))
+    setEditingLabelId(null)
+    setLabelManagerError(null)
+    setActionError(null)
+    setLabelManagerOpen(true)
+  }
+
+  const closeLabelManager = () => {
+    setLabelManagerOpen(false)
+    setLabelManagerError(null)
+    setEditingLabelId(null)
+  }
+
+  const handleCreateBoardLabel = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!boardDetail || labelSaving) return
+    const trimmed = newLabelName.trim()
+    if (!trimmed) {
+      setLabelManagerError('Enter a label name.')
+      return
+    }
+    setLabelSaving(true)
+    setLabelManagerError(null)
+    try {
+      await remoteApi.createTeamLabel(bot.id, boardDetail.board.id, {
+        name: trimmed,
+        color: newLabelColor,
+      })
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      setNewLabelName('')
+      setNewLabelColor(
+        pickDefaultBoardLabelColor((refreshed?.labels ?? boardDetail.labels).map((l) => l.color)),
+      )
+    } catch (err) {
+      setLabelManagerError(formatError(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
+  const startEditBoardLabel = (lbl: BotTeamBoardLabelView) => {
+    setLabelManagerError(null)
+    setEditingLabelId(lbl.id)
+    setEditLabelName(lbl.name)
+    setEditLabelColor(lbl.color)
+  }
+
+  const handleSaveEditBoardLabel = async (lbl: BotTeamBoardLabelView) => {
+    if (!boardDetail || labelSaving) return
+    const trimmed = editLabelName.trim()
+    if (!trimmed) {
+      setLabelManagerError('Enter a label name.')
+      return
+    }
+    setLabelSaving(true)
+    setLabelManagerError(null)
+    try {
+      await remoteApi.updateTeamLabel(bot.id, lbl.id, {
+        name: trimmed,
+        color: editLabelColor,
+        expectedVersion: lbl.version,
+      })
+      setEditingLabelId(null)
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      if (openCardId) {
+        const validBoardLabelsForBoard = refreshed
+          ? {
+              boardId: refreshed.board.id,
+              labelIds: new Set(refreshed.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistory(openCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    } catch (err) {
+      setLabelManagerError(formatError(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
+  const handleDeleteBoardLabel = async (lbl: BotTeamBoardLabelView) => {
+    if (!boardDetail || labelSaving) return
+    setLabelSaving(true)
+    setLabelManagerError(null)
+    try {
+      await remoteApi.deleteTeamLabel(bot.id, lbl.id, {
+        expectedVersion: lbl.version,
+      })
+      if (editingLabelId === lbl.id) setEditingLabelId(null)
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      setNewLabelColor(
+        pickDefaultBoardLabelColor((refreshed?.labels ?? []).map((l) => l.color)),
+      )
+      if (openCardId) {
+        const validBoardLabelsForBoard = refreshed
+          ? {
+              boardId: refreshed.board.id,
+              labelIds: new Set(refreshed.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistory(openCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    } catch (err) {
+      setLabelManagerError(formatError(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
   const handleSaveCardEdits = async (e: FormEvent) => {
     e.preventDefault()
     if (!cardDetail || cardSaving) return
@@ -669,17 +854,13 @@ export function BoardsSubView({
       setActionError('Card title cannot be empty.')
       return
     }
-    const labels = cardLabelsDraft
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
     setCardSaving(true)
     setActionError(null)
     try {
       const updated = await remoteApi.updateTeamCard(bot.id, cardDetail.id, {
         title: trimmedTitle,
         description: cardDescDraft,
-        labels,
+        labelIds: cardLabelIdsDraft,
         assigneeBotIds: cardAssigneesDraft,
         expectedVersion: editBaseVersion ?? cardDetail.version,
       })
@@ -687,7 +868,7 @@ export function BoardsSubView({
       const syncedDraft = cardDetailToEditDraft(updated)
       setCardTitleDraft(syncedDraft.title)
       setCardDescDraft(syncedDraft.description)
-      setCardLabelsDraft(syncedDraft.labelsText)
+      setCardLabelIdsDraft(syncedDraft.labelIds)
       setCardAssigneesDraft(syncedDraft.assigneeBotIds)
       setCardEditing(false)
       setEditBaseVersion(null)
@@ -767,6 +948,12 @@ export function BoardsSubView({
     }
   }
 
+  const toggleDraftLabel = (labelId: string) => {
+    setCardLabelIdsDraft((prev) =>
+      prev.includes(labelId) ? prev.filter((id) => id !== labelId) : [...prev, labelId],
+    )
+  }
+
   const toggleDraftAssignee = (memberBotId: string) => {
     setCardAssigneesDraft((prev) =>
       prev.includes(memberBotId) ? prev.filter((id) => id !== memberBotId) : [...prev, memberBotId],
@@ -820,6 +1007,15 @@ export function BoardsSubView({
           </button>
           {boardDetail && (
             <>
+              <button
+                type="button"
+                className="rw-btn rw-btn--sm"
+                onClick={openLabelManager}
+                data-testid="boards-labels-btn"
+              >
+                <Tag className="rw-icon-xs" aria-hidden />
+                <span>Labels ({boardLabels.length})</span>
+              </button>
               <button
                 type="button"
                 className="rw-icon-btn"
@@ -920,9 +1116,9 @@ export function BoardsSubView({
           onChange={(e) => setLabelFilter(e.target.value)}
         >
           <option value="">All labels</option>
-          {allLabelsOnBoard.map((lbl) => (
-            <option key={lbl} value={lbl}>
-              {lbl}
+          {boardLabels.map((lbl) => (
+            <option key={lbl.id} value={lbl.id}>
+              {lbl.name}
             </option>
           ))}
         </select>
@@ -1118,13 +1314,16 @@ export function BoardsSubView({
                               <div className="rw-cards-labels">
                                 {card.labels.map((lbl) => (
                                   <span
-                                    key={lbl}
+                                    key={lbl.id}
                                     className={cx(
                                       'rw-cards-label',
-                                      `rw-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                      `rw-cards-label--${lbl.color}`,
                                     )}
+                                    data-testid="card-label-pill"
+                                    data-label-id={lbl.id}
+                                    data-label-color={lbl.color}
                                   >
-                                    {lbl}
+                                    {lbl.name}
                                   </span>
                                 ))}
                               </div>
@@ -1533,7 +1732,7 @@ export function BoardsSubView({
                       const draft = cardDetailToEditDraft(cardDetail)
                       setCardTitleDraft(draft.title)
                       setCardDescDraft(draft.description)
-                      setCardLabelsDraft(draft.labelsText)
+                      setCardLabelIdsDraft(draft.labelIds)
                       setCardAssigneesDraft(draft.assigneeBotIds)
                       setEditBaseVersion(cardDetail.version)
                       setRemoteChangedWhileEditing(false)
@@ -1607,17 +1806,62 @@ export function BoardsSubView({
                         data-testid="card-edit-description-input"
                       />
                     </label>
-                    <label className="rw-field">
-                      <span>Labels (comma-separated)</span>
-                      <input
-                        type="text"
-                        className="rw-input"
-                        value={cardLabelsDraft}
-                        onChange={(e) => setCardLabelsDraft(e.target.value)}
-                        placeholder="e.g. bug, urgent"
-                        data-testid="card-edit-labels-input"
-                      />
-                    </label>
+                    <div className="rw-field">
+                      <div className="rw-cards-field__head">
+                        <span>Labels</span>
+                        {boardDetail && !boardDetail.board.archived && (
+                          <button
+                            type="button"
+                            className="rw-cards-link-btn"
+                            disabled={degraded}
+                            onClick={openLabelManager}
+                            data-testid="card-edit-manage-labels-btn"
+                          >
+                            Manage board labels
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="rw-cards-label-picker"
+                        data-testid="card-edit-labels-picker"
+                      >
+                        {boardLabels.length === 0 ? (
+                          <p className="rw-cards-muted">No board labels defined yet.</p>
+                        ) : (
+                          boardLabels.map((lbl) => {
+                            const checked = cardLabelIdsDraft.includes(lbl.id)
+                            return (
+                              <label
+                                key={lbl.id}
+                                className={cx(
+                                  'rw-cards-label-option',
+                                  checked && 'rw-cards-label-option--selected',
+                                )}
+                                data-testid="card-label-option"
+                                data-label-id={lbl.id}
+                                data-label-name={lbl.name}
+                                data-label-color={lbl.color}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDraftLabel(lbl.id)}
+                                  data-testid={`card-label-checkbox-${lbl.id}`}
+                                />
+                                <span
+                                  className={cx(
+                                    'rw-cards-label',
+                                    `rw-cards-label--${lbl.color}`,
+                                  )}
+                                >
+                                  {lbl.name}
+                                </span>
+                              </label>
+                            )
+                          })
+                        )}
+                      </div>
+                    </div>
                     <div className="rw-field">
                       <span>Assignees</span>
                       <div className="rw-cards-assignee-picker">
@@ -1667,7 +1911,7 @@ export function BoardsSubView({
                           setRemoteChangedWhileEditing(false)
                           setCardTitleDraft(cardDetail.title)
                           setCardDescDraft(cardDetail.description)
-                          setCardLabelsDraft(cardDetail.labels.join(', '))
+                          setCardLabelIdsDraft(cardDetail.labels.map((l) => l.id))
                           setCardAssigneesDraft(cardDetail.assignees.map((a) => a.botId))
                         }}
                       >
@@ -1756,13 +2000,16 @@ export function BoardsSubView({
                           <Tag className="rw-icon-xs" aria-hidden />
                           {cardDetail.labels.map((lbl) => (
                             <span
-                              key={lbl}
+                              key={lbl.id}
                               className={cx(
                                 'rw-cards-label',
-                                `rw-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                `rw-cards-label--${lbl.color}`,
                               )}
+                              data-testid="card-detail-label-pill"
+                              data-label-id={lbl.id}
+                              data-label-color={lbl.color}
                             >
-                              {lbl}
+                              {lbl.name}
                             </span>
                           ))}
                         </div>
@@ -1926,6 +2173,201 @@ export function BoardsSubView({
                 )}
               </div>
             ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Board Label Manager sheet (rendered after Card Detail so it stacks cleanly above it) */}
+      {labelManagerOpen && boardDetail && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manage board labels"
+          data-testid="board-labels-dialog"
+          onClick={closeLabelManager}
+        >
+          <div
+            className="rw-sheet rw-sheet--sm"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rw-sheet__head">
+              <h2>Board labels</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close labels dialog"
+                onClick={closeLabelManager}
+                data-testid="board-labels-close-btn"
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body">
+              {labelManagerError && (
+                <div
+                  className="rw-banner rw-banner--error"
+                  role="alert"
+                  data-testid="board-labels-error-banner"
+                >
+                  <span>{labelManagerError}</span>
+                  <button
+                    type="button"
+                    className="rw-icon-btn"
+                    aria-label="Dismiss label error"
+                    onClick={() => setLabelManagerError(null)}
+                  >
+                    <X className="rw-icon-xs" aria-hidden />
+                  </button>
+                </div>
+              )}
+
+              {boardDetail.board.archived && (
+                <p className="rw-cards-muted">
+                  This board is archived. Restore it to create, edit, or delete labels.
+                </p>
+              )}
+
+              {!boardDetail.board.archived && (
+                <form
+                  className="rw-cards-label-create-form"
+                  onSubmit={(e) => void handleCreateBoardLabel(e)}
+                >
+                  <label className="rw-field">
+                    <span>New label</span>
+                    <input
+                      type="text"
+                      className="rw-input"
+                      placeholder="e.g. Bug, Urgent, Frontend"
+                      maxLength={40}
+                      value={newLabelName}
+                      onChange={(e) => setNewLabelName(e.target.value)}
+                      disabled={degraded || labelSaving}
+                      data-testid="board-label-create-name"
+                    />
+                  </label>
+                  <div className="rw-field">
+                    <span>Color</span>
+                    <ColorTokenPicker
+                      value={newLabelColor}
+                      onChange={(next) => {
+                        if (next) setNewLabelColor(next)
+                      }}
+                      label="New label color"
+                      allowNone={false}
+                    />
+                  </div>
+                  <div className="rw-cards-label-create-actions">
+                    <button
+                      type="submit"
+                      className="rw-btn rw-btn--primary rw-btn--sm"
+                      disabled={degraded || labelSaving || !newLabelName.trim()}
+                      data-testid="board-label-create-submit"
+                    >
+                      <Plus className="rw-icon-xs" aria-hidden />
+                      <span>Add label</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {boardLabels.length === 0 ? (
+                <p className="rw-cards-muted" data-testid="board-labels-empty">
+                  No labels defined on this board yet.
+                </p>
+              ) : (
+                <ul className="rw-cards-label-manager-list">
+                  {boardLabels.map((lbl) => {
+                    const isEditing = editingLabelId === lbl.id
+                    return (
+                      <li
+                        key={lbl.id}
+                        className="rw-cards-label-manager-row"
+                        data-testid="board-label-row"
+                        data-label-id={lbl.id}
+                        data-label-color={lbl.color}
+                      >
+                        {isEditing ? (
+                          <div className="rw-cards-label-edit-box">
+                            <input
+                              type="text"
+                              className="rw-input"
+                              aria-label="Edit label name"
+                              maxLength={40}
+                              value={editLabelName}
+                              onChange={(e) => setEditLabelName(e.target.value)}
+                              data-testid="board-label-edit-name"
+                            />
+                            <ColorTokenPicker
+                              value={editLabelColor}
+                              onChange={(next) => {
+                                if (next) setEditLabelColor(next)
+                              }}
+                              label={`Color for ${lbl.name}`}
+                              allowNone={false}
+                            />
+                            <div className="rw-cards-label-edit-actions">
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--primary rw-btn--sm"
+                                disabled={degraded || labelSaving || !editLabelName.trim()}
+                                onClick={() => void handleSaveEditBoardLabel(lbl)}
+                                data-testid="board-label-edit-save"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--sm"
+                                onClick={() => setEditingLabelId(null)}
+                                data-testid="board-label-edit-cancel"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <span
+                              className={cx(
+                                'rw-cards-label',
+                                `rw-cards-label--${lbl.color}`,
+                              )}
+                            >
+                              {lbl.name}
+                            </span>
+                            {!boardDetail.board.archived && (
+                              <div className="rw-cards-label-manager-actions">
+                                <button
+                                  type="button"
+                                  className="rw-icon-btn rw-icon-btn--sm"
+                                  aria-label={`Edit label ${lbl.name}`}
+                                  disabled={degraded || labelSaving}
+                                  onClick={() => startEditBoardLabel(lbl)}
+                                  data-testid="board-label-edit-btn"
+                                >
+                                  <Pencil className="rw-icon-xs" aria-hidden />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rw-icon-btn rw-icon-btn--sm"
+                                  aria-label={`Delete label ${lbl.name}`}
+                                  disabled={degraded || labelSaving}
+                                  onClick={() => void handleDeleteBoardLabel(lbl)}
+                                  data-testid="board-label-delete-btn"
+                                >
+                                  <Trash2 className="rw-icon-xs" aria-hidden />
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
         </div>
       )}

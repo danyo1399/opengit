@@ -7178,3 +7178,83 @@
   font-size: 12px;
   line-height: 1.4;
 }
+
+.og-cards-field__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-cards-label-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.og-cards-label-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  cursor: pointer;
+}
+
+.og-cards-label-option--selected {
+  border-color: var(--accent);
+}
+
+.og-cards-label-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-cards-label-create-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.og-cards-label-manager-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.og-cards-label-manager-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.og-cards-label-manager-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.og-cards-label-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.og-cards-label-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

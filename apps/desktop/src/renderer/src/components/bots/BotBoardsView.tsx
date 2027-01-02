@@ -32,6 +32,7 @@ import {
   RefreshCw,
   Search,
   Tag,
+  Trash2,
   User,
   X,
 } from 'lucide-react'
@@ -39,13 +40,14 @@ import {
   BOT_CARD_COLORS,
   cardDetailToEditDraft,
   formatBotMessageTime,
-  getBotCardLabelColorToken,
+  pickDefaultBoardLabelColor,
   reconcileCardDetailRefresh,
   resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
   type BotSummary,
   type BotTeamBoardColumnView,
   type BotTeamBoardDetail,
+  type BotTeamBoardLabelView,
   type BotTeamBoardSummary,
   type BotTeamCardDetail,
   type BotTeamCardHistoryPage,
@@ -64,27 +66,31 @@ function ColorTokenPicker({
   value,
   onChange,
   label,
+  allowNone = true,
 }: {
   value: BotCardColorToken | null
   onChange: (next: BotCardColorToken | null) => void
   label: string
+  allowNone?: boolean
 }) {
   return (
     <div className="og-cards-palette" role="radiogroup" aria-label={label}>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={value === null}
-        className={cx(
-          'og-cards-swatch og-cards-swatch--none',
-          value === null && 'og-cards-swatch--active',
-        )}
-        onClick={() => onChange(null)}
-        title="Default color"
-        data-testid="cards-color-none"
-      >
-        None
-      </button>
+      {allowNone && (
+        <button
+          type="button"
+          role="radio"
+          aria-checked={value === null}
+          className={cx(
+            'og-cards-swatch og-cards-swatch--none',
+            value === null && 'og-cards-swatch--active',
+          )}
+          onClick={() => onChange(null)}
+          title="Default color"
+          data-testid="cards-color-none"
+        >
+          None
+        </button>
+      )}
       {BOT_CARD_COLORS.map((c) => (
         <button
           key={c.id}
@@ -164,6 +170,15 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const [colColorInput, setColColorInput] = useState<BotCardColorToken | null>(null)
   const [colSaving, setColSaving] = useState(false)
 
+  // Label manager dialog state
+  const [labelManagerOpen, setLabelManagerOpen] = useState(false)
+  const [newLabelName, setNewLabelName] = useState('')
+  const [newLabelColor, setNewLabelColor] = useState<BotCardColorToken>('slate')
+  const [labelSaving, setLabelSaving] = useState(false)
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null)
+  const [editLabelName, setEditLabelName] = useState('')
+  const [editLabelColor, setEditLabelColor] = useState<BotCardColorToken>('slate')
+
   // Quick-add card per column
   const [addingCardColId, setAddingCardColId] = useState<string | null>(null)
   const [newCardTitle, setNewCardTitle] = useState('')
@@ -180,7 +195,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const [cardEditing, setCardEditing] = useState(false)
   const [cardTitleDraft, setCardTitleDraft] = useState('')
   const [cardDescDraft, setCardDescDraft] = useState('')
-  const [cardLabelsDraft, setCardLabelsDraft] = useState('')
+  const [cardLabelIdsDraft, setCardLabelIdsDraft] = useState<string[]>([])
   const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
   const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null)
   const [remoteChangedWhileEditing, setRemoteChangedWhileEditing] = useState(false)
@@ -196,8 +211,12 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
 
   const selectedBoardIdRef = useRef(selectedBoardId)
   selectedBoardIdRef.current = selectedBoardId
+  const boardDetailRef = useRef(boardDetail)
+  boardDetailRef.current = boardDetail
   const openCardIdRef = useRef(openCardId)
   openCardIdRef.current = openCardId
+  const cardDetailRef = useRef(cardDetail)
+  cardDetailRef.current = cardDetail
   const cardEditingRef = useRef(cardEditing)
   cardEditingRef.current = cardEditing
   const editBaseVersionRef = useRef(editBaseVersion)
@@ -205,19 +224,19 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const cardDraftRef = useRef({
     title: cardTitleDraft,
     description: cardDescDraft,
-    labelsText: cardLabelsDraft,
+    labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
   })
   cardDraftRef.current = {
     title: cardTitleDraft,
     description: cardDescDraft,
-    labelsText: cardLabelsDraft,
+    labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
   }
   const lastHandledCardsRevisionRef = useRef(cardsRevision)
 
   const loadBoardsAndSelected = useCallback(
-    async (opts?: { preferredBoardId?: string | null; silent?: boolean }) => {
+    async (opts?: { preferredBoardId?: string | null; silent?: boolean }): Promise<BotTeamBoardDetail | null> => {
       if (!opts?.silent) setLoading(true)
       setError(null)
       try {
@@ -226,7 +245,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         if (res.degraded) {
           setBoardDetail(null)
           setError('Bots database is in degraded mode; team boards are temporarily unavailable.')
-          return
+          return null
         }
         const preferred =
           opts?.preferredBoardId !== undefined ? opts.preferredBoardId : selectedBoardIdRef.current
@@ -240,11 +259,13 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
             includeArchived: showArchived,
           })
           setBoardDetail(detail)
-        } else {
-          setBoardDetail(null)
+          return detail
         }
+        setBoardDetail(null)
+        return null
       } catch (err) {
         setError(errorMessage(err))
+        return null
       } finally {
         setLoading(false)
       }
@@ -253,22 +274,38 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   )
 
   const loadCardDetailAndHistory = useCallback(
-    async (cardId: string, opts?: { isLiveRefresh?: boolean }) => {
+    async (
+      cardId: string,
+      opts?: {
+        isLiveRefresh?: boolean
+        validBoardLabelsForBoard?: { boardId: string; labelIds: ReadonlySet<string> }
+      },
+    ) => {
       if (!opts?.isLiveRefresh) setCardLoading(true)
       try {
         const detail = await api.bots.getTeamCard(bot.id, cardId)
+        const validBoardLabelIds =
+          opts?.validBoardLabelsForBoard && opts.validBoardLabelsForBoard.boardId === detail.boardId
+            ? opts.validBoardLabelsForBoard.labelIds
+            : boardDetailRef.current?.board.id === detail.boardId
+              ? new Set(boardDetailRef.current.labels.map((l) => l.id))
+              : undefined
         const reconciled = reconcileCardDetailRefresh({
           incoming: detail,
           editing: Boolean(opts?.isLiveRefresh && cardEditingRef.current),
           currentDraft: cardDraftRef.current,
           editBaseVersion: editBaseVersionRef.current,
+          validBoardLabelIds,
         })
         setCardDetail(reconciled.cardDetail)
         if (!opts?.isLiveRefresh || !cardEditingRef.current) {
           setCardTitleDraft(reconciled.draft.title)
           setCardDescDraft(reconciled.draft.description)
-          setCardLabelsDraft(reconciled.draft.labelsText)
+          setCardLabelIdsDraft(reconciled.draft.labelIds)
           setCardAssigneesDraft(reconciled.draft.assigneeBotIds)
+        } else {
+          // Prune live-deleted board label IDs even while editing without clobbering other unsaved fields.
+          setCardLabelIdsDraft(reconciled.draft.labelIds)
         }
         setEditBaseVersion(reconciled.editBaseVersion)
         setRemoteChangedWhileEditing(reconciled.remoteChangedWhileEditing)
@@ -298,6 +335,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     lastHandledCardsRevisionRef.current = useBots.getState().teamCardsRevisionByTeam[bot.id] ?? 0
     setSelectedBoardId(null)
     setBoardDetail(null)
+    setLabelManagerOpen(false)
+    setEditingLabelId(null)
     setOpenCardId(null)
     setCardDetail(null)
     setCardEditing(false)
@@ -309,6 +348,20 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     setLabelFilter('')
   }, [bot.id])
 
+  // Keep label filter, edited label row, and active card label draft consistent when board labels change
+  useEffect(() => {
+    if (!boardDetail) return
+    const validIds = new Set(boardDetail.labels.map((l) => l.id))
+    setLabelFilter((prev) => (prev && !validIds.has(prev) ? '' : prev))
+    setEditingLabelId((prev) => (prev && !validIds.has(prev) ? null : prev))
+    if (cardDetailRef.current?.boardId === boardDetail.board.id) {
+      setCardLabelIdsDraft((prev) => {
+        const pruned = prev.filter((id) => validIds.has(id))
+        return pruned.length === prev.length ? prev : pruned
+      })
+    }
+  }, [boardDetail])
+
   useEffect(() => {
     void loadBoardsAndSelected()
   }, [loadBoardsAndSelected])
@@ -317,18 +370,33 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   useEffect(() => {
     if (cardsRevision === 0 || cardsRevision === lastHandledCardsRevisionRef.current) return
     lastHandledCardsRevisionRef.current = cardsRevision
-    void loadBoardsAndSelectedRef.current({ silent: true })
-    const currentOpenCardId = openCardIdRef.current
-    if (currentOpenCardId) {
-      void loadCardDetailAndHistoryRef.current(currentOpenCardId, { isLiveRefresh: true })
-    }
+    void (async () => {
+      const refreshedBoard = await loadBoardsAndSelectedRef.current({ silent: true })
+      const currentOpenCardId = openCardIdRef.current
+      if (currentOpenCardId) {
+        const validBoardLabelsForBoard = refreshedBoard
+          ? {
+              boardId: refreshedBoard.board.id,
+              labelIds: new Set(refreshedBoard.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistoryRef.current(currentOpenCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    })()
   }, [cardsRevision])
 
   // Escape closes dialogs
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (openCardId) {
+      if (labelManagerOpen) {
+        e.stopPropagation()
+        setLabelManagerOpen(false)
+        setEditingLabelId(null)
+      } else if (openCardId) {
         e.stopPropagation()
         setOpenCardId(null)
         setCardDetail(null)
@@ -345,29 +413,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openCardId, colDialog, boardDialogMode])
+  }, [labelManagerOpen, openCardId, colDialog, boardDialogMode])
 
-  const allLabelsOnBoard = useMemo(() => {
-    const set = new Set<string>()
-    if (boardDetail) {
-      for (const col of boardDetail.columns) {
-        for (const card of col.cards) {
-          for (const lbl of card.labels) set.add(lbl)
-        }
-      }
-      for (const card of boardDetail.archivedCards) {
-        for (const lbl of card.labels) set.add(lbl)
-      }
-    }
-    return [...set].sort((a, b) => a.localeCompare(b))
-  }, [boardDetail])
+  const boardLabels = useMemo(() => boardDetail?.labels ?? [], [boardDetail])
 
   const cardMatchesFilters = useCallback(
     (card: BotTeamCardSummary): boolean => {
       const q = searchQuery.trim().toLowerCase()
       if (q) {
         const hitTitle = card.title.toLowerCase().includes(q)
-        const hitLabel = card.labels.some((l) => l.toLowerCase().includes(q))
+        const hitLabel = card.labels.some((l) => l.name.toLowerCase().includes(q))
         const hitAssignee = card.assignees.some(
           (a) =>
             a.displayName.toLowerCase().includes(q) ||
@@ -379,8 +434,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         if (!card.assignees.some((a) => a.botId === assigneeFilter)) return false
       }
       if (labelFilter) {
-        const target = labelFilter.toLowerCase()
-        if (!card.labels.some((l) => l.toLowerCase() === target)) return false
+        if (!card.labels.some((l) => l.id === labelFilter)) return false
       }
       return true
     },
@@ -654,6 +708,121 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     void loadCardDetailAndHistory(cardId)
   }
 
+  const openLabelManager = () => {
+    if (!boardDetail) return
+    setNewLabelName('')
+    setNewLabelColor(pickDefaultBoardLabelColor(boardDetail.labels.map((l) => l.color)))
+    setEditingLabelId(null)
+    setLabelManagerOpen(true)
+  }
+
+  const handleCreateBoardLabel = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!boardDetail || labelSaving) return
+    const trimmed = newLabelName.trim()
+    if (!trimmed) {
+      toast('error', 'Enter a label name.')
+      return
+    }
+    setLabelSaving(true)
+    try {
+      await api.bots.createTeamLabel(bot.id, boardDetail.board.id, {
+        name: trimmed,
+        color: newLabelColor,
+      })
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      setNewLabelName('')
+      setNewLabelColor(
+        pickDefaultBoardLabelColor((refreshed?.labels ?? boardDetail.labels).map((l) => l.color)),
+      )
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
+  const startEditBoardLabel = (lbl: BotTeamBoardLabelView) => {
+    setEditingLabelId(lbl.id)
+    setEditLabelName(lbl.name)
+    setEditLabelColor(lbl.color)
+  }
+
+  const handleSaveEditBoardLabel = async (lbl: BotTeamBoardLabelView) => {
+    if (!boardDetail || labelSaving) return
+    const trimmed = editLabelName.trim()
+    if (!trimmed) {
+      toast('error', 'Enter a label name.')
+      return
+    }
+    setLabelSaving(true)
+    try {
+      await api.bots.updateTeamLabel(bot.id, lbl.id, {
+        name: trimmed,
+        color: editLabelColor,
+        expectedVersion: lbl.version,
+      })
+      setEditingLabelId(null)
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      if (openCardId) {
+        const validBoardLabelsForBoard = refreshed
+          ? {
+              boardId: refreshed.board.id,
+              labelIds: new Set(refreshed.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistory(openCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
+  const handleDeleteBoardLabel = async (lbl: BotTeamBoardLabelView) => {
+    if (!boardDetail || labelSaving) return
+    setLabelSaving(true)
+    try {
+      await api.bots.deleteTeamLabel(bot.id, lbl.id, {
+        expectedVersion: lbl.version,
+      })
+      if (editingLabelId === lbl.id) setEditingLabelId(null)
+      const refreshed = await loadBoardsAndSelected({
+        preferredBoardId: boardDetail.board.id,
+        silent: true,
+      })
+      setNewLabelColor(
+        pickDefaultBoardLabelColor((refreshed?.labels ?? []).map((l) => l.color)),
+      )
+      if (openCardId) {
+        const validBoardLabelsForBoard = refreshed
+          ? {
+              boardId: refreshed.board.id,
+              labelIds: new Set(refreshed.labels.map((l) => l.id)),
+            }
+          : undefined
+        await loadCardDetailAndHistory(openCardId, {
+          isLiveRefresh: true,
+          validBoardLabelsForBoard,
+        })
+      }
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setLabelSaving(false)
+    }
+  }
+
   const handleSaveCardEdits = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!cardDetail || cardSaving) return
@@ -662,16 +831,12 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
       toast('error', 'Card title cannot be empty.')
       return
     }
-    const labels = cardLabelsDraft
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
     setCardSaving(true)
     try {
       const updated = await api.bots.updateTeamCard(bot.id, cardDetail.id, {
         title: trimmedTitle,
         description: cardDescDraft,
-        labels,
+        labelIds: cardLabelIdsDraft,
         assigneeBotIds: cardAssigneesDraft,
         expectedVersion: editBaseVersion ?? cardDetail.version,
       })
@@ -679,7 +844,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
       const syncedDraft = cardDetailToEditDraft(updated)
       setCardTitleDraft(syncedDraft.title)
       setCardDescDraft(syncedDraft.description)
-      setCardLabelsDraft(syncedDraft.labelsText)
+      setCardLabelIdsDraft(syncedDraft.labelIds)
       setCardAssigneesDraft(syncedDraft.assigneeBotIds)
       setCardEditing(false)
       setEditBaseVersion(null)
@@ -759,6 +924,12 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     }
   }
 
+  const toggleDraftLabel = (labelId: string) => {
+    setCardLabelIdsDraft((prev) =>
+      prev.includes(labelId) ? prev.filter((id) => id !== labelId) : [...prev, labelId],
+    )
+  }
+
   const toggleDraftAssignee = (memberBotId: string) => {
     setCardAssigneesDraft((prev) =>
       prev.includes(memberBotId) ? prev.filter((id) => id !== memberBotId) : [...prev, memberBotId],
@@ -811,6 +982,15 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
           </Button>
           {boardDetail && (
             <>
+              <Button
+                size="sm"
+                variant="default"
+                onClick={openLabelManager}
+                data-testid="boards-labels-btn"
+              >
+                <Tag className="og-cards-icon-xs" aria-hidden />
+                <span>Labels ({boardLabels.length})</span>
+              </Button>
               <IconButton
                 icon={Pencil}
                 label="Edit board"
@@ -890,9 +1070,9 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
           onChange={(e) => setLabelFilter(e.target.value)}
         >
           <option value="">All labels</option>
-          {allLabelsOnBoard.map((lbl) => (
-            <option key={lbl} value={lbl}>
-              {lbl}
+          {boardLabels.map((lbl) => (
+            <option key={lbl.id} value={lbl.id}>
+              {lbl.name}
             </option>
           ))}
         </select>
@@ -1080,13 +1260,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                               <div className="og-cards-labels">
                                 {card.labels.map((lbl) => (
                                   <span
-                                    key={lbl}
+                                    key={lbl.id}
                                     className={cx(
                                       'og-cards-label',
-                                      `og-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                      `og-cards-label--${lbl.color}`,
                                     )}
+                                    data-testid="card-label-pill"
+                                    data-label-id={lbl.id}
+                                    data-label-color={lbl.color}
                                   >
-                                    {lbl}
+                                    {lbl.name}
                                   </span>
                                 ))}
                               </div>
@@ -1501,7 +1684,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                       const draft = cardDetailToEditDraft(cardDetail)
                       setCardTitleDraft(draft.title)
                       setCardDescDraft(draft.description)
-                      setCardLabelsDraft(draft.labelsText)
+                      setCardLabelIdsDraft(draft.labelIds)
                       setCardAssigneesDraft(draft.assigneeBotIds)
                       setEditBaseVersion(cardDetail.version)
                       setRemoteChangedWhileEditing(false)
@@ -1573,17 +1756,64 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                         data-testid="card-edit-description-input"
                       />
                     </label>
-                    <label className="og-cards-field">
-                      <span>Labels (comma-separated)</span>
-                      <input
-                        type="text"
-                        className="og-cards-input"
-                        value={cardLabelsDraft}
-                        onChange={(e) => setCardLabelsDraft(e.target.value)}
-                        placeholder="e.g. bug, urgent, frontend"
-                        data-testid="card-edit-labels-input"
-                      />
-                    </label>
+                    <div className="og-cards-field">
+                      <div className="og-cards-field__head">
+                        <span>Labels</span>
+                        {boardDetail && !boardDetail.board.archived && (
+                          <button
+                            type="button"
+                            className="og-cards-link-btn"
+                            disabled={degraded}
+                            onClick={openLabelManager}
+                            data-testid="card-edit-manage-labels-btn"
+                          >
+                            Manage board labels
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="og-cards-label-picker"
+                        data-testid="card-edit-labels-picker"
+                      >
+                        {boardLabels.length === 0 ? (
+                          <p className="og-cards-muted">
+                            No board labels defined yet.
+                          </p>
+                        ) : (
+                          boardLabels.map((lbl) => {
+                            const checked = cardLabelIdsDraft.includes(lbl.id)
+                            return (
+                              <label
+                                key={lbl.id}
+                                className={cx(
+                                  'og-cards-label-option',
+                                  checked && 'og-cards-label-option--selected',
+                                )}
+                                data-testid="card-label-option"
+                                data-label-id={lbl.id}
+                                data-label-name={lbl.name}
+                                data-label-color={lbl.color}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDraftLabel(lbl.id)}
+                                  data-testid={`card-label-checkbox-${lbl.id}`}
+                                />
+                                <span
+                                  className={cx(
+                                    'og-cards-label',
+                                    `og-cards-label--${lbl.color}`,
+                                  )}
+                                >
+                                  {lbl.name}
+                                </span>
+                              </label>
+                            )
+                          })
+                        )}
+                      </div>
+                    </div>
                     <div className="og-cards-field">
                       <span>Assignees</span>
                       <div className="og-cards-assignee-picker">
@@ -1635,7 +1865,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                           setRemoteChangedWhileEditing(false)
                           setCardTitleDraft(cardDetail.title)
                           setCardDescDraft(cardDetail.description)
-                          setCardLabelsDraft(cardDetail.labels.join(', '))
+                          setCardLabelIdsDraft(cardDetail.labels.map((l) => l.id))
                           setCardAssigneesDraft(cardDetail.assignees.map((a) => a.botId))
                         }}
                       >
@@ -1726,13 +1956,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                           <Tag className="og-cards-icon-xs" aria-hidden />
                           {cardDetail.labels.map((lbl) => (
                             <span
-                              key={lbl}
+                              key={lbl.id}
                               className={cx(
                                 'og-cards-label',
-                                `og-cards-label--${getBotCardLabelColorToken(lbl)}`,
+                                `og-cards-label--${lbl.color}`,
                               )}
+                              data-testid="card-detail-label-pill"
+                              data-label-id={lbl.id}
+                              data-label-color={lbl.color}
                             >
-                              {lbl}
+                              {lbl.name}
                             </span>
                           ))}
                         </div>
@@ -1919,6 +2152,188 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                 )}
               </div>
             ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Board Label Manager dialog (rendered after Card Detail so it stacks cleanly above it) */}
+      {labelManagerOpen && boardDetail && (
+        <div
+          className="og-cards-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manage board labels"
+          data-testid="board-labels-dialog"
+          onClick={() => {
+            setLabelManagerOpen(false)
+            setEditingLabelId(null)
+          }}
+        >
+          <div
+            className="og-cards-modal og-cards-modal--sm"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="og-cards-modal__head">
+              <h3>Board labels</h3>
+              <IconButton
+                icon={X}
+                label="Close labels dialog"
+                size="sm"
+                onClick={() => {
+                  setLabelManagerOpen(false)
+                  setEditingLabelId(null)
+                }}
+                data-testid="board-labels-close-btn"
+              />
+            </div>
+            <div className="og-cards-modal__body">
+              {boardDetail.board.archived && (
+                <p className="og-cards-muted">
+                  This board is archived. Restore it to create, edit, or delete labels.
+                </p>
+              )}
+
+              {!boardDetail.board.archived && (
+                <form
+                  className="og-cards-label-create-form"
+                  onSubmit={(e) => void handleCreateBoardLabel(e)}
+                >
+                  <label className="og-cards-field">
+                    <span>New label</span>
+                    <input
+                      type="text"
+                      className="og-cards-input"
+                      placeholder="e.g. Bug, Urgent, Frontend"
+                      maxLength={40}
+                      value={newLabelName}
+                      onChange={(e) => setNewLabelName(e.target.value)}
+                      disabled={degraded || labelSaving}
+                      data-testid="board-label-create-name"
+                    />
+                  </label>
+                  <div className="og-cards-field">
+                    <span>Color</span>
+                    <ColorTokenPicker
+                      value={newLabelColor}
+                      onChange={(next) => {
+                        if (next) setNewLabelColor(next)
+                      }}
+                      label="New label color"
+                      allowNone={false}
+                    />
+                  </div>
+                  <div className="og-cards-label-create-actions">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="primary"
+                      disabled={degraded || labelSaving || !newLabelName.trim()}
+                      data-testid="board-label-create-submit"
+                    >
+                      <Plus className="og-cards-icon-xs" aria-hidden />
+                      <span>Add label</span>
+                    </Button>
+                  </div>
+                </form>
+              )}
+
+              {boardLabels.length === 0 ? (
+                <p className="og-cards-muted" data-testid="board-labels-empty">
+                  No labels defined on this board yet.
+                </p>
+              ) : (
+                <ul className="og-cards-label-manager-list">
+                  {boardLabels.map((lbl) => {
+                    const isEditing = editingLabelId === lbl.id
+                    return (
+                      <li
+                        key={lbl.id}
+                        className="og-cards-label-manager-row"
+                        data-testid="board-label-row"
+                        data-label-id={lbl.id}
+                        data-label-color={lbl.color}
+                      >
+                        {isEditing ? (
+                          <div className="og-cards-label-edit-box">
+                            <input
+                              type="text"
+                              className="og-cards-input"
+                              aria-label="Edit label name"
+                              maxLength={40}
+                              value={editLabelName}
+                              onChange={(e) => setEditLabelName(e.target.value)}
+                              data-testid="board-label-edit-name"
+                            />
+                            <ColorTokenPicker
+                              value={editLabelColor}
+                              onChange={(next) => {
+                                if (next) setEditLabelColor(next)
+                              }}
+                              label={`Color for ${lbl.name}`}
+                              allowNone={false}
+                            />
+                            <div className="og-cards-label-edit-actions">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                disabled={degraded || labelSaving || !editLabelName.trim()}
+                                onClick={() => void handleSaveEditBoardLabel(lbl)}
+                                data-testid="board-label-edit-save"
+                              >
+                                Save
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setEditingLabelId(null)}
+                                data-testid="board-label-edit-cancel"
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <span
+                              className={cx(
+                                'og-cards-label',
+                                `og-cards-label--${lbl.color}`,
+                              )}
+                            >
+                              {lbl.name}
+                            </span>
+                            {!boardDetail.board.archived && (
+                              <div className="og-cards-label-manager-actions">
+                                <IconButton
+                                  icon={Pencil}
+                                  label={`Edit label ${lbl.name}`}
+                                  tip="Edit label"
+                                  size="sm"
+                                  disabled={degraded || labelSaving}
+                                  onClick={() => startEditBoardLabel(lbl)}
+                                  data-testid="board-label-edit-btn"
+                                />
+                                <IconButton
+                                  icon={Trash2}
+                                  label={`Delete label ${lbl.name}`}
+                                  tip="Delete label"
+                                  size="sm"
+                                  disabled={degraded || labelSaving}
+                                  onClick={() => void handleDeleteBoardLabel(lbl)}
+                                  data-testid="board-label-delete-btn"
+                                />
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
         </div>
       )}

@@ -1,14 +1,15 @@
 /**
- * 17 verb-first Team Cards / Boards bot tools registered identically into:
+ * 20 verb-first Team Cards / Boards bot tools registered identically into:
  * - per-session Pi `BotToolRegistry`, and
  * - workspace `sharedCatalog` (exposed to CLI-backed bots via the MCP bridge).
  *
  * Actor identity is derived strictly from `ctx.botId` (never from tool args).
- * All 17 tools use `category: 'communication'`, `scope: 'bot'`, `botEligible: true`,
+ * All 20 tools use `category: 'communication'`, `scope: 'bot'`, `botEligible: true`,
  * `workflowEligible: false`, and `approval: 'none'`.
  */
 import {
   BOT_BOARD_DESCRIPTION_MAX_BYTES,
+  BOT_BOARD_MAX_LABELS,
   BOT_BOARD_NAME_MAX_CHARS,
   BOT_CARD_COLOR_TOKENS,
   BOT_CARD_COMMENT_MAX_BYTES,
@@ -90,7 +91,9 @@ function formatCardSummaryLine(card: BotTeamCardSummary): string {
   const parts: string[] = [`- [${card.id}] "${card.title}" (v${card.version})`]
   if (card.archived) parts.push('[archived]')
   if (card.hasDescription) parts.push('[desc]')
-  if (card.labels.length > 0) parts.push(`labels: ${card.labels.join(', ')}`)
+  if (card.labels.length > 0) {
+    parts.push(`labels: ${card.labels.map((l) => `${l.name} (${l.color})`).join(', ')}`)
+  }
   if (card.assignees.length > 0) {
     parts.push(`assignees: ${card.assignees.map(formatAssigneeChip).join(', ')}`)
   }
@@ -113,6 +116,13 @@ function formatBoardDetailText(detail: BotTeamBoardDetail): string {
   ]
   if (detail.board.description) {
     lines.push(`Description: ${detail.board.description}`)
+  }
+  if (detail.labels.length > 0) {
+    lines.push(
+      `Labels (${detail.labels.length}): ${detail.labels.map((l) => `"${l.name}" [${l.id}, ${l.color}, v${l.version}]`).join(', ')}`,
+    )
+  } else {
+    lines.push('Labels (0): none')
   }
   lines.push(`Columns (${detail.columns.length} active):`)
   for (const col of detail.columns) {
@@ -148,7 +158,7 @@ function formatCardDetailText(card: BotTeamCardDetail): string {
     `Board: ${card.boardId} · Column: "${card.columnName}" [${card.columnId}]${card.columnArchived ? ' (archived)' : ''}`,
   ]
   if (card.labels.length > 0) {
-    lines.push(`Labels: ${card.labels.join(', ')}`)
+    lines.push(`Labels: ${card.labels.map((l) => `${l.name} [${l.id}, ${l.color}]`).join(', ')}`)
   }
   if (card.assignees.length > 0) {
     lines.push(
@@ -184,6 +194,14 @@ function runBotTool(
     return Promise.resolve(fn())
   } catch (error) {
     return Promise.resolve(formatErrorResult(error))
+  }
+}
+
+function requiredColorSchemaProperty(description: string) {
+  return {
+    type: 'string' as const,
+    enum: [...BOT_CARD_COLOR_TOKENS],
+    description,
   }
 }
 
@@ -247,6 +265,15 @@ function passOptionalBoolean(p: Record<string, unknown>, field: string): boolean
     throw new BotTeamCardError('invalid_input', `${field} must be a boolean.`)
   }
   return v
+}
+
+function passOptionalLabelColor(
+  p: Record<string, unknown>,
+  field: string,
+): BotCardColorToken | undefined {
+  const v = p[field]
+  if (v === undefined) return undefined
+  return v as BotCardColorToken
 }
 
 function passOptionalColor(
@@ -378,7 +405,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     workflowEligible: false,
     promptSnippet: 'Search and filter cards across your team’s boards with pagination',
     description:
-      `List and filter cards in your team’s Cards app by boardId, columnId, assigneeBotId (canonical botId or @<slug>), label, archived status ("active" | "archived" | "all"), or text query. Bounded pagination (default ${BOT_CARD_LIST_DEFAULT_LIMIT}, max ${BOT_CARD_LIST_MAX_LIMIT}).`,
+      `List and filter cards in your team’s Cards app by boardId, columnId, assigneeBotId (canonical botId or @<slug>), labelId (canonical board label ID) or legacy label (case-insensitive name; not both), archived status ("active" | "archived" | "all"), or text query. Bounded pagination (default ${BOT_CARD_LIST_DEFAULT_LIMIT}, max ${BOT_CARD_LIST_MAX_LIMIT}).`,
     parameters: {
       type: 'object',
       properties: {
@@ -388,7 +415,14 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           type: 'string',
           description: 'Optional assignee filter (canonical botId or @<slug>).',
         },
-        label: { type: 'string', description: 'Optional case-insensitive label filter.' },
+        labelId: {
+          type: 'string',
+          description: 'Optional canonical board label ID filter (cannot be combined with label).',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional legacy case-insensitive label name filter (cannot be combined with labelId).',
+        },
         archived: {
           type: 'string',
           enum: ['active', 'archived', 'all'],
@@ -396,7 +430,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
         },
         query: {
           type: 'string',
-          description: 'Optional case-insensitive text search across title, description, and labels.',
+          description: 'Optional case-insensitive text search across title, description, and assigned board label names.',
         },
         limit: {
           type: 'integer',
@@ -417,6 +451,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
       const bits = [
         typeof p.boardId === 'string' ? `board=${p.boardId}` : '',
         typeof p.query === 'string' ? `q="${p.query}"` : '',
+        typeof p.labelId === 'string' ? `labelId=${p.labelId}` : '',
         typeof p.label === 'string' ? `label=${p.label}` : '',
       ].filter(Boolean)
       return bits.length > 0 ? `list_team_cards (${bits.join(', ')})` : 'list_team_cards'
@@ -427,6 +462,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           'boardId',
           'columnId',
           'assigneeBotId',
+          'labelId',
           'label',
           'archived',
           'query',
@@ -437,6 +473,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           boardId: passOptionalString(p, 'boardId'),
           columnId: passOptionalString(p, 'columnId'),
           assigneeBotId: passOptionalString(p, 'assigneeBotId'),
+          labelId: passOptionalString(p, 'labelId'),
           label: passOptionalString(p, 'label'),
           archived: p.archived as 'active' | 'archived' | 'all' | undefined,
           query: passOptionalString(p, 'query'),
@@ -933,6 +970,146 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     },
   }
 
+  /* ---- Board Label management (team leader only for bot callers) ---- */
+
+  const createTeamLabelTool: BotTool = {
+    name: 'create_team_label',
+    label: 'Create board label',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Define a colored label on a team board (team leader only)',
+    description:
+      `Team leader only. Define a board-scoped colored label (name ≤${BOT_CARD_LABEL_MAX_CHARS} chars, unique case-insensitively per board, up to ${BOT_BOARD_MAX_LABELS} labels per board). Optional semantic palette color token (${BOT_CARD_COLOR_TOKENS.join(', ')}); when omitted, picks the first unused palette token.`,
+    parameters: {
+      type: 'object',
+      properties: {
+        boardId: { type: 'string', description: 'Board ID to add the label to.' },
+        name: { type: 'string', description: `Label name (≤${BOT_CARD_LABEL_MAX_CHARS} chars).` },
+        color: requiredColorSchemaProperty(
+          `Optional semantic palette color token (${BOT_CARD_COLOR_TOKENS.join(', ')}).`,
+        ),
+      },
+      required: ['boardId', 'name'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return `create_team_label "${typeof p.name === 'string' ? p.name : ''}"`.trim()
+    },
+    handler(ctx, args) {
+      return runBotTool(ctx, () => {
+        const p = parseArgsObject(args, ['boardId', 'name', 'color'])
+        const label = teamCards.createLabel(botCaller(ctx), requireStringArg(p, 'boardId'), {
+          name: requireStringArg(p, 'name'),
+          color: passOptionalLabelColor(p, 'color'),
+        })
+        return {
+          text: `Created label "${label.name}" [${label.id}] (${label.color}, v${label.version}) on board ${label.boardId}.`,
+          details: label as unknown as Record<string, unknown>,
+        }
+      })
+    },
+  }
+
+  const updateTeamLabelTool: BotTool = {
+    name: 'update_team_label',
+    label: 'Update board label',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Rename or recolor a board label (team leader only)',
+    description:
+      `Team leader only. Rename or recolor an existing board label (propagates immediately to all cards using it). Accepts optional expectedVersion (label version).`,
+    parameters: {
+      type: 'object',
+      properties: {
+        labelId: { type: 'string', description: 'Board label ID to update.' },
+        name: { type: 'string', description: `Updated label name (≤${BOT_CARD_LABEL_MAX_CHARS} chars).` },
+        color: requiredColorSchemaProperty(
+          `Updated semantic palette color token (${BOT_CARD_COLOR_TOKENS.join(', ')}).`,
+        ),
+        expectedVersion: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional optimistic concurrency label version.',
+        },
+      },
+      required: ['labelId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return `update_team_label ${typeof p.labelId === 'string' ? p.labelId : ''}`.trim()
+    },
+    handler(ctx, args) {
+      return runBotTool(ctx, () => {
+        const p = parseArgsObject(args, ['labelId', 'name', 'color', 'expectedVersion'])
+        const label = teamCards.updateLabel(botCaller(ctx), requireStringArg(p, 'labelId'), {
+          name: passOptionalString(p, 'name'),
+          color: passOptionalLabelColor(p, 'color'),
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
+        })
+        return {
+          text: `Updated label "${label.name}" [${label.id}] (${label.color}, v${label.version}).`,
+          details: label as unknown as Record<string, unknown>,
+        }
+      })
+    },
+  }
+
+  const deleteTeamLabelTool: BotTool = {
+    name: 'delete_team_label',
+    label: 'Delete board label',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet: 'Delete a board label and detach it from all cards (team leader only)',
+    description:
+      'Team leader only. Delete a board label and atomically detach it from all active and archived cards on that board while preserving card audit history. Accepts optional expectedVersion (label version).',
+    parameters: {
+      type: 'object',
+      properties: {
+        labelId: { type: 'string', description: 'Board label ID to delete.' },
+        expectedVersion: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional optimistic concurrency label version.',
+        },
+      },
+      required: ['labelId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return `delete_team_label ${typeof p.labelId === 'string' ? p.labelId : ''}`.trim()
+    },
+    handler(ctx, args) {
+      return runBotTool(ctx, () => {
+        const p = parseArgsObject(args, ['labelId', 'expectedVersion'])
+        const result = teamCards.deleteLabel(botCaller(ctx), requireStringArg(p, 'labelId'), {
+          expectedVersion: passOptionalNumber(p, 'expectedVersion'),
+        })
+        return {
+          text: `Deleted label "${result.deletedLabel.name}" [${result.deletedLabel.id}] (detached from ${result.affectedCardIds.length} card${result.affectedCardIds.length === 1 ? '' : 's'}).`,
+          details: result as unknown as Record<string, unknown>,
+        }
+      })
+    },
+  }
+
   /* ---- Card operations (all team members) ---- */
 
   const createTeamCardTool: BotTool = {
@@ -947,7 +1124,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     workflowEligible: false,
     promptSnippet: 'Create a card in an active board column',
     description:
-      `Create a card in an active column of a board in your team’s Cards app. Title ≤${BOT_CARD_TITLE_MAX_CHARS} chars, Markdown description ≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes, up to ${BOT_CARD_MAX_LABELS} labels (≤${BOT_CARD_LABEL_MAX_CHARS} chars each), up to ${BOT_CARD_MAX_ASSIGNEES} active team-member assignees (canonical botId or @<slug>). Optional relative anchor (beforeId / afterId / position) and expectedVersion (column version).`,
+      `Create a card in an active column of a board in your team’s Cards app. Title ≤${BOT_CARD_TITLE_MAX_CHARS} chars, Markdown description ≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes, up to ${BOT_CARD_MAX_LABELS} board labels via canonical labelIds (or legacy labels names matching existing board labels; never auto-created, cannot supply both), up to ${BOT_CARD_MAX_ASSIGNEES} active team-member assignees (canonical botId or @<slug>). Optional relative anchor (beforeId / afterId / position) and expectedVersion (column version).`,
     parameters: {
       type: 'object',
       properties: {
@@ -958,10 +1135,15 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           type: 'string',
           description: `Optional Markdown description (≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes).`,
         },
+        labelIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: `Optional canonical board label IDs on this board (≤${BOT_CARD_MAX_LABELS} items; cannot combine with labels).`,
+        },
         labels: {
           type: 'array',
           items: { type: 'string' },
-          description: `Optional labels (≤${BOT_CARD_MAX_LABELS} items, ≤${BOT_CARD_LABEL_MAX_CHARS} chars each).`,
+          description: `Optional legacy board label names matched case-insensitively against existing board labels (≤${BOT_CARD_MAX_LABELS} items; cannot combine with labelIds).`,
         },
         assigneeBotIds: {
           type: 'array',
@@ -995,6 +1177,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           'columnId',
           'title',
           'description',
+          'labelIds',
           'labels',
           'assigneeBotIds',
           'beforeId',
@@ -1007,6 +1190,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           columnId: requireStringArg(p, 'columnId'),
           title: requireStringArg(p, 'title'),
           description: passOptionalString(p, 'description'),
+          labelIds: passOptionalStringArray(p, 'labelIds'),
           labels: passOptionalStringArray(p, 'labels'),
           assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
           beforeId: passOptionalString(p, 'beforeId'),
@@ -1034,7 +1218,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     workflowEligible: false,
     promptSnippet: 'Edit a card’s title, Markdown description, labels, or assignees',
     description:
-      'Update a team card’s title, Markdown description, labels, or assignees (either replace with assigneeBotIds or modify incrementally with addAssigneeBotIds/removeAssigneeBotIds). Accepts optional expectedVersion (card version).',
+      'Update a team card’s title, Markdown description, board labels (canonical labelIds or legacy labels matching existing board labels; pass [] to clear; cannot supply both), or assignees (either replace with assigneeBotIds or modify incrementally with addAssigneeBotIds/removeAssigneeBotIds). Accepts optional expectedVersion (card version).',
     parameters: {
       type: 'object',
       properties: {
@@ -1044,10 +1228,15 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           type: 'string',
           description: `Updated Markdown description (≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes).`,
         },
+        labelIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: `Replacement canonical board label IDs array (≤${BOT_CARD_MAX_LABELS} items; [] clears; cannot combine with labels).`,
+        },
         labels: {
           type: 'array',
           items: { type: 'string' },
-          description: `Replacement labels array (≤${BOT_CARD_MAX_LABELS} items).`,
+          description: `Replacement legacy board label names array matched case-insensitively (≤${BOT_CARD_MAX_LABELS} items; [] clears; cannot combine with labelIds).`,
         },
         assigneeBotIds: {
           type: 'array',
@@ -1083,6 +1272,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           'cardId',
           'title',
           'description',
+          'labelIds',
           'labels',
           'assigneeBotIds',
           'addAssigneeBotIds',
@@ -1092,6 +1282,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
         const card = teamCards.updateCard(botCaller(ctx), requireStringArg(p, 'cardId'), {
           title: passOptionalString(p, 'title'),
           description: passOptionalString(p, 'description'),
+          labelIds: passOptionalStringArray(p, 'labelIds'),
           labels: passOptionalStringArray(p, 'labels'),
           assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
           addAssigneeBotIds: passOptionalStringArray(p, 'addAssigneeBotIds'),
@@ -1289,6 +1480,9 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     updateTeamColumnTool,
     moveTeamColumnTool,
     setTeamColumnArchivedTool,
+    createTeamLabelTool,
+    updateTeamLabelTool,
+    deleteTeamLabelTool,
     createTeamCardTool,
     updateTeamCardTool,
     moveTeamCardTool,
@@ -1297,7 +1491,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
   ]
 }
 
-/** Register all 17 Team Cards bot tools into a `BotToolRegistry` or workspace `ToolCatalog`. */
+/** Register all 20 Team Cards bot tools into a `BotToolRegistry` or workspace `ToolCatalog`. */
 export function registerTeamCardBotTools(
   registry: BotToolRegistry,
   options: RegisterTeamCardBotToolsOptions,

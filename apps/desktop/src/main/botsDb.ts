@@ -8,8 +8,10 @@
  * Maintains external-content FTS5 indexes (`bot_messages_fts`, `bot_knowledge_fts`, and `bot_attachments_fts`)
  * directly in the application write paths without SQLite triggers.
  */
+import { randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
+import { compareBinaryString, getBotCardLabelColorToken } from '../shared/botCards'
 import {
   COMPACTION_INTERRUPTED_NOTICE_TEXT,
   EMPTY_TRANSCRIPT,
@@ -432,7 +434,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 39
+export const BOTS_SCHEMA_VERSION = 40
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -4180,6 +4182,174 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
     up({ db }) {
       if (!hasColumn(db, 'bot_ai_exchanges', 'http_headers_json')) {
         db.exec('ALTER TABLE bot_ai_exchanges ADD COLUMN http_headers_json TEXT;')
+      }
+    },
+  },
+  {
+    version: 40,
+    description:
+      'Add board-defined Team Cards labels (bot_team_board_labels, bot_team_card_labels), migrate legacy card labels with replay events, and drop bot_team_cards.labels_json',
+    destructive: true,
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_team_board_labels (
+          id          TEXT PRIMARY KEY,
+          team_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id    TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          name        TEXT NOT NULL,
+          color       TEXT NOT NULL,
+          version     INTEGER NOT NULL DEFAULT 1,
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_team_board_labels_board_name_ci
+          ON bot_team_board_labels(board_id, LOWER(name));
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_board_labels_board_created
+          ON bot_team_board_labels(board_id, created_at ASC, id ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_board_labels_team_board
+          ON bot_team_board_labels(team_id, board_id);
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_labels (
+          team_id   TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id  TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          card_id   TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          label_id  TEXT NOT NULL REFERENCES bot_team_board_labels(id) ON DELETE CASCADE,
+          PRIMARY KEY (card_id, label_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_labels_label
+          ON bot_team_card_labels(label_id, card_id);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_labels_team_board
+          ON bot_team_card_labels(team_id, board_id, card_id);
+      `)
+
+      if (hasColumn(db, 'bot_team_cards', 'labels_json')) {
+        const migratedAt = Date.now()
+        const stmtLatestSeq = db.prepare(
+          'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_team_card_events WHERE team_id = ?',
+        )
+        const stmtInsertEvent = db.prepare(`
+          INSERT INTO bot_team_card_events (
+            team_id, seq, type, actor_kind, actor_bot_id, actor_name_at_event,
+            board_id, column_id, card_id, payload, at
+          ) VALUES (?, ?, ?, 'user', NULL, 'System migration', ?, NULL, NULL, ?, ?)
+        `)
+        const stmtInsertBoardLabel = db.prepare(`
+          INSERT INTO bot_team_board_labels (
+            id, team_id, board_id, name, color, version, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+        `)
+        const stmtInsertCardLabel = db.prepare(`
+          INSERT OR IGNORE INTO bot_team_card_labels (team_id, board_id, card_id, label_id)
+          VALUES (?, ?, ?, ?)
+        `)
+        const stmtCardsForBoard = db.prepare(
+          'SELECT id, labels_json FROM bot_team_cards WHERE team_id = ? AND board_id = ? ORDER BY created_at ASC, id ASC',
+        )
+
+        const boards = db
+          .prepare('SELECT id, team_id FROM bot_team_boards ORDER BY created_at ASC, id ASC')
+          .all()
+
+        const nextSeqByTeam = new Map<string, number>()
+        const allocateSeq = (teamId: string): number => {
+          let cur = nextSeqByTeam.get(teamId)
+          if (cur === undefined) {
+            cur = Number(stmtLatestSeq.get(teamId)?.max_seq ?? 0)
+          }
+          const next = cur + 1
+          nextSeqByTeam.set(teamId, next)
+          return next
+        }
+
+        for (const boardRow of boards) {
+          const boardId = String(boardRow.id)
+          const teamId = String(boardRow.team_id)
+          const cards = stmtCardsForBoard.all(teamId, boardId)
+
+          const labelByLowerName = new Map<
+            string,
+            { id: string; name: string; color: string }
+          >()
+          const cardLabelIds: Record<string, string[]> = {}
+
+          for (const cardRow of cards) {
+            const cardId = String(cardRow.id)
+            const rawJson = cardRow.labels_json
+            let parsed: unknown = []
+            if (typeof rawJson === 'string' && rawJson.trim()) {
+              try {
+                parsed = JSON.parse(rawJson)
+              } catch {
+                parsed = []
+              }
+            }
+            if (!Array.isArray(parsed) || parsed.length === 0) continue
+
+            const cardIdsSet = new Set<string>()
+            for (const item of parsed) {
+              if (typeof item !== 'string') continue
+              const normalized = item.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+              if (!normalized) continue
+              const lowerKey = normalized.toLowerCase()
+              let labelEntry = labelByLowerName.get(lowerKey)
+              if (!labelEntry) {
+                const labelId = `lbl-${randomBytes(6).toString('hex')}`
+                const color = getBotCardLabelColorToken(normalized)
+                labelEntry = { id: labelId, name: normalized, color }
+                labelByLowerName.set(lowerKey, labelEntry)
+
+                stmtInsertBoardLabel.run(
+                  labelId,
+                  teamId,
+                  boardId,
+                  normalized,
+                  color,
+                  migratedAt,
+                  migratedAt,
+                )
+                stmtInsertEvent.run(
+                  teamId,
+                  allocateSeq(teamId),
+                  'label.created',
+                  boardId,
+                  JSON.stringify({
+                    labelId,
+                    name: normalized,
+                    color,
+                    migrated: true,
+                  }),
+                  migratedAt,
+                )
+              }
+              if (!cardIdsSet.has(labelEntry.id)) {
+                cardIdsSet.add(labelEntry.id)
+                stmtInsertCardLabel.run(teamId, boardId, cardId, labelEntry.id)
+              }
+            }
+
+            if (cardIdsSet.size > 0) {
+              cardLabelIds[cardId] = [...cardIdsSet].sort(compareBinaryString)
+            }
+          }
+
+          if (Object.keys(cardLabelIds).length > 0) {
+            stmtInsertEvent.run(
+              teamId,
+              allocateSeq(teamId),
+              'board.labels_migrated',
+              boardId,
+              JSON.stringify({ cardLabelIds }),
+              migratedAt,
+            )
+          }
+        }
+
+        db.exec('ALTER TABLE bot_team_cards DROP COLUMN labels_json;')
       }
     },
   },

@@ -6,6 +6,7 @@ import type {
   AddTeamCardCommentInput,
   BotTeamBoardColumnView,
   BotTeamBoardDetail,
+  BotTeamBoardLabelView,
   BotTeamBoardSummary,
   BotTeamBoardsListResult,
   BotTeamCardCommentView,
@@ -15,6 +16,9 @@ import type {
   CreateTeamBoardInput,
   CreateTeamCardInput,
   CreateTeamColumnInput,
+  CreateTeamLabelInput,
+  DeleteTeamLabelInput,
+  DeleteTeamLabelResult,
   GetTeamBoardOptions,
   GetTeamCardHistoryOptions,
   ListTeamBoardsOptions,
@@ -27,6 +31,7 @@ import type {
   UpdateTeamBoardInput,
   UpdateTeamCardInput,
   UpdateTeamColumnInput,
+  UpdateTeamLabelInput,
 } from './botCards'
 import type {
   BotSkillInclusionItem,
@@ -1413,6 +1418,24 @@ export interface BotsApi {
     columnId: string,
     input: SetTeamColumnArchivedInput,
   ): Promise<BotTeamBoardColumnView>
+  /** Define a colored label on a board. */
+  createTeamLabel(
+    teamId: string,
+    boardId: string,
+    input: CreateTeamLabelInput,
+  ): Promise<BotTeamBoardLabelView>
+  /** Rename or recolor a board label. */
+  updateTeamLabel(
+    teamId: string,
+    labelId: string,
+    input: UpdateTeamLabelInput,
+  ): Promise<BotTeamBoardLabelView>
+  /** Delete a board label and atomically detach it from all cards on that board. */
+  deleteTeamLabel(
+    teamId: string,
+    labelId: string,
+    input?: DeleteTeamLabelInput,
+  ): Promise<DeleteTeamLabelResult>
   /** Create a card in an active board column. */
   createTeamCard(teamId: string, input: CreateTeamCardInput): Promise<BotTeamCardDetail>
   /** Edit a card's title, description, labels, or assignees. */

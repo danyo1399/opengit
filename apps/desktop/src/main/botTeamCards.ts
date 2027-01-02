@@ -1,19 +1,20 @@
 /**
  * Shared Team Cards / Boards domain service backing:
- * - all 17 Pi & CLI MCP bot tools (`botTeamCardTools.ts`),
+ * - all 20 Pi & CLI MCP bot tools (`botTeamCardTools.ts`),
  * - Desktop IPC (`BotsApi` in `bots.ts`), and
  * - Remote Web REST endpoints (`remoteWebServer.ts`).
  *
  * Enforces flat-team scoping, leader-vs-member authorization, non-spoofable
- * actor attribution, input validation & bounds, active-member assignee
- * resolution (with deleted-member snapshot preservation), degraded-DB guards,
- * and minimal sanitized `bots:team-cards` live invalidation broadcasts.
+ * actor attribution, input validation & bounds, board-scoped label management,
+ * active-member assignee resolution (with deleted-member snapshot preservation),
+ * degraded-DB guards, and minimal sanitized `bots:team-cards` live invalidation broadcasts.
  */
 import {
   BOT_BOARD_DESCRIPTION_MAX_BYTES,
   BOT_BOARD_NAME_MAX_CHARS,
   BOT_CARD_COMMENT_MAX_BYTES,
   BOT_CARD_DESCRIPTION_MAX_BYTES,
+  BOT_CARD_LABEL_MAX_CHARS,
   BOT_CARD_MAX_ASSIGNEES,
   BOT_CARD_TITLE_MAX_CHARS,
   BOT_COLUMN_NAME_MAX_CHARS,
@@ -21,15 +22,18 @@ import {
   formatTeamCardEventSummary,
   projectTeamCardActor,
   projectTeamCardAssignee,
+  validateCardLabelIds,
   validateCardLabels,
   validateMarkdownBoundedText,
   validateOptionalColorToken,
+  validateRequiredColorToken,
   validateSingleLineBoundedText,
   type AddTeamCardCommentInput,
   type BotCardColorToken,
   type BotTeamBoardColumnRecord,
   type BotTeamBoardColumnView,
   type BotTeamBoardDetail,
+  type BotTeamBoardLabelView,
   type BotTeamBoardRecord,
   type BotTeamBoardSummary,
   type BotTeamCardActor,
@@ -39,6 +43,7 @@ import {
   type BotTeamCardEvent,
   type BotTeamCardHistoryItem,
   type BotTeamCardHistoryPage,
+  type BotTeamCardLabelSnapshot,
   type BotTeamCardSummary,
   type BotTeamCardsListPage,
   type BotTeamCardsLiveEventPayload,
@@ -46,6 +51,9 @@ import {
   type CreateTeamBoardInput,
   type CreateTeamCardInput,
   type CreateTeamColumnInput,
+  type CreateTeamLabelInput,
+  type DeleteTeamLabelInput,
+  type DeleteTeamLabelResult,
   type GetTeamBoardOptions,
   type GetTeamCardHistoryOptions,
   type ListTeamBoardsOptions,
@@ -59,6 +67,7 @@ import {
   type UpdateTeamBoardInput,
   type UpdateTeamCardInput,
   type UpdateTeamColumnInput,
+  type UpdateTeamLabelInput,
 } from '../shared/botCards'
 import {
   matchBotCandidatesByRef,
@@ -119,6 +128,22 @@ export interface BotTeamCardsService {
     columnId: string,
     input: SetTeamColumnArchivedInput,
   ): BotTeamBoardColumnView
+
+  createLabel(
+    caller: BotTeamCardsCaller,
+    boardId: string,
+    input: CreateTeamLabelInput,
+  ): BotTeamBoardLabelView
+  updateLabel(
+    caller: BotTeamCardsCaller,
+    labelId: string,
+    input: UpdateTeamLabelInput,
+  ): BotTeamBoardLabelView
+  deleteLabel(
+    caller: BotTeamCardsCaller,
+    labelId: string,
+    input?: DeleteTeamLabelInput,
+  ): DeleteTeamLabelResult
 
   createCard(caller: BotTeamCardsCaller, input: CreateTeamCardInput): BotTeamCardDetail
   updateCard(caller: BotTeamCardsCaller, cardId: string, input: UpdateTeamCardInput): BotTeamCardDetail
@@ -221,7 +246,7 @@ export function createBotTeamCardsService(
     if (requireLeaderForBot && !isLeader) {
       throw new BotTeamCardError(
         'forbidden',
-        'Only the team leader may create, edit, reorder, archive, or restore boards and columns. Team members may read boards and manage cards and comments.',
+        'Only the team leader may create, edit, reorder, archive, or restore boards, columns, and board labels. Team members may read boards and manage cards and comments.',
       )
     }
 
@@ -273,13 +298,13 @@ export function createBotTeamCardsService(
       rank: number
       title: string
       description: string
-      labels: string[]
       archived: boolean
       version: number
       createdAt: number
       updatedAt: number
       archivedAt: number | null
     },
+    labels: BotTeamCardLabelSnapshot[],
     assignees: BotTeamCardAssigneeRecord[],
     commentCount: number,
     currentNameById: ReadonlyMap<string, string>,
@@ -292,7 +317,7 @@ export function createBotTeamCardsService(
       rank: card.rank,
       title: card.title,
       hasDescription: card.description.trim().length > 0,
-      labels: [...card.labels],
+      labels: labels.map((l) => ({ ...l })),
       assignees: assignees.map((a) =>
         projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameById),
       ),
@@ -314,6 +339,7 @@ export function createBotTeamCardsService(
     if (!withCounts) {
       throw new BotTeamCardError('not_found', `Board "${boardId}" was not found.`)
     }
+    const boardLabels = ctx.db.teamCards.listLabelsForBoard(ctx.teamId, boardId)
     const allCols = ctx.db.teamCards.listColumnsForBoard(ctx.teamId, boardId, {
       includeArchived: true,
     })
@@ -332,6 +358,7 @@ export function createBotTeamCardsService(
       )
       const summary = toCardSummary(
         row.card,
+        row.labels,
         row.assignees,
         row.commentCount,
         ctx.currentNameById,
@@ -362,6 +389,7 @@ export function createBotTeamCardsService(
 
     return {
       board: toBoardSummary(withCounts.board, withCounts),
+      labels: boardLabels,
       columns: activeColumns,
       archivedColumns,
       archivedCards: includeArchived ? archivedCards : [],
@@ -375,6 +403,7 @@ export function createBotTeamCardsService(
       throw new BotTeamCardError('not_found', `Card "${cardId}" was not found.`)
     }
     const col = ctx.db.teamCards.getColumn(ctx.teamId, card.columnId)
+    const labels = ctx.db.teamCards.getCardLabels(ctx.teamId, card.id)
     const assignees = ctx.db.teamCards.getCardAssignees(ctx.teamId, card.id)
     const comments = ctx.db.teamCards.listCardComments(ctx.teamId, card.id)
     return {
@@ -387,7 +416,7 @@ export function createBotTeamCardsService(
       rank: card.rank,
       title: card.title,
       description: card.description,
-      labels: [...card.labels],
+      labels: labels.map((l) => ({ ...l })),
       assignees: assignees.map((a) =>
         projectTeamCardAssignee(a.botId, a.nameAtAssign, ctx.currentNameById),
       ),
@@ -561,10 +590,17 @@ export function createBotTeamCardsService(
       const boardIdOpt = validateOptionalStringParam(opts?.boardId, 'boardId')?.trim() || undefined
       const columnIdOpt = validateOptionalStringParam(opts?.columnId, 'columnId')?.trim() || undefined
       const assigneeOpt = validateOptionalStringParam(opts?.assigneeBotId, 'assigneeBotId')
+      const labelIdOpt = validateOptionalStringParam(opts?.labelId, 'labelId')?.trim() || undefined
       const labelOpt = validateOptionalStringParam(opts?.label, 'label')?.trim() || undefined
       const queryOpt = validateOptionalStringParam(opts?.query, 'query')?.trim() || undefined
       const limitOpt = validateOptionalPositiveIntParam(opts?.limit, 'limit')
       const offsetOpt = validateOptionalNonNegativeIntParam(opts?.offset, 'offset')
+      if (labelIdOpt && labelOpt) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          'Provide either labelId or label filter, not both.',
+        )
+      }
       let archived: 'active' | 'archived' | 'all' = 'active'
       if (opts?.archived !== undefined) {
         if (opts.archived !== 'active' && opts.archived !== 'archived' && opts.archived !== 'all') {
@@ -594,6 +630,7 @@ export function createBotTeamCardsService(
         boardId: boardIdOpt,
         columnId: columnIdOpt,
         assigneeBotId,
+        labelId: labelIdOpt,
         label: labelOpt,
         archived,
         query: queryOpt,
@@ -604,7 +641,7 @@ export function createBotTeamCardsService(
       return {
         teamId: ctx.teamId,
         cards: page.rows.map((r) =>
-          toCardSummary(r.card, r.assignees, r.commentCount, ctx.currentNameById),
+          toCardSummary(r.card, r.labels, r.assignees, r.commentCount, ctx.currentNameById),
         ),
         total: page.total,
         hasMore: page.hasMore,
@@ -932,6 +969,101 @@ export function createBotTeamCardsService(
       )
     },
 
+    createLabel(caller, boardId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedBoardId = typeof boardId === 'string' ? boardId.trim() : ''
+      if (!trimmedBoardId) throw new BotTeamCardError('invalid_input', 'boardId is required.')
+      const nameCheck = validateSingleLineBoundedText(
+        input?.name,
+        'Label name',
+        BOT_CARD_LABEL_MAX_CHARS,
+      )
+      if (!nameCheck.ok) throw new BotTeamCardError('invalid_input', nameCheck.error)
+
+      let color: BotCardColorToken | undefined
+      if (input?.color !== undefined) {
+        const colorCheck = validateRequiredColorToken(input.color, 'Label color')
+        if (!colorCheck.ok) throw new BotTeamCardError('invalid_input', colorCheck.error)
+        color = colorCheck.value
+      }
+
+      const result = ctx.db.teamCards.createLabel({
+        teamId: ctx.teamId,
+        boardId: trimmedBoardId,
+        actor: ctx.actor,
+        name: nameCheck.value,
+        color,
+        at: now(),
+      })
+      emitLiveEvent(result.event)
+      return result.data.label
+    },
+
+    updateLabel(caller, labelId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedLabelId = typeof labelId === 'string' ? labelId.trim() : ''
+      if (!trimmedLabelId) throw new BotTeamCardError('invalid_input', 'labelId is required.')
+
+      let name: string | undefined
+      if (input?.name !== undefined) {
+        const check = validateSingleLineBoundedText(
+          input.name,
+          'Label name',
+          BOT_CARD_LABEL_MAX_CHARS,
+        )
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        name = check.value
+      }
+      let color: BotCardColorToken | undefined
+      if (input?.color !== undefined) {
+        const check = validateRequiredColorToken(input.color, 'Label color')
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        color = check.value
+      }
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.updateLabel({
+        teamId: ctx.teamId,
+        labelId: trimmedLabelId,
+        actor: ctx.actor,
+        name,
+        color,
+        expectedVersion,
+        at: now(),
+      })
+      if (!('unchanged' in result)) {
+        emitLiveEvent(result.event)
+        return result.data.label
+      }
+      return result.label
+    },
+
+    deleteLabel(caller, labelId, input) {
+      const ctx = resolveContext(caller, 'write', true)
+      const trimmedLabelId = typeof labelId === 'string' ? labelId.trim() : ''
+      if (!trimmedLabelId) throw new BotTeamCardError('invalid_input', 'labelId is required.')
+      const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+
+      const result = ctx.db.teamCards.deleteLabel({
+        teamId: ctx.teamId,
+        labelId: trimmedLabelId,
+        actor: ctx.actor,
+        expectedVersion,
+        at: now(),
+      })
+      // Emit a single board-scoped invalidation at the highest committed seq
+      // (avoiding N-event IPC/SSE storms when a widely-used label is deleted).
+      options.onEvent?.({
+        teamId: result.event.teamId,
+        seq: result.lastEvent.seq,
+        type: 'label.deleted',
+        boardId: result.event.boardId,
+        cardId: null,
+        at: result.event.at,
+      })
+      return result.data
+    },
+
     createCard(caller, input) {
       const ctx = resolveContext(caller, 'write', false)
       const boardId = typeof input?.boardId === 'string' ? input.boardId.trim() : ''
@@ -951,8 +1083,26 @@ export function createBotTeamCardsService(
         BOT_CARD_DESCRIPTION_MAX_BYTES,
       )
       if (!descCheck.ok) throw new BotTeamCardError('invalid_input', descCheck.error)
-      const labelsCheck = validateCardLabels(input?.labels)
-      if (!labelsCheck.ok) throw new BotTeamCardError('invalid_input', labelsCheck.error)
+
+      if (input?.labelIds !== undefined && input?.labels !== undefined) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          'Provide either labelIds or labels, not both.',
+        )
+      }
+      let labelIds: string[] | undefined
+      if (input?.labelIds !== undefined) {
+        const check = validateCardLabelIds(input.labelIds)
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        labelIds = check.value
+      }
+      let labelNames: string[] | undefined
+      if (input?.labels !== undefined) {
+        const check = validateCardLabels(input.labels)
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        labelNames = check.value
+      }
+
       const assignees = resolveAssigneeListForCreate(input?.assigneeBotIds, ctx.teamMembers)
       const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
 
@@ -963,7 +1113,8 @@ export function createBotTeamCardsService(
         actor: ctx.actor,
         title: titleCheck.value,
         description: descCheck.value,
-        labels: labelsCheck.value,
+        labelIds,
+        labelNames,
         assignees,
         anchor: {
           beforeId: input?.beforeId,
@@ -1007,11 +1158,24 @@ export function createBotTeamCardsService(
         if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
         description = check.value
       }
-      let labels: string[] | undefined
+
+      if (input?.labelIds !== undefined && input?.labels !== undefined) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          'Provide either labelIds or labels, not both.',
+        )
+      }
+      let labelIds: string[] | undefined
+      if (input?.labelIds !== undefined) {
+        const check = validateCardLabelIds(input.labelIds)
+        if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
+        labelIds = check.value
+      }
+      let labelNames: string[] | undefined
       if (input?.labels !== undefined) {
         const check = validateCardLabels(input.labels)
         if (!check.ok) throw new BotTeamCardError('invalid_input', check.error)
-        labels = check.value
+        labelNames = check.value
       }
 
       if (
@@ -1141,7 +1305,8 @@ export function createBotTeamCardsService(
         actor: ctx.actor,
         title,
         description,
-        labels,
+        labelIds,
+        labelNames,
         nextAssignees,
         expectedVersion,
         at: now(),

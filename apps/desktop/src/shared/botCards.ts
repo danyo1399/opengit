@@ -9,7 +9,7 @@
  */
 import { resolveTeamMemberAttribution, type ProjectedTeamMemberIdentity } from './botTeams'
 
-/** All 17 canonical Team Cards bot tool names (verb-first). */
+/** All 20 canonical Team Cards bot tool names (verb-first). */
 export const BOT_TEAM_CARD_TOOL_NAMES = [
   // Discovery / read (all team members)
   'list_team_boards',
@@ -17,7 +17,7 @@ export const BOT_TEAM_CARD_TOOL_NAMES = [
   'list_team_cards',
   'get_team_card',
   'get_team_card_history',
-  // Board & column management (team leader only for bot callers; owner UI allowed)
+  // Board, column & label management (team leader only for bot callers; owner UI allowed)
   'create_team_board',
   'update_team_board',
   'set_team_board_archived',
@@ -25,6 +25,9 @@ export const BOT_TEAM_CARD_TOOL_NAMES = [
   'update_team_column',
   'move_team_column',
   'set_team_column_archived',
+  'create_team_label',
+  'update_team_label',
+  'delete_team_label',
   // Card operations (all team members)
   'create_team_card',
   'update_team_card',
@@ -59,7 +62,7 @@ export function isValidBotCardColorToken(value: unknown): value is BotCardColorT
   return typeof value === 'string' && BOT_CARD_COLOR_SET.has(value)
 }
 
-/** Deterministic semantic palette token for any card label string (zero inline styles). */
+/** Deterministic semantic palette token for any card label string (used by v40 migration; zero inline styles). */
 export function getBotCardLabelColorToken(label: string): BotCardColorToken {
   const normalized = label.trim().toLowerCase()
   let hash = 0
@@ -69,12 +72,28 @@ export function getBotCardLabelColorToken(label: string): BotCardColorToken {
   return BOT_CARD_COLOR_TOKENS[hash % BOT_CARD_COLOR_TOKENS.length]
 }
 
+/**
+ * Pick the default color for a newly created board label when no explicit color
+ * is provided: chooses the first unused palette token in `BOT_CARD_COLORS` order,
+ * wrapping deterministically by active label count modulo 10 once all 10 are used.
+ */
+export function pickDefaultBoardLabelColor(
+  existingColors: readonly BotCardColorToken[],
+): BotCardColorToken {
+  const used = new Set<BotCardColorToken>(existingColors)
+  for (const token of BOT_CARD_COLOR_TOKENS) {
+    if (!used.has(token)) return token
+  }
+  return BOT_CARD_COLOR_TOKENS[existingColors.length % BOT_CARD_COLOR_TOKENS.length]
+}
+
 /** Default editable columns created automatically for every new board. */
 export const BOT_BOARD_DEFAULT_COLUMN_NAMES = ['To do', 'Doing', 'Done'] as const
 
 /** Bounds and cardinality invariants. */
 export const BOT_TEAM_MAX_BOARDS = 50
 export const BOT_BOARD_MAX_COLUMNS = 30
+export const BOT_BOARD_MAX_LABELS = 50
 export const BOT_BOARD_NAME_MAX_CHARS = 200
 export const BOT_BOARD_DESCRIPTION_MAX_BYTES = 4 * 1024
 export const BOT_COLUMN_NAME_MAX_CHARS = 120
@@ -196,6 +215,56 @@ export function validateOptionalColorToken(
   return { ok: true, value: lowered }
 }
 
+export function validateRequiredColorToken(
+  raw: unknown,
+  fieldLabel = 'Color',
+): BotCardValidationResult<BotCardColorToken> {
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: `${fieldLabel} must be one of: ${BOT_CARD_COLOR_TOKENS.join(', ')}.`,
+    }
+  }
+  const lowered = raw.trim().toLowerCase()
+  if (!lowered || !isValidBotCardColorToken(lowered)) {
+    return {
+      ok: false,
+      error: `Invalid ${fieldLabel.toLowerCase()} "${raw.trim()}". Allowed palette tokens: ${BOT_CARD_COLOR_TOKENS.join(', ')}.`,
+    }
+  }
+  return { ok: true, value: lowered }
+}
+
+export function validateCardLabelIds(raw: unknown): BotCardValidationResult<string[]> {
+  if (raw === undefined) {
+    return { ok: true, value: [] }
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'labelIds must be an array of strings.' }
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { ok: false, error: 'labelIds entries must be non-empty strings.' }
+    }
+    const trimmed = item.trim()
+    if (!trimmed) {
+      return { ok: false, error: 'labelIds entries cannot be empty.' }
+    }
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length > BOT_CARD_MAX_LABELS) {
+      return {
+        ok: false,
+        error: `A card may have at most ${BOT_CARD_MAX_LABELS} labels.`,
+      }
+    }
+  }
+  return { ok: true, value: out }
+}
+
 export function validateCardLabels(raw: unknown): BotCardValidationResult<string[]> {
   if (raw === undefined) {
     return { ok: true, value: [] }
@@ -253,6 +322,10 @@ export const BOT_TEAM_CARD_EVENT_TYPES = [
   'column.moved',
   'column.archived',
   'column.restored',
+  'label.created',
+  'label.updated',
+  'label.deleted',
+  'board.labels_migrated',
   'card.created',
   'card.updated',
   'card.moved',
@@ -359,6 +432,51 @@ export interface StoredCardAssigneeSnapshot {
   nameAtAssign: string
 }
 
+/** Resolved board-defined label snapshot used in card read DTOs and immutable event payloads. */
+export interface BotTeamCardLabelSnapshot {
+  id: string
+  name: string
+  color: BotCardColorToken
+}
+
+export function isBotTeamCardLabelSnapshot(value: unknown): value is BotTeamCardLabelSnapshot {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.length > 0 &&
+    typeof rec.name === 'string' &&
+    isValidBotCardColorToken(rec.color)
+  )
+}
+
+export interface LabelCreatedPayload {
+  labelId: string
+  name: string
+  color: BotCardColorToken
+  /** True when emitted by schema v40 forward-only migration (preserves board.updatedAt). */
+  migrated?: boolean
+}
+
+export interface LabelUpdatedPayload {
+  labelId: string
+  changes: {
+    name?: BotCardFieldDiff<string>
+    color?: BotCardFieldDiff<BotCardColorToken>
+  }
+}
+
+export interface LabelDeletedPayload {
+  labelId: string
+  label: BotTeamCardLabelSnapshot
+  affectedCardIds: string[]
+}
+
+export interface BoardLabelsMigratedPayload {
+  /** Deterministic mapping of `cardId -> ordered labelIds` produced by schema v40 migration. */
+  cardLabelIds: Record<string, string[]>
+}
+
 export interface InitialBoardColumnSpec {
   id: string
   name: string
@@ -424,23 +542,37 @@ export interface ColumnRestoredPayload {
 export interface CardCreatedPayload {
   title: string
   description: string
-  labels: string[]
+  /** Post-v40 canonical board label IDs (absent on pre-v40 legacy events). */
+  labelIds?: string[]
+  /** Resolved `{ id, name, color }` snapshots on post-v40 events, or legacy free-form strings on pre-v40 events. */
+  labels: Array<BotTeamCardLabelSnapshot | string>
   assignees: StoredCardAssigneeSnapshot[]
   rank: number
   anchor?: BotCardMoveAnchor
   rebalancedRanks?: Record<string, number>
 }
 
-export interface CardUpdatedPayload {
-  changes: {
-    title?: BotCardFieldDiff<string>
-    description?: BotCardFieldDiff<string>
-    labels?: {
+export type CardUpdatedLabelsChange =
+  | {
+      added: BotTeamCardLabelSnapshot[]
+      removed: BotTeamCardLabelSnapshot[]
+      old: BotTeamCardLabelSnapshot[]
+      new: BotTeamCardLabelSnapshot[]
+      oldLabelIds?: string[]
+      newLabelIds?: string[]
+    }
+  | {
       added: string[]
       removed: string[]
       old: string[]
       new: string[]
     }
+
+export interface CardUpdatedPayload {
+  changes: {
+    title?: BotCardFieldDiff<string>
+    description?: BotCardFieldDiff<string>
+    labels?: CardUpdatedLabelsChange
     assignees?: {
       added: StoredCardAssigneeSnapshot[]
       removed: StoredCardAssigneeSnapshot[]
@@ -485,6 +617,10 @@ export interface BotTeamCardPayloadMap {
   'column.moved': ColumnMovedPayload
   'column.archived': ColumnArchivedPayload
   'column.restored': ColumnRestoredPayload
+  'label.created': LabelCreatedPayload
+  'label.updated': LabelUpdatedPayload
+  'label.deleted': LabelDeletedPayload
+  'board.labels_migrated': BoardLabelsMigratedPayload
   'card.created': CardCreatedPayload
   'card.updated': CardUpdatedPayload
   'card.moved': CardMovedPayload
@@ -549,6 +685,17 @@ export interface BotTeamBoardColumnRecord {
   archivedAt: number | null
 }
 
+export interface BotTeamBoardLabelRecord {
+  id: string
+  teamId: string
+  boardId: string
+  name: string
+  color: BotCardColorToken
+  version: number
+  createdAt: number
+  updatedAt: number
+}
+
 export interface BotTeamCardRecord {
   id: string
   teamId: string
@@ -557,7 +704,6 @@ export interface BotTeamCardRecord {
   rank: number
   title: string
   description: string
-  labels: string[]
   archived: boolean
   version: number
   createdAt: number
@@ -591,22 +737,72 @@ export interface ReplayedTeamCardsState {
   latestSeq: number
   boards: Record<string, BotTeamBoardRecord>
   columns: Record<string, BotTeamBoardColumnRecord>
+  labels: Record<string, BotTeamBoardLabelRecord>
   cards: Record<string, BotTeamCardRecord>
+  /** Keyed by `cardId` -> label IDs sorted by board label creation order (`createdAt ASC, id ASC`). */
+  cardLabels: Record<string, string[]>
   /** Keyed by `cardId` -> ordered assignees sorted by `assignedAt ASC, botId ASC`. */
   assignees: Record<string, BotTeamCardAssigneeRecord[]>
   /** Keyed by `cardId` -> chronological comments sorted by `createdAt ASC, id ASC`. */
   comments: Record<string, BotTeamCardCommentRecord[]>
 }
 
-function compareBinaryString(a: string, b: string): number {
+export function compareBinaryString(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+function sortBoardLabelIds(
+  ids: readonly string[],
+  labelsById: Record<string, BotTeamBoardLabelRecord>,
+): string[] {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const id of ids) {
+    if (!labelsById[id] || seen.has(id)) continue
+    seen.add(id)
+    unique.push(id)
+  }
+  unique.sort((a, b) => {
+    const la = labelsById[a]
+    const lb = labelsById[b]
+    return la.createdAt - lb.createdAt || compareBinaryString(la.id, lb.id)
+  })
+  return unique
+}
+
+function extractPostV40CreatedLabelIds(payload: CardCreatedPayload): string[] | null {
+  if (Array.isArray(payload.labelIds)) {
+    return payload.labelIds.filter((x): x is string => typeof x === 'string')
+  }
+  if (Array.isArray(payload.labels) && payload.labels.length > 0) {
+    if (payload.labels.every(isBotTeamCardLabelSnapshot)) {
+      return payload.labels.map((l) => l.id)
+    }
+  }
+  return null
+}
+
+function extractPostV40UpdatedLabelIds(change: CardUpdatedLabelsChange): string[] | null {
+  if ('newLabelIds' in change && Array.isArray(change.newLabelIds)) {
+    return change.newLabelIds.filter((x): x is string => typeof x === 'string')
+  }
+  const hasAnySnapshot =
+    change.new.some(isBotTeamCardLabelSnapshot) ||
+    change.old.some(isBotTeamCardLabelSnapshot) ||
+    change.added.some(isBotTeamCardLabelSnapshot) ||
+    change.removed.some(isBotTeamCardLabelSnapshot)
+  if (hasAnySnapshot) {
+    return change.new.filter(isBotTeamCardLabelSnapshot).map((l) => l.id)
+  }
+  return null
 }
 
 /**
  * Pure deterministic event reducer: replays an ordered stream of
  * `bot_team_card_events` for a team and reproduces the exact projection tables
- * (`bot_team_boards`, `bot_team_board_columns`, `bot_team_cards`,
- * `bot_team_card_assignees`, `bot_team_card_comments`).
+ * (`bot_team_boards`, `bot_team_board_columns`, `bot_team_board_labels`,
+ * `bot_team_cards`, `bot_team_card_labels`, `bot_team_card_assignees`,
+ * `bot_team_card_comments`).
  */
 export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): ReplayedTeamCardsState {
   const ordered = [...events].sort((a, b) => a.seq - b.seq)
@@ -615,7 +811,9 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
     latestSeq: 0,
     boards: {},
     columns: {},
+    labels: {},
     cards: {},
+    cardLabels: {},
     assignees: {},
     comments: {},
   }
@@ -786,6 +984,65 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
         break
       }
 
+      case 'label.created': {
+        const boardId = ev.boardId
+        const labelId = ev.payload.labelId
+        if (!boardId || !labelId) break
+        state.labels[labelId] = {
+          id: labelId,
+          teamId: ev.teamId,
+          boardId,
+          name: ev.payload.name,
+          color: ev.payload.color,
+          version: 1,
+          createdAt: ev.at,
+          updatedAt: ev.at,
+        }
+        if (ev.payload.migrated !== true) {
+          const board = state.boards[boardId]
+          if (board) board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'label.updated': {
+        const label = state.labels[ev.payload.labelId]
+        if (!label) break
+        if (ev.payload.changes.name) label.name = ev.payload.changes.name.new
+        if (ev.payload.changes.color) label.color = ev.payload.changes.color.new
+        label.version += 1
+        label.updatedAt = ev.at
+        const board = state.boards[label.boardId]
+        if (board) board.updatedAt = ev.at
+        break
+      }
+
+      case 'label.deleted': {
+        const labelId = ev.payload.labelId
+        const label = state.labels[labelId]
+        const boardId = ev.boardId ?? label?.boardId ?? null
+        delete state.labels[labelId]
+        for (const [cid, list] of Object.entries(state.cardLabels)) {
+          if (list.includes(labelId)) {
+            state.cardLabels[cid] = list.filter((id) => id !== labelId)
+          }
+        }
+        if (boardId) {
+          const board = state.boards[boardId]
+          if (board) board.updatedAt = ev.at
+        }
+        break
+      }
+
+      case 'board.labels_migrated': {
+        const mapping = ev.payload.cardLabelIds ?? {}
+        for (const [cardId, labelIds] of Object.entries(mapping)) {
+          if (!state.cards[cardId]) continue
+          state.cardLabels[cardId] = sortBoardLabelIds(labelIds, state.labels)
+        }
+        break
+      }
+
       case 'card.created': {
         const boardId = ev.boardId
         const columnId = ev.columnId
@@ -804,13 +1061,16 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
           rank: ev.payload.rank,
           title: ev.payload.title,
           description: ev.payload.description,
-          labels: [...ev.payload.labels],
           archived: false,
           version: 1,
           createdAt: ev.at,
           updatedAt: ev.at,
           archivedAt: null,
         }
+        const postV40LabelIds = extractPostV40CreatedLabelIds(ev.payload)
+        state.cardLabels[cardId] = postV40LabelIds
+          ? sortBoardLabelIds(postV40LabelIds, state.labels)
+          : []
         state.assignees[cardId] = ev.payload.assignees
           .map((a) => ({
             teamId: ev.teamId,
@@ -836,7 +1096,12 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
         if (!card) break
         if (ev.payload.changes.title) card.title = ev.payload.changes.title.new
         if (ev.payload.changes.description) card.description = ev.payload.changes.description.new
-        if (ev.payload.changes.labels) card.labels = [...ev.payload.changes.labels.new]
+        if (ev.payload.changes.labels) {
+          const nextIds = extractPostV40UpdatedLabelIds(ev.payload.changes.labels)
+          if (nextIds !== null) {
+            state.cardLabels[card.id] = sortBoardLabelIds(nextIds, state.labels)
+          }
+        }
         if (ev.payload.changes.assignees) {
           const existing = [...(state.assignees[card.id] ?? [])]
           const removedSet = new Set(ev.payload.changes.assignees.removed.map((a) => a.botId))
@@ -1180,6 +1445,8 @@ export interface BotTeamBoardSummary {
   archivedAt: number | null
 }
 
+export type BotTeamBoardLabelView = BotTeamBoardLabelRecord
+
 /** Compact card summary used inside `get_team_board` and `list_team_cards` (omits full Markdown description). */
 export interface BotTeamCardSummary {
   id: string
@@ -1189,7 +1456,7 @@ export interface BotTeamCardSummary {
   rank: number
   title: string
   hasDescription: boolean
-  labels: string[]
+  labels: BotTeamCardLabelSnapshot[]
   assignees: ProjectedTeamCardAssignee[]
   commentCount: number
   archived: boolean
@@ -1218,6 +1485,7 @@ export interface BotTeamBoardColumnView {
 
 export interface BotTeamBoardDetail {
   board: BotTeamBoardSummary
+  labels: BotTeamBoardLabelView[]
   columns: BotTeamBoardColumnView[]
   archivedColumns: BotTeamBoardColumnView[]
   archivedCards: BotTeamCardSummary[]
@@ -1244,7 +1512,7 @@ export interface BotTeamCardDetail {
   rank: number
   title: string
   description: string
-  labels: string[]
+  labels: BotTeamCardLabelSnapshot[]
   assignees: ProjectedTeamCardAssignee[]
   comments: BotTeamCardCommentView[]
   commentCount: number
@@ -1305,6 +1573,9 @@ export interface ListTeamCardsOptions {
   boardId?: string
   columnId?: string
   assigneeBotId?: string
+  /** Canonical board label ID filter (cannot be combined with `label`). */
+  labelId?: string
+  /** Legacy case-insensitive label name filter (cannot be combined with `labelId`). */
   label?: string
   archived?: 'active' | 'archived' | 'all'
   query?: string
@@ -1364,11 +1635,35 @@ export interface SetTeamColumnArchivedInput {
   expectedVersion?: number
 }
 
+export interface CreateTeamLabelInput {
+  name: string
+  /** Optional semantic palette color token; defaults to the first unused token in `BOT_CARD_COLORS` order (wrapping mod 10). */
+  color?: BotCardColorToken
+}
+
+export interface UpdateTeamLabelInput {
+  name?: string
+  color?: BotCardColorToken
+  expectedVersion?: number
+}
+
+export interface DeleteTeamLabelInput {
+  expectedVersion?: number
+}
+
+export interface DeleteTeamLabelResult {
+  deletedLabel: BotTeamBoardLabelView
+  affectedCardIds: string[]
+}
+
 export interface CreateTeamCardInput {
   boardId: string
   columnId: string
   title: string
   description?: string
+  /** Canonical board label IDs on the target board (cannot be combined with `labels`). */
+  labelIds?: string[]
+  /** Legacy compatibility alias: case-insensitive board label names (never auto-created; cannot be combined with `labelIds`). */
   labels?: string[]
   /** Canonical bot IDs or `@handles` (resolved to active team member canonical IDs). */
   assigneeBotIds?: string[]
@@ -1381,6 +1676,9 @@ export interface CreateTeamCardInput {
 export interface UpdateTeamCardInput {
   title?: string
   description?: string
+  /** Canonical replacement board label IDs (cannot be combined with `labels`). */
+  labelIds?: string[]
+  /** Legacy compatibility alias: replacement case-insensitive board label names (cannot be combined with `labelIds`). */
   labels?: string[]
   /** Replaces the full assignee list when provided. */
   assigneeBotIds?: string[]
@@ -1416,6 +1714,7 @@ export type BotTeamCardErrorCode =
   | 'forbidden'
   | 'invalid_input'
   | 'version_conflict'
+  | 'label_name_conflict'
   | 'column_not_empty'
   | 'last_active_column'
   | 'column_archived'
@@ -1423,7 +1722,7 @@ export type BotTeamCardErrorCode =
   | 'limit_exceeded'
 
 export interface BotTeamCardConflictInfo {
-  entityType: 'board' | 'column' | 'card'
+  entityType: 'board' | 'column' | 'card' | 'label'
   entityId: string
   expectedVersion: number
   currentVersion: number
@@ -1497,6 +1796,24 @@ export function formatTeamCardEventSummary(
       return `Archived column "${ev.payload.name}"`
     case 'column.restored':
       return `Restored column "${ev.payload.name}"`
+    case 'label.created':
+      return ev.payload.migrated
+        ? `Migrated label "${ev.payload.name}" (${ev.payload.color})`
+        : `Created label "${ev.payload.name}" (${ev.payload.color})`
+    case 'label.updated': {
+      const parts: string[] = []
+      if (ev.payload.changes.name) {
+        parts.push(`renamed label from "${ev.payload.changes.name.old}" to "${ev.payload.changes.name.new}"`)
+      }
+      if (ev.payload.changes.color) {
+        parts.push(`changed label color to ${ev.payload.changes.color.new}`)
+      }
+      return parts.length > 0 ? parts.join('; ') : 'Updated label'
+    }
+    case 'label.deleted':
+      return `Deleted label "${ev.payload.label.name}"`
+    case 'board.labels_migrated':
+      return 'Migrated board labels to board-defined labels'
     case 'card.created':
       return `Created card "${ev.payload.title}" in "${colLabel(ev.columnId)}"`
     case 'card.updated': {
@@ -1508,9 +1825,11 @@ export function formatTeamCardEventSummary(
         parts.push('updated description')
       }
       if (ev.payload.changes.labels) {
+        const labelDisplay = (entry: string | BotTeamCardLabelSnapshot): string =>
+          typeof entry === 'string' ? entry : entry.name
         const { added, removed } = ev.payload.changes.labels
-        if (added.length > 0) parts.push(`added labels: ${added.join(', ')}`)
-        if (removed.length > 0) parts.push(`removed labels: ${removed.join(', ')}`)
+        if (added.length > 0) parts.push(`added labels: ${added.map(labelDisplay).join(', ')}`)
+        if (removed.length > 0) parts.push(`removed labels: ${removed.map(labelDisplay).join(', ')}`)
       }
       if (ev.payload.changes.assignees) {
         const { added, removed } = ev.payload.changes.assignees
@@ -1550,7 +1869,7 @@ export function formatTeamCardEventSummary(
 export interface CardDetailEditDraft {
   title: string
   description: string
-  labelsText: string
+  labelIds: string[]
   assigneeBotIds: string[]
 }
 
@@ -1558,7 +1877,7 @@ export function cardDetailToEditDraft(detail: BotTeamCardDetail): CardDetailEdit
   return {
     title: detail.title,
     description: detail.description,
-    labelsText: detail.labels.join(', '),
+    labelIds: detail.labels.map((l) => l.id),
     assigneeBotIds: detail.assignees.map((a) => a.botId),
   }
 }
@@ -1574,15 +1893,18 @@ export interface ReconcileCardDetailRefreshResult {
  * Reconcile an incoming live refresh of an open Card Detail modal with any
  * active edit session:
  * - When `editing` is false, updates both `cardDetail` and form drafts from `incoming`.
- * - When `editing` is true, updates `cardDetail` (for comments/activity metadata) while
- *   strictly preserving unsaved `currentDraft` fields AND the edit session's original
- *   `editBaseVersion` so saving still detects concurrent version conflicts!
+ * - When `editing` is true, updates `cardDetail` (for comments/activity metadata),
+ *   prunes any live-deleted board label IDs from `currentDraft.labelIds` when
+ *   `validBoardLabelIds` is provided, and strictly preserves unsaved `title`,
+ *   `description`, `assigneeBotIds`, and the edit session's original `editBaseVersion`
+ *   so saving still detects concurrent version conflicts!
  */
 export function reconcileCardDetailRefresh(input: {
   incoming: BotTeamCardDetail
   editing: boolean
   currentDraft: CardDetailEditDraft
   editBaseVersion: number | null
+  validBoardLabelIds?: ReadonlySet<string>
 }): ReconcileCardDetailRefreshResult {
   if (!input.editing) {
     return {
@@ -1593,9 +1915,16 @@ export function reconcileCardDetailRefresh(input: {
     }
   }
   const baseVersion = input.editBaseVersion ?? input.incoming.version
+  const prunedLabelIds = input.validBoardLabelIds
+    ? input.currentDraft.labelIds.filter((id) => input.validBoardLabelIds!.has(id))
+    : input.currentDraft.labelIds
+  const draft: CardDetailEditDraft =
+    prunedLabelIds.length === input.currentDraft.labelIds.length
+      ? input.currentDraft
+      : { ...input.currentDraft, labelIds: prunedLabelIds }
   return {
     cardDetail: input.incoming,
-    draft: input.currentDraft,
+    draft,
     editBaseVersion: baseVersion,
     remoteChangedWhileEditing: input.incoming.version !== baseVersion,
   }

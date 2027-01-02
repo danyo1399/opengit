@@ -7,6 +7,7 @@ import type {
   AddTeamCardCommentInput,
   BotTeamBoardColumnView,
   BotTeamBoardDetail,
+  BotTeamBoardLabelView,
   BotTeamBoardSummary,
   BotTeamBoardsListResult,
   BotTeamCardCommentView,
@@ -18,6 +19,9 @@ import type {
   CreateTeamBoardInput,
   CreateTeamCardInput,
   CreateTeamColumnInput,
+  CreateTeamLabelInput,
+  DeleteTeamLabelInput,
+  DeleteTeamLabelResult,
   GetTeamBoardOptions,
   GetTeamCardHistoryOptions,
   ListTeamBoardsOptions,
@@ -30,6 +34,7 @@ import type {
   UpdateTeamBoardInput,
   UpdateTeamCardInput,
   UpdateTeamColumnInput,
+  UpdateTeamLabelInput,
   BotCompactionResult,
   BotGroup,
   BotKnowledgeItem,
@@ -983,6 +988,7 @@ export const remoteApi = {
     if (options?.boardId) params.set('boardId', options.boardId)
     if (options?.columnId) params.set('columnId', options.columnId)
     if (options?.assigneeBotId) params.set('assigneeBotId', options.assigneeBotId)
+    if (options?.labelId) params.set('labelId', options.labelId)
     if (options?.label) params.set('label', options.label)
     if (options?.archived) params.set('archived', options.archived)
     if (options?.query) params.set('query', options.query)
@@ -1087,6 +1093,44 @@ export const remoteApi = {
     return requestJson<BotTeamBoardColumnView>(
       `/api/bots/${encodeURIComponent(botId)}/columns/${encodeURIComponent(columnId)}/archive`,
       { method: 'POST', body: input },
+    )
+  },
+
+  async createTeamLabel(
+    botId: string,
+    boardId: string,
+    input: CreateTeamLabelInput,
+  ): Promise<BotTeamBoardLabelView> {
+    return requestJson<BotTeamBoardLabelView>(
+      `/api/bots/${encodeURIComponent(botId)}/boards/${encodeURIComponent(boardId)}/labels`,
+      { method: 'POST', body: input },
+    )
+  },
+
+  async updateTeamLabel(
+    botId: string,
+    labelId: string,
+    input: UpdateTeamLabelInput,
+  ): Promise<BotTeamBoardLabelView> {
+    return requestJson<BotTeamBoardLabelView>(
+      `/api/bots/${encodeURIComponent(botId)}/labels/${encodeURIComponent(labelId)}`,
+      { method: 'PATCH', body: input },
+    )
+  },
+
+  async deleteTeamLabel(
+    botId: string,
+    labelId: string,
+    input?: DeleteTeamLabelInput,
+  ): Promise<DeleteTeamLabelResult> {
+    return requestJson<DeleteTeamLabelResult>(
+      `/api/bots/${encodeURIComponent(botId)}/labels/${encodeURIComponent(labelId)}`,
+      {
+        method: 'DELETE',
+        ...(input?.expectedVersion !== undefined
+          ? { body: { expectedVersion: input.expectedVersion } }
+          : {}),
+      },
     )
   },
 

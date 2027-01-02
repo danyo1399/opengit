@@ -14843,6 +14843,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     async setTeamColumnArchived(teamId, columnId, input) {
       return teamCardsService.setColumnArchived(userCardsCaller(teamId), columnId, input)
     },
+    async createTeamLabel(teamId, boardId, input) {
+      return teamCardsService.createLabel(userCardsCaller(teamId), boardId, input)
+    },
+    async updateTeamLabel(teamId, labelId, input) {
+      return teamCardsService.updateLabel(userCardsCaller(teamId), labelId, input)
+    },
+    async deleteTeamLabel(teamId, labelId, input) {
+      return teamCardsService.deleteLabel(userCardsCaller(teamId), labelId, input)
+    },
     async createTeamCard(teamId, input) {
       return teamCardsService.createCard(userCardsCaller(teamId), input)
     },

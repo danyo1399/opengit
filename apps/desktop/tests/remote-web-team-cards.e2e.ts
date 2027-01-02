@@ -141,19 +141,30 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       const doingCol = columns.nth(1)
       await doingCol.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' }).waitFor()
 
-      // 4. Live SSE sync: mutate from backend API (simulating a bot tool mutation) and verify live UI refresh!
+      // 4. Live SSE sync: create board labels & card from backend API (simulating a bot tool mutation) and verify live UI refresh!
       const boardsList = await botsMgr.api.listTeamBoards(leader.id)
       const boardDetail = await botsMgr.api.getTeamBoard(leader.id, boardsList.boards[0].id)
+      const sseLabel = await botsMgr.api.createTeamLabel(leader.id, boardDetail.board.id, {
+        name: 'sse',
+        color: 'teal',
+      })
+      const ephemeralLabel = await botsMgr.api.createTeamLabel(leader.id, boardDetail.board.id, {
+        name: 'ephemeral',
+        color: 'red',
+      })
       await botsMgr.api.createTeamCard(leader.id, {
         boardId: boardDetail.board.id,
         columnId: boardDetail.columns[2].id,
         title: 'Live SSE Bot Card',
-        labels: ['sse'],
+        labelIds: [sseLabel.id, ephemeralLabel.id],
       })
 
       const doneCol = columns.nth(2)
       const sseCard = doneCol.getByTestId('boards-card').filter({ hasText: 'Live SSE Bot Card' })
       await sseCard.waitFor({ timeout: 10_000 })
+      expect(
+        await sseCard.getByTestId('card-label-pill').filter({ hasText: 'sse' }).getAttribute('data-label-color'),
+      ).toBe('teal')
 
       // 5. Open card detail -> add comment -> view Activity timeline
       await sseCard.getByTestId('boards-card-open-btn').click()
@@ -166,20 +177,26 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       await dialog.getByTestId('card-tab-history').click()
       await expect.poll(async () => await dialog.getByTestId('card-history-item').count()).toBeGreaterThanOrEqual(2)
 
-      // 5b. Finding #2 regression: live SSE refresh while editing must preserve unsaved draft and trigger version conflict on save
+      // 5b. Finding #2 + #245 live-delete draft reconciliation: live SSE refresh while editing must prune deleted board label ID
+      // while preserving unsaved title draft and triggering version conflict on save!
       const latestCards = await botsMgr.api.listTeamCards(leader.id, { boardId: boardDetail.board.id })
       const sseCardRecord = latestCards.cards.find((c) => c.title === 'Live SSE Bot Card')!
       await dialog.getByTestId('card-detail-edit-btn').click()
       await dialog.getByTestId('card-edit-title-input').fill('Unsaved Local Edit Draft')
+      expect(await dialog.getByTestId(`card-label-checkbox-${ephemeralLabel.id}`).isChecked()).toBe(true)
 
-      // Concurrent backend mutation triggers live SSE `bots:team-cards`
-      await botsMgr.api.updateTeamCard(leader.id, sseCardRecord.id, {
-        title: 'Concurrent Remote Bot Edit',
-        expectedVersion: sseCardRecord.version,
+      // Live delete of `ephemeralLabel` via backend triggers SSE `label.deleted`
+      await botsMgr.api.deleteTeamLabel(leader.id, ephemeralLabel.id, {
+        expectedVersion: ephemeralLabel.version,
       })
 
       await dialog.getByTestId('card-edit-remote-changed-banner').waitFor({ timeout: 10_000 })
+      // Unsaved title draft preserved AND deleted label pruned from picker!
       expect(await dialog.getByTestId('card-edit-title-input').inputValue()).toBe('Unsaved Local Edit Draft')
+      await expect
+        .poll(async () => await dialog.getByTestId(`card-label-checkbox-${ephemeralLabel.id}`).count())
+        .toBe(0)
+      expect(await dialog.getByTestId(`card-label-checkbox-${sseLabel.id}`).isChecked()).toBe(true)
 
       // Saving must fail with version conflict instead of silently overwriting
       await dialog.getByTestId('card-edit-save-btn').click()
@@ -194,15 +211,22 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       await page.getByTestId('boards-archived-section').waitFor()
       expect(await page.getByTestId('archived-card-restore-btn').count()).toBe(1)
 
-      // 5d. Round-2 regression: direct REST create/update rejects null labels/assignees with invalid_input, preserves existing values, and allows explicit [] clearing
-      const restCall = async (method: string, urlPath: string, payload: Record<string, unknown>) =>
+      // 5d. Round-2 + #245 REST regression: label CRUD (409 conflict, DELETE body/query expectedVersion),
+      // labelId query filter, labelIds verbatim passthrough, null-array rejection, and explicit [] clearing
+      const restCall = async (
+        method: string,
+        urlPath: string,
+        payload?: Record<string, unknown>,
+      ) =>
         await page.evaluate(
           async ({ m, p, body }) => {
+            const headers: Record<string, string> = { 'x-opengit-remote': '1' }
+            if (body !== undefined) headers['content-type'] = 'application/json'
             const res = await fetch(p, {
               method: m,
               credentials: 'same-origin',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(body),
+              headers,
+              ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
             })
             return {
               status: res.status,
@@ -212,6 +236,66 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
           { m: method, p: urlPath, body: payload },
         )
 
+      // REST label CRUD: create -> 409 duplicate -> PATCH rename/recolor -> DELETE with query expectedVersion
+      const createLblRes = await restCall(
+        'POST',
+        `/api/bots/${leader.id}/boards/${boardDetail.board.id}/labels`,
+        { name: 'RestTag', color: 'amber' },
+      )
+      expect(createLblRes.status).toBe(201)
+      const restLblId = String(createLblRes.json.id)
+
+      const dupLblRes = await restCall(
+        'POST',
+        `/api/bots/${leader.id}/boards/${boardDetail.board.id}/labels`,
+        { name: 'resttag', color: 'red' },
+      )
+      expect(dupLblRes.status).toBe(409)
+
+      const patchLblRes = await restCall('PATCH', `/api/bots/${leader.id}/labels/${restLblId}`, {
+        name: 'RestTagUpdated',
+        color: 'green',
+        expectedVersion: 1,
+      })
+      expect(patchLblRes.status).toBe(200)
+      expect(patchLblRes.json.version).toBe(2)
+
+      // Stale expectedVersion via query param returns 409; stale via JSON body returns 409; current via query param succeeds!
+      const staleDeleteQueryRes = await restCall(
+        'DELETE',
+        `/api/bots/${leader.id}/labels/${restLblId}?expectedVersion=1`,
+      )
+      expect(staleDeleteQueryRes.status).toBe(409)
+
+      const staleDeleteBodyRes = await restCall(
+        'DELETE',
+        `/api/bots/${leader.id}/labels/${restLblId}`,
+        { expectedVersion: 1 },
+      )
+      expect(staleDeleteBodyRes.status).toBe(409)
+
+      const okDeleteRes = await restCall(
+        'DELETE',
+        `/api/bots/${leader.id}/labels/${restLblId}?expectedVersion=2`,
+      )
+      expect(okDeleteRes.status).toBe(200)
+
+      // GET /api/bots/:botId/cards?labelId=... works and rejects labelId+label together
+      const listByIdRes = await restCall(
+        'GET',
+        `/api/bots/${leader.id}/cards?archived=all&labelId=${encodeURIComponent(sseLabel.id)}`,
+      )
+      expect(listByIdRes.status).toBe(200)
+      expect((listByIdRes.json.cards as Array<{ id: string }>).map((c) => c.id)).toEqual([
+        sseCardRecord.id,
+      ])
+
+      const listBothRes = await restCall(
+        'GET',
+        `/api/bots/${leader.id}/cards?labelId=${encodeURIComponent(sseLabel.id)}&label=sse`,
+      )
+      expect(listBothRes.status).toBe(400)
+
       const createNullLabelsRes = await restCall('POST', `/api/bots/${leader.id}/cards`, {
         boardId: boardDetail.board.id,
         columnId: boardDetail.columns[0].id,
@@ -220,6 +304,15 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       })
       expect(createNullLabelsRes.status).toBe(400)
       expect(String(createNullLabelsRes.json.error ?? '')).toMatch(/labels must be an array/i)
+
+      const createNullLabelIdsRes = await restCall('POST', `/api/bots/${leader.id}/cards`, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'REST Null LabelIds',
+        labelIds: null,
+      })
+      expect(createNullLabelIdsRes.status).toBe(400)
+      expect(String(createNullLabelIdsRes.json.error ?? '')).toMatch(/labelIds must be an array/i)
 
       const createNullAssigneesRes = await restCall('POST', `/api/bots/${leader.id}/cards`, {
         boardId: boardDetail.board.id,
@@ -237,6 +330,14 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       )
       expect(patchNullLabelsRes.status).toBe(400)
       expect(String(patchNullLabelsRes.json.error ?? '')).toMatch(/labels must be an array/i)
+
+      const patchNullLabelIdsRes = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
+        { labelIds: null },
+      )
+      expect(patchNullLabelIdsRes.status).toBe(400)
+      expect(String(patchNullLabelIdsRes.json.error ?? '')).toMatch(/labelIds must be an array/i)
 
       const patchNullAssigneesRes = await restCall(
         'PATCH',
@@ -263,16 +364,108 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       expect(String(patchNullRemoveAssigneesRes.json.error ?? '')).toMatch(/removeAssigneeBotIds must be an array/i)
 
       const intactViaRest = await botsMgr.api.getTeamCard(leader.id, sseCardRecord.id)
-      expect(intactViaRest.labels).toEqual(['sse'])
+      expect(intactViaRest.labels).toEqual([{ id: sseLabel.id, name: 'sse', color: 'teal' }])
 
       const clearViaRestRes = await restCall(
         'PATCH',
         `/api/bots/${leader.id}/cards/${sseCardRecord.id}`,
-        { labels: [], assigneeBotIds: [], expectedVersion: intactViaRest.version },
+        { labelIds: [], assigneeBotIds: [], expectedVersion: intactViaRest.version },
       )
       expect(clearViaRestRes.status).toBe(200)
       expect(clearViaRestRes.json.labels).toEqual([])
       expect(clearViaRestRes.json.assignees).toEqual([])
+
+      // 5e. Open Board Label Manager FROM Card Edit -> stacks ABOVE card-detail-dialog with fixed backdrop,
+      // inline error banner, create/edit/delete, Escape closes only Label Manager first, and boards-label-filter works!
+      // Note: earlier in 5c we moved To do right of Doing, so Doing is columns.nth(0) and holds 'Verify SSE live sync'.
+      const syncCard = page.getByTestId('boards-card').filter({ hasText: 'Verify SSE live sync' })
+      await syncCard.waitFor()
+      await syncCard.getByTestId('boards-card-open-btn').click()
+      const rwCardDialog = page.getByTestId('card-detail-dialog')
+      await rwCardDialog.waitFor()
+      await rwCardDialog.getByTestId('card-detail-edit-btn').click()
+      await rwCardDialog.getByTestId('card-edit-manage-labels-btn').click()
+
+      const rwLabelMgr = page.getByTestId('board-labels-dialog')
+      await rwLabelMgr.waitFor()
+      const backdropPosition = await rwLabelMgr.evaluate((el) => getComputedStyle(el).position)
+      expect(backdropPosition).toBe('fixed')
+
+      // Create label on top of Card Detail
+      await rwLabelMgr.getByTestId('board-label-create-name').fill('MobileTag')
+      await rwLabelMgr.getByTestId('cards-color-pink').click()
+      await rwLabelMgr.getByTestId('board-label-create-submit').click()
+      const mobileTagRow = rwLabelMgr.getByTestId('board-label-row').filter({ hasText: 'MobileTag' })
+      await mobileTagRow.waitFor()
+      const mobileLabelId = await mobileTagRow.getAttribute('data-label-id')
+      expect(mobileLabelId).toMatch(/^lbl-/)
+
+      // Trigger duplicate label name -> inline error alert renders visibly inside the Label Manager sheet
+      await rwLabelMgr.getByTestId('board-label-create-name').fill('mobiletag')
+      await rwLabelMgr.getByTestId('board-label-create-submit').click()
+      const inlineError = rwLabelMgr.getByTestId('board-labels-error-banner')
+      await inlineError.waitFor()
+      expect(await inlineError.isVisible()).toBe(true)
+
+      // Edit (rename & recolor) MobileTag -> MobileUI (indigo)
+      const editMobileRow = rwLabelMgr.locator(
+        `[data-testid="board-label-row"][data-label-id="${mobileLabelId}"]`,
+      )
+      await editMobileRow.getByTestId('board-label-edit-btn').click()
+      await editMobileRow.getByTestId('board-label-edit-name').fill('MobileUI')
+      await editMobileRow.getByTestId('cards-color-indigo').click()
+      await editMobileRow.getByTestId('board-label-edit-save').click()
+      await rwLabelMgr.getByTestId('board-label-row').filter({ hasText: 'MobileUI' }).waitFor()
+      expect(
+        await rwLabelMgr
+          .locator(`[data-testid="board-label-row"][data-label-id="${mobileLabelId}"]`)
+          .getAttribute('data-label-color'),
+      ).toBe('indigo')
+
+      // Create and delete a temporary label inside the Label Manager
+      await rwLabelMgr.getByTestId('board-label-create-name').fill('TempDeleteMe')
+      await rwLabelMgr.getByTestId('board-label-create-submit').click()
+      const tempRow = rwLabelMgr.getByTestId('board-label-row').filter({ hasText: 'TempDeleteMe' })
+      await tempRow.waitFor()
+      await tempRow.getByTestId('board-label-delete-btn').click()
+      await expect
+        .poll(async () => await rwLabelMgr.getByTestId('board-label-row').filter({ hasText: 'TempDeleteMe' }).count())
+        .toBe(0)
+
+      // Escape closes ONLY the Label Manager first while keeping Card Detail open in edit mode!
+      await page.keyboard.press('Escape')
+      await expect.poll(async () => await page.getByTestId('board-labels-dialog').count()).toBe(0)
+      expect(await rwCardDialog.isVisible()).toBe(true)
+      expect(await rwCardDialog.getByTestId('card-edit-save-btn').isVisible()).toBe(true)
+
+      // Assign MobileUI label to the card, save, close dialog, and exercise boards-label-filter
+      await rwCardDialog.getByTestId('card-label-option').filter({ hasText: 'MobileUI' }).click()
+      await rwCardDialog.getByTestId('card-edit-save-btn').click()
+      await rwCardDialog
+        .getByTestId('card-detail-label-pill')
+        .filter({ hasText: 'MobileUI' })
+        .waitFor()
+      await rwCardDialog.getByTestId('card-detail-close-btn').click()
+
+      // Create a second unlabeled card so filter actually discriminates
+      await botsMgr.api.createTeamCard(leader.id, {
+        boardId: boardDetail.board.id,
+        columnId: boardDetail.columns[0].id,
+        title: 'Unlabeled Filter Control Card',
+      })
+      await page.getByTestId('boards-card').filter({ hasText: 'Unlabeled Filter Control Card' }).waitFor()
+
+      await page.getByTestId('boards-label-filter').selectOption(mobileLabelId!)
+      await expect
+        .poll(async () => await page.getByTestId('boards-card').count())
+        .toBe(1)
+      expect(await page.getByTestId('boards-card').first().textContent()).toContain('Verify SSE live sync')
+      await page.getByTestId('boards-label-filter').selectOption('')
+      await expect
+        .poll(async () => await page.getByTestId('boards-card').count())
+        .toBeGreaterThanOrEqual(2)
+
+      expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
 
       // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)
       await page.goto(`${status.url!}/b/sub-worker-rw`, { waitUntil: 'domcontentloaded' })

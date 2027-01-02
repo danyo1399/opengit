@@ -288,6 +288,9 @@ type OptionalRemoteBotsApiMethods =
   | 'updateTeamColumn'
   | 'moveTeamColumn'
   | 'setTeamColumnArchived'
+  | 'createTeamLabel'
+  | 'updateTeamLabel'
+  | 'deleteTeamLabel'
   | 'createTeamCard'
   | 'updateTeamCard'
   | 'moveTeamCard'
@@ -531,6 +534,7 @@ function statusCodeForBotError(error: unknown): number {
       case 'forbidden':
         return 403
       case 'version_conflict':
+      case 'label_name_conflict':
       case 'column_not_empty':
       case 'last_active_column':
       case 'column_archived':
@@ -2432,6 +2436,74 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           return
         }
 
+        if (segments.length === 6 && segments[5] === 'labels') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.createTeamLabel) throw new HttpError(501, 'Team boards are not available.')
+          const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+          const created = await options.bots.createTeamLabel(botId, boardId, {
+            name: typeof body?.name === 'string' ? body.name : '',
+            ...(body?.color !== undefined ? { color: body.color as never } : {}),
+          })
+          sendJson(res, 201, created, responseHeaders)
+          return
+        }
+
+        throw new HttpError(404, 'Not found.')
+      }
+
+      // Team Cards — Board Labels: /api/bots/:botId/labels/:labelId
+      if (sub === 'labels') {
+        const labelId = segments[4]
+        if (!labelId) throw new HttpError(400, 'labelId is required.')
+
+        if (segments.length === 5) {
+          if (method === 'PATCH') {
+            if (!options.bots.updateTeamLabel) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const updated = await options.bots.updateTeamLabel(botId, labelId, {
+              ...(body?.name !== undefined ? { name: body.name as string } : {}),
+              ...(body?.color !== undefined ? { color: body.color as never } : {}),
+              ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
+            })
+            sendJson(res, 200, updated, responseHeaders)
+            return
+          }
+          if (method === 'DELETE') {
+            if (!options.bots.deleteTeamLabel) throw new HttpError(501, 'Team boards are not available.')
+            const body = (await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)) as Record<string, unknown>
+            const rawQueryExpected = searchParams.get('expectedVersion')
+            let expectedVersion: number | undefined
+            if (body?.expectedVersion !== undefined && rawQueryExpected !== null) {
+              const parsedQuery = /^\d+$/.test(rawQueryExpected) ? Number(rawQueryExpected) : rawQueryExpected
+              if (body.expectedVersion !== parsedQuery) {
+                throw new BotTeamCardError(
+                  'invalid_input',
+                  'Conflicting expectedVersion in request body and query parameter.',
+                )
+              }
+              expectedVersion = body.expectedVersion as number
+            } else if (body?.expectedVersion !== undefined) {
+              expectedVersion = body.expectedVersion as number
+            } else if (rawQueryExpected !== null) {
+              expectedVersion = (/^\d+$/.test(rawQueryExpected)
+                ? Number(rawQueryExpected)
+                : rawQueryExpected) as number
+            }
+            const deleted = await options.bots.deleteTeamLabel(
+              botId,
+              labelId,
+              expectedVersion !== undefined ? { expectedVersion } : undefined,
+            )
+            sendJson(res, 200, deleted, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH, DELETE' })
+          return
+        }
+
         throw new HttpError(404, 'Not found.')
       }
 
@@ -2507,6 +2579,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               ...(searchParams.get('boardId') ? { boardId: searchParams.get('boardId')! } : {}),
               ...(searchParams.get('columnId') ? { columnId: searchParams.get('columnId')! } : {}),
               ...(searchParams.get('assigneeBotId') ? { assigneeBotId: searchParams.get('assigneeBotId')! } : {}),
+              ...(searchParams.get('labelId') ? { labelId: searchParams.get('labelId')! } : {}),
               ...(searchParams.get('label') ? { label: searchParams.get('label')! } : {}),
               archived,
               ...(searchParams.get('query') ? { query: searchParams.get('query')! } : {}),
@@ -2524,6 +2597,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               columnId: typeof body?.columnId === 'string' ? body.columnId : '',
               title: typeof body?.title === 'string' ? body.title : '',
               ...(body?.description !== undefined ? { description: body.description as string } : {}),
+              ...(body?.labelIds !== undefined ? { labelIds: body.labelIds as string[] } : {}),
               ...(body?.labels !== undefined ? { labels: body.labels as string[] } : {}),
               ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
               ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
@@ -2554,6 +2628,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             const updated = await options.bots.updateTeamCard(botId, cardId, {
               ...(body?.title !== undefined ? { title: body.title as string } : {}),
               ...(body?.description !== undefined ? { description: body.description as string } : {}),
+              ...(body?.labelIds !== undefined ? { labelIds: body.labelIds as string[] } : {}),
               ...(body?.labels !== undefined ? { labels: body.labels as string[] } : {}),
               ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
               ...(body?.addAssigneeBotIds !== undefined ? { addAssigneeBotIds: body.addAssigneeBotIds as string[] } : {}),
