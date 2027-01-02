@@ -11,7 +11,6 @@ import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
 import { appId, appName } from './appIdentity'
 import { handleSystemNotificationClick, setNotificationClickHandler } from './notifications'
-import { sendToWindow } from './rpc'
 import { WindowManager } from './windowManager'
 
 const log = logger('app')
@@ -145,21 +144,8 @@ async function main(): Promise<void> {
   markRunning()
   setRetitleWindowsHandler(() => windowManager.retitleAllWindows())
   setMenuActionHandler((action, browserWindow) => windowManager.dispatchMenuAction(action, browserWindow))
-  setNotificationClickHandler(async (id, source) => {
-    if (source?.kind === 'bot') {
-      await windowManager.openBotsWindow({ botId: source.botId })
-      return
-    }
-    if (source?.kind === 'team-card') {
-      await windowManager.openBotsWindow({ botId: source.teamId, subView: 'boards' })
-      return
-    }
-    if (source?.kind === 'database' && source.database === 'bots') {
-      await windowManager.openBotsWindow()
-      return
-    }
-    const primary = await windowManager.ensurePrimaryWindow({ focus: true })
-    sendToWindow(primary, 'notification:clicked', { id })
+  setNotificationClickHandler(async (id) => {
+    await windowManager.navigatePrimaryWindow({ kind: 'notifications', notificationId: id })
   })
   if (process.env.OPENGIT_NOTIFICATIONS_LOG) {
     ;(globalThis as Record<string, unknown>).__opengitClickNotification = (id: string, source?: NotificationSource) =>

@@ -62,13 +62,20 @@ import {
   type SubBotEntryOrigin,
   type UpdateBotInput,
 } from '@shared/bots'
+import {
+  MAX_NOTIFICATIONS,
+  compareNotificationsDesc,
+  isValidNotificationId,
+} from '@shared/notifications'
 import type {
+  RemoteWebAppNotification,
   RemoteWebAttachmentRecord,
   RemoteWebBotDetailResponse,
   RemoteWebBotSummary,
   RemoteWebDegradedInfo,
   RemoteWebExternalSkillSourceRecord,
   RemoteWebMcpServerSummary,
+  RemoteWebNotificationsChangedEvent,
   RemoteWebSkillLibraryListResponse,
   RemoteWebSseEventMap,
   RemoteWebWorkflowDetailResponse,
@@ -159,6 +166,46 @@ export function botUrlPath(botId: string | null): string {
   return botId ? `/b/${encodeURIComponent(botId)}` : '/'
 }
 
+export interface ParsedNotificationRoute {
+  isNotifications: true
+  notificationId: string | null
+  invalidId?: string
+}
+
+export function parseNotificationRouteFromPathname(pathname: string): ParsedNotificationRoute | null {
+  const trimmed = pathname.replace(/\/+$/, '') || '/'
+  if (trimmed === '/notifications') {
+    return { isNotifications: true, notificationId: null }
+  }
+  const match = /^\/notifications\/([^/]+)$/.exec(trimmed)
+  if (!match) return null
+  try {
+    const decoded = decodeURIComponent(match[1]!)
+    if (isValidNotificationId(decoded)) {
+      return { isNotifications: true, notificationId: decoded }
+    }
+    return { isNotifications: true, notificationId: null, invalidId: decoded || match[1]! }
+  } catch {
+    return { isNotifications: true, notificationId: null, invalidId: match[1]! }
+  }
+}
+
+export function notificationsUrlPath(notificationId?: string | null): string {
+  return notificationId && isValidNotificationId(notificationId)
+    ? `/notifications/${encodeURIComponent(notificationId)}`
+    : '/notifications'
+}
+
+function upsertRemoteNotification(
+  items: readonly RemoteWebAppNotification[],
+  next: RemoteWebAppNotification,
+): RemoteWebAppNotification[] {
+  const filtered = items.filter((item) => item.id !== next.id)
+  filtered.push(next)
+  filtered.sort(compareNotificationsDesc)
+  return filtered.slice(0, MAX_NOTIFICATIONS)
+}
+
 export interface RemoteBotsStore {
   authStatus: AuthStatus
   apiKeyConfigured: boolean
@@ -240,6 +287,14 @@ export interface RemoteBotsStore {
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
   pendingSubView: RemoteBotSubView | null
+  pendingJumpTarget: { botId: string; messageId?: string; notificationId?: string } | null
+  pendingBoardTarget: { teamId: string; boardId?: string; cardId?: string } | null
+  notifications: RemoteWebAppNotification[]
+  notificationsLoaded: boolean
+  notificationsLoading: boolean
+  notificationsOpen: boolean
+  selectedNotificationId: string | null
+  missingNotificationId: string | null
   expandedParentIds: Record<string, true>
   subBotEntryOrigin: SubBotEntryOrigin
   tasksByBot: Record<string, BotTaskSummary[]>
@@ -276,8 +331,23 @@ export interface RemoteBotsStore {
       pushHistory?: boolean
       subView?: RemoteBotSubView
       origin?: SubBotEntryOrigin
+      messageId?: string
+      notificationId?: string
+      boardId?: string
+      cardId?: string
     },
   ) => Promise<RemoteWebBotDetailResponse | null>
+  consumePendingJumpTarget: (botId: string) => { messageId?: string; notificationId?: string } | null
+  consumePendingBoardTarget: (teamId: string) => { boardId?: string; cardId?: string } | null
+  loadNotifications: (options?: { force?: boolean }) => Promise<RemoteWebAppNotification[]>
+  openNotifications: (notificationId?: string | null, options?: { pushHistory?: boolean; invalidId?: string }) => Promise<void>
+  closeNotifications: (options?: { pushHistory?: boolean }) => void
+  selectNotification: (id: string) => void
+  dismissMissingNotification: () => void
+  markNotificationRead: (id: string) => Promise<void>
+  markAllNotificationsRead: () => Promise<void>
+  removeNotification: (id: string) => Promise<void>
+  clearNotifications: () => Promise<void>
   toggleParentExpanded: (parentId: string) => void
   ensureParentExpandedForBot: (botId: string) => void
   consumePendingSubView: () => RemoteBotSubView | null
@@ -487,6 +557,14 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
   pendingSubView: null as RemoteBotSubView | null,
+  pendingJumpTarget: null as { botId: string; messageId?: string; notificationId?: string } | null,
+  pendingBoardTarget: null as { teamId: string; boardId?: string; cardId?: string } | null,
+  notifications: [] as RemoteWebAppNotification[],
+  notificationsLoaded: false,
+  notificationsLoading: false,
+  notificationsOpen: false,
+  selectedNotificationId: null as string | null,
+  missingNotificationId: null as string | null,
   expandedParentIds: {} as Record<string, true>,
   subBotEntryOrigin: 'members' as SubBotEntryOrigin,
   tasksByBot: {} as Record<string, BotTaskSummary[]>,
@@ -1019,6 +1097,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           void get()
             .hydrate()
             .then(() => {
+              void get().loadNotifications({ force: true })
               if (get().skillLibraryOpen) {
                 void get().loadSkillLibrary({ force: true })
               }
@@ -1489,6 +1568,39 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         if (name === 'mcp:changed') {
           const data = payload as { servers: RemoteWebMcpServerSummary[] }
           set({ mcpServers: data.servers })
+          return
+        }
+        if (name === 'notifications:changed') {
+          const ev = payload as RemoteWebNotificationsChangedEvent
+          switch (ev.action) {
+            case 'upsert':
+              set((state) => ({
+                notifications: upsertRemoteNotification(state.notifications, ev.notification),
+                ...(state.missingNotificationId === ev.notification.id ? { missingNotificationId: null } : {}),
+              }))
+              break
+            case 'read':
+              set((state) => ({
+                notifications: state.notifications.map((item) =>
+                  item.id === ev.id && !item.read ? { ...item, read: true } : item,
+                ),
+              }))
+              break
+            case 'read-all':
+              set((state) => ({
+                notifications: state.notifications.map((item) => (item.read ? item : { ...item, read: true })),
+              }))
+              break
+            case 'remove':
+              set((state) => ({
+                notifications: state.notifications.filter((item) => item.id !== ev.id),
+                ...(state.selectedNotificationId === ev.id ? { selectedNotificationId: null } : {}),
+              }))
+              break
+            case 'clear':
+              set({ notifications: [], selectedNotificationId: null })
+              break
+          }
         }
       },
     })
@@ -1496,7 +1608,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
 
   const startAuthenticatedSession = async () => {
     connectSse()
-    await get().hydrate()
+    await Promise.all([get().hydrate(), get().loadNotifications({ force: true })])
+    const notifRoute = parseNotificationRouteFromPathname(window.location.pathname)
+    if (notifRoute) {
+      await get().openNotifications(notifRoute.notificationId, {
+        pushHistory: false,
+        ...(notifRoute.invalidId ? { invalidId: notifRoute.invalidId } : {}),
+      })
+      return
+    }
     const routeBotId = parseBotIdFromPathname(window.location.pathname)
     if (routeBotId) {
       const exists = get().bots.some((b) => b.id === routeBotId)
@@ -1802,9 +1922,26 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           activeBotId: botId,
           skillLibraryOpen: false,
           skillLibrarySelectedRef: null,
+          notificationsOpen: false,
           loadingBotId: botId,
           error: null,
           pendingSubView: opts?.subView ?? null,
+          pendingJumpTarget:
+            opts?.messageId || opts?.notificationId
+              ? {
+                  botId,
+                  ...(opts.messageId ? { messageId: opts.messageId } : {}),
+                  ...(opts.notificationId ? { notificationId: opts.notificationId } : {}),
+                }
+              : null,
+          pendingBoardTarget:
+            opts?.boardId || opts?.cardId
+              ? {
+                  teamId: botId,
+                  ...(opts.boardId ? { boardId: opts.boardId } : {}),
+                  ...(opts.cardId ? { cardId: opts.cardId } : {}),
+                }
+              : null,
           subBotEntryOrigin: nextOrigin,
           ...(nextExpandedParentIds !== state.expandedParentIds
             ? { expandedParentIds: nextExpandedParentIds }
@@ -2201,7 +2338,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const prevActive = get().activeBotId
       if (prevActive) eventBatcher.flush(prevActive)
       lastAutoExpandedActiveBotId = null
-      set({ activeBotId: null, error: null })
+      set({ activeBotId: null, notificationsOpen: false, error: null })
       if (opts?.pushHistory !== false && window.location.pathname !== '/') {
         window.history.pushState({ botId: null }, '', '/')
       }
@@ -2209,16 +2346,190 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
 
     syncRouteFromLocation: () => {
       if (get().authStatus !== 'authenticated') return
+      const notifRoute = parseNotificationRouteFromPathname(window.location.pathname)
+      if (notifRoute) {
+        void get().openNotifications(notifRoute.notificationId, {
+          pushHistory: false,
+          ...(notifRoute.invalidId ? { invalidId: notifRoute.invalidId } : {}),
+        })
+        return
+      }
       const botId = parseBotIdFromPathname(window.location.pathname)
       if (!botId) {
         const prevActive = get().activeBotId
         if (prevActive) eventBatcher.flush(prevActive)
         lastAutoExpandedActiveBotId = null
-        set({ activeBotId: null })
+        set({ activeBotId: null, notificationsOpen: false })
         return
       }
-      if (get().activeBotId !== botId) {
+      if (get().activeBotId !== botId || get().notificationsOpen) {
         void get().openBot(botId, { pushHistory: false })
+      }
+    },
+
+    consumePendingJumpTarget: (botId) => {
+      const current = get().pendingJumpTarget
+      if (!current || current.botId !== botId) return null
+      set({ pendingJumpTarget: null })
+      return {
+        ...(current.messageId ? { messageId: current.messageId } : {}),
+        ...(current.notificationId ? { notificationId: current.notificationId } : {}),
+      }
+    },
+
+    consumePendingBoardTarget: (teamId) => {
+      const current = get().pendingBoardTarget
+      if (!current || current.teamId !== teamId) return null
+      set({ pendingBoardTarget: null })
+      return {
+        ...(current.boardId ? { boardId: current.boardId } : {}),
+        ...(current.cardId ? { cardId: current.cardId } : {}),
+      }
+    },
+
+    loadNotifications: async (opts) => {
+      if (!opts?.force && get().notificationsLoaded) {
+        return get().notifications
+      }
+      set({ notificationsLoading: true })
+      try {
+        const res = await remoteApi.listNotifications()
+        const sorted = [...res.notifications].sort(compareNotificationsDesc).slice(0, MAX_NOTIFICATIONS)
+        set({ notifications: sorted, notificationsLoaded: true, notificationsLoading: false })
+        return sorted
+      } catch {
+        set({ notificationsLoaded: true, notificationsLoading: false })
+        return get().notifications
+      }
+    },
+
+    openNotifications: async (notificationId = null, opts) => {
+      const prevActive = get().activeBotId
+      if (prevActive) eventBatcher.flush(prevActive)
+      set({
+        activeBotId: null,
+        skillLibraryOpen: false,
+        skillLibrarySelectedRef: null,
+        notificationsOpen: true,
+        error: null,
+      })
+
+      if (opts?.invalidId) {
+        set({ selectedNotificationId: null, missingNotificationId: opts.invalidId })
+        if (window.location.pathname !== '/notifications') {
+          window.history.replaceState({ notifications: true }, '', '/notifications')
+        }
+        if (!get().notificationsLoaded) {
+          await get().loadNotifications({ force: true })
+        }
+        return
+      }
+
+      if (notificationId && !isValidNotificationId(notificationId)) {
+        set({ selectedNotificationId: null, missingNotificationId: notificationId })
+        if (window.location.pathname !== '/notifications') {
+          window.history.replaceState({ notifications: true }, '', '/notifications')
+        }
+        if (!get().notificationsLoaded) {
+          await get().loadNotifications({ force: true })
+        }
+        return
+      }
+
+      const targetUrl = notificationsUrlPath(notificationId)
+      if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
+        window.history.pushState({ notifications: true, notificationId: notificationId ?? null }, '', targetUrl)
+      }
+
+      let list = get().notifications
+      if (!get().notificationsLoaded || (notificationId && !list.some((item) => item.id === notificationId))) {
+        list = await get().loadNotifications({ force: true })
+      }
+
+      if (!notificationId) {
+        set({ missingNotificationId: null })
+        return
+      }
+
+      const found = list.find((item) => item.id === notificationId) ?? null
+      if (!found) {
+        set({ selectedNotificationId: null, missingNotificationId: notificationId })
+        return
+      }
+
+      set({ selectedNotificationId: found.id, missingNotificationId: null })
+      if (!found.read) {
+        await get().markNotificationRead(found.id)
+      }
+    },
+
+    closeNotifications: (opts) => {
+      set({ notificationsOpen: false, missingNotificationId: null })
+      if (opts?.pushHistory !== false && window.location.pathname !== '/') {
+        window.history.pushState({ botId: null }, '', '/')
+      }
+    },
+
+    selectNotification: (id) => {
+      const found = get().notifications.find((item) => item.id === id)
+      if (!found) {
+        set({ selectedNotificationId: null, missingNotificationId: id })
+        return
+      }
+      set({ selectedNotificationId: id, missingNotificationId: null })
+      const targetUrl = notificationsUrlPath(id)
+      if (window.location.pathname !== targetUrl) {
+        window.history.pushState({ notifications: true, notificationId: id }, '', targetUrl)
+      }
+      if (!found.read) {
+        void get().markNotificationRead(id)
+      }
+    },
+
+    dismissMissingNotification: () => {
+      set({ missingNotificationId: null })
+    },
+
+    markNotificationRead: async (id) => {
+      set((state) => ({
+        notifications: state.notifications.map((item) => (item.id === id && !item.read ? { ...item, read: true } : item)),
+      }))
+      try {
+        await remoteApi.markNotificationRead(id)
+      } catch {
+        // SSE / next refresh reconciles state.
+      }
+    },
+
+    markAllNotificationsRead: async () => {
+      set((state) => ({
+        notifications: state.notifications.map((item) => (item.read ? item : { ...item, read: true })),
+      }))
+      try {
+        await remoteApi.markAllNotificationsRead()
+      } catch {
+        // SSE / next refresh reconciles state.
+      }
+    },
+
+    removeNotification: async (id) => {
+      set((state) => ({
+        notifications: state.notifications.filter((item) => item.id !== id),
+        ...(state.selectedNotificationId === id ? { selectedNotificationId: null } : {}),
+      }))
+      try {
+        await remoteApi.removeNotification(id)
+      } catch {
+        // SSE / next refresh reconciles state.
+      }
+    },
+
+    clearNotifications: async () => {
+      set({ notifications: [], selectedNotificationId: null, missingNotificationId: null })
+      try {
+        await remoteApi.clearNotifications()
+      } catch {
+        // SSE / next refresh reconciles state.
       }
     },
 
@@ -3039,6 +3350,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         activeBotId: null,
         skillLibraryOpen: true,
         skillLibrarySelectedRef: ref,
+        notificationsOpen: false,
         error: null,
       })
       if (window.location.pathname !== '/') {

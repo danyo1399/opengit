@@ -68,6 +68,7 @@ function createClient(bridge: OpenGitBridge): OpenGitApi {
     queues: domain('queues'),
     jobs: domain('jobs'),
     workflows: domain('workflows'),
+    notifications: domain('notifications'),
   } as OpenGitApi
 }
 

@@ -1397,7 +1397,8 @@ function BotChatView({
   const [activeSubView, setActiveSubView] = useState<BotSubView>('chat')
   const teamLastViewedSeq = useBots((state) => state.teamLastViewedSeqById[bot.id] ?? 0)
   const pendingSubView = useBots((state) => state.pendingSubView)
-  const { consumePendingSubView } = useBots.getState()
+  const pendingJumpTarget = useBots((state) => state.pendingJumpTarget)
+  const { consumePendingSubView, consumePendingJumpTarget } = useBots.getState()
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
   const [pinsPopoverOpen, setPinsPopoverOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1894,25 +1895,34 @@ function BotChatView({
         typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
           ? CSS.escape(messageId)
           : messageId.replace(/"/g, '\\"')
-      const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      const target =
+        container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`) ??
+        container.querySelector<HTMLElement>(`[data-notification-id="${escaped}"]`)
       if (target) {
         setPinned(false)
         target.scrollIntoView({ behavior: 'auto', block: 'center' })
         handleVirtualScroll()
+        const resolvedId = target.dataset.messageId || target.dataset.notificationId || messageId
         const nextSeq = ++highlightSeqRef.current
-        setHighlightState({ id: messageId, seq: nextSeq })
+        setHighlightState({ id: resolvedId, seq: nextSeq })
         if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
         highlightTimerRef.current = window.setTimeout(() => setHighlightState(null), 1500)
         return true
       }
-      const virtualIdx = visibleIndexByMessageId.get(messageId)
-      if (virtualIdx !== undefined) {
+      const directIdx = visibleIndexByMessageId.get(messageId)
+      const virtualIdx =
+        directIdx !== undefined
+          ? directIdx
+          : visibleItems.findIndex(
+              ({ item }) => item.kind === 'notification' && item.notificationId === messageId,
+            )
+      if (virtualIdx !== undefined && virtualIdx >= 0) {
         setPinned(false)
         scrollVirtualToIndex(virtualIdx, { align: 'center' })
       }
       return false
     },
-    [setPinned, handleVirtualScroll, visibleIndexByMessageId, scrollVirtualToIndex],
+    [setPinned, handleVirtualScroll, visibleIndexByMessageId, visibleItems, scrollVirtualToIndex],
   )
 
   useLayoutEffect(() => {
@@ -1927,7 +1937,12 @@ function BotChatView({
         setPendingJumpMessageId(null)
       } else {
         const currentTranscript = useBots.getState().transcripts[bot.id]
-        if (!transcriptHasMessageId(currentTranscript, targetId)) {
+        const hasNotificationMatch = Boolean(
+          currentTranscript?.items.some(
+            (item) => item.kind === 'notification' && item.notificationId === targetId,
+          ),
+        )
+        if (!transcriptHasMessageId(currentTranscript, targetId) && !hasNotificationMatch) {
           setPendingJumpMessageId(null)
         }
       }
@@ -2020,8 +2035,12 @@ function BotChatView({
         return
       }
       const currentTranscript = useBots.getState().transcripts[bot.id]
-      if (transcriptHasMessageId(currentTranscript, messageId)) {
-        setPendingJumpMessageId(messageId)
+      const matchedNotification = currentTranscript?.items.find(
+        (item): item is Extract<AgentTranscriptItem, { kind: 'notification' }> =>
+          item.kind === 'notification' && item.notificationId === messageId,
+      )
+      if (transcriptHasMessageId(currentTranscript, messageId) || matchedNotification) {
+        setPendingJumpMessageId(matchedNotification?.id || messageId)
         return
       }
       const numericId = parseNumericMessageId(messageId)
@@ -2036,6 +2055,28 @@ function BotChatView({
     },
     [bot.id, loadMessagesAround, scrollAndHighlightMessage, setPinned],
   )
+
+  // Handle notification Open source deep-link jumps (messageId or notificationId) once transcript is loaded.
+  useEffect(() => {
+    if (!pendingJumpTarget || pendingJumpTarget.botId !== bot.id) return
+    if (loadingBotId === bot.id) return
+    const target = consumePendingJumpTarget(bot.id)
+    if (!target) return
+    if (activeSubViewRef.current !== 'chat') {
+      savedScrollRef.current = null
+      switchSubView('chat')
+    }
+    if (target.messageId) {
+      jumpToMessage(target.messageId)
+    } else if (target.notificationId) {
+      const currentTranscript = useBots.getState().transcripts[bot.id]
+      const matched = currentTranscript?.items.find(
+        (item): item is Extract<AgentTranscriptItem, { kind: 'notification' }> =>
+          item.kind === 'notification' && item.notificationId === target.notificationId,
+      )
+      jumpToMessage(matched?.id || target.notificationId)
+    }
+  }, [pendingJumpTarget, bot.id, loadingBotId, consumePendingJumpTarget, switchSubView, jumpToMessage])
 
   const jumpToMessageFromOverlay = useCallback(
     (messageId: number) => {
@@ -3259,8 +3300,8 @@ function BotChatView({
                           item.kind === 'assistant' ||
                           item.kind === 'notification' ||
                           item.kind === 'outgoing_bot_message') &&
-                          item.id &&
-                          highlightedId === item.id,
+                          ((item.id && highlightedId === item.id) ||
+                            (item.kind === 'notification' && highlightedId === item.notificationId)),
                       )
                       const numericMessageId =
                         item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'

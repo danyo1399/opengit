@@ -5,7 +5,6 @@ import { api, useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
 import {
-  navigateToNotificationById,
   notifyAgentChatEvent,
   notifyDatabaseAlert,
   startNotificationEngagementTracking,
@@ -58,6 +57,7 @@ import { BotsDashboardView } from '@renderer/views/BotsDashboardView'
 import { CliSessionsView } from '@renderer/views/CliSessionsView'
 import { useJobs } from '@renderer/state/jobsStore'
 import { WorkflowsView } from '@renderer/views/WorkflowsView'
+import { NotificationsView } from '@renderer/views/NotificationsView'
 import { useWorkflows } from '@renderer/state/workflowsStore'
 import { PreferencesView } from '@renderer/views/PreferencesView'
 import { RepoView } from '@renderer/views/RepoView'
@@ -423,7 +423,7 @@ function App() {
   useAppEvent('op:busy', ({ repoPath, busy, label }) => useApp.getState().setBusy(repoPath, busy ? label : undefined))
   useAppEvent('git:progress', ({ repoPath, progress }) => useApp.getState().setProgress(repoPath, progress))
   useAppEvent('activity:entry', ({ entry }) => useActivity.getState().add(entry))
-  useAppEvent('app:database-alert', (alert) => notifyDatabaseAlert(alert))
+  useAppEvent('app:database-alert', (alert) => notifyDatabaseAlert(alert, { skipSystemNotification: true }))
   useAppEvent('app:link', ({ link }) => void followLink(link))
   // Noted for every repository's terminals, whichever is on show and whether its tab is: the Agents view goes by it.
   const terminalsOf = (id: string): StoreApi<RepoState>[] =>
@@ -471,6 +471,7 @@ function App() {
   // Primary window retains only lightweight bot summaries for its TabBar badge, Activity, Workflows, and Bots Dashboard views.
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
   useAppEvent('notification:bot', (notification) => useNotifications.getState().receiveExternal(notification))
+  useAppEvent('notifications:changed', (event) => useNotifications.getState().receiveChanged(event))
   useAppEvent('primary:navigate', (target) => applyPrimaryWindowNavigation(target))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
@@ -479,7 +480,7 @@ function App() {
   useAppEvent('workflows:changed', (payload) => useWorkflows.getState().receiveChanged(payload))
   useAppEvent('workflow:host-action', (event) => void useWorkflows.getState().handleHostAction(event))
   useEffect(() => () => useWorkflows.getState().clearWorkflowToasts(), [])
-  useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
+  useAppEvent('notification:clicked', ({ id }) => useApp.getState().showNotifications(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
   useAppEvent('settings:changed', (settings) => {
@@ -551,6 +552,8 @@ function App() {
     content = <CliSessionsView />
   } else if (activeTab.kind === 'workflows') {
     content = <WorkflowsView />
+  } else if (activeTab.kind === 'notifications') {
+    content = <NotificationsView />
   } else if (repoStore) {
     content = <RepoView key={activeTab.repoPath} store={repoStore} />
   }

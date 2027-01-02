@@ -862,9 +862,9 @@ export async function navigateToAgentTerminal(source: {
   terminalId: string
   repoPath: string
   cwd?: string
-}): Promise<void> {
+}): Promise<boolean> {
   const shown = await focusAgentTerminal(source.terminalId, { preferredCwd: source.cwd })
-  if (shown) return
+  if (shown) return true
 
   const app = useApp.getState()
   const fallbackPath = source.cwd ?? source.repoPath
@@ -879,4 +879,5 @@ export async function navigateToAgentTerminal(source: {
   }
   if (targetRepoPath) showLeftAgentsPanel(targetRepoPath)
   toast('info', 'Agent terminal was closed')
+  return false
 }

@@ -34,7 +34,7 @@ touches your own.
 | Integrations | | See [Git providers](#git-providers). |
 | Command palette | **Tested** | The fuzzy finder (`⌘P`): `workflows` "the fuzzy finder jumps to a branch", `markdown` "Edit a file…" from it. |
 | Keyboard shortcuts | **Tested** | `shell` (undo and redo in a text field), `terminal` (the terminal's keystroke, where the shell has every other key), `favorites` (favorites by number). |
-| Preferences | **Tested** | `shell` (a graph setting), `tools` (hooks, LFS and SSH sections), `notifications` and `remote-web-push` (dedicated **Preferences › Notifications** section with default-off `System notifications` synced with the Notification Bell popover, provenance-based **Notification categories** filtering defaulting to user-initiated replies/completions including manual routines, explicit `notify_user` bot notifications including live Remote Web Push gating, and always-on warnings/errors while suppressing scheduled routine and bot-to-bot/automated/bot-launched CLI agent successes by default, Web Push readiness, VAPID contact subject, and live enlisted devices, plus cross-link from **Preferences › Remote Access**; unit coverage in `apps/desktop/tests/notifications.unit.ts`, `apps/desktop/tests/notifications-store.unit.ts`, `apps/desktop/tests/notifications-preferences.unit.ts`, `apps/desktop/tests/bots-window.unit.ts`, and `apps/desktop/tests/bot-notify-user.unit.ts`). |
+| Preferences | **Tested** | `shell` (a graph setting), `tools` (hooks, LFS and SSH sections), `notifications` and `remote-web-push` (dedicated **Preferences › Notifications** section with default-off `System notifications` synced with the Notification Bell popover, provenance-based **Notification categories** filtering defaulting to user-initiated replies/completions including manual routines, explicit `notify_user` bot notifications including live Remote Web Push gating, card due reminders, and always-on warnings/errors while suppressing scheduled routine and bot-to-bot/automated/bot-launched CLI agent successes by default, Web Push readiness, VAPID contact subject, and live enlisted devices, plus cross-link from **Preferences › Remote Access**; durable profile-wide Notifications store in `opengit.sqlite` v15 `app_notifications` with 200-row retention, Desktop primary-window **Notifications** screen reachable from Bell "View all"/Bell item clicks/OS notification deep links, matching Remote Web `/notifications` and `/notifications/:notificationId` screen with CSRF-protected REST + live SSE sync and local-path stripping, Web Push `/notifications/<notificationId>` deep links with `OPEN_NOTIFICATION` and legacy `/b/<botId>` fallback, explicit unavailable notice for missing/pruned IDs, and **Open source** navigation with bot transcript jump/highlight/auto-expand, disabled-bot read-only open, team Boards/card navigation, and CLI agent `Agents` expansion; unit coverage in `apps/desktop/tests/notifications.unit.ts`, `apps/desktop/tests/notifications-store.unit.ts`, `apps/desktop/tests/app-notifications.unit.ts`, `apps/desktop/tests/notifications-preferences.unit.ts`, `apps/desktop/tests/bots-window.unit.ts`, `apps/desktop/tests/bot-notify-user.unit.ts`, `apps/desktop/tests/web-push.unit.ts`, and `apps/desktop/tests/bot-team-card-reminders.unit.ts`). |
 | Themes | **Tested** | `shell` "switches between the dark and light themes". |
 
 ## Working with files
@@ -559,8 +559,11 @@ from **Preferences › Remote Access**, with unit coverage in
 `apps/desktop/tests/notifications-preferences.unit.ts`), RFC 8291 `aes128gcm` + RFC 8292 VAPID
 multi-device fan-out with `404`/`410` auto-cleanup and failure isolation, and
 service worker `push`/`notificationclick`/`pushsubscriptionchange` handlers with
-focused-chat duplicate suppression, tag dedupe, and `/b/:botId` deep-link
-navigation).
+focused-chat duplicate suppression (checked by `botId`), tag dedupe,
+`/notifications/:notificationId` deep-link navigation (`OPEN_NOTIFICATION`) with
+legacy `/b/:botId` fallback, and a live-synced Remote Web **Notifications**
+screen backed by CSRF-protected `/api/notifications*` REST + `notifications:changed`
+SSE with strict local-path stripping and zero inline styles).
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/web-push.unit.ts`,
 `apps/desktop/tests/remote-web-pwa.unit.ts`,

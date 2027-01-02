@@ -1063,6 +1063,7 @@ describe('Team Cards due dates, recurring cadences, and durable reminders (#248)
     notifSvc.handleTeamCardReminder(samplePayload)
     await new Promise((r) => setTimeout(r, 20))
     expect(bellItems).toHaveLength(1)
+    expect(bellItems[0]!.id).toBe(samplePayload.notificationId)
     expect(bellItems[0]!.kind).toBe('team-card-reminder')
     expect(bellItems[0]!.category).toBe('team-card-reminder')
     expect(bellItems[0]!.source).toEqual({
@@ -1084,12 +1085,12 @@ describe('Team Cards due dates, recurring cadences, and durable reminders (#248)
     const pushPayload = buildTeamCardReminderPushPayload({ ...samplePayload, missed: true })
     expect(pushPayload.type).toBe('team_card_reminder')
     expect(pushPayload.title).toContain('Missed reminder')
-    expect(pushPayload.url).toBe('/b/leader-1')
+    expect(pushPayload.url).toBe(`/notifications/${encodeURIComponent(samplePayload.notificationId)}`)
     expect(pushPayload.cardId).toBe('crd-1')
 
     const parsedSw = parsePushEventPayload(JSON.stringify(pushPayload), 'https://remote.example')
     expect(parsedSw.type).toBe('team_card_reminder')
-    expect(parsedSw.url).toBe('/b/leader-1')
+    expect(parsedSw.url).toBe(`/notifications/${encodeURIComponent(samplePayload.notificationId)}`)
     expect(parsedSw.cardId).toBe('crd-1')
 
     const shownNotifications: Array<{ title: string; options?: Record<string, unknown> }> = []

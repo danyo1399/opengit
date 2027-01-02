@@ -147,6 +147,8 @@ export class WindowManager {
   private botsReady = false
   private primaryReadyWaiters: Array<() => void> = []
   private botsReadyWaiters: Array<() => void> = []
+  private pendingPrimaryNavigations: PrimaryWindowNavigationTarget[] = []
+  private pendingBotsNavigations: OpenBotsWindowOptions[] = []
   private creatingPrimary: Promise<BrowserWindow> | null = null
   private creatingBots: Promise<BrowserWindow> | null = null
   private lastFocusedRole: WindowRole | null = null
@@ -216,14 +218,29 @@ export class WindowManager {
   markWindowReady(role: WindowRole): void {
     if (role === 'primary') {
       this.primaryReady = true
+      // Flush pending main->primary state before resolving waiters or draining
+      // cold-start `primary:navigate` targets so stale pending notifications
+      // can never overtake a cold-start OS click's markRead transition.
+      this.hooks.onPrimaryReady?.()
       const waiters = this.primaryReadyWaiters.splice(0)
       for (const resolve of waiters) resolve()
-      this.hooks.onPrimaryReady?.()
+      if (isLive(this.primaryWindow) && this.pendingPrimaryNavigations.length > 0) {
+        const queued = this.pendingPrimaryNavigations.splice(0)
+        for (const target of queued) {
+          sendToWindow(this.primaryWindow, 'primary:navigate', target)
+        }
+      }
       return
     }
     this.botsReady = true
     const waiters = this.botsReadyWaiters.splice(0)
     for (const resolve of waiters) resolve()
+    if (isLive(this.botsWindow) && this.pendingBotsNavigations.length > 0) {
+      const queued = this.pendingBotsNavigations.splice(0)
+      for (const options of queued) {
+        sendToWindow(this.botsWindow, 'bots:navigate', options)
+      }
+    }
   }
 
   private waitForReady(role: WindowRole): Promise<void> {
@@ -494,10 +511,19 @@ export class WindowManager {
       this.focusWindow(win, 'bots')
     }
 
-    if (options?.botId || options?.subView) {
+    if (
+      options?.botId ||
+      options?.subView ||
+      options?.messageId ||
+      options?.notificationId ||
+      options?.boardId ||
+      options?.cardId
+    ) {
       await this.waitForReady('bots')
-      if (isLive(this.botsWindow)) {
+      if (this.botsReady && isLive(this.botsWindow)) {
         sendToWindow(this.botsWindow, 'bots:navigate', options)
+      } else if (isLive(this.botsWindow)) {
+        this.pendingBotsNavigations.push(options)
       }
     }
     return win
@@ -519,7 +545,11 @@ export class WindowManager {
   /** Navigate the primary window to an app view, recreating and focusing it if needed. */
   async navigatePrimaryWindow(target: PrimaryWindowNavigationTarget): Promise<void> {
     const win = await this.ensurePrimaryWindow({ focus: true })
-    sendToWindow(win, 'primary:navigate', target)
+    if (this.primaryReady && isLive(win)) {
+      sendToWindow(win, 'primary:navigate', target)
+    } else if (isLive(win)) {
+      this.pendingPrimaryNavigations.push(target)
+    }
   }
 
   /** Send an event strictly to the primary window (only when open and renderer-ready). */

@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 14
+export const OPENGIT_SCHEMA_VERSION = 15
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -568,6 +568,36 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         );
         CREATE INDEX IF NOT EXISTS idx_bot_cli_agent_templates_template
           ON bot_cli_agent_templates(template_id, mode);
+      `)
+    },
+  },
+  {
+    version: 15,
+    description: 'Create app_notifications table and indexes for durable profile-wide notification history',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS app_notifications (
+          id          TEXT PRIMARY KEY,
+          kind        TEXT NOT NULL CHECK (kind IN (
+                        'agent-complete',
+                        'agent-chat-complete',
+                        'bot-message',
+                        'bot-notification',
+                        'team-card-reminder',
+                        'database'
+                      )),
+          category    TEXT NOT NULL,
+          title       TEXT NOT NULL,
+          body        TEXT NOT NULL DEFAULT '',
+          context     TEXT,
+          source_json TEXT NOT NULL,
+          created_at  INTEGER NOT NULL,
+          read        INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1))
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_notifications_created
+          ON app_notifications(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_app_notifications_read_created
+          ON app_notifications(read, created_at DESC);
       `)
     },
   },

@@ -121,7 +121,7 @@ export function defaultNotificationCategoryForKind(
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId?: string }
-  | { kind: 'bot'; botId: string }
+  | { kind: 'bot'; botId: string; messageId?: string; notificationId?: string }
   | { kind: 'team-card'; teamId: string; boardId: string; cardId: string }
   | { kind: 'database'; database: string }
 
@@ -156,6 +156,25 @@ export interface AppNotification {
   read: boolean
 }
 
+export interface RecordAppNotificationInput {
+  id?: string
+  kind: NotificationKind
+  category?: NotificationCategory
+  title: string
+  body: string
+  context?: string
+  source: NotificationSource
+  createdAt?: number
+  read?: boolean
+}
+
+export type NotificationsChangedEvent =
+  | { action: 'upsert'; notification: AppNotification }
+  | { action: 'read'; id: string; read: boolean }
+  | { action: 'read-all' }
+  | { action: 'remove'; id: string }
+  | { action: 'clear' }
+
 export interface SystemNotificationInput {
   id: string
   title: string
@@ -164,7 +183,175 @@ export interface SystemNotificationInput {
   source?: NotificationSource
 }
 
-export const MAX_NOTIFICATIONS = 100
+export const MAX_NOTIFICATIONS = 200
+
+export const NOTIFICATION_TITLE_MAX_CHARS = 120
+export const NOTIFICATION_BODY_MAX_CHARS = 4_000
+export const NOTIFICATION_CONTEXT_MAX_CHARS = 240
+
+/** Safe notification ID pattern (supports UUIDs, `notif_<hex>`, and colon-delimited `card-rem:...` IDs). */
+export const NOTIFICATION_ID_PATTERN = /^[A-Za-z0-9_:-]{1,120}$/
+
+const VALID_NOTIFICATION_KINDS: ReadonlySet<NotificationKind> = new Set<NotificationKind>([
+  'agent-complete',
+  'agent-chat-complete',
+  'bot-message',
+  'bot-notification',
+  'team-card-reminder',
+  'database',
+])
+
+const VALID_NOTIFICATION_CATEGORIES: ReadonlySet<NotificationCategory> = new Set<NotificationCategory>([
+  'user-initiated',
+  'bot-notification',
+  'team-card-reminder',
+  'system-warning-error',
+  'routine-success',
+  'automated-completion',
+])
+
+// Strip NUL and C0/C1 control characters (keeping newline/tab for multiline bodies).
+const CONTROL_CHARS_SINGLE_LINE = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g
+const CONTROL_CHARS_MULTILINE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g
+
+export function isValidNotificationId(id: unknown): id is string {
+  return typeof id === 'string' && NOTIFICATION_ID_PATTERN.test(id)
+}
+
+export function isValidNotificationKind(kind: unknown): kind is NotificationKind {
+  return typeof kind === 'string' && VALID_NOTIFICATION_KINDS.has(kind as NotificationKind)
+}
+
+export function isValidNotificationCategory(category: unknown): category is NotificationCategory {
+  return typeof category === 'string' && VALID_NOTIFICATION_CATEGORIES.has(category as NotificationCategory)
+}
+
+function clampCleanSingleLine(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.replace(/\r?\n/g, ' ').replace(CONTROL_CHARS_SINGLE_LINE, '').trim()
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`
+}
+
+function clampCleanMultiline(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS_MULTILINE, '').trim()
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`
+}
+
+function cleanSourceString(value: unknown, maxChars = 512): string {
+  if (typeof value !== 'string') return ''
+  return value.replace(CONTROL_CHARS_SINGLE_LINE, '').trim().slice(0, maxChars)
+}
+
+/** Validate and strip unknown fields from a `NotificationSource` payload. */
+export function sanitizeNotificationSource(raw: unknown): NotificationSource | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  switch (obj.kind) {
+    case 'bot': {
+      const botId = cleanSourceString(obj.botId, 120)
+      if (!botId) return null
+      const messageId = cleanSourceString(obj.messageId, 120)
+      const notificationId = cleanSourceString(obj.notificationId, 120)
+      return {
+        kind: 'bot',
+        botId,
+        ...(messageId ? { messageId } : {}),
+        ...(notificationId && isValidNotificationId(notificationId) ? { notificationId } : {}),
+      }
+    }
+    case 'team-card': {
+      const teamId = cleanSourceString(obj.teamId, 120)
+      const boardId = cleanSourceString(obj.boardId, 120)
+      const cardId = cleanSourceString(obj.cardId, 120)
+      if (!teamId || !boardId || !cardId) return null
+      return { kind: 'team-card', teamId, boardId, cardId }
+    }
+    case 'agent-terminal': {
+      const repoPath = cleanSourceString(obj.repoPath, 1024)
+      const terminalId = cleanSourceString(obj.terminalId, 120)
+      const cwd = cleanSourceString(obj.cwd, 1024) || repoPath
+      const agentName = cleanSourceString(obj.agentName, 120) || 'Agent'
+      if (!terminalId || !repoPath) return null
+      return { kind: 'agent-terminal', repoPath, terminalId, cwd, agentName }
+    }
+    case 'agent-chat': {
+      const repoPath = cleanSourceString(obj.repoPath, 1024)
+      if (!repoPath) return null
+      const sessionId = cleanSourceString(obj.sessionId, 120)
+      return {
+        kind: 'agent-chat',
+        repoPath,
+        ...(sessionId ? { sessionId } : {}),
+      }
+    }
+    case 'database': {
+      const database = cleanSourceString(obj.database, 120)
+      if (!database) return null
+      return { kind: 'database', database }
+    }
+    default:
+      return null
+  }
+}
+
+/** Normalize and bound an incoming notification record for durable storage and broadcast. */
+export function sanitizeAppNotificationInput(
+  input: RecordAppNotificationInput,
+  fallbackId: string,
+  now: number = Date.now(),
+): AppNotification | null {
+  if (!isValidNotificationKind(input.kind)) return null
+  const source = sanitizeNotificationSource(input.source)
+  if (!source) return null
+  const id = isValidNotificationId(input.id) ? input.id : fallbackId
+  if (!isValidNotificationId(id)) return null
+  const category = isValidNotificationCategory(input.category)
+    ? input.category
+    : defaultNotificationCategoryForKind(input.kind)
+  const title = clampCleanSingleLine(input.title, NOTIFICATION_TITLE_MAX_CHARS) || 'Notification'
+  const body = clampCleanMultiline(input.body, NOTIFICATION_BODY_MAX_CHARS)
+  const context = clampCleanSingleLine(input.context, NOTIFICATION_CONTEXT_MAX_CHARS)
+  const createdAt =
+    typeof input.createdAt === 'number' && Number.isFinite(input.createdAt) ? Math.trunc(input.createdAt) : Math.trunc(now)
+  return {
+    id,
+    kind: input.kind,
+    category,
+    title,
+    body,
+    ...(context ? { context } : {}),
+    source,
+    createdAt,
+    read: Boolean(input.read),
+  }
+}
+
+/** Deterministic comparator matching SQLite `(created_at DESC, id DESC)` ordering. */
+export function compareNotificationsDesc(a: Pick<AppNotification, 'createdAt' | 'id'>, b: Pick<AppNotification, 'createdAt' | 'id'>): number {
+  if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
+  return b.id < a.id ? -1 : b.id > a.id ? 1 : 0
+}
+
+/** Upsert a notification by `id`, maintaining `(createdAt DESC, id DESC)` order and capping length at `max`. */
+export function upsertNotification(
+  items: readonly AppNotification[],
+  next: AppNotification,
+  max: number = MAX_NOTIFICATIONS,
+): AppNotification[] {
+  if (max <= 0) return []
+  const filtered = items.filter((item) => item.id !== next.id)
+  filtered.push(next)
+  filtered.sort(compareNotificationsDesc)
+  return filtered.slice(0, max)
+}
+
+/** Remove a single notification by `id`. */
+export function removeNotification(items: readonly AppNotification[], id: string): AppNotification[] {
+  return items.filter((item) => item.id !== id)
+}
 
 /** Sliding quiet window after the user's last interaction during which OS notifications are suppressed. */
 export const NOTIFICATION_QUIET_WINDOW_MS = 60_000
@@ -332,6 +519,7 @@ export interface BotCompletionSummary {
   body: string
   failed: boolean
   origin?: MessageOrigin
+  messageId?: string
 }
 
 interface BotTrackerState {
@@ -340,6 +528,7 @@ interface BotTrackerState {
   currentText: string
   lastText: string
   lastError: string
+  lastMessageId?: string
   notifiedUser: boolean
 }
 
@@ -378,6 +567,9 @@ export class BotCompletionTracker {
         if (state.currentText.trim()) state.lastText = state.currentText
         state.currentText = ''
         if (event.error) state.lastError = event.error
+        if (typeof event.messageId === 'string' && event.messageId.trim()) {
+          state.lastMessageId = event.messageId.trim()
+        }
         return null
       }
       case 'notice': {
@@ -401,6 +593,7 @@ export class BotCompletionTracker {
           body,
           failed,
           ...(state.origin ? { origin: state.origin } : {}),
+          ...(state.lastMessageId ? { messageId: state.lastMessageId } : {}),
         }
       }
       default:

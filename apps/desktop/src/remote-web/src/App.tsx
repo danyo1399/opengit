@@ -26,6 +26,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -168,7 +169,12 @@ import {
   type KeyboardViewportTransitionState,
 } from './mobileComposer'
 import { usePwaInstall } from './pwa'
-import { SW_OPEN_BOT_CHAT_MESSAGE, SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE } from './swPush'
+import {
+  SW_OPEN_BOT_CHAT_MESSAGE,
+  SW_OPEN_NOTIFICATION_MESSAGE,
+  SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE,
+} from './swPush'
+import { NotificationsView } from './components/NotificationsView'
 import {
   applySidebarWidthProperty,
   clampSidebarWidth,
@@ -725,6 +731,7 @@ function BotListPanel({
   const expandedParentIds = useRemoteBots((state) => state.expandedParentIds)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const skillLibraryOpen = useRemoteBots((state) => state.skillLibraryOpen)
+  const notificationsOpen = useRemoteBots((state) => state.notificationsOpen)
   const loaded = useRemoteBots((state) => state.loaded)
   const error = useRemoteBots((state) => state.error)
   const degraded = useRemoteBots((state) => state.degraded)
@@ -1017,6 +1024,11 @@ function BotListPanel({
   }
 
   const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
+  const notifications = useRemoteBots((state) => state.notifications)
+  const unreadNotificationsCount = useMemo(
+    () => notifications.reduce((count, item) => (item.read ? count : count + 1), 0),
+    [notifications],
+  )
   const hasWorkspaceIndicator = !isDefaultZoom(zoomPercent) || pushDeviceActive
 
   const toggleTheme = () => {
@@ -1397,6 +1409,28 @@ function BotListPanel({
           </span>
         </div>
         <div className="rw-topbar__actions">
+          <button
+            type="button"
+            className={cx(
+              'rw-icon-btn rw-topbar__notif-btn',
+              notificationsOpen && 'rw-icon-btn--active',
+            )}
+            aria-label={
+              unreadNotificationsCount > 0
+                ? `Notifications (${unreadNotificationsCount} unread)`
+                : 'Notifications'
+            }
+            title="Notifications"
+            data-testid="remote-notifications-bell"
+            onClick={() => void useRemoteBots.getState().openNotifications()}
+          >
+            <Bell className="rw-icon" aria-hidden />
+            {unreadNotificationsCount > 0 && (
+              <span className="rw-topbar__notif-badge" data-testid="remote-notifications-badge">
+                {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             className="rw-btn rw-btn--primary rw-btn--sm rw-topbar__new-btn"
@@ -1930,6 +1964,8 @@ function BotChatPanel({
   const [highlightState, setHighlightState] = useState<{ id: string; seq: number } | null>(null)
   const highlightedId = highlightState?.id ?? null
   const reconnectEpoch = useRemoteBots((s) => s.reconnectEpoch)
+  const pendingJumpTarget = useRemoteBots((s) => s.pendingJumpTarget)
+  const { consumePendingJumpTarget } = useRemoteBots.getState()
   const [pendingJumpId, setPendingJumpId] = useState<string | null>(null)
   const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([])
   const [uploadingFiles, setUploadingFiles] = useState(false)
@@ -2251,25 +2287,34 @@ function BotChatPanel({
         typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
           ? CSS.escape(messageId)
           : messageId.replace(/"/g, '\\"')
-      const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      const target =
+        container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`) ??
+        container.querySelector<HTMLElement>(`[data-notification-id="${escaped}"]`)
       if (target) {
         setPinned(false)
         target.scrollIntoView({ behavior: 'auto', block: 'center' })
         handleVirtualScroll()
+        const resolvedId = target.dataset.messageId || target.dataset.notificationId || messageId
         const nextSeq = ++highlightSeqRef.current
-        setHighlightState({ id: messageId, seq: nextSeq })
+        setHighlightState({ id: resolvedId, seq: nextSeq })
         if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
         highlightTimerRef.current = window.setTimeout(() => setHighlightState(null), 1500)
         return true
       }
-      const virtualIdx = visibleIndexByMessageId.get(messageId)
-      if (virtualIdx !== undefined) {
+      const directIdx = visibleIndexByMessageId.get(messageId)
+      const virtualIdx =
+        directIdx !== undefined
+          ? directIdx
+          : visibleItems.findIndex(
+              ({ item }) => item.kind === 'notification' && item.notificationId === messageId,
+            )
+      if (virtualIdx !== undefined && virtualIdx >= 0) {
         setPinned(false)
         scrollVirtualToIndex(virtualIdx, { align: 'center' })
       }
       return false
     },
-    [setPinned, handleVirtualScroll, visibleIndexByMessageId, scrollVirtualToIndex],
+    [setPinned, handleVirtualScroll, visibleIndexByMessageId, visibleItems, scrollVirtualToIndex],
   )
 
   const handleLoadOlder = useCallback(() => {
@@ -2337,8 +2382,12 @@ function BotChatPanel({
         return
       }
       const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
-      if (transcriptHasMessageId(currentTranscript, messageId)) {
-        setPendingJumpId(messageId)
+      const matchedNotification = currentTranscript?.items.find(
+        (item): item is Extract<AgentTranscriptItem, { kind: 'notification' }> =>
+          item.kind === 'notification' && item.notificationId === messageId,
+      )
+      if (transcriptHasMessageId(currentTranscript, messageId) || matchedNotification) {
+        setPendingJumpId(matchedNotification?.id || messageId)
         return
       }
       const numericId = parseNumericMessageId(messageId)
@@ -2353,6 +2402,28 @@ function BotChatPanel({
     },
     [bot.id, loadMessagesAround, scrollAndHighlightMessage, setPinned],
   )
+
+  // Handle notification Open source deep-link jumps (messageId or notificationId) once transcript loads.
+  useEffect(() => {
+    if (!pendingJumpTarget || pendingJumpTarget.botId !== bot.id) return
+    if (loadingBotId === bot.id) return
+    const target = consumePendingJumpTarget(bot.id)
+    if (!target) return
+    if (activeSubViewRef.current !== 'chat') {
+      savedScrollRef.current = null
+      setActiveSubView('chat')
+    }
+    if (target.messageId) {
+      jumpToMessage(target.messageId)
+    } else if (target.notificationId) {
+      const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
+      const matched = currentTranscript?.items.find(
+        (item): item is Extract<AgentTranscriptItem, { kind: 'notification' }> =>
+          item.kind === 'notification' && item.notificationId === target.notificationId,
+      )
+      jumpToMessage(matched?.id || target.notificationId)
+    }
+  }, [pendingJumpTarget, bot.id, loadingBotId, consumePendingJumpTarget, jumpToMessage])
 
   const jumpFromOverlay = useCallback(
     (messageId: number) => {
@@ -2430,7 +2501,12 @@ function BotChatPanel({
         setPendingJumpId(null)
       } else {
         const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
-        if (!transcriptHasMessageId(currentTranscript, targetId)) {
+        const hasNotificationMatch = Boolean(
+          currentTranscript?.items.some(
+            (item) => item.kind === 'notification' && item.notificationId === targetId,
+          ),
+        )
+        if (!transcriptHasMessageId(currentTranscript, targetId) && !hasNotificationMatch) {
           setPendingJumpId(null)
         }
       }
@@ -3433,8 +3509,8 @@ function BotChatPanel({
                             item.kind === 'assistant' ||
                             item.kind === 'notification' ||
                             item.kind === 'outgoing_bot_message') &&
-                            item.id &&
-                            highlightedId === item.id,
+                            ((item.id && highlightedId === item.id) ||
+                              (item.kind === 'notification' && highlightedId === item.notificationId)),
                         )
                         const numericId =
                           item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
@@ -4016,6 +4092,7 @@ export function App() {
   const degraded = useRemoteBots((state) => state.degraded)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const skillLibraryOpen = useRemoteBots((state) => state.skillLibraryOpen)
+  const notificationsOpen = useRemoteBots((state) => state.notificationsOpen)
   const models = useRemoteBots((state) => state.models)
   const defaultModel = useRemoteBots((state) => state.defaultModel)
   const cliHarnesses = useRemoteBots((state) => state.cliHarnesses)
@@ -4033,6 +4110,8 @@ export function App() {
   const {
     bootstrap,
     openBot,
+    openNotifications,
+    closeNotifications,
     syncRouteFromLocation,
     createBot,
     updateBot,
@@ -4116,8 +4195,14 @@ export function App() {
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker) return
     const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; botId?: unknown } | null
+      const data = event.data as { type?: unknown; botId?: unknown; notificationId?: unknown } | null
       if (!data || typeof data !== 'object') return
+      if (data.type === SW_OPEN_NOTIFICATION_MESSAGE) {
+        const targetId =
+          typeof data.notificationId === 'string' && data.notificationId.trim() ? data.notificationId.trim() : null
+        void openNotifications(targetId)
+        return
+      }
       if (data.type === SW_OPEN_BOT_CHAT_MESSAGE && typeof data.botId === 'string' && data.botId.trim()) {
         void openBot(data.botId.trim())
         return
@@ -4133,7 +4218,7 @@ export function App() {
     return () => {
       navigator.serviceWorker.removeEventListener('message', onSwMessage)
     }
-  }, [authStatus, openBot])
+  }, [authStatus, openBot, openNotifications])
 
   useEffect(() => {
     if (!moveBotTargetId) return
@@ -4356,7 +4441,7 @@ export function App() {
         <div
           className={cx(
             'rw-shell',
-            activeBot || skillLibraryOpen ? 'rw-shell--chat-open' : 'rw-shell--list-open',
+            activeBot || skillLibraryOpen || notificationsOpen ? 'rw-shell--chat-open' : 'rw-shell--list-open',
             isResizingSidebar && 'rw-shell--resizing',
           )}
           data-testid="remote-app-shell"
@@ -4394,7 +4479,9 @@ export function App() {
             onKeyDown={handleSidebarResizeKeyDown}
           />
           <main className="rw-main">
-            {skillLibraryOpen ? (
+            {notificationsOpen ? (
+              <NotificationsView onBack={() => closeNotifications()} />
+            ) : skillLibraryOpen ? (
               <SkillLibrarySubView onBack={() => useRemoteBots.getState().closeSkillLibrary()} />
             ) : activeBot ? (
               <BotChatPanel

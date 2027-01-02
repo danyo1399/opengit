@@ -96,6 +96,7 @@ export interface EventMap {
   // Activity & Database
   'activity.entry': AppEvents['activity:entry']
   'database.alert': AppEvents['app:database-alert']
+  'notifications.changed': AppEvents['notifications:changed']
 
   // Settings, Prompts, Secrets, MCP, Live Server & Updater
   'settings.changed': AppEvents['settings:changed']

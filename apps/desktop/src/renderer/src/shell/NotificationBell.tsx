@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { Bell, Bot, BotMessageSquare, Check, Clock, Database, Terminal } from 'lucide-react'
 import { filterNotifications, unreadNotificationCount } from '@shared/notifications'
 import { useApp } from '@renderer/state/appStore'
-import { navigateToNotification, useNotifications } from '@renderer/state/notificationsStore'
+import { useNotifications } from '@renderer/state/notificationsStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Toggle } from '@renderer/ui/Field'
 import { cx } from '@renderer/util/cx'
@@ -162,7 +162,7 @@ export function NotificationBell() {
                         data-testid="notification-open"
                         onClick={() => {
                           setOpen(false)
-                          void navigateToNotification(item)
+                          useApp.getState().showNotifications(item.id)
                         }}
                       >
                         <span className="og-notif__glyph" aria-hidden>
@@ -208,11 +208,24 @@ export function NotificationBell() {
                   testId="notifications-system-toggle"
                 />
               </div>
-              {unreadCount > 0 && (
-                <Button size="sm" variant="ghost" data-testid="notifications-mark-all-read" onClick={markAllRead}>
-                  Mark all read
+              <div className="og-notif-popover__footer-actions">
+                {unreadCount > 0 && (
+                  <Button size="sm" variant="ghost" data-testid="notifications-mark-all-read" onClick={markAllRead}>
+                    Mark all read
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-testid="notifications-view-all"
+                  onClick={() => {
+                    setOpen(false)
+                    useApp.getState().showNotifications()
+                  }}
+                >
+                  View all
                 </Button>
-              )}
+              </div>
             </div>
           </div>,
           document.body,

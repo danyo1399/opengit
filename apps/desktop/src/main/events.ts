@@ -1512,6 +1512,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'git.progress': 'git:progress',
   'activity.entry': 'activity:entry',
   'database.alert': 'app:database-alert',
+  'notifications.changed': 'notifications:changed',
   'settings.changed': 'settings:changed',
   'prompts.changed': 'prompts:changed',
   'secrets.changed': 'secrets:changed',

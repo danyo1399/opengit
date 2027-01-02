@@ -2,7 +2,18 @@ import type { OpenTabs, SavedActiveTab } from './types'
 
 export interface TabLike {
   id: string
-  kind: 'repo' | 'launchpad' | 'repo-management' | 'database' | 'preferences' | 'activity' | 'jobs' | 'cli-sessions' | 'bots-dashboard' | 'workflows'
+  kind:
+    | 'repo'
+    | 'launchpad'
+    | 'repo-management'
+    | 'database'
+    | 'preferences'
+    | 'activity'
+    | 'jobs'
+    | 'cli-sessions'
+    | 'bots-dashboard'
+    | 'workflows'
+    | 'notifications'
   repoPath?: string
 }
 

@@ -431,7 +431,8 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await expect.poll(() => rwBgRow.innerText(), { timeout: 10_000 }).toContain('Nightly audit alert')
       await expect.poll(() => rwBgRow.getByTestId('bot-unread-badge').count()).toBe(1)
 
-      // Clicking the Notification Bell entry opens Nightly Monitor chat directly and clears unread.
+      // Clicking the Notification Bell entry opens the Notifications screen on that notification
+      // (marking it read); clicking Open source opens Nightly Monitor chat directly and clears unread.
       await page.getByTestId('notification-bell').click()
       await popover.waitFor()
       const bgBellItem = popover
@@ -440,6 +441,9 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
       await bgBellItem.waitFor()
       await bgBellItem.getByTestId('notification-open').click()
       await popover.waitFor({ state: 'detached' })
+      await page.getByTestId('notifications-screen').waitFor()
+      expect(await page.getByTestId('notification-detail-title').innerText()).toBe('Nightly audit alert')
+      await page.getByTestId('notification-open-source').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Nightly Monitor').waitFor()
       const bgDesktopCard = botsPage.getByTestId('bot-message-notification').first()
       await bgDesktopCard.waitFor()

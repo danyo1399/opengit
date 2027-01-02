@@ -224,10 +224,12 @@ import {
 } from '../shared/bots'
 import { generateUuidV7 } from '../shared/uuid'
 import { formatMcpToolLabel, isMcpToolName, mcpServerNamespace, normalizeBotMcpServerNames } from '../shared/mcp'
+import { formatCardReminderOffsetLabel } from '../shared/botCards'
 import {
   normalizeNotificationCategorySettings,
   type DatabaseAlert,
   type NotificationCategorySettings,
+  type RecordAppNotificationInput,
 } from '../shared/notifications'
 import {
   clampReasoningEffort,
@@ -744,6 +746,8 @@ export interface CreateBotsApiOptions {
   emitSkillLibraryEvent?: (payload: AppEvents['bots:skill-library']) => void
   /** Optional broadcaster override for `bots:team-cards` events in unit tests outside Electron. */
   emitTeamCardsEvent?: (payload: AppEvents['bots:team-cards']) => void
+  /** Optional durable notification recorder invoked synchronously before push dispatch. */
+  onRecordNotification?: (input: RecordAppNotificationInput) => void
   /** Optional override for the default `~/.agents/skills` external skill source folder (used in tests). */
   defaultExternalSkillsDir?: string | null
   /** Optional toggle for external skill source filesystem watching (defaults to true). */
@@ -2222,6 +2226,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       scheduleTeamCardOutboxDrain(recipientBotIds)
     },
     onOwnerReminderNotification: (notification) => {
+      if (notificationCategories.cardReminders) {
+        const offsetLabel = formatCardReminderOffsetLabel(notification.offsetMinutes)
+        const missedPrefix = notification.missed ? 'Missed reminder · ' : ''
+        options.onRecordNotification?.({
+          id: notification.notificationId,
+          kind: 'team-card-reminder',
+          category: 'team-card-reminder',
+          title: `${missedPrefix}${notification.cardTitle}`,
+          body: notification.missed
+            ? `Late reminder (${offsetLabel}) — was due ${notification.dueFormatted}`
+            : `Reminder (${offsetLabel}) — due ${notification.dueFormatted}`,
+          context: `${notification.teamName} · ${notification.boardName} › ${notification.columnName}`,
+          source: {
+            kind: 'team-card',
+            teamId: notification.teamId,
+            boardId: notification.boardId,
+            cardId: notification.cardId,
+          },
+          createdAt: notification.firedAt,
+          read: false,
+        })
+      }
       options.onTeamCardReminderOwnerNotification?.(notification)
       options.eventBus?.publish('bot.teamCardReminder', notification)
       if (notificationCategories.cardReminders && options.dispatchTeamCardReminderPush) {
@@ -5525,6 +5551,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         event: { ...event, messageId, timestamp: at },
       })
       broadcastList()
+    }
+
+    if (notificationCategories.botNotifications) {
+      options.onRecordNotification?.({
+        id: notificationId,
+        kind: 'bot-notification',
+        category: 'bot-notification',
+        title: title || record.name,
+        body: message,
+        context: title ? record.name : 'Bot notification',
+        source: {
+          kind: 'bot',
+          botId: record.id,
+          ...(messageId ? { messageId } : {}),
+          notificationId,
+        },
+        createdAt: at,
+        read: false,
+      })
     }
 
     let pushSummary: BotNotificationPushSummary

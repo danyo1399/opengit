@@ -25,6 +25,10 @@ export type BotSubView =
 export interface OpenBotsWindowOptions {
   botId?: string
   subView?: BotSubView
+  messageId?: string
+  notificationId?: string
+  boardId?: string
+  cardId?: string
 }
 
 export interface BotsWindowPresenceUpdate {
@@ -53,6 +57,7 @@ export type PrimaryWindowNavigationTarget =
   | { kind: 'launchpad' }
   | { kind: 'repo-management' }
   | { kind: 'database' }
+  | { kind: 'notifications'; notificationId?: string }
 
 export interface DisplayWorkArea {
   x: number

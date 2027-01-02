@@ -164,6 +164,10 @@ export interface BotStoreState {
   conversationClearedAtByBot: Record<string, number>
   /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Team/Members buttons or CLI terminal). */
   pendingSubView: BotSubView | null
+  /** Optional message/notification deep-link target to scroll/highlight/auto-expand once bot chat opens. */
+  pendingJumpTarget: { botId: string; messageId?: string; notificationId?: string } | null
+  /** Optional team board/card deep-link target to open once Boards sub-view mounts. */
+  pendingBoardTarget: { teamId: string; boardId?: string; cardId?: string } | null
   /** Session-local expanded top-level parent bot IDs for sub-bot groups in the main Bots list (never persisted). */
   expandedParentIds: Record<string, true>
   /** Session-local navigation origin when opening a sub-bot ('list' vs 'members', defaulting to 'members'). */
@@ -185,11 +189,20 @@ export interface BotStoreState {
   hydrate: () => Promise<void>
   openBot: (
     botId: string,
-    options?: { subView?: BotSubView; origin?: SubBotEntryOrigin },
+    options?: {
+      subView?: BotSubView
+      origin?: SubBotEntryOrigin
+      messageId?: string
+      notificationId?: string
+      boardId?: string
+      cardId?: string
+    },
   ) => Promise<BotDetail | null>
   toggleParentExpanded: (parentId: string) => void
   ensureParentExpandedForBot: (botId: string) => void
   consumePendingSubView: () => BotSubView | null
+  consumePendingJumpTarget: (botId: string) => { messageId?: string; notificationId?: string } | null
+  consumePendingBoardTarget: (teamId: string) => { boardId?: string; cardId?: string } | null
   loadTeam: (
     teamId: string,
     options?: BotTeamQueryOptions & { appendOlder?: boolean },
@@ -366,6 +379,8 @@ const INITIAL_STATE = {
   teamCardsLastEventByTeam: {} as Record<string, BotTeamCardsLiveEventPayload>,
   conversationClearedAtByBot: {} as Record<string, number>,
   pendingSubView: null as BotSubView | null,
+  pendingJumpTarget: null as { botId: string; messageId?: string; notificationId?: string } | null,
+  pendingBoardTarget: null as { teamId: string; boardId?: string; cardId?: string } | null,
   expandedParentIds: {} as Record<string, true>,
   subBotEntryOrigin: 'members' as SubBotEntryOrigin,
   skillLibraryOpen: false,
@@ -796,6 +811,22 @@ export const useBots = create<BotStoreState>()((set, get) => {
           loadingBotId: botId,
           error: null,
           pendingSubView: openOptions?.subView ?? null,
+          pendingJumpTarget:
+            openOptions?.messageId || openOptions?.notificationId
+              ? {
+                  botId,
+                  ...(openOptions.messageId ? { messageId: openOptions.messageId } : {}),
+                  ...(openOptions.notificationId ? { notificationId: openOptions.notificationId } : {}),
+                }
+              : null,
+          pendingBoardTarget:
+            openOptions?.boardId || openOptions?.cardId
+              ? {
+                  teamId: botId,
+                  ...(openOptions.boardId ? { boardId: openOptions.boardId } : {}),
+                  ...(openOptions.cardId ? { cardId: openOptions.cardId } : {}),
+                }
+              : null,
           subBotEntryOrigin: nextOrigin,
           ...(nextExpandedParentIds !== state.expandedParentIds
             ? { expandedParentIds: nextExpandedParentIds }
@@ -859,6 +890,26 @@ export const useBots = create<BotStoreState>()((set, get) => {
         set({ pendingSubView: null })
       }
       return next
+    },
+
+    consumePendingJumpTarget: (botId) => {
+      const current = get().pendingJumpTarget
+      if (!current || current.botId !== botId) return null
+      set({ pendingJumpTarget: null })
+      return {
+        ...(current.messageId ? { messageId: current.messageId } : {}),
+        ...(current.notificationId ? { notificationId: current.notificationId } : {}),
+      }
+    },
+
+    consumePendingBoardTarget: (teamId) => {
+      const current = get().pendingBoardTarget
+      if (!current || current.teamId !== teamId) return null
+      set({ pendingBoardTarget: null })
+      return {
+        ...(current.boardId ? { boardId: current.boardId } : {}),
+        ...(current.cardId ? { cardId: current.cardId } : {}),
+      }
     },
 
     loadTeam: async (teamId, queryOptions) => {

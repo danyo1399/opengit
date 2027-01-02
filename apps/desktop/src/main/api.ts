@@ -58,7 +58,11 @@ import { createSecretsStore } from './secrets'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivity, recordActivityError, setActivityBroadcaster, setExtendedActivityLog } from './activity'
-import { recordDatabaseAlert, setDatabaseAlertBroadcaster } from './db/alerts'
+import {
+  createAppNotificationsService,
+  createDatabaseAlertNotificationHandler,
+} from './appNotifications'
+import { listDatabaseAlerts, recordDatabaseAlert, setDatabaseAlertBroadcaster } from './db/alerts'
 import { createSharedOpengitDb } from './db/opengitDb'
 import { attachRendererBridge, createEventBus, type EventBus } from './events'
 import { createLockService, type LockService } from './lockService'
@@ -140,9 +144,24 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     },
   })
   const events = createEventBus({ sharedDb: sharedOpengitDb })
+  const appNotifications = createAppNotificationsService({
+    sharedDb: sharedOpengitDb,
+    eventBus: events,
+  })
+  const handleDatabaseAlertNotification = createDatabaseAlertNotificationHandler({
+    recordNotification: (input) => appNotifications.record(input),
+    isSystemNotificationsEnabled: async () => (await loadSettings()).systemNotifications,
+    showSystemNotification,
+    onError: (id, error) => {
+      log.warn('failed to record durable database alert notification', { id, error })
+    },
+  })
   const detachRendererBridge = attachRendererBridge(events, broadcast)
   setActivityBroadcaster((entry) => events.publish('activity.entry', { entry }))
-  setDatabaseAlertBroadcaster((alert) => events.publish('database.alert', alert))
+  setDatabaseAlertBroadcaster((alert) => {
+    handleDatabaseAlertNotification(alert)
+    events.publish('database.alert', alert)
+  })
   setAgentStatusEventBus(events)
 
   const checkoutCache = new CheckoutCache({
@@ -216,6 +235,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
   sharedOpengitDb.open()
+  for (const existingAlert of listDatabaseAlerts()) {
+    handleDatabaseAlertNotification(existingAlert)
+  }
   events.start()
 
   const testEventsLog = process.env.OPENGIT_TEST_EVENTS_LOG
@@ -692,6 +714,13 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getCliAgentTemplatesService: () => cliAgentTemplatesRef,
     dispatchPushNotification: (input) => webPush.dispatchNotification(input),
     dispatchTeamCardReminderPush: (notification) => webPush.dispatchTeamCardReminder(notification),
+    onRecordNotification: (input) => {
+      try {
+        appNotifications.record(input)
+      } catch (error) {
+        log.warn('failed to persist bot notification', { id: input.id, error })
+      }
+    },
     onBotDeleted: (botId) => {
       cliAgentWatchesRef?.onBotDeleted(botId)
       cliAgentTemplatesRef?.onBotDeleted(botId)
@@ -717,6 +746,14 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getNotificationCategories: () => currentNotificationCategories,
     showSystemNotification,
     deliverToPrimaryBell: (notification) => windowManager?.sendToPrimary('notification:bot', notification) ?? false,
+    persistNotification: (notification) => {
+      try {
+        appNotifications.record(notification)
+      } catch (error) {
+        log.warn('failed to persist bot notification from botNotifications', { id: notification.id, error })
+      }
+    },
+    getPersistedNotification: (id) => appNotifications.get(id),
   })
   const unsubBotEventsForNotifications = events.subscribe('bot.event', ({ botId, event }) => {
     botNotifications.handleBotEvent(botId, event)
@@ -796,6 +833,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getTheme: () => currentTheme,
     initialSettings: initialSettings.remoteWeb,
     webPush,
+    notifications: appNotifications,
     getNotificationCategories: () => currentNotificationCategories,
     updateNotificationCategories: async (patch) => {
       const updated = await app.updateSettings({ notificationCategories: patch })
@@ -939,6 +977,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     queues: queues.api,
     jobs: jobs.api,
     workflows: workflows.api,
+    notifications: appNotifications.api,
   }
 
   registerApi(api, {

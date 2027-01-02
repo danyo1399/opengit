@@ -340,19 +340,24 @@ describe('Dedicated responsive desktop Bots window', () => {
       'OS notification from main process while primary is closed and Bots is unfocused',
     )
     const alert = osAlerts.find((n) => n.title === 'Alert Bot replied')!
-    expect(alert.source).toEqual({ kind: 'bot', botId })
+    expect(alert.source).toMatchObject({ kind: 'bot', botId })
 
-    // Switch Bots back to Skill Library so clicking the OS notification proves it selects Alert Bot without opening primary!
+    // Switch Bots back to Skill Library; clicking the OS notification recreates/focuses primary on
+    // the Notifications screen with the clicked notification selected and marked read, and Open source
+    // navigates Bots window to Alert Bot!
     await botsPage.getByTestId('bots-open-skill-library').click()
     await botsPage.getByTestId('skill-library-view').waitFor({ state: 'visible' })
     await clickSystemNotification(app, alert.id, alert.source as never)
-    await botsPage.getByTestId('bot-chat-title').getByText('Alert Bot').waitFor()
-    // Primary window MUST remain closed!
-    expect(findPrimaryWindow(app)).toBeNull()
-
-    // 4. Cross-window navigation from Bots recreates the primary window and preserves arguments!
-    await botsPage.getByTestId('bots-settings').click()
     const recreatedPrimary = await waitForPrimaryWindow(app)
+    await recreatedPrimary.getByTestId('notifications-screen').waitFor({ state: 'visible', timeout: 15_000 })
+    await expect
+      .poll(() => recreatedPrimary.getByTestId('notification-detail-title').innerText(), { timeout: 15_000 })
+      .toBe('Alert Bot replied')
+    await recreatedPrimary.getByTestId('notification-open-source').click()
+    await botsPage.getByTestId('bot-chat-title').getByText('Alert Bot').waitFor()
+
+    // 4. Cross-window navigation from Bots preserves arguments on primary window!
+    await botsPage.getByTestId('bots-settings').click()
     await recreatedPrimary.locator('[data-tab-id="preferences"][aria-selected="true"]').waitFor({ state: 'visible', timeout: 15_000 })
     // Section 'ai' was preserved.
     await recreatedPrimary.getByRole('heading', { name: 'AI', exact: true }).waitFor({ state: 'visible' })
@@ -369,15 +374,19 @@ describe('Dedicated responsive desktop Bots window', () => {
       .poll(() => recreatedPrimary.getByTestId('bots-tab-about-me').getAttribute('aria-selected'))
       .toBe('true')
 
-    // Pending bot notification flushed to primary Notification Bell; clicking it focuses Bots on Alert Bot.
+    // Durable bot notification is available in Bell (Show all, since OS click marked it read); clicking it
+    // opens Notifications screen and Open source focuses Bots on Alert Bot.
     await recreatedPrimary.getByTestId('notification-bell').click()
     const popover = recreatedPrimary.getByTestId('notification-popover')
     await popover.waitFor()
+    await popover.getByTestId('notifications-show-all').click()
     const bellItem = popover.locator('[data-testid="notification-item"]', { hasText: 'Alert Bot replied' }).first()
     await bellItem.waitFor()
     await botsPage.getByTestId('bots-open-skill-library').click()
     await botsPage.getByTestId('skill-library-view').waitFor({ state: 'visible' })
     await bellItem.getByTestId('notification-open').click()
+    await recreatedPrimary.getByTestId('notifications-screen').waitFor({ state: 'visible' })
+    await recreatedPrimary.getByTestId('notification-open-source').click()
     await botsPage.getByTestId('bot-chat-title').getByText('Alert Bot').waitFor()
 
     // 5. Closing primary again and delivering an opengit:// link recreates primary and follows the link!

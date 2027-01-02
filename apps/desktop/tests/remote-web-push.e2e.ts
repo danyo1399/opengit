@@ -680,7 +680,8 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     expect(decrypted.botName).toBe('Alert Bot')
     expect(decrypted.title).toContain('Deploy Ready')
     expect(decrypted.body).toBe('Build #42 is live!')
-    expect(decrypted.url).toBe(`/b/${alertBotId}`)
+    expect(String(decrypted.notificationId)).toMatch(/^notif_/)
+    expect(decrypted.url).toBe(`/notifications/${encodeURIComponent(String(decrypted.notificationId))}`)
     expect(decrypted.icon).toBe('/icons/icon-192.png')
     await expect
       .poll(() => webPage.getByTestId('bot-notification-body').filter({ hasText: 'Build #42 is live!' }).isVisible())

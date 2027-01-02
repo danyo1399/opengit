@@ -28,7 +28,7 @@ import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { useDatabase } from '@renderer/state/databaseStore'
-import { notifyDatabaseAlert } from '@renderer/state/notificationsStore'
+import { notifyDatabaseAlert, useNotifications } from '@renderer/state/notificationsStore'
 import { usePrompts } from '@renderer/state/promptsStore'
 import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -45,6 +45,7 @@ export type Tab =
   | { id: string; kind: 'cli-sessions' }
   | { id: string; kind: 'bots-dashboard' }
   | { id: string; kind: 'workflows' }
+  | { id: string; kind: 'notifications' }
 
 const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
 const REPO_MANAGEMENT_TAB: Tab = { id: 'repo-management', kind: 'repo-management' }
@@ -55,6 +56,7 @@ const JOBS_TAB: Tab = { id: 'jobs', kind: 'jobs' }
 const CLI_SESSIONS_TAB: Tab = { id: 'cli-sessions', kind: 'cli-sessions' }
 const BOTS_DASHBOARD_TAB: Tab = { id: 'bots-dashboard', kind: 'bots-dashboard' }
 const WORKFLOWS_TAB: Tab = { id: 'workflows', kind: 'workflows' }
+const NOTIFICATIONS_TAB: Tab = { id: 'notifications', kind: 'notifications' }
 /** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
 const LEGACY_TABS_STORAGE_KEY = 'opengit.open-tabs'
 
@@ -150,6 +152,7 @@ export interface AppState {
   showCliSessions: (agentId?: string) => void
   showBotsDashboard: () => void
   showWorkflows: () => void
+  showNotifications: (notificationId?: string) => void
   setActivityRepoPath: (repoPath: string | null) => void
   goHome: () => void
   refreshRecents: () => Promise<void>
@@ -445,7 +448,8 @@ export const useApp = create<AppState>()((set, get) => ({
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers, repoPins })
     useActivity.getState().syncProfile(profiles.current)
     useRunningChats.getState().hydrate(runningChats)
-    for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
+    await useNotifications.getState().hydrate()
+    for (const alert of databaseAlerts) notifyDatabaseAlert(alert, { skipSystemNotification: true })
     void useBots.getState().hydrate()
     void useCliAgents.getState().hydrate()
     void usePrompts.getState().hydrate()
@@ -915,6 +919,16 @@ export const useApp = create<AppState>()((set, get) => ({
       tabs: state.tabs.some((tab) => tab.id === WORKFLOWS_TAB.id) ? state.tabs : [...state.tabs, WORKFLOWS_TAB],
       activeTabId: WORKFLOWS_TAB.id,
     })),
+
+  showNotifications: (notificationId) => {
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === NOTIFICATIONS_TAB.id)
+        ? state.tabs
+        : [...state.tabs, NOTIFICATIONS_TAB],
+      activeTabId: NOTIFICATIONS_TAB.id,
+    }))
+    void useNotifications.getState().openNotificationTarget(notificationId)
+  },
 
   setActivityRepoPath: (activityRepoPath) => set({ activityRepoPath }),
 

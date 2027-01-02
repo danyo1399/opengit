@@ -72,6 +72,11 @@ import type {
   ProfileSkillSummary,
   SkillLibraryChangedEvent,
 } from './skillLibrary'
+import type {
+  AppNotification,
+  NotificationSource,
+  NotificationsChangedEvent,
+} from './notifications'
 import type { AiReasoningEffort, ThemeId } from './types'
 
 /** Loopback bind address enforced for the remote web server in v1. */
@@ -527,6 +532,96 @@ export interface RemoteWebUploadedAttachment {
   kind: BotAttachmentKind
 }
 
+/** Sanitized notification source exposed over Remote Web (local filesystem paths stripped). */
+export type RemoteWebNotificationSource =
+  | { kind: 'agent-terminal'; terminalId: string; agentName: string }
+  | { kind: 'agent-chat'; sessionId?: string }
+  | { kind: 'bot'; botId: string; messageId?: string; notificationId?: string }
+  | { kind: 'team-card'; teamId: string; boardId: string; cardId: string }
+  | { kind: 'database'; database: string }
+
+/** Sanitized durable notification DTO returned over Remote Web REST & SSE (zero local paths). */
+export interface RemoteWebAppNotification extends Omit<AppNotification, 'source'> {
+  source: RemoteWebNotificationSource
+}
+
+/** Response for `GET /api/notifications`. */
+export interface RemoteWebNotificationsListResponse {
+  notifications: RemoteWebAppNotification[]
+  unreadCount: number
+}
+
+/** Sanitized live SSE change event for durable profile notifications. */
+export type RemoteWebNotificationsChangedEvent =
+  | { action: 'upsert'; notification: RemoteWebAppNotification }
+  | { action: 'read'; id: string; read: boolean }
+  | { action: 'read-all' }
+  | { action: 'remove'; id: string }
+  | { action: 'clear' }
+
+export function sanitizeNotificationSourceForRemoteWeb(source: NotificationSource): RemoteWebNotificationSource {
+  switch (source.kind) {
+    case 'agent-terminal':
+      return {
+        kind: 'agent-terminal',
+        terminalId: source.terminalId,
+        agentName: stripLocalPathsFromText(source.agentName),
+      }
+    case 'agent-chat':
+      return {
+        kind: 'agent-chat',
+        ...(source.sessionId ? { sessionId: source.sessionId } : {}),
+      }
+    case 'bot':
+      return {
+        kind: 'bot',
+        botId: source.botId,
+        ...(source.messageId ? { messageId: source.messageId } : {}),
+        ...(source.notificationId ? { notificationId: source.notificationId } : {}),
+      }
+    case 'team-card':
+      return {
+        kind: 'team-card',
+        teamId: source.teamId,
+        boardId: source.boardId,
+        cardId: source.cardId,
+      }
+    case 'database':
+      return {
+        kind: 'database',
+        database: stripLocalPathsFromText(source.database),
+      }
+  }
+}
+
+/** Strip local filesystem paths (`repoPath`, `cwd`, `quarantinePath`, etc.) from a notification for Remote Web. */
+export function sanitizeNotificationForRemoteWeb(notification: AppNotification): RemoteWebAppNotification {
+  return {
+    id: notification.id,
+    kind: notification.kind,
+    ...(notification.category ? { category: notification.category } : {}),
+    title: stripLocalPathsFromText(notification.title),
+    body: stripLocalPathsFromText(notification.body),
+    ...(notification.context ? { context: stripLocalPathsFromText(notification.context) } : {}),
+    source: sanitizeNotificationSourceForRemoteWeb(notification.source),
+    createdAt: notification.createdAt,
+    read: notification.read,
+  }
+}
+
+/** Sanitize a `NotificationsChangedEvent` before broadcasting over Remote Web SSE. */
+export function sanitizeNotificationsChangedForRemoteWeb(
+  event: NotificationsChangedEvent,
+): RemoteWebNotificationsChangedEvent {
+  if (event.action === 'upsert') {
+    return {
+      action: 'upsert',
+      notification: sanitizeNotificationForRemoteWeb(event.notification),
+    }
+  }
+  return event
+}
+
 /** Sanitized SSE payload types emitted by `GET /api/events`. */
 export interface RemoteWebSseEventMap {
   'bots:list': {
@@ -552,6 +647,7 @@ export interface RemoteWebSseEventMap {
   'bots:workflows': RemoteWebWorkflowsChangedEvent
   'bots:settings': { messageCollapseMaxLines: number }
   'mcp:changed': { servers: RemoteWebMcpServerSummary[] }
+  'notifications:changed': RemoteWebNotificationsChangedEvent
 }
 
 /** Normalize a configured port number, falling back to `fallback` (default `8787`) when invalid. */

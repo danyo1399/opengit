@@ -77,6 +77,7 @@ import {
   type RemoteWebBotListResponse,
   type RemoteWebBotSummary,
   type RemoteWebExternalSkillSourceRecord,
+  type RemoteWebNotificationsListResponse,
   type RemoteWebPushDeviceStateResponse,
   type RemoteWebPushDeviceSummary,
   type RemoteWebPushPreferencesResponse,
@@ -1206,6 +1207,36 @@ export const remoteApi = {
       { method: 'POST', body: input },
     )
   },
+
+  async listNotifications(): Promise<RemoteWebNotificationsListResponse> {
+    return requestJson<RemoteWebNotificationsListResponse>('/api/notifications')
+  },
+
+  async markNotificationRead(id: string): Promise<{ ok: boolean; id: string; changed: boolean }> {
+    return requestJson<{ ok: boolean; id: string; changed: boolean }>(
+      `/api/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST' },
+    )
+  },
+
+  async markAllNotificationsRead(): Promise<{ ok: boolean; count: number }> {
+    return requestJson<{ ok: boolean; count: number }>('/api/notifications/read-all', {
+      method: 'POST',
+    })
+  },
+
+  async removeNotification(id: string): Promise<{ ok: boolean; id: string; removed: boolean }> {
+    return requestJson<{ ok: boolean; id: string; removed: boolean }>(
+      `/api/notifications/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async clearNotifications(): Promise<{ ok: boolean; count: number }> {
+    return requestJson<{ ok: boolean; count: number }>('/api/notifications', {
+      method: 'DELETE',
+    })
+  },
 }
 
 export interface EventStreamHandlers {
@@ -1229,6 +1260,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:workflows',
   'bots:settings',
   'mcp:changed',
+  'notifications:changed',
 ]
 
 /** Connect to `/api/events` with cookie auth and automatic reconnect detection. */

@@ -688,7 +688,7 @@ describe('Multi-device fan-out, 404/410 cleanup, and transient error isolation',
       decryptAes128GcmPayload(okReq.body, deviceKeys.d1.privateKey, deviceKeys.d1.auth).toString('utf8'),
     ) as Record<string, unknown>
     expect(decoded.botId).toBe('bot-a1b2c3d4e5')
-    expect(decoded.url).toBe('/b/bot-a1b2c3d4e5')
+    expect(decoded.url).toBe('/notifications/notif_multi')
     expect(decoded.tag).toBe('opengit-bot-notif:notif_multi')
     expect(String(decoded.title).length).toBeLessThanOrEqual(120)
     expect(String(decoded.body).length).toBeLessThanOrEqual(500)

@@ -1,5 +1,5 @@
 import type { MouseEvent } from 'react'
-import { BarChart3, BotMessageSquare, Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
+import { BarChart3, Bell, BotMessageSquare, Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
@@ -19,7 +19,7 @@ import { UpdateButton } from './UpdateButton'
 import { triggerUpdateAction } from '@renderer/state/actions/updater'
 import { IconButton } from '@renderer/ui/Button'
 
-type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' } | { kind: 'jobs' } | { kind: 'cli-sessions' } | { kind: 'bots-dashboard' } | { kind: 'workflows' } | { kind: 'database' }>
+type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' } | { kind: 'jobs' } | { kind: 'cli-sessions' } | { kind: 'bots-dashboard' } | { kind: 'workflows' } | { kind: 'database' } | { kind: 'notifications' }>
 
 /** The app's mark: a stylised branch. */
 export function AppLogo({ size = 24 }: { size?: number }) {
@@ -55,7 +55,9 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
                 ? 'CLI Sessions'
                 : tab.kind === 'workflows'
                   ? 'Workflows'
-                  : 'Activity log'
+                  : tab.kind === 'notifications'
+                    ? 'Notifications'
+                    : 'Activity log'
 
   const onContext = (event: MouseEvent) => {
     const closeItem: MenuItem = { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }
@@ -100,6 +102,8 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
         <SquareTerminal className="og-tab__icon" aria-hidden />
       ) : tab.kind === 'workflows' ? (
         <Workflow className="og-tab__icon" aria-hidden />
+      ) : tab.kind === 'notifications' ? (
+        <Bell className="og-tab__icon" aria-hidden />
       ) : (
         <span className="og-tab__dot" />
       )}

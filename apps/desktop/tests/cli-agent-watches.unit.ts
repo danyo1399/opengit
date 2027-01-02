@@ -460,11 +460,11 @@ describe('opengit.sqlite v11 -> v12 -> v13 migration for cli_agent_watches', () 
       .run('existing-stream', CLI_AGENT_STREAM_KIND, 1000)
     raw.close()
 
-    // Upgrade to current schema (v14).
+    // Upgrade to current schema (v15).
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(14)
-    expect(upgraded.getSchemaVersion()).toBe(14)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(15)
+    expect(upgraded.getSchemaVersion()).toBe(15)
 
     // Pre-existing v11 row survived intact.
     const stream = upgraded.rawDb
@@ -555,7 +555,7 @@ describe('opengit.sqlite v11 -> v12 -> v13 migration for cli_agent_watches', () 
 
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(14)
+    expect(upgraded.getSchemaVersion()).toBe(15)
 
     const existing = upgraded.rawDb
       .prepare('SELECT id, until_condition, status FROM cli_agent_watches ORDER BY id ASC')

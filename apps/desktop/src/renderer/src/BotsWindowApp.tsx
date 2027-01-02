@@ -151,7 +151,13 @@ export default function BotsWindowApp() {
   useAppEvent('workflows:changed', (payload) => useWorkflows.getState().receiveChanged(payload))
   useAppEvent('bots:navigate', (payload) => {
     if (payload.botId) {
-      void useBots.getState().openBot(payload.botId, payload.subView ? { subView: payload.subView } : undefined)
+      void useBots.getState().openBot(payload.botId, {
+        ...(payload.subView ? { subView: payload.subView } : {}),
+        ...(payload.messageId ? { messageId: payload.messageId } : {}),
+        ...(payload.notificationId ? { notificationId: payload.notificationId } : {}),
+        ...(payload.boardId ? { boardId: payload.boardId } : {}),
+        ...(payload.cardId ? { cardId: payload.cardId } : {}),
+      })
     }
   })
   useAppEvent('menu:action', ({ action }) => runBotsMenuAction(action))

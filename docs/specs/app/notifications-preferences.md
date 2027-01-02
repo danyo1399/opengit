@@ -3,7 +3,7 @@ status: implemented
 tags: ["#app", "#notifications", "#preferences", "#settings"]
 created: 2026-12-29
 updated: 2027-01-02
-related: [docs/specs/app/remote-web.md, docs/specs/system-notifications-default-off.md, docs/specs/completion-notification-suppression.md, docs/specs/bots/bots.md, docs/specs/bots/routines.md]
+related: [docs/specs/app/notifications-screen.md, docs/specs/app/remote-web.md, docs/specs/system-notifications-default-off.md, docs/specs/completion-notification-suppression.md, docs/specs/bots/bots.md, docs/specs/bots/routines.md]
 ---
 
 # Notifications preferences section
@@ -48,7 +48,7 @@ Grouping all notification settings into a single top-level **Preferences › Not
   - **Successful bot-to-bot & automated completions** (disabled by default): non-failing direct bot-to-bot completions, team-origin bot completions, non-routine system-origin bot wakes (such as team settle, background job, CLI agent watch, or team card watch/mention/reminder wakes), and non-failing bot-launched CLI agent completions;
   - **System warnings & errors** (always on, non-disableable): all failed Agent Chat runs, failed CLI agent runs or non-zero exits (user- or bot-launched), failed non-routine bot turns, failed manual routine runs, authoritative final scheduled routine failures, and all database recovery/degraded-mode alerts (both warning and error severity).
 - **FR-7** — Category classification must derive strictly from explicit event provenance metadata (never title or body text) and must gate eligibility centrally at notification creation before any Notification Bell entry, unread badge increment, OS notification, or `notify_user` Web Push dispatch occurs. Suppressing an ineligible category must never alter bot transcripts, durable `notify_user` transcript cards, bot unread badges/previews, routine run history, CLI agent session history, activity logs, or task state, and must preserve `notify_user` turn-settle deduplication so disabling explicit bot notifications does not trigger a fallback settle notification.
-- **FR-8** — Category eligibility must compose ahead of existing delivery controls without replacing them: active-engagement and 60-second quiet-window OS suppression, the `systemNotifications` master switch, active-visibility bot reply skipping, Remote Web push enrollment/per-call `push: false` opt-out, Notification Bell **Show all** read/unread filtering, and notification click navigation must remain intact for eligible notifications.
+- **FR-8** — Category eligibility must compose ahead of existing delivery controls without replacing them: active-engagement and 60-second quiet-window OS suppression, the `systemNotifications` master switch, active-visibility bot reply skipping, Remote Web push enrollment/per-call `push: false` opt-out, Notification Bell **Show all** read/unread filtering, and Notifications screen / deep-link routing (`docs/specs/app/notifications-screen.md`) must remain intact for eligible notifications.
 
 ## Technical requirements
 

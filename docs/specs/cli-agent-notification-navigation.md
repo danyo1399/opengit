@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agents", "#notifications", "#navigation", "#worktrees", "#ux"]
 created: 2026-12-20
-updated: 2026-12-20
-related: [docs/specs/global-agents-indicator.md, docs/specs/completion-notification-suppression.md, docs/specs/system-notifications-default-off.md]
+updated: 2027-01-02
+related: [docs/specs/global-agents-indicator.md, docs/specs/completion-notification-suppression.md, docs/specs/system-notifications-default-off.md, docs/specs/app/notifications-screen.md]
 ---
 
 # CLI agent notification navigation
@@ -24,12 +24,11 @@ Because CLI agent sessions and their worktree states are managed from the left p
 
 - Changing how built-in Agent Chat notifications open or altering the left panel when navigating to a built-in Agent Chat session.
 - Resetting the user's active filter or search query inside the `Agents` panel.
-- Automatically marking in-app notifications as read when clicked.
 
 ## Functional requirements
 
-- **FR-1** — Clicking a CLI agent notification in the notification bell popover must navigate to the agent's checkout, show and focus its CLI agent terminal, and switch the left panel to the `Agents` tab.
-- **FR-2** — Clicking an operating-system notification for a CLI agent must navigate to the agent's checkout, show and focus its CLI agent terminal, and switch the left panel to the `Agents` tab.
+- **FR-1** — Clicking a CLI agent notification in the notification bell popover must open the primary window's **Notifications** screen with that notification selected and marked read (`docs/specs/app/notifications-screen.md`), and clicking **Open source** inside its notification detail must navigate to the agent's checkout, show and focus its CLI agent terminal, and switch the left panel to the `Agents` tab.
+- **FR-2** — Clicking an operating-system notification for a CLI agent must focus or open the primary window on the **Notifications** screen with that notification selected and marked read (`docs/specs/app/notifications-screen.md`), where clicking **Open source** navigates to the agent's checkout, shows and focuses its CLI agent terminal, and switches the left panel to the `Agents` tab.
 - **FR-3** — Clicking a CLI agent row (whether running or needing attention) in the global agents indicator popover must navigate to the agent's checkout, show and focus its CLI agent terminal, and switch the left panel to the `Agents` tab.
 - **FR-4** — When navigating to a CLI agent from any of the surfaces in FR-1 through FR-3 while the left panel is collapsed (either manually collapsed or auto-collapsed over a file or diff view), the left panel must expand to display the `Agents` tab.
 - **FR-5** — Switching the left panel to the `Agents` tab on CLI agent navigation must work whether the target repository tab is already active, open in another tab, switched from a non-repository view (such as Launchpad), or newly opened for a linked worktree.
@@ -48,7 +47,7 @@ Because CLI agent sessions and their worktree states are managed from the left p
 ### Functional constraints
 
 - **C-1** — Navigation and left-panel state updates must operate entirely locally and offline.
-- **C-2** — Clicking an unread in-app notification must continue to leave it unread until explicitly marked read.
+- **C-2** — Clicking a notification in the Bell popover or via an OS notification opens the Notifications screen and marks that notification read; clicking **Open source** inside notification detail navigates to the CLI agent terminal without creating duplicate notifications.
 
 ### Technical constraints
 
@@ -59,8 +58,8 @@ Because CLI agent sessions and their worktree states are managed from the left p
 
 | Requirement | How it is shown |
 | --- | --- |
-| FR-1, FR-5, C-2 | Electron E2E test starting from the `List` left-panel tab and another view (Launchpad), clicking a CLI agent notification in the notification bell popover, and verifying the repo tab, terminal panel, and left-panel `Agents` view are shown while the notification remains unread |
-| FR-2, TR-2 | Unit test invoking OS-notification navigation by ID for a CLI agent and verifying the shared navigation action opens the terminal and switches the left panel to `Agents` |
+| FR-1, FR-5, C-2 | Electron E2E test starting from the `List` left-panel tab and another view (Launchpad), clicking a CLI agent notification in the notification bell popover to open the Notifications screen (marking it read), then clicking **Open source** and verifying the repo tab, terminal panel, and left-panel `Agents` view are shown |
+| FR-2, TR-2 | Unit and Electron E2E tests verifying OS-notification click opens the Notifications screen on the clicked CLI agent notification (marking it read) and **Open source** invokes the shared navigation action to open the terminal and switch the left panel to `Agents` |
 | FR-3, FR-5 | Electron E2E test switching to the `List` tab and Launchpad, clicking a CLI agent row in the global agents indicator popover, and verifying the repo tab, terminal panel, and left-panel `Agents` view are shown |
 | FR-4, FR-8 | Unit test and Electron E2E test verifying navigation expands both a manually collapsed left panel and a left panel auto-collapsed over a diff view, and that auto-collapse resumes on a subsequent diff after closing the view |
 | FR-6 | Unit test verifying closed-terminal fallback activates or opens the checkout, switches the left panel to `Agents`, and displays the closed-terminal info toast |

@@ -21,6 +21,7 @@ import {
   firstNonEmptyLine,
   formatSystemNotificationBody,
   isNotificationCategoryEnabled,
+  isValidNotificationId,
   type AppNotification,
   type NotificationCategory,
   type NotificationCategorySettings,
@@ -39,6 +40,15 @@ export interface BotNotificationServiceDeps {
   getNotificationCategories?: () => NotificationCategorySettings
   showSystemNotification: (input: SystemNotificationInput) => Promise<void>
   deliverToPrimaryBell: (notification: AppNotification) => boolean
+  /** Optional durable notification store recorder called before broadcast and OS dispatch. */
+  persistNotification?: (notification: AppNotification) => void
+  /**
+   * Optional authoritative lookup in durable storage consulted before flushing
+   * queued pending notifications to a newly ready primary window. Items that no
+   * longer exist in durable storage (deleted/cleared/pruned) are dropped, and
+   * surviving items use their latest persisted `read`/source state.
+   */
+  getPersistedNotification?: (id: string) => AppNotification | null
   now?: () => number
   randomId?: () => string
 }
@@ -60,20 +70,29 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
   const pendingForPrimary: AppNotification[] = []
 
   const emitNotification = (
-    input: Omit<AppNotification, 'id' | 'createdAt' | 'read'> & { category: NotificationCategory },
-    options: { failed: boolean; botId: string },
+    input: Omit<AppNotification, 'id' | 'createdAt' | 'read'> & {
+      id?: string
+      createdAt?: number
+      category: NotificationCategory
+    },
+    options: { failed: boolean; botId: string; systemBody?: string },
   ): void => {
     const categories = deps.getNotificationCategories?.() ?? DEFAULT_NOTIFICATION_CATEGORY_SETTINGS
     if (!isNotificationCategoryEnabled(input.category, categories)) {
       return
     }
-    const timestamp = now()
+    const timestamp =
+      typeof input.createdAt === 'number' && Number.isFinite(input.createdAt) ? Math.trunc(input.createdAt) : now()
+    const canonicalId = isValidNotificationId(input.id) ? input.id : randomId()
+    const { id: _ignoredId, createdAt: _ignoredCreatedAt, ...rest } = input
     const notification: AppNotification = {
-      ...input,
-      id: randomId(),
+      ...rest,
+      id: canonicalId,
       createdAt: timestamp,
       read: false,
     }
+    deps.persistNotification?.(notification)
+
     const delivered = deps.deliverToPrimaryBell(notification)
     if (!delivered) {
       pendingForPrimary.push(notification)
@@ -92,6 +111,10 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
     })
     if (suppressed) return
 
+    const systemNotificationBody = formatSystemNotificationBody({
+      context: notification.context,
+      body: options.systemBody ?? notification.body,
+    })
     void deps
       .isSystemNotificationsEnabled()
       .then((enabled) => {
@@ -99,7 +122,7 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
         return deps.showSystemNotification({
           id: notification.id,
           title: notification.title,
-          body: formatSystemNotificationBody(notification),
+          body: systemNotificationBody,
           source: notification.source,
         })
       })
@@ -125,17 +148,28 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
         const trimmedTitle = event.title?.trim() ?? ''
         const title = trimmedTitle || botName
         const context = trimmedTitle ? botName : 'Bot notification'
-        const body = firstNonEmptyLine(event.message, 240) || event.message.trim()
+        const fullBody = event.message.trim()
+        const conciseBody = firstNonEmptyLine(event.message, 240) || fullBody
+        const canonicalId = isValidNotificationId(event.notificationId) ? event.notificationId : undefined
+        const messageId =
+          typeof event.messageId === 'string' && event.messageId.trim() ? event.messageId.trim() : undefined
         emitNotification(
           {
+            ...(canonicalId ? { id: canonicalId } : {}),
+            ...(typeof event.at === 'number' && Number.isFinite(event.at) ? { createdAt: event.at } : {}),
             kind: 'bot-notification',
             category: 'bot-notification',
             title,
-            body,
+            body: fullBody || conciseBody,
             context,
-            source: { kind: 'bot', botId },
+            source: {
+              kind: 'bot',
+              botId,
+              ...(messageId ? { messageId } : {}),
+              ...(canonicalId ? { notificationId: canonicalId } : {}),
+            },
           },
-          { failed: false, botId },
+          { failed: false, botId, systemBody: conciseBody },
         )
         return
       }
@@ -172,7 +206,11 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
           title: completion.failed ? `${botName} failed` : `${botName} replied`,
           body: completion.body,
           context: senderLabel,
-          source: { kind: 'bot', botId },
+          source: {
+            kind: 'bot',
+            botId,
+            ...(completion.messageId ? { messageId: completion.messageId } : {}),
+          },
         },
         { failed: completion.failed, botId },
       )
@@ -204,6 +242,8 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
         : `Reminder (${offsetLabel}) — due ${payload.dueFormatted}`
       emitNotification(
         {
+          id: payload.notificationId,
+          createdAt: payload.firedAt,
           kind: 'team-card-reminder',
           category: 'team-card-reminder',
           title,
@@ -224,8 +264,17 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
       if (pendingForPrimary.length === 0) return
       const queued = pendingForPrimary.splice(0)
       for (const item of queued) {
-        if (!deps.deliverToPrimaryBell(item)) {
-          pendingForPrimary.push(item)
+        let toDeliver = item
+        if (deps.getPersistedNotification) {
+          const authoritative = deps.getPersistedNotification(item.id)
+          if (!authoritative) {
+            // Notification was deleted, cleared, or pruned while primary was closed: never resurrect it.
+            continue
+          }
+          toDeliver = authoritative
+        }
+        if (!deps.deliverToPrimaryBell(toDeliver)) {
+          pendingForPrimary.push(toDeliver)
         }
       }
     },

@@ -26,7 +26,7 @@ import type {
   BotsDatabaseDegradedInfo,
   CliBotTerminalStateEvent,
 } from './bots'
-import type { AppNotification, DatabaseAlert, NotificationCategorySettings } from './notifications'
+import type { AppNotification, DatabaseAlert, NotificationCategorySettings, NotificationsChangedEvent } from './notifications'
 import type { OpenBotsWindowOptions, PrimaryWindowNavigationTarget } from './botsWindow'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
@@ -1342,6 +1342,8 @@ export interface AppEvents {
   'notification:clicked': { id: string }
   /** Main process generated a bot notification for the primary window's Notification Bell. */
   'notification:bot': AppNotification
+  /** Durable profile notifications changed (upsert, read, read-all, remove, clear). */
+  'notifications:changed': NotificationsChangedEvent
   /** Main process requested the Bots window to navigate to a specific bot or sub-view. */
   'bots:navigate': OpenBotsWindowOptions
   /** Main process requested the primary window to navigate to an application view. */

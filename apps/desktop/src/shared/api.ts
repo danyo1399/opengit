@@ -325,7 +325,12 @@ import type {
   DatabaseTestResult,
   DiscoveredDatabaseFile,
 } from './database'
-import type { DatabaseAlert, SystemNotificationInput } from './notifications'
+import type {
+  AppNotification,
+  DatabaseAlert,
+  RecordAppNotificationInput,
+  SystemNotificationInput,
+} from './notifications'
 import type { BotsWindowPresenceUpdate, OpenBotsWindowOptions, PrimaryWindowNavigationTarget, WindowRole } from './botsWindow'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
@@ -1704,6 +1709,16 @@ export interface RemoteWebApi {
   removePushDevice(deviceId: string): Promise<RemoteWebPushDevicesListResult>
 }
 
+export interface NotificationsApi {
+  list(): Promise<AppNotification[]>
+  get(id: string): Promise<AppNotification | null>
+  record(input: RecordAppNotificationInput): Promise<AppNotification>
+  markRead(id: string): Promise<boolean>
+  markAllRead(): Promise<number>
+  remove(id: string): Promise<boolean>
+  clear(): Promise<number>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -1731,6 +1746,7 @@ export interface OpenGitApi {
   queues: QueuesApi
   jobs: JobsApi
   workflows: WorkflowsApi
+  notifications: NotificationsApi
 }
 
 /**

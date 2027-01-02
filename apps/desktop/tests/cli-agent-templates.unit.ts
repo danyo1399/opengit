@@ -702,8 +702,8 @@ describe('CLI Agent Templates — SQLite v13 -> v14 migration, CRUD, tri-state a
 
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(14)
-    expect(upgraded.getSchemaVersion()).toBe(14)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(15)
+    expect(upgraded.getSchemaVersion()).toBe(15)
     expect(
       upgraded.rawDb.prepare('SELECT stream_id FROM event_streams WHERE stream_id = ?').get('legacy-stream')?.stream_id,
     ).toBe('legacy-stream')

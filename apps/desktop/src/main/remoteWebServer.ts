@@ -85,6 +85,8 @@ import {
   sanitizeLibraryAttachmentForRemoteWeb,
   sanitizeManagedSkillForRemoteWeb,
   sanitizeMcpServersForWeb,
+  sanitizeNotificationForRemoteWeb,
+  sanitizeNotificationsChangedForRemoteWeb,
   sanitizeTranscriptForWeb,
   sanitizeTranscriptPageForWeb,
   sanitizeWorkflowDetailForWeb,
@@ -94,6 +96,7 @@ import {
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebGenerateKeyResult,
+  type RemoteWebNotificationsListResponse,
   type RemoteWebPushDeviceStateResponse,
   type RemoteWebPushDeviceSummary,
   type RemoteWebPushDevicesListResult,
@@ -118,11 +121,16 @@ import { safeRoutineTimezone } from '../shared/routines'
 import { MESSAGE_COLLAPSE_MAX_LINES, normalizeMessageCollapseMaxLines } from '../shared/messageCollapse'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
 import type { BotCardRecurrence } from '../shared/botCards'
-import type { NotificationCategorySettings } from '../shared/notifications'
+import {
+  isValidNotificationId,
+  unreadNotificationCount,
+  type NotificationCategorySettings,
+} from '../shared/notifications'
 import type { AiModelRef, ThemeId } from '../shared/types'
 import type { WorkflowRunRecord, WorkflowsApi } from '../shared/workflows'
 import { recordActivity, recordActivityError } from './activity'
 import { MAX_ATTACHMENTS } from './agentAttachments'
+import type { AppNotificationsService } from './appNotifications'
 import type { EventBus, Unsubscribe } from './events'
 import { mimeTypeForPath } from './liveServer'
 import { logger } from './log'
@@ -325,6 +333,8 @@ export interface CreateRemoteWebServerOptions {
   allowEphemeralPort?: boolean
   /** Optional profile-scoped Web Push service for device subscriptions and delivery. */
   webPush?: WebPushService
+  /** Optional durable profile notifications store for REST + SSE synchronization. */
+  notifications?: Pick<AppNotificationsService, 'list' | 'markRead' | 'markAllRead' | 'remove' | 'clear'>
   /** Read current profile notification category settings (for `/api/push/preferences`). */
   getNotificationCategories?: () => NotificationCategorySettings
   /** Persist updated profile notification category settings synced live with `settings.json`. */
@@ -945,6 +955,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           servers: sanitizeMcpServersForWeb(payload.servers),
         })
       }),
+      options.eventBus.subscribe('notifications.changed', (payload) => {
+        broadcastSse('notifications:changed', sanitizeNotificationsChangedForRemoteWeb(payload))
+      }),
     )
   }
 
@@ -1536,6 +1549,77 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         return
       }
       sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, PATCH' })
+      return
+    }
+
+    // 3d. Profile-wide durable notifications (REST + live SSE sync; local paths strictly stripped)
+    if (pathname === '/api/notifications') {
+      if (method === 'GET') {
+        const list = options.notifications ? options.notifications.list() : []
+        const sanitized = list.map(sanitizeNotificationForRemoteWeb)
+        const payload: RemoteWebNotificationsListResponse = {
+          notifications: sanitized,
+          unreadCount: unreadNotificationCount(list),
+        }
+        sendJson(res, 200, payload, responseHeaders)
+        return
+      }
+      if (method === 'DELETE') {
+        const count = options.notifications ? options.notifications.clear() : 0
+        sendJson(res, 200, { ok: true, count }, responseHeaders)
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, DELETE' })
+      return
+    }
+
+    if (pathname === '/api/notifications/read-all') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+        return
+      }
+      const count = options.notifications ? options.notifications.markAllRead() : 0
+      sendJson(res, 200, { ok: true, count }, responseHeaders)
+      return
+    }
+
+    const notifReadMatch = /^\/api\/notifications\/([^/]+)\/read$/.exec(pathname)
+    if (notifReadMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+        return
+      }
+      let notifId = ''
+      try {
+        notifId = decodeURIComponent(notifReadMatch[1]!)
+      } catch {
+        throw new HttpError(400, 'Invalid notification ID.')
+      }
+      if (!isValidNotificationId(notifId)) {
+        throw new HttpError(400, 'Invalid notification ID.')
+      }
+      const changed = options.notifications ? options.notifications.markRead(notifId) : false
+      sendJson(res, 200, { ok: true, id: notifId, changed }, responseHeaders)
+      return
+    }
+
+    const notifItemMatch = /^\/api\/notifications\/([^/]+)$/.exec(pathname)
+    if (notifItemMatch) {
+      if (method !== 'DELETE') {
+        sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+        return
+      }
+      let notifId = ''
+      try {
+        notifId = decodeURIComponent(notifItemMatch[1]!)
+      } catch {
+        throw new HttpError(400, 'Invalid notification ID.')
+      }
+      if (!isValidNotificationId(notifId)) {
+        throw new HttpError(400, 'Invalid notification ID.')
+      }
+      const removed = options.notifications ? options.notifications.remove(notifId) : false
+      sendJson(res, 200, { ok: true, id: notifId, removed }, responseHeaders)
       return
     }
 

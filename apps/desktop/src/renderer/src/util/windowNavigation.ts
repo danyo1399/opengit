@@ -69,6 +69,9 @@ export function applyPrimaryWindowNavigation(target: PrimaryWindowNavigationTarg
     case 'database':
       app.showDatabase()
       break
+    case 'notifications':
+      app.showNotifications(target.notificationId)
+      break
   }
 }
 

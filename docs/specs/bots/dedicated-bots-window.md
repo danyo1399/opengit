@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#bots", "#ux", "#navigation", "#notifications", "#profiles", "#menu"]
 created: 2026-12-30
-updated: 2026-12-31
-related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/bots/metrics-dashboard.md, docs/specs/bots/skill-library.md, docs/specs/commit-graph-pane-toggle.md, docs/specs/toolbar-right-menu-overflow.md, docs/specs/completion-notification-suppression.md, docs/specs/app/remote-web.md]
+updated: 2027-01-02
+related: [docs/specs/bots/bots.md, docs/specs/bots/cli-agent-backed-bots.md, docs/specs/bots/metrics-dashboard.md, docs/specs/bots/skill-library.md, docs/specs/commit-graph-pane-toggle.md, docs/specs/toolbar-right-menu-overflow.md, docs/specs/completion-notification-suppression.md, docs/specs/app/remote-web.md, docs/specs/app/notifications-screen.md]
 ---
 
 # Dedicated responsive Desktop Bots window
@@ -71,8 +71,8 @@ This specification moves the interactive Desktop Bots UI into a dedicated, singl
 
 - **FR-19** — The main process must track Bots-window open/focused state, active bot selection, and interaction recency alongside primary-window state so bot notifications continue to work even when the primary window is closed.
 - **FR-20** — Duplicate OS bot notifications must be suppressed only when the relevant bot is actively visible in the focused Bots window (or within the active engagement window as applicable); a bot selected in an unfocused or closed Bots window must not be treated as actively visible and must not suppress OS notifications.
-- **FR-21** — Clicking an OS bot notification must open or focus the Bots window and select the target bot (and sub-view when specified) without focusing or recreating the primary window.
-- **FR-22** — The in-app Notification Bell must remain exclusively in the primary window; activating an in-app bot or bots-database notification from the Bell must open or focus the Bots window and navigate to the target bot when applicable.
+- **FR-21** — Clicking an OS notification of any supported kind (including bot replies, `notify_user` alerts, team card reminders, and database alerts) must focus or recreate the primary window and route to the durable **Notifications** screen targeting that `notificationId`, marking it read when present (`docs/specs/app/notifications-screen.md`). Opening a bot or team-card source from notification detail (**Open source**) must open or focus the singleton Bots window on the target bot/team, jumping to and highlighting/auto-expanding the target `messageId`/`notificationId` or opening the target team board/card when available (opening disabled bots cleanly in their disabled state without enabling or waking them).
+- **FR-22** — The in-app Notification Bell must remain exclusively in the primary window; activating an in-app notification from the Bell must open the primary window's **Notifications** screen with that notification selected and marked read (with **View all** opening the Notifications screen), while **Open source** inside notification detail opens or focuses the Bots window on the target bot/team or bots-database view.
 
 ## Technical requirements
 
@@ -108,5 +108,5 @@ This specification moves the interactive Desktop Bots UI into a dedicated, singl
 | FR-7, FR-8, FR-9, FR-10, TR-6 | Unit tests for responsive layout derivation and shared sidebar width clamping/stepping, Electron E2E tests verifying wide resizable split, empty detail placeholder, Skill Library wide right-pane vs narrow full-width + Back, narrow single-column navigation, absence of legacy close button, and usable Bot ID copy row in Edit bot, plus Remote Web regression tests |
 | FR-11, FR-12 | Unit tests for commit-graph fill priority/hint and toolbar overflow, plus Electron E2E tests verifying absence of repo/Welcome Bots side panels and repo toolbar Bots button, and working tab-bar launcher (with busy/unread badge), Welcome launcher, Application/View menus, and Command Palette |
 | FR-15, FR-16, FR-17, FR-18 | Unit tests for focused-window menu routing classification and Electron E2E tests verifying overlay-first `Cmd/Ctrl+W` (dismissing lightbox/dialog/search/drawer before closing window), single-window menu/keyboard dispatch, profile-wide theme/zoom sync across both windows, and dialog parenting |
-| FR-19, FR-20, FR-21, FR-22 | Unit tests for bot visibility and OS notification suppression (focused vs unfocused vs closed) plus Electron E2E tests verifying OS bot notification delivery while primary is closed, suppression only when focused on the active bot, OS notification click focusing Bots without waking primary, and primary-only Notification Bell routing bot clicks to the Bots window |
+| FR-19, FR-20, FR-21, FR-22 | Unit tests for bot visibility and OS notification suppression (focused vs unfocused vs closed) plus Electron E2E tests verifying OS bot notification delivery while primary is closed, suppression only when focused on the active bot, OS notification clicks recreating/focusing primary on the Notifications screen with target selected and marked read, primary-only Notification Bell routing item clicks to the Notifications screen, and **Open source** focusing the Bots window on the target bot/message or team board/card |
 | TR-2, TR-3, TR-4, TR-8, C-1, C-2, C-3 | Code review confirming lean Bots renderer shell and unchanged preload/CSP/profile boundaries, passing workspace typecheck, unit test suite, migrated Desktop Bots and core E2E suites, and Remote Web regression checks |

@@ -247,6 +247,8 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const allBots = useBots((state) => state.bots)
   const degraded = useBots((state) => Boolean(state.degraded))
   const cardsRevision = useBots((state) => state.teamCardsRevisionByTeam[bot.id] ?? 0)
+  const pendingBoardTarget = useBots((state) => state.pendingBoardTarget)
+  const { consumePendingBoardTarget } = useBots.getState()
   const userTimezone = useApp((state) => state.settings.userContext.timezone)
   const timezone = safeRoutineTimezone(userTimezone)
 
@@ -508,8 +510,34 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   }, [boardDetail])
 
   useEffect(() => {
+    const initialTarget = consumePendingBoardTarget(bot.id)
+    if (initialTarget) {
+      void (async () => {
+        await loadBoardsAndSelected({ preferredBoardId: initialTarget.boardId ?? null })
+        if (initialTarget.cardId) {
+          setOpenCardId(initialTarget.cardId)
+          setCardTab('comments')
+          await loadCardDetailAndHistoryRef.current(initialTarget.cardId)
+        }
+      })()
+      return
+    }
     void loadBoardsAndSelected()
-  }, [loadBoardsAndSelected])
+  }, [bot.id, consumePendingBoardTarget, loadBoardsAndSelected])
+
+  useEffect(() => {
+    if (!pendingBoardTarget || pendingBoardTarget.teamId !== bot.id) return
+    const target = consumePendingBoardTarget(bot.id)
+    if (!target) return
+    void (async () => {
+      await loadBoardsAndSelectedRef.current({ preferredBoardId: target.boardId ?? null })
+      if (target.cardId) {
+        setOpenCardId(target.cardId)
+        setCardTab('comments')
+        await loadCardDetailAndHistoryRef.current(target.cardId)
+      }
+    })()
+  }, [pendingBoardTarget, bot.id, consumePendingBoardTarget])
 
   // Live refresh ONLY when `cardsRevision` actually advances (never on openCardId/toggle changes)
   useEffect(() => {

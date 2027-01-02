@@ -252,6 +252,8 @@ export function BoardsSubView({
   const allBots = useRemoteBots((state) => state.bots)
   const degraded = useRemoteBots((state) => Boolean(state.degraded))
   const cardsRevision = useRemoteBots((state) => state.teamCardsRevisionByTeam[bot.id] ?? 0)
+  const pendingBoardTarget = useRemoteBots((state) => state.pendingBoardTarget)
+  const { consumePendingBoardTarget } = useRemoteBots.getState()
   const profileTimezone = useRemoteBots((state) => state.profileTimezone)
   const timezone = safeRoutineTimezone(profileTimezone)
 
@@ -516,8 +518,34 @@ export function BoardsSubView({
   }, [boardDetail])
 
   useEffect(() => {
+    const initialTarget = consumePendingBoardTarget(bot.id)
+    if (initialTarget) {
+      void (async () => {
+        await loadBoardsAndSelected({ preferredBoardId: initialTarget.boardId ?? null })
+        if (initialTarget.cardId) {
+          setOpenCardId(initialTarget.cardId)
+          setCardTab('comments')
+          await loadCardDetailAndHistoryRef.current(initialTarget.cardId)
+        }
+      })()
+      return
+    }
     void loadBoardsAndSelected()
-  }, [loadBoardsAndSelected])
+  }, [bot.id, consumePendingBoardTarget, loadBoardsAndSelected])
+
+  useEffect(() => {
+    if (!pendingBoardTarget || pendingBoardTarget.teamId !== bot.id) return
+    const target = consumePendingBoardTarget(bot.id)
+    if (!target) return
+    void (async () => {
+      await loadBoardsAndSelectedRef.current({ preferredBoardId: target.boardId ?? null })
+      if (target.cardId) {
+        setOpenCardId(target.cardId)
+        setCardTab('comments')
+        await loadCardDetailAndHistoryRef.current(target.cardId)
+      }
+    })()
+  }, [pendingBoardTarget, bot.id, consumePendingBoardTarget])
 
   // Live refresh ONLY when `cardsRevision` actually advances (never on openCardId/toggle changes)
   useEffect(() => {

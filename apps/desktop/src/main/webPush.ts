@@ -405,7 +405,7 @@ export function buildNotificationPushPayload(input: DispatchPushNotificationInpu
   const rawTitle = input.title?.trim()
   const title = truncateText(rawTitle ? `${botName} · ${rawTitle}` : botName, PUSH_TITLE_MAX_CHARS)
   const body = truncateText(input.message || 'New notification', PUSH_BODY_MAX_CHARS)
-  const url = `/b/${encodeURIComponent(input.botId)}`
+  const url = `/notifications/${encodeURIComponent(input.notificationId)}`
   return {
     type: 'bot_notification',
     notificationId: input.notificationId,
@@ -434,7 +434,7 @@ export function buildTeamCardReminderPushPayload(
     `${input.boardName} › ${input.columnName} — ${offsetLabel} (due ${input.dueFormatted})`,
     PUSH_BODY_MAX_CHARS,
   )
-  const url = `/b/${encodeURIComponent(input.teamId)}`
+  const url = `/notifications/${encodeURIComponent(input.notificationId)}`
   return {
     type: 'team_card_reminder',
     notificationId: input.notificationId,

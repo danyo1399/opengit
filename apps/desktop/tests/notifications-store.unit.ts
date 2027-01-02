@@ -418,12 +418,20 @@ describe('notificationsStore engagement suppression', () => {
       // 2. Clicking / navigating routes to openBotsWindow with the target botId without auto-marking read.
       const latest = useNotifications.getState().items[0]
       await navigateToNotification(latest)
-      expect(openBotsWindowMock).toHaveBeenCalledWith({ botId: 'bot-alpha' })
+      expect(openBotsWindowMock).toHaveBeenCalledWith({
+        botId: 'bot-alpha',
+        subView: 'chat',
+        notificationId: 'main-bot-notif-1',
+      })
       expect(useNotifications.getState().items[0].read).toBe(false)
 
       openBotsWindowMock.mockClear()
       await navigateToNotificationById(latest.id)
-      expect(openBotsWindowMock).toHaveBeenCalledWith({ botId: 'bot-alpha' })
+      expect(openBotsWindowMock).toHaveBeenCalledWith({
+        botId: 'bot-alpha',
+        subView: 'chat',
+        notificationId: 'main-bot-notif-1',
+      })
 
       // 3. Bot-scoped database alert routes to openBotsWindow().
       openBotsWindowMock.mockClear()
@@ -866,5 +874,63 @@ describe('notificationsStore engagement suppression', () => {
     } finally {
       useBots.setState({ activeBotId: null, bots: [] })
     }
+  })
+
+  test('receiveExternal and receiveChanged never revert read:true back to read:false and never resurrect removed or cleared notifications', () => {
+    const baseNotif = {
+      id: 'notif_stale_read_guard',
+      kind: 'bot-notification' as const,
+      category: 'bot-notification' as const,
+      title: 'Alert',
+      body: 'Check deployment',
+      context: 'Ops Bot',
+      source: { kind: 'bot' as const, botId: 'bot-1', notificationId: 'notif_stale_read_guard' },
+      createdAt: Date.now(),
+      read: false,
+    }
+
+    // 1. Hydrate/receive notification, mark it read (simulating cold-start OS click or Remote Web sync),
+    // then receive a stale pending flush with read: false -> MUST stay read: true (while still merging messageId).
+    useNotifications.getState().receiveExternal(baseNotif)
+    useNotifications.getState().markRead(baseNotif.id)
+    expect(useNotifications.getState().items[0]?.read).toBe(true)
+
+    useNotifications.getState().receiveExternal({
+      ...baseNotif,
+      read: false,
+      source: { kind: 'bot', botId: 'bot-1', messageId: '55', notificationId: 'notif_stale_read_guard' },
+    })
+    expect(useNotifications.getState().items).toHaveLength(1)
+    expect(useNotifications.getState().items[0]?.read).toBe(true)
+    expect(useNotifications.getState().items[0]?.source).toEqual({
+      kind: 'bot',
+      botId: 'bot-1',
+      messageId: '55',
+      notificationId: 'notif_stale_read_guard',
+    })
+
+    // Authoritative upsert arriving while read:true also preserves monotonic read:true.
+    useNotifications.getState().receiveChanged({
+      action: 'upsert',
+      notification: { ...baseNotif, read: false },
+    })
+    expect(useNotifications.getState().items[0]?.read).toBe(true)
+
+    // 2. Removing a notification (locally or via live sync) prevents stale receiveExternal from resurrecting it.
+    useNotifications.getState().remove(baseNotif.id)
+    expect(useNotifications.getState().items).toHaveLength(0)
+
+    useNotifications.getState().receiveExternal(baseNotif)
+    expect(useNotifications.getState().items).toHaveLength(0)
+
+    // 3. Clearing notifications prevents stale receiveExternal of cleared IDs from resurrecting them.
+    const second = { ...baseNotif, id: 'notif_cleared_guard' }
+    useNotifications.getState().receiveExternal(second)
+    expect(useNotifications.getState().items).toHaveLength(1)
+    useNotifications.getState().clear()
+    expect(useNotifications.getState().items).toHaveLength(0)
+
+    useNotifications.getState().receiveExternal(second)
+    expect(useNotifications.getState().items).toHaveLength(0)
   })
 })
