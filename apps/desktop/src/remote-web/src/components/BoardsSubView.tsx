@@ -27,6 +27,7 @@ import {
   Eye,
   Kanban,
   LoaderCircle,
+  Megaphone,
   MessageSquare,
   Pencil,
   Plus,
@@ -42,6 +43,8 @@ import {
   cardDetailToEditDraft,
   formatBotMessageTime,
   pickDefaultBoardLabelColor,
+  projectTeamCardMention,
+  projectTeamMessageText,
   reconcileCardDetailRefresh,
   resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
@@ -53,6 +56,7 @@ import {
   type BotTeamCardHistoryPage,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardMention,
   type ProjectedTeamCardWatcher,
 } from '@shared/bots'
 import type { RemoteWebBotSummary } from '@shared/remoteWeb'
@@ -146,6 +150,29 @@ function WatcherPill({ watcher }: { watcher: ProjectedTeamCardWatcher }) {
   )
 }
 
+function CommentMentionChip({ mention }: { mention: ProjectedTeamCardMention }) {
+  const label = mention.deleted ? `${mention.displayName} (deleted)` : mention.mention
+  return (
+    <span
+      className={cx(
+        'rw-cards-comment__mention-chip',
+        mention.deleted && 'rw-cards-comment__mention-chip--deleted',
+      )}
+      data-testid="card-comment-mention"
+      data-bot-id={mention.botId}
+      data-slug={mention.slug ?? ''}
+      data-deleted={mention.deleted ? 'true' : 'false'}
+      title={
+        mention.deleted
+          ? `${mention.displayName} (deleted)`
+          : `${mention.displayName} (${mention.mention})`
+      }
+    >
+      {label}
+    </span>
+  )
+}
+
 export function BoardsSubView({
   bot,
   onBack,
@@ -163,6 +190,10 @@ export function BoardsSubView({
         .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
         .sort((a, b) => (a.id === bot.id ? -1 : b.id === bot.id ? 1 : a.name.localeCompare(b.name))),
     [allBots, bot.id],
+  )
+  const currentNameById = useMemo(
+    () => new Map<string, string>(teamMembers.map((m) => [m.id, m.name])),
+    [teamMembers],
   )
 
   const [boards, setBoards] = useState<BotTeamBoardSummary[]>([])
@@ -231,6 +262,7 @@ export function BoardsSubView({
   // Comments & History
   const [cardTab, setCardTab] = useState<'comments' | 'history'>('comments')
   const [commentDraft, setCommentDraft] = useState('')
+  const [commentError, setCommentError] = useState<string | null>(null)
   const [commentSaving, setCommentSaving] = useState(false)
   const [cardHistory, setCardHistory] = useState<BotTeamCardHistoryPage | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -733,6 +765,7 @@ export function BoardsSubView({
     setRemoteChangedWhileEditing(false)
     setCardTab('comments')
     setCommentDraft('')
+    setCommentError(null)
     setRestoreTargetColId(boardDetail?.columns[0]?.id ?? '')
     void loadCardDetailAndHistory(cardId)
   }
@@ -930,16 +963,18 @@ export function BoardsSubView({
     const body = commentDraft.trim()
     if (!body) return
     setCommentSaving(true)
+    setCommentError(null)
     setActionError(null)
     try {
       const res = await remoteApi.addTeamCardComment(bot.id, cardDetail.id, { body })
       setCardDetail(res.card)
       setCommentDraft('')
+      setCommentError(null)
       const hist = await remoteApi.getTeamCardHistory(bot.id, res.card.id, { limit: 50 })
       setCardHistory(hist)
       await loadBoardsAndSelected({ preferredBoardId: res.card.boardId, silent: true })
     } catch (err) {
-      setActionError(formatError(err))
+      setCommentError(formatError(err))
     } finally {
       setCommentSaving(false)
     }
@@ -2115,6 +2150,21 @@ export function BoardsSubView({
                               : c.author.deleted
                                 ? `${c.author.displayName} (deleted)`
                                 : `${c.author.mention ?? c.author.displayName}`
+                          const commentMentions = Array.isArray(c.mentions) ? c.mentions : []
+                          const projectedMentions =
+                            currentNameById.size > 0
+                              ? commentMentions.map((m) =>
+                                  projectTeamCardMention(
+                                    { botId: m.botId, nameAtSend: m.nameAtSend },
+                                    currentNameById,
+                                  ),
+                                )
+                              : commentMentions
+                          const projectedSource =
+                            currentNameById.size > 0 && commentMentions.length > 0
+                              ? projectTeamMessageText(c.body, commentMentions, currentNameById)
+                              : (c.projectedBody ?? c.body)
+                          const hasMentionsSlot = Boolean(c.mentionAll || projectedMentions.length > 0)
                           return (
                             <li key={c.id} className="rw-cards-comment" data-testid="card-comment-item">
                               <div className="rw-cards-comment__head">
@@ -2130,8 +2180,29 @@ export function BoardsSubView({
                                   {formatBotMessageTime(c.createdAt)}
                                 </span>
                               </div>
+                              {hasMentionsSlot && (
+                                <div
+                                  className="rw-cards-comment__mentions"
+                                  data-testid="card-comment-mentions"
+                                  data-mention-all={c.mentionAll ? 'true' : 'false'}
+                                >
+                                  {c.mentionAll && (
+                                    <span
+                                      className="rw-cards-comment__broadcast-badge"
+                                      data-testid="card-comment-broadcast-badge"
+                                      title="Mentioned all active team bots"
+                                    >
+                                      <Megaphone className="rw-icon-2xs" aria-hidden />
+                                      <span>@all</span>
+                                    </span>
+                                  )}
+                                  {projectedMentions.map((m) => (
+                                    <CommentMentionChip key={m.botId} mention={m} />
+                                  ))}
+                                </div>
+                              )}
                               <div className="rw-cards-comment__body">
-                                <MarkdownContent source={c.body} />
+                                <MarkdownContent source={projectedSource} />
                               </div>
                             </li>
                           )
@@ -2144,15 +2215,33 @@ export function BoardsSubView({
                       onSubmit={(e) => void handleAddComment(e)}
                     >
                       <textarea
-                        className="rw-textarea"
-                        placeholder="Write a comment (Markdown supported)…"
+                        className={cx('rw-textarea', commentError && 'rw-cards-textarea--invalid')}
+                        placeholder="Write a comment (Markdown supported; use @<slug> or @all to mention teammates)…"
                         aria-label="Add comment"
+                        aria-invalid={commentError ? true : undefined}
+                        aria-describedby={commentError ? 'rw-cards-comment-error' : undefined}
                         disabled={degraded}
                         value={commentDraft}
-                        onChange={(e) => setCommentDraft(e.target.value)}
+                        onChange={(e) => {
+                          setCommentDraft(e.target.value)
+                          if (commentError) setCommentError(null)
+                        }}
                         data-testid="card-comment-input"
                       />
+                      {commentError && (
+                        <p
+                          id="rw-cards-comment-error"
+                          className="rw-cards-comment-error"
+                          role="alert"
+                          data-testid="card-comment-error"
+                        >
+                          {commentError}
+                        </p>
+                      )}
                       <div className="rw-cards-comment-form__foot">
+                        <span className="rw-cards-comment-form__hint">
+                          Use <code>@&lt;slug&gt;</code> or <code>@all</code> to notify teammates; wrap literal <code>@tokens</code> in backticks.
+                        </span>
                         <button
                           type="submit"
                           className="rw-btn rw-btn--primary rw-btn--sm"

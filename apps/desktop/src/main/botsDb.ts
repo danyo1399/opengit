@@ -434,7 +434,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 41
+export const BOTS_SCHEMA_VERSION = 42
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -4396,6 +4396,23 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_bot_team_card_notifications_team_recipient
           ON bot_team_card_notifications(team_id, recipient_bot_id, status);
       `)
+    },
+  },
+  {
+    version: 42,
+    description:
+      'Add canonical mentions_json and mention_all columns to bot_team_card_comments for shared team @mentions',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_team_card_comments', 'mentions_json')) {
+        db.exec(
+          `ALTER TABLE bot_team_card_comments ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';`,
+        )
+      }
+      if (!hasColumn(db, 'bot_team_card_comments', 'mention_all')) {
+        db.exec(
+          `ALTER TABLE bot_team_card_comments ADD COLUMN mention_all INTEGER NOT NULL DEFAULT 0;`,
+        )
+      }
     },
   },
 ]

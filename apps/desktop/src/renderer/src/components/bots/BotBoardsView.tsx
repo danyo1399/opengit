@@ -27,6 +27,7 @@ import {
   Eye,
   Kanban,
   LoaderCircle,
+  Megaphone,
   MessageSquare,
   Pencil,
   Plus,
@@ -42,6 +43,8 @@ import {
   cardDetailToEditDraft,
   formatBotMessageTime,
   pickDefaultBoardLabelColor,
+  projectTeamCardMention,
+  projectTeamMessageText,
   reconcileCardDetailRefresh,
   resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
@@ -54,6 +57,7 @@ import {
   type BotTeamCardHistoryPage,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardMention,
   type ProjectedTeamCardWatcher,
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
@@ -146,6 +150,29 @@ function WatcherPill({ watcher }: { watcher: ProjectedTeamCardWatcher }) {
   )
 }
 
+function CommentMentionChip({ mention }: { mention: ProjectedTeamCardMention }) {
+  const label = mention.deleted ? `${mention.displayName} (deleted)` : mention.mention
+  return (
+    <span
+      className={cx(
+        'og-cards-comment__mention-chip',
+        mention.deleted && 'og-cards-comment__mention-chip--deleted',
+      )}
+      data-testid="card-comment-mention"
+      data-bot-id={mention.botId}
+      data-slug={mention.slug ?? ''}
+      data-deleted={mention.deleted ? 'true' : 'false'}
+      title={
+        mention.deleted
+          ? `${mention.displayName} (deleted)`
+          : `${mention.displayName} (${mention.mention})`
+      }
+    >
+      {label}
+    </span>
+  )
+}
+
 export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => void }) {
   const allBots = useBots((state) => state.bots)
   const degraded = useBots((state) => Boolean(state.degraded))
@@ -157,6 +184,10 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
         .sort((a, b) => (a.id === bot.id ? -1 : b.id === bot.id ? 1 : a.name.localeCompare(b.name))),
     [allBots, bot.id],
+  )
+  const currentNameById = useMemo(
+    () => new Map<string, string>(teamMembers.map((m) => [m.id, m.name])),
+    [teamMembers],
   )
 
   const [boards, setBoards] = useState<BotTeamBoardSummary[]>([])
@@ -223,6 +254,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   // Comments & History inside Card Detail
   const [cardTab, setCardTab] = useState<'comments' | 'history'>('comments')
   const [commentDraft, setCommentDraft] = useState('')
+  const [commentError, setCommentError] = useState<string | null>(null)
   const [commentSaving, setCommentSaving] = useState(false)
   const [cardHistory, setCardHistory] = useState<BotTeamCardHistoryPage | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -722,6 +754,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     setRemoteChangedWhileEditing(false)
     setCardTab('comments')
     setCommentDraft('')
+    setCommentError(null)
     setRestoreTargetColId(boardDetail?.columns[0]?.id ?? '')
     void loadCardDetailAndHistory(cardId)
   }
@@ -905,17 +938,19 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     const body = commentDraft.trim()
     if (!body) return
     setCommentSaving(true)
+    setCommentError(null)
     try {
       const res = await api.bots.addTeamCardComment(bot.id, cardDetail.id, {
         body,
       })
       setCardDetail(res.card)
       setCommentDraft('')
+      setCommentError(null)
       const hist = await api.bots.getTeamCardHistory(bot.id, res.card.id, { limit: 50 })
       setCardHistory(hist)
       await loadBoardsAndSelected({ preferredBoardId: res.card.boardId, silent: true })
     } catch (err) {
-      toast('error', errorMessage(err))
+      setCommentError(errorMessage(err))
     } finally {
       setCommentSaving(false)
     }
@@ -2084,6 +2119,21 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                               : c.author.deleted
                                 ? `${c.author.displayName} (deleted)`
                                 : `${c.author.mention ?? c.author.displayName}`
+                          const commentMentions = Array.isArray(c.mentions) ? c.mentions : []
+                          const projectedMentions =
+                            currentNameById.size > 0
+                              ? commentMentions.map((m) =>
+                                  projectTeamCardMention(
+                                    { botId: m.botId, nameAtSend: m.nameAtSend },
+                                    currentNameById,
+                                  ),
+                                )
+                              : commentMentions
+                          const projectedSource =
+                            currentNameById.size > 0 && commentMentions.length > 0
+                              ? projectTeamMessageText(c.body, commentMentions, currentNameById)
+                              : (c.projectedBody ?? c.body)
+                          const hasMentionsSlot = Boolean(c.mentionAll || projectedMentions.length > 0)
                           return (
                             <li key={c.id} className="og-cards-comment" data-testid="card-comment-item">
                               <div className="og-cards-comment__head">
@@ -2099,9 +2149,30 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                                   {formatBotMessageTime(c.createdAt)}
                                 </span>
                               </div>
+                              {hasMentionsSlot && (
+                                <div
+                                  className="og-cards-comment__mentions"
+                                  data-testid="card-comment-mentions"
+                                  data-mention-all={c.mentionAll ? 'true' : 'false'}
+                                >
+                                  {c.mentionAll && (
+                                    <span
+                                      className="og-cards-comment__broadcast-badge"
+                                      data-testid="card-comment-broadcast-badge"
+                                      title="Mentioned all active team bots"
+                                    >
+                                      <Megaphone className="og-cards-icon-xs" aria-hidden />
+                                      <span>@all</span>
+                                    </span>
+                                  )}
+                                  {projectedMentions.map((m) => (
+                                    <CommentMentionChip key={m.botId} mention={m} />
+                                  ))}
+                                </div>
+                              )}
                               <div className="og-cards-comment__body">
                                 <MarkdownView
-                                  source={c.body}
+                                  source={projectedSource}
                                   path=""
                                   repoPath={bot.homeDir}
                                   onOpenFile={(rel) =>
@@ -2123,15 +2194,36 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                       onSubmit={(e) => void handleAddComment(e)}
                     >
                       <textarea
-                        className="og-textarea og-cards-textarea og-cards-textarea--comment"
-                        placeholder="Write a comment (Markdown supported)…"
+                        className={cx(
+                          'og-textarea og-cards-textarea og-cards-textarea--comment',
+                          commentError && 'og-cards-textarea--invalid',
+                        )}
+                        placeholder="Write a comment (Markdown supported; use @<slug> or @all to mention teammates)…"
                         aria-label="Add comment"
+                        aria-invalid={commentError ? true : undefined}
+                        aria-describedby={commentError ? 'og-cards-comment-error' : undefined}
                         disabled={degraded}
                         value={commentDraft}
-                        onChange={(e) => setCommentDraft(e.target.value)}
+                        onChange={(e) => {
+                          setCommentDraft(e.target.value)
+                          if (commentError) setCommentError(null)
+                        }}
                         data-testid="card-comment-input"
                       />
+                      {commentError && (
+                        <p
+                          id="og-cards-comment-error"
+                          className="og-cards-comment-error"
+                          role="alert"
+                          data-testid="card-comment-error"
+                        >
+                          {commentError}
+                        </p>
+                      )}
                       <div className="og-cards-comment-form__foot">
+                        <span className="og-cards-comment-form__hint">
+                          Use <code>@&lt;slug&gt;</code> or <code>@all</code> to notify teammates; wrap literal <code>@tokens</code> in backticks.
+                        </span>
                         <Button
                           type="submit"
                           size="sm"

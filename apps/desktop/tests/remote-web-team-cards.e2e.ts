@@ -544,6 +544,94 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
         )
         .toBe(0)
 
+      // 5g. Card comment @mentions (#247): REST validation, inline composer error, @<slug> & @all chips,
+      // rename-safe projection preserving inline code, live SSE sync, deleted-member fallback, and strict CSP
+      const badMentionRest = await restCall(
+        'POST',
+        `/api/bots/${leader.id}/cards/${syncCardId}/comments`,
+        { body: 'Ping @unknown-ghost' },
+      )
+      expect(badMentionRest.status).toBe(400)
+
+      const canonicalIdRest = await restCall(
+        'POST',
+        `/api/bots/${leader.id}/cards/${syncCardId}/comments`,
+        { body: 'Ping @sub-worker-rw' },
+      )
+      expect(canonicalIdRest.status).toBe(400)
+      expect(String(canonicalIdRest.json.error ?? '')).toContain('@rw-worker')
+
+      await page
+        .getByTestId('boards-card')
+        .filter({ hasText: 'Verify SSE live sync' })
+        .getByTestId('boards-card-open-btn')
+        .click()
+      const rwMentionDialog = page.getByTestId('card-detail-dialog')
+      await rwMentionDialog.waitFor()
+
+      // Inline composer validation error on invalid mention preserves draft and appends zero comments
+      await rwMentionDialog.getByTestId('card-comment-input').fill('Check @ghost-user')
+      await rwMentionDialog.getByTestId('card-comment-submit').click()
+      await rwMentionDialog
+        .getByTestId('card-comment-error')
+        .filter({ hasText: /Unknown team member/i })
+        .waitFor()
+      expect(await rwMentionDialog.getByTestId('card-comment-input').inputValue()).toBe(
+        'Check @ghost-user',
+      )
+
+      // Post valid @rw-worker mention with inline code span preserved
+      await rwMentionDialog
+        .getByTestId('card-comment-input')
+        .fill('Please check @rw-worker and keep `@rw-worker` literal.')
+      await rwMentionDialog.getByTestId('card-comment-submit').click()
+      const rwMentionComment = rwMentionDialog
+        .getByTestId('card-comment-item')
+        .filter({ hasText: 'Please check' })
+      await rwMentionComment.waitFor()
+      await rwMentionComment
+        .getByTestId('card-comment-mention')
+        .filter({ hasText: '@rw-worker' })
+        .waitFor()
+      expect(
+        await rwMentionComment.locator('code').filter({ hasText: '@rw-worker' }).count(),
+      ).toBe(1)
+
+      // Live rename RW Worker -> RW Specialist via backend updates chip & projected text while keeping code span untouched!
+      await botsMgr.api.update('sub-worker-rw', { name: 'RW Specialist' })
+      await rwMentionComment
+        .getByTestId('card-comment-mention')
+        .filter({ hasText: '@rw-specialist' })
+        .waitFor({ timeout: 10_000 })
+      await rwMentionComment
+        .locator('.rw-cards-comment__body')
+        .filter({ hasText: '@rw-specialist' })
+        .waitFor()
+      expect(
+        await rwMentionComment.locator('code').filter({ hasText: '@rw-worker' }).count(),
+      ).toBe(1)
+
+      // Live SSE sync for @all broadcast comment from backend
+      await botsMgr.api.addTeamCardComment(leader.id, syncCardId!, {
+        body: 'Broadcast @all review ready.',
+      })
+      const broadcastComment = rwMentionDialog
+        .getByTestId('card-comment-item')
+        .filter({ hasText: 'Broadcast @all' })
+      await broadcastComment.waitFor({ timeout: 10_000 })
+      await broadcastComment
+        .getByTestId('card-comment-broadcast-badge')
+        .filter({ hasText: '@all' })
+        .waitFor()
+      await broadcastComment
+        .getByTestId('card-comment-mention')
+        .filter({ hasText: '@rw-specialist' })
+        .waitFor()
+
+      // Restore original name for sub-bot navigation check below
+      await botsMgr.api.update('sub-worker-rw', { name: 'RW Worker' })
+      await rwMentionDialog.getByTestId('card-detail-close-btn').click()
+
       expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
 
       // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)

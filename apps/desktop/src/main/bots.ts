@@ -301,11 +301,13 @@ import {
   type CliAgentWatchWakeItem,
 } from '../shared/cliAgentWatches'
 import {
+  TEAM_CARD_MENTION_ORIGIN_SOURCE,
   TEAM_CARD_WATCH_ORIGIN_SOURCE,
   compareBinaryString,
-  formatTeamCardWatchOriginLabel,
+  formatTeamCardWakeOriginLabel,
   formatTeamCardWatchWakeMessage,
   mergeCardNotificationReasons,
+  resolveTeamCardWakeMeta,
   selectStrictestChainMeta,
   type BotTeamCardWakeItem,
 } from '../shared/botCards'
@@ -4520,6 +4522,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       fallbackTrigger = 'cli_agent_watch'
       const firstWatch = item.cliAgentWatchEvents?.[0]
       if (firstWatch) fallbackRef = `watch:${firstWatch.watchId}/agent:${firstWatch.cliAgentId}`
+    } else if (item.kind === 'team-card-mention' || origin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE) {
+      fallbackCause = 'team_card_mention'
+      fallbackTrigger = 'team_card_mention'
+      const firstCardEvent = item.teamCardWatchEvents?.[0]
+      if (firstCardEvent) {
+        fallbackRef = `card:${firstCardEvent.cardId}/evt:${firstCardEvent.teamEventSeq ?? firstCardEvent.sourceKey}`
+      }
     } else if (item.kind === 'team-card-watch' || origin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE) {
       fallbackCause = 'team_card_watch'
       fallbackTrigger = 'team_card_watch'
@@ -8105,7 +8114,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       .filter(
         (msg) =>
           isBotInboxItem(msg.payload) &&
-          msg.payload.kind === 'team-card-watch' &&
+          (msg.payload.kind === 'team-card-watch' ||
+            msg.payload.kind === 'team-card-mention' ||
+            (msg.payload.kind as string) === 'team-card-reminder') &&
           Array.isArray(msg.payload.teamCardWatchEvents),
       )
 
@@ -8121,10 +8132,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         const merged = mergeTeamCardWakeItems(current.payload.teamCardWatchEvents, items)
         if (merged.length === 0) return null
+        const wakeMeta = resolveTeamCardWakeMeta(merged)
         const origin: MessageOrigin = {
           kind: 'system',
-          source: TEAM_CARD_WATCH_ORIGIN_SOURCE,
-          label: formatTeamCardWatchOriginLabel(merged),
+          source: wakeMeta.originSource,
+          label: formatTeamCardWakeOriginLabel(merged),
           teamId: merged[0].teamId,
         }
         const text = formatTeamCardWatchWakeMessage(merged)
@@ -8133,10 +8145,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ...merged.map((m) => m.chain),
         ])
         const mergedLineage =
-          current.payload.lineage ?? merged.find((item) => item.lineage)?.lineage
+          merged.find((item) => item.reasons.includes('mention') && item.lineage)?.lineage ??
+          current.payload.lineage ??
+          merged.find((item) => item.lineage)?.lineage
         return {
           payload: {
             ...current.payload,
+            kind: wakeMeta.inboxKind,
             origin,
             text,
             teamCardWatchEvents: merged,
@@ -8145,7 +8160,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               ? {
                   lineage: {
                     ...mergedLineage,
-                    causeKind: 'team_card_watch',
+                    causeKind: wakeMeta.causeKind,
                     causeRef: sanitizeCauseRef(buildTeamCardWakeCauseRef(merged)),
                   },
                 }
@@ -8246,19 +8261,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           continue
         }
 
+        const wakeMeta = resolveTeamCardWakeMeta(items)
         const origin: MessageOrigin = {
           kind: 'system',
-          source: TEAM_CARD_WATCH_ORIGIN_SOURCE,
-          label: formatTeamCardWatchOriginLabel(items),
+          source: wakeMeta.originSource,
+          label: formatTeamCardWakeOriginLabel(items),
           teamId: items[0].teamId,
         }
         const text = formatTeamCardWatchWakeMessage(items)
         const strictestChain = selectStrictestChainMeta(items.map((item) => item.chain))
-        const primaryLineage = items.find((item) => item.lineage)?.lineage
+        const primaryLineage =
+          items.find((item) => item.reasons.includes('mention') && item.lineage)?.lineage ??
+          items.find((item) => item.lineage)?.lineage
         const wakeLineage: BotQueuedLineage | undefined = primaryLineage
           ? {
               ...primaryLineage,
-              causeKind: 'team_card_watch',
+              causeKind: wakeMeta.causeKind,
               causeRef: sanitizeCauseRef(buildTeamCardWakeCauseRef(items)),
             }
           : undefined
@@ -8266,7 +8284,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const inboxItem: BotInboxItem = {
           version: BOT_INBOX_PAYLOAD_VERSION,
           botId: trimmedBotId,
-          kind: 'team-card-watch',
+          kind: wakeMeta.inboxKind,
           text,
           origin,
           teamCardWatchEvents: items,
@@ -10800,7 +10818,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.activeOrigin?.kind === 'system' &&
         (session.activeOrigin.source === 'routine' ||
           session.activeOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE ||
-          session.activeOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE)
+          session.activeOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE ||
+          session.activeOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE)
       const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
       const deliveredExternal = delivered.item.origin?.kind === 'bot' || delivered.item.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
@@ -10932,7 +10951,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const isWatchOrigin =
         settledOrigin?.kind === 'system' && settledOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE
       const isTeamCardWatchOrigin =
-        settledOrigin?.kind === 'system' && settledOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE
+        settledOrigin?.kind === 'system' &&
+        (settledOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE ||
+          settledOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE)
       if (
         (settledOrigin?.kind === 'bot' ||
           (settledOrigin?.kind === 'system' && !isRoutineOrigin && !isWatchOrigin && !isTeamCardWatchOrigin)) &&

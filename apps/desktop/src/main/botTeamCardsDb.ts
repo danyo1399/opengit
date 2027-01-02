@@ -31,7 +31,9 @@ import {
   pickDefaultBoardLabelColor,
   projectTeamCardActor,
   projectTeamCardAssignee,
+  projectTeamCardMention,
   replayTeamCardEvents,
+  resolveTeamCardWakeMeta,
   type BotCardColorToken,
   type BotCardMoveAnchor,
   type BotTeamBoardColumnRecord,
@@ -57,6 +59,10 @@ import {
   type ReplayedTeamCardsState,
   type StoredCardAssigneeSnapshot,
 } from '../shared/botCards'
+import {
+  projectTeamMessageText,
+  type BotTeamMention,
+} from '../shared/botMentions'
 import {
   createChildQueuedLineage,
   parseBotQueuedLineage,
@@ -323,6 +329,8 @@ export interface BotTeamCardsDb {
     cardId: string
     actor: BotTeamCardActor
     body: string
+    mentions?: BotTeamMention[]
+    mentionAll?: boolean
     expectedVersion?: number
     notificationContext?: TeamCardNotificationTxContext
     at: number
@@ -567,8 +575,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
   const stmtInsertComment = db.prepare(`
     INSERT INTO bot_team_card_comments (
-      id, team_id, board_id, card_id, author_kind, author_bot_id, author_name_at_event, body, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, team_id, board_id, card_id, author_kind, author_bot_id, author_name_at_event,
+      body, mentions_json, mention_all, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtListCardComments = db.prepare(
     'SELECT * FROM bot_team_card_comments WHERE team_id = ? AND card_id = ? ORDER BY created_at ASC, id ASC',
@@ -803,12 +812,35 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     labels: readonly BotTeamCardLabelSnapshot[]
     assignees: readonly BotTeamCardAssigneeRecord[]
     change: BotTeamCardWakeChangeDetail
+    mentionedBotIds?: readonly string[]
     notificationContext?: TeamCardNotificationTxContext
   }): { enqueuedRecipientBotIds: string[]; suppressedNotifications: SuppressedTeamCardNotification[] } {
     const watchers = stmtListCardWatchers
       .all(input.event.teamId, input.card.id)
       .map(rowToWatcher)
-    if (watchers.length === 0) {
+    const reasonsByRecipient = new Map<string, BotTeamCardNotificationReason[]>()
+
+    const addReason = (botId: string, reason: BotTeamCardNotificationReason) => {
+      const trimmed = botId.trim()
+      if (!trimmed) return
+      // Self-change suppression: never notify the acting bot for its own mutation.
+      if (input.event.actorKind === 'bot' && input.event.actorBotId === trimmed) {
+        return
+      }
+      const prev = reasonsByRecipient.get(trimmed)
+      reasonsByRecipient.set(trimmed, mergeCardNotificationReasons(prev, [reason]))
+    }
+
+    for (const watcher of watchers) {
+      addReason(watcher.botId, 'watch')
+    }
+    if (input.mentionedBotIds) {
+      for (const mentionedBotId of input.mentionedBotIds) {
+        addReason(mentionedBotId, 'mention')
+      }
+    }
+
+    if (reasonsByRecipient.size === 0) {
       return { enqueuedRecipientBotIds: [], suppressedNotifications: [] }
     }
 
@@ -835,19 +867,14 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     const enqueuedRecipientBotIds: string[] = []
     const suppressedNotifications: SuppressedTeamCardNotification[] = []
 
-    for (const watcher of watchers) {
-      // Self-change suppression: never notify the acting bot for its own mutation.
-      if (input.event.actorKind === 'bot' && input.event.actorBotId === watcher.botId) {
-        continue
-      }
-
+    for (const [recipientBotId, reasons] of reasonsByRecipient.entries()) {
       let nextChain: MessageChainMeta | null = null
       if (
         input.event.actorKind === 'bot' &&
         input.event.actorBotId &&
         input.notificationContext?.evaluateWatcherGuard
       ) {
-        const decision = input.notificationContext.evaluateWatcherGuard(watcher.botId)
+        const decision = input.notificationContext.evaluateWatcherGuard(recipientBotId)
         if (!decision.allowed) {
           suppressedNotifications.push({
             teamId: input.event.teamId,
@@ -856,24 +883,25 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             eventSeq: input.event.seq,
             eventType: input.event.type,
             actorBotId: input.event.actorBotId,
-            recipientBotId: watcher.botId,
+            recipientBotId,
             code: decision.code ?? 'cycle_detected',
-            reason: decision.reason ?? 'Watcher notification suppressed by loop guard.',
+            reason: decision.reason ?? 'Card notification suppressed by loop guard.',
           })
           continue
         }
         nextChain = decision.nextChain ?? null
       }
 
+      const itemWakeMeta = resolveTeamCardWakeMeta([{ reasons }])
       const queuedLineage: BotQueuedLineage | null =
         input.event.actorKind === 'bot'
           ? createChildQueuedLineage({
               parent: input.notificationContext?.activeLineage,
               parentBotId: input.event.actorBotId,
               parentBotName: projectedActor.displayName,
-              causeKind: 'team_card_watch',
+              causeKind: itemWakeMeta.causeKind,
               causeRef: `card:${input.card.id}/evt:${input.event.seq}`,
-              fallbackTriggerKind: 'team_card_watch',
+              fallbackTriggerKind: itemWakeMeta.triggerKind,
               now: input.event.at,
             })
           : null
@@ -889,7 +917,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         cardTitle: input.card.title,
         teamEventSeq: input.event.seq,
         eventType: input.event.type,
-        reasons: ['watch'],
+        reasons,
         at: input.event.at,
         actor: {
           kind: projectedActor.kind,
@@ -917,7 +945,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
 
       const existingRow = stmtGetNotificationByKey.get(
         input.event.teamId,
-        watcher.botId,
+        recipientBotId,
         sourceKey,
       ) as Record<string, unknown> | undefined
       if (existingRow) {
@@ -929,33 +957,45 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           } catch {
             existingReasons = []
           }
-          const mergedReasons = mergeCardNotificationReasons(existingReasons, ['watch'])
-          const mergedPayload: BotTeamCardWakeItem = { ...wakeItem, reasons: mergedReasons }
+          const mergedReasons = mergeCardNotificationReasons(existingReasons, reasons)
+          const mergedMeta = resolveTeamCardWakeMeta([{ reasons: mergedReasons }])
+          const mergedLineage = queuedLineage
+            ? { ...queuedLineage, causeKind: mergedMeta.causeKind }
+            : (existingRow.lineage_json ?? null)
+          const mergedPayload: BotTeamCardWakeItem = {
+            ...wakeItem,
+            reasons: mergedReasons,
+            ...(queuedLineage ? { lineage: { ...queuedLineage, causeKind: mergedMeta.causeKind } } : {}),
+          }
           stmtUpdatePendingNotification.run(
             JSON.stringify(mergedReasons),
             JSON.stringify(mergedPayload),
             nextChain ? JSON.stringify(nextChain) : (existingRow.chain_json ?? null),
-            queuedLineage ? JSON.stringify(queuedLineage) : (existingRow.lineage_json ?? null),
+            typeof mergedLineage === 'string'
+              ? mergedLineage
+              : mergedLineage
+                ? JSON.stringify(mergedLineage)
+                : null,
             Number(existingRow.id),
           )
-          enqueuedRecipientBotIds.push(watcher.botId)
+          enqueuedRecipientBotIds.push(recipientBotId)
         }
       } else {
         stmtInsertNotification.run(
           input.event.teamId,
           input.board.id,
           input.card.id,
-          watcher.botId,
+          recipientBotId,
           sourceKey,
           input.event.seq,
           input.event.type,
-          JSON.stringify(['watch']),
+          JSON.stringify(reasons),
           JSON.stringify(wakeItem),
           nextChain ? JSON.stringify(nextChain) : null,
           queuedLineage ? JSON.stringify(queuedLineage) : null,
           input.event.at,
         )
-        enqueuedRecipientBotIds.push(watcher.botId)
+        enqueuedRecipientBotIds.push(recipientBotId)
       }
     }
 
@@ -963,6 +1003,26 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
   }
 
   function rowToComment(row: Record<string, unknown>): BotTeamCardCommentRecord {
+    let mentions: BotTeamMention[] = []
+    try {
+      const parsed = JSON.parse(String(row.mentions_json ?? '[]'))
+      if (Array.isArray(parsed)) {
+        mentions = parsed
+          .filter(
+            (m): m is BotTeamMention =>
+              Boolean(m && typeof m === 'object' && typeof (m as BotTeamMention).botId === 'string' && (m as BotTeamMention).botId.trim()),
+          )
+          .map((m) => ({
+            botId: m.botId.trim(),
+            nameAtSend:
+              typeof m.nameAtSend === 'string' && m.nameAtSend.trim()
+                ? m.nameAtSend
+                : m.botId.trim(),
+          }))
+      }
+    } catch {
+      mentions = []
+    }
     return {
       id: String(row.id),
       teamId: String(row.team_id),
@@ -972,6 +1032,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       authorBotId: row.author_bot_id != null ? String(row.author_bot_id) : null,
       authorNameAtEvent: String(row.author_name_at_event ?? ''),
       body: String(row.body ?? ''),
+      mentions,
+      mentionAll: Number(row.mention_all ?? 0) !== 0,
       createdAt: Number(row.created_at),
     }
   }
@@ -1407,6 +1469,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 c.authorBotId,
                 c.authorNameAtEvent,
                 c.body,
+                JSON.stringify(c.mentions),
+                c.mentionAll ? 1 : 0,
                 c.createdAt,
               )
             }
@@ -3433,6 +3497,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             version: current.version,
           })
 
+          const mentions: BotTeamMention[] = Array.isArray(input.mentions)
+            ? input.mentions.map((m) => ({ botId: m.botId, nameAtSend: m.nameAtSend }))
+            : []
+          const mentionAll = input.mentionAll === true
+
           const commentId = generateEntityId('cmt')
           const event = appendEventInTx({
             teamId: input.teamId,
@@ -3444,6 +3513,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             payload: {
               commentId,
               body: input.body,
+              ...(mentions.length > 0 ? { mentions } : {}),
+              ...(mentionAll ? { mentionAll: true } : {}),
             },
             at: input.at,
           })
@@ -3457,6 +3528,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             input.actor.actorBotId,
             input.actor.actorNameAtEvent,
             input.body,
+            JSON.stringify(mentions),
+            mentionAll ? 1 : 0,
             input.at,
           )
           stmtTouchCardUpdatedAt.run(input.at, input.teamId, current.id)
@@ -3471,6 +3544,8 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             authorBotId: input.actor.actorBotId,
             authorNameAtEvent: input.actor.actorNameAtEvent,
             body: input.body,
+            mentions,
+            mentionAll,
             createdAt: input.at,
           }
           const updatedCard: BotTeamCardRecord = { ...current, updatedAt: input.at }
@@ -3497,7 +3572,22 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           const cardAssignees = stmtListCardAssignees
             .all(input.teamId, current.id)
             .map(rowToAssignee)
-          const boundedComment = boundTeamCardWakePreview(input.body, 2_000)
+          const currentNameById =
+            input.notificationContext?.currentNameById ?? new Map<string, string>()
+          const projectedCommentBody =
+            mentions.length > 0
+              ? projectTeamMessageText(input.body, mentions, currentNameById)
+              : input.body
+          const boundedComment = boundTeamCardWakePreview(projectedCommentBody, 2_000)
+          const projectedCommentMentions = mentions.map((m) => {
+            const p = projectTeamCardMention(m, currentNameById)
+            return {
+              botId: p.botId,
+              displayName: p.displayName,
+              mention: p.mention,
+              deleted: p.deleted,
+            }
+          })
           const notifyRes = enqueueWatcherNotificationsInTx({
             event,
             board: boardObj,
@@ -3505,15 +3595,20 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             columnName: colName,
             labels: cardLabels,
             assignees: cardAssignees,
+            mentionedBotIds: mentions.map((m) => m.botId),
             change: {
               summary: formatTeamCardEventSummary(event, {
                 columnNameById: new Map([[current.columnId, colName]]),
-                currentNameById: input.notificationContext?.currentNameById,
+                currentNameById,
               }),
               comment: {
                 commentId,
                 body: boundedComment.text,
                 truncated: boundedComment.truncated,
+                ...(projectedCommentMentions.length > 0
+                  ? { mentions: projectedCommentMentions }
+                  : {}),
+                ...(mentionAll ? { mentionAll: true } : {}),
               },
             },
             notificationContext: input.notificationContext,

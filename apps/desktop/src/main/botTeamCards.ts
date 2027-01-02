@@ -23,6 +23,7 @@ import {
   formatTeamCardEventSummary,
   projectTeamCardActor,
   projectTeamCardAssignee,
+  projectTeamCardMention,
   projectTeamCardWatcher,
   validateCardLabelIds,
   validateCardLabels,
@@ -77,7 +78,13 @@ import {
   matchBotCandidatesByRef,
   parseBotTargetInput,
 } from '../shared/botHandles'
-import { listTeamMembers, resolveBotTeamId } from '../shared/botTeams'
+import {
+  DEFAULT_BOT_TEAM_MAX_FANOUT,
+  listTeamMembers,
+  projectTeamMessageText,
+  resolveBotTeamId,
+  resolveTeamCardCommentMentions,
+} from '../shared/botMentions'
 import type { BotRecord, BotsDb } from './botsDb'
 import type {
   SuppressedTeamCardNotification,
@@ -199,6 +206,7 @@ interface ResolvedTeamContext {
   teamId: string
   actor: BotTeamCardActor
   isLeaderOrUser: boolean
+  allBots: BotRecord[]
   teamMembers: BotRecord[]
   currentNameById: Map<string, string>
 }
@@ -263,6 +271,7 @@ export function createBotTeamCardsService(
           actorNameAtEvent: caller.userName?.trim() || 'You',
         },
         isLeaderOrUser: true,
+        allBots,
         teamMembers,
         currentNameById,
       }
@@ -297,6 +306,7 @@ export function createBotTeamCardsService(
         actorNameAtEvent: callerBot.name?.trim() || callerBot.id,
       },
       isLeaderOrUser: isLeader,
+      allBots,
       teamMembers,
       currentNameById,
     }
@@ -521,6 +531,12 @@ export function createBotTeamCardsService(
           ctx.currentNameById,
         ),
         body: c.body,
+        projectedBody:
+          c.mentions.length > 0
+            ? projectTeamMessageText(c.body, c.mentions, ctx.currentNameById)
+            : c.body,
+        mentions: c.mentions.map((m) => projectTeamCardMention(m, ctx.currentNameById)),
+        mentionAll: c.mentionAll,
         createdAt: c.createdAt,
       })),
       commentCount: comments.length,
@@ -1495,11 +1511,28 @@ export function createBotTeamCardsService(
       if (!bodyCheck.ok) throw new BotTeamCardError('invalid_input', bodyCheck.error)
       const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
 
+      const mentionRes = resolveTeamCardCommentMentions({
+        actorKind: ctx.actor.actorKind,
+        senderBotId: ctx.actor.actorBotId,
+        text: bodyCheck.value,
+        teamMembers: ctx.teamMembers,
+        allBots: ctx.allBots,
+        maxFanout: DEFAULT_BOT_TEAM_MAX_FANOUT,
+      })
+      if (!mentionRes.ok) {
+        throw new BotTeamCardError(
+          mentionRes.code === 'fanout_cap' ? 'limit_exceeded' : 'invalid_input',
+          mentionRes.reason,
+        )
+      }
+
       const result = ctx.db.teamCards.addComment({
         teamId: ctx.teamId,
         cardId: trimmedId,
         actor: ctx.actor,
         body: bodyCheck.value,
+        mentions: mentionRes.mentions,
+        mentionAll: mentionRes.mentionAll,
         expectedVersion,
         notificationContext: buildNotificationContext(ctx),
         at: now(),
@@ -1514,6 +1547,18 @@ export function createBotTeamCardsService(
         cardId: result.data.comment.cardId,
         author: projectTeamCardActor(ctx.actor, ctx.currentNameById),
         body: result.data.comment.body,
+        projectedBody:
+          result.data.comment.mentions.length > 0
+            ? projectTeamMessageText(
+                result.data.comment.body,
+                result.data.comment.mentions,
+                ctx.currentNameById,
+              )
+            : result.data.comment.body,
+        mentions: result.data.comment.mentions.map((m) =>
+          projectTeamCardMention(m, ctx.currentNameById),
+        ),
+        mentionAll: result.data.comment.mentionAll,
         createdAt: result.data.comment.createdAt,
       }
       return { comment, card: detail }

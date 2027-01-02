@@ -273,7 +273,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       const db = openBotsDb(dbPath)
       closeables.push(() => db.close())
       expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(41)
+      expect(BOTS_SCHEMA_VERSION).toBe(42)
       expect(BOTS_MIGRATIONS.find((m) => m.version === 25)?.destructive).toBeUndefined()
 
       // Legacy bot remains Pi-backed with null CLI columns.

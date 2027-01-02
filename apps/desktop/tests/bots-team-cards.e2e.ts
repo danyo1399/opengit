@@ -336,10 +336,29 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       await dialog.getByTestId('card-comment-submit').click()
       await dialog.getByTestId('card-comment-item').filter({ hasText: 'All acceptance criteria checked.' }).waitFor()
 
+      // 4b. Card comment @mentions (#247): invalid mention rejected atomically with inline composer error;
+      // valid human-owner @all + backticked code renders @all badge, mention chip, preserved inline code, zero inline styles
+      await dialog.getByTestId('card-comment-input').fill('Ping @nonexistent-ghost')
+      await dialog.getByTestId('card-comment-submit').click()
+      await dialog.getByTestId('card-comment-error').filter({ hasText: /Unknown team member/i }).waitFor()
+      expect(await dialog.getByTestId('card-comment-item').count()).toBe(1)
+
+      await dialog.getByTestId('card-comment-input').fill('Heads up @all — keep `@nonexistent-ghost` literal.')
+      await dialog.getByTestId('card-comment-submit').click()
+      const mentionComment = dialog
+        .getByTestId('card-comment-item')
+        .filter({ hasText: 'Heads up @all' })
+      await mentionComment.waitFor()
+      await mentionComment.getByTestId('card-comment-broadcast-badge').filter({ hasText: '@all' }).waitFor()
+      await mentionComment.getByTestId('card-comment-mention').filter({ hasText: '@cards-leader' }).waitFor()
+      expect(await mentionComment.locator('code').filter({ hasText: '@nonexistent-ghost' }).count()).toBe(1)
+      expect(await dialog.getByTestId('card-comment-error').count()).toBe(0)
+      expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
+
       await dialog.getByTestId('card-tab-history').click()
       await expect
         .poll(async () => await dialog.getByTestId('card-history-item').count())
-        .toBeGreaterThanOrEqual(4)
+        .toBeGreaterThanOrEqual(5)
 
       // 5. Archive card -> toggle Show archived -> move column preserves archived section -> restore card
       await dialog.getByTestId('card-detail-archive-btn').click()

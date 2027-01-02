@@ -8,8 +8,13 @@
  * main-process services, Desktop renderer, Remote Web, and unit tests.
  */
 import type { MessageChainMeta } from './agentChat'
+import {
+  projectTeamMessageText,
+  resolveTeamMemberAttribution,
+  type BotTeamMention,
+  type ProjectedTeamMemberIdentity,
+} from './botMentions'
 import type { BotQueuedLineage } from './botMetrics'
-import { resolveTeamMemberAttribution, type ProjectedTeamMemberIdentity } from './botTeams'
 
 /** All 22 canonical Team Cards bot tool names (verb-first). */
 export const BOT_TEAM_CARD_TOOL_NAMES = [
@@ -115,6 +120,9 @@ export const BOT_CARD_HISTORY_MAX_LIMIT = 100
 
 /** Origin `source` tag stamped on `MessageOrigin` for Team Card watcher wakes. */
 export const TEAM_CARD_WATCH_ORIGIN_SOURCE = 'team-card-watch'
+
+/** Origin `source` tag stamped on `MessageOrigin` for Team Card comment mention wakes. */
+export const TEAM_CARD_MENTION_ORIGIN_SOURCE = 'team-card-mention'
 
 /** Maximum total UTF-8 characters for one formatted Team Card watcher wake message. */
 export const MAX_TEAM_CARD_WAKE_CHARS = 12_000
@@ -390,6 +398,15 @@ export interface ProjectedTeamCardWatcher {
   deleted: boolean
 }
 
+export interface ProjectedTeamCardMention {
+  botId: string
+  nameAtSend: string
+  displayName: string
+  slug: string | null
+  mention: string
+  deleted: boolean
+}
+
 export function projectTeamCardActor(
   actor: BotTeamCardActor,
   currentNameById: ReadonlyMap<string, string>,
@@ -443,6 +460,21 @@ export function projectTeamCardWatcher(
   const attr = resolveTeamMemberAttribution(botId, nameAtWatch, currentNameById)
   return {
     botId,
+    displayName: attr.displayName,
+    slug: attr.slug,
+    mention: attr.mention,
+    deleted: attr.deleted,
+  }
+}
+
+export function projectTeamCardMention(
+  mention: BotTeamMention,
+  currentNameById: ReadonlyMap<string, string>,
+): ProjectedTeamCardMention {
+  const attr = resolveTeamMemberAttribution(mention.botId, mention.nameAtSend, currentNameById)
+  return {
+    botId: mention.botId,
+    nameAtSend: mention.nameAtSend,
     displayName: attr.displayName,
     slug: attr.slug,
     mention: attr.mention,
@@ -652,6 +684,10 @@ export interface CardWatchRemovedPayload {
 export interface CommentAddedPayload {
   commentId: string
   body: string
+  /** Canonical deduplicated mentions resolved at send time (absent on legacy pre-v42 events). */
+  mentions?: BotTeamMention[]
+  /** True when this comment used the reserved `@all` broadcast token. */
+  mentionAll?: boolean
 }
 
 export interface BotTeamCardPayloadMap {
@@ -785,6 +821,8 @@ export interface BotTeamCardCommentRecord {
   authorBotId: string | null
   authorNameAtEvent: string
   body: string
+  mentions: BotTeamMention[]
+  mentionAll: boolean
   createdAt: number
 }
 
@@ -1288,6 +1326,21 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
         const boardId = ev.boardId
         const cardId = ev.cardId
         if (!boardId || !cardId) break
+        const mentions: BotTeamMention[] = Array.isArray(ev.payload.mentions)
+          ? ev.payload.mentions
+              .filter(
+                (m): m is BotTeamMention =>
+                  Boolean(m && typeof m.botId === 'string' && m.botId.trim()),
+              )
+              .map((m) => ({
+                botId: m.botId.trim(),
+                nameAtSend:
+                  typeof m.nameAtSend === 'string' && m.nameAtSend.trim()
+                    ? m.nameAtSend
+                    : m.botId.trim(),
+              }))
+          : []
+        const mentionAll = ev.payload.mentionAll === true
         const list = state.comments[cardId] ?? (state.comments[cardId] = [])
         list.push({
           id: ev.payload.commentId,
@@ -1298,6 +1351,8 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
           authorBotId: ev.actorBotId,
           authorNameAtEvent: ev.actorNameAtEvent,
           body: ev.payload.body,
+          mentions,
+          mentionAll,
           createdAt: ev.at,
         })
         list.sort((a, b) => a.createdAt - b.createdAt || compareBinaryString(a.id, b.id))
@@ -1587,7 +1642,14 @@ export interface BotTeamCardCommentView {
   boardId: string
   cardId: string
   author: ProjectedTeamCardActor
+  /** Immutable raw Markdown body as originally submitted. */
   body: string
+  /** Rename-safe projected Markdown body (preserving code spans/fences). */
+  projectedBody: string
+  /** Resolved canonical mentions with live `@<slug>` attribution and deleted-member fallback. */
+  mentions: ProjectedTeamCardMention[]
+  /** True when the comment included the `@all` team broadcast token. */
+  mentionAll: boolean
   createdAt: number
 }
 
@@ -1964,8 +2026,22 @@ export function formatTeamCardEventSummary(
       return `Removed watcher ${targetLabel}`
     }
     case 'comment.added': {
-      const snippet = ev.payload.body.replace(/\s+/g, ' ').trim()
+      const mentions = Array.isArray(ev.payload.mentions) ? ev.payload.mentions : []
+      const map = options?.currentNameById ?? new Map<string, string>()
+      const projectedBody =
+        mentions.length > 0
+          ? projectTeamMessageText(ev.payload.body, mentions, map)
+          : ev.payload.body
+      const snippet = projectedBody.replace(/\s+/g, ' ').trim()
       const preview = snippet.length > 100 ? `${snippet.slice(0, 99)}…` : snippet
+      const mentionNames = mentions.map((m) => memberLabel(m.botId, m.nameAtSend))
+      if (ev.payload.mentionAll) {
+        const targetText = mentionNames.length > 0 ? `@all (${mentionNames.join(', ')})` : '@all'
+        return `Commented → ${targetText}: "${preview}"`
+      }
+      if (mentionNames.length > 0) {
+        return `Commented → ${mentionNames.join(', ')}: "${preview}"`
+      }
       return `Commented: "${preview}"`
     }
   }
@@ -2122,6 +2198,8 @@ export interface BotTeamCardWakeChangeDetail {
     commentId: string
     body: string
     truncated: boolean
+    mentions?: BotTeamCardWakeAssigneeSnapshot[]
+    mentionAll?: boolean
   }
 }
 
@@ -2301,17 +2379,75 @@ function formatWakeAssigneeEntry(entry: BotTeamCardWakeAssigneeSnapshot): string
   return entry.deleted ? `${entry.displayName} (deleted)` : entry.mention
 }
 
-export function formatTeamCardWatchOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
-  if (items.length === 0) return 'Card watch'
+/**
+ * Resolve the highest-salience notification reason across one or more coalesced
+ * Team Card wake items (`mention` > `reminder` > `watch`).
+ */
+export function getHighestCardNotificationReason(
+  items: ReadonlyArray<Pick<BotTeamCardWakeItem, 'reasons'>>,
+): BotTeamCardNotificationReason {
+  let hasReminder = false
+  for (const item of items) {
+    for (const reason of item.reasons) {
+      if (reason === 'mention') return 'mention'
+      if (reason === 'reminder') hasReminder = true
+    }
+  }
+  return hasReminder ? 'reminder' : 'watch'
+}
+
+export interface TeamCardWakeSalienceMeta {
+  highestReason: BotTeamCardNotificationReason
+  inboxKind: 'team-card-mention' | 'team-card-watch'
+  originSource: typeof TEAM_CARD_MENTION_ORIGIN_SOURCE | typeof TEAM_CARD_WATCH_ORIGIN_SOURCE
+  causeKind: 'team_card_mention' | 'team_card_watch'
+  triggerKind: 'team_card_mention' | 'team_card_watch'
+}
+
+/**
+ * Derive top-level wake metadata (`kind`, `origin.source`, `lineage.causeKind`, `triggerKind`)
+ * from one or more coalesced card wake items using deterministic precedence
+ * (`team-card-mention` > `team-card-reminder` > `team-card-watch`).
+ */
+export function resolveTeamCardWakeMeta(
+  items: ReadonlyArray<Pick<BotTeamCardWakeItem, 'reasons'>>,
+): TeamCardWakeSalienceMeta {
+  const highestReason = getHighestCardNotificationReason(items)
+  if (highestReason === 'mention') {
+    return {
+      highestReason,
+      inboxKind: 'team-card-mention',
+      originSource: TEAM_CARD_MENTION_ORIGIN_SOURCE,
+      causeKind: 'team_card_mention',
+      triggerKind: 'team_card_mention',
+    }
+  }
+  return {
+    highestReason,
+    inboxKind: 'team-card-watch',
+    originSource: TEAM_CARD_WATCH_ORIGIN_SOURCE,
+    causeKind: 'team_card_watch',
+    triggerKind: 'team_card_watch',
+  }
+}
+
+export function formatTeamCardWakeOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
+  const meta = resolveTeamCardWakeMeta(items)
+  const prefix = meta.highestReason === 'mention' ? 'Card mention' : 'Card watch'
+  if (items.length === 0) return prefix
   const uniqueCards = new Set(items.map((i) => i.cardId))
   if (items.length === 1) {
-    return `Card watch: ${truncateSingleLine(items[0].cardTitle || items[0].cardId, 60)}`
+    return `${prefix}: ${truncateSingleLine(items[0].cardTitle || items[0].cardId, 60)}`
   }
   if (uniqueCards.size === 1) {
     const title = truncateSingleLine(items[items.length - 1].cardTitle || items[0].cardId, 48)
-    return `Card watch: ${title} (${items.length} updates)`
+    return `${prefix}: ${title} (${items.length} updates)`
   }
-  return `Card watch (${items.length} updates across ${uniqueCards.size} cards)`
+  return `${prefix} (${items.length} updates across ${uniqueCards.size} cards)`
+}
+
+export function formatTeamCardWatchOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
+  return formatTeamCardWakeOriginLabel(items)
 }
 
 function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
@@ -2320,7 +2456,7 @@ function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
 } {
   let truncatedDetails = false
   const seqTag = item.teamEventSeq !== null ? `#${item.teamEventSeq}` : item.sourceKey
-  const reasonsTag = item.reasons.length > 0 ? item.reasons.join(', ') : 'watch'
+  const reasonsTag = item.reasons.length > 0 ? item.reasons.join(' + ') : 'watch'
   const lines: string[] = [
     `- Event: \`${item.eventType}\` (${seqTag}, reason: ${reasonsTag}) at ${new Date(item.at).toISOString()}`,
     `- Actor: ${formatWakeActor(item.actor)}`,
@@ -2384,6 +2520,18 @@ function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
   }
   if (item.change.comment) {
     if (item.change.comment.truncated) truncatedDetails = true
+    if (
+      item.change.comment.mentionAll ||
+      (item.change.comment.mentions && item.change.comment.mentions.length > 0)
+    ) {
+      const mentionLabels = (item.change.comment.mentions ?? []).map(formatWakeAssigneeEntry)
+      const mentionDisplay = item.change.comment.mentionAll
+        ? mentionLabels.length > 0
+          ? `@all (${mentionLabels.join(', ')})`
+          : '@all'
+        : mentionLabels.join(', ')
+      lines.push(`- Mentions: ${mentionDisplay}`)
+    }
     lines.push(
       `- Comment [\`${item.change.comment.commentId}\`] by ${formatWakeActor(item.actor)}:\n  ${sanitizeTeamCardWakeText(item.change.comment.body).replace(/\n/g, '\n  ')}`,
     )
@@ -2396,7 +2544,7 @@ const TRUNCATION_POINTER_NOTE =
   '\n\n[truncated — call `get_team_card` or `get_team_card_history` to inspect full card details and history]'
 
 /**
- * Format one or more coalesced Team Card watcher notifications in ascending
+ * Format one or more coalesced Team Card watcher/mention notifications in ascending
  * sequence/creation order into a bounded wake prompt (≤ `MAX_TEAM_CARD_WAKE_CHARS`).
  */
 export function formatTeamCardWatchWakeMessage(
@@ -2410,6 +2558,7 @@ export function formatTeamCardWatchWakeMessage(
     return seqA - seqB || a.at - b.at || compareBinaryString(a.sourceKey, b.sourceKey)
   })
 
+  const wakeMeta = resolveTeamCardWakeMeta(ordered)
   let anyTruncatedDetails = false
   let raw: string
 
@@ -2417,15 +2566,22 @@ export function formatTeamCardWatchWakeMessage(
     const item = ordered[0]
     const { lines, truncatedDetails } = formatSingleCardWakeBlock(item)
     anyTruncatedDetails = truncatedDetails
-    raw = [
-      `Watched team card updated: "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`,
-      '',
-      ...lines,
-    ].join('\n')
+    const hasMention = item.reasons.includes('mention')
+    const hasWatch = item.reasons.includes('watch')
+    const singleHeader = hasMention
+      ? hasWatch
+        ? `You were mentioned in a comment on watched team card "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
+        : `You were mentioned in a comment on team card "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
+      : `Watched team card updated: "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
+    raw = [singleHeader, '', ...lines].join('\n')
   } else {
     const uniqueCards = new Set(ordered.map((i) => i.cardId))
-    const header =
-      uniqueCards.size === 1
+    const hasMention = wakeMeta.highestReason === 'mention'
+    const header = hasMention
+      ? uniqueCards.size === 1
+        ? `${ordered.length} team card updates (including comment mention) on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
+        : `${ordered.length} team card updates (including comment mentions) across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
+      : uniqueCards.size === 1
         ? `${ordered.length} watched card updates on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
         : `${ordered.length} watched team card updates across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
 
@@ -2450,3 +2606,5 @@ export function formatTeamCardWatchWakeMessage(
   const sliceBudget = Math.max(1, maxChars - TRUNCATION_POINTER_NOTE.length)
   return `${sanitized.slice(0, sliceBudget).trimEnd()}${TRUNCATION_POINTER_NOTE}`
 }
+
+export const formatTeamCardWakeMessage = formatTeamCardWatchWakeMessage

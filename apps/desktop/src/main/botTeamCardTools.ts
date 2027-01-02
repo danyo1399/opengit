@@ -30,8 +30,10 @@ import {
   type BotTeamCardDetail,
   type BotTeamCardSummary,
   type ProjectedTeamCardAssignee,
+  type ProjectedTeamCardMention,
   type ProjectedTeamCardWatcher,
 } from '../shared/botCards'
+import { DEFAULT_BOT_TEAM_MAX_FANOUT } from '../shared/botMentions'
 import type { BotTeamCardsService } from './botTeamCards'
 import type { BotTool, BotToolContext, BotToolRegistry, BotToolResult } from './botToolRegistry'
 
@@ -162,6 +164,10 @@ function formatBoardDetailText(detail: BotTeamBoardDetail): string {
   return lines.join('\n')
 }
 
+function formatMentionChip(mention: ProjectedTeamCardMention): string {
+  return mention.deleted ? `${mention.displayName} (deleted)` : mention.mention
+}
+
 function formatCardDetailText(card: BotTeamCardDetail): string {
   const lines: string[] = [
     `Card "${card.title}" [${card.id}] (v${card.version}${card.archived ? ', archived' : ''})`,
@@ -192,7 +198,17 @@ function formatCardDetailText(card: BotTeamCardDetail): string {
           : c.author.deleted
             ? `${c.author.displayName} (deleted)`
             : `${c.author.mention ?? c.author.displayName} (${c.author.displayName})`
-      lines.push(`- [${c.id}] ${authorLabel} (${new Date(c.createdAt).toISOString()}): ${c.body}`)
+      const mentionNames = c.mentions.map(formatMentionChip)
+      const mentionTag = c.mentionAll
+        ? mentionNames.length > 0
+          ? ` → @all (${mentionNames.join(', ')})`
+          : ' → @all'
+        : mentionNames.length > 0
+          ? ` → ${mentionNames.join(', ')}`
+          : ''
+      lines.push(
+        `- [${c.id}] ${authorLabel}${mentionTag} (${new Date(c.createdAt).toISOString()}): ${c.projectedBody}`,
+      )
     }
   }
   return lines.join('\n')
@@ -1443,16 +1459,16 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     mutating: true,
     botEligible: true,
     workflowEligible: false,
-    promptSnippet: 'Append a Markdown comment to a team card',
+    promptSnippet: 'Append a Markdown comment (with optional @<slug> / @all mentions) to a team card',
     description:
-      `Append a Markdown comment (≤${BOT_CARD_COMMENT_MAX_BYTES} bytes) to a card in your team’s Cards app. Does not post to team chat; wakes other bots watching the card. Accepts optional expectedVersion.`,
+      `Append a Markdown comment (≤${BOT_CARD_COMMENT_MAX_BYTES} bytes) to a card in your team’s Cards app. Supports team @<slug> mentions and @all broadcasts (same slug-only rules as team chat: case-insensitive @<slug>, backticks/fences ignored, no self-mentions, max ${DEFAULT_BOT_TEAM_MAX_FANOUT} mentioned recipients, solo-team @all rejected). Does not post to team chat; delivers informational durable wakes to mentioned teammates and other card watchers (deduplicated). Accepts optional expectedVersion.`,
     parameters: {
       type: 'object',
       properties: {
         cardId: { type: 'string', description: 'Card ID to comment on.' },
         body: {
           type: 'string',
-          description: `Markdown comment text (non-empty, ≤${BOT_CARD_COMMENT_MAX_BYTES} bytes).`,
+          description: `Markdown comment text (non-empty, ≤${BOT_CARD_COMMENT_MAX_BYTES} bytes). Use @<slug> or @all to mention active teammates; wrap literal @tokens in backticks.`,
         },
         expectedVersion: {
           type: 'integer',
@@ -1474,8 +1490,13 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           body: requireStringArg(p, 'body'),
           expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
+        const mentionSummary = result.comment.mentionAll
+          ? ` (mentioned @all: ${result.comment.mentions.map(formatMentionChip).join(', ')})`
+          : result.comment.mentions.length > 0
+            ? ` (mentioned ${result.comment.mentions.map(formatMentionChip).join(', ')})`
+            : ''
         return {
-          text: `Added comment [${result.comment.id}] to card "${result.card.title}" [${result.card.id}].`,
+          text: `Added comment [${result.comment.id}] to card "${result.card.title}" [${result.card.id}]${mentionSummary}.`,
           details: result as unknown as Record<string, unknown>,
         }
       })

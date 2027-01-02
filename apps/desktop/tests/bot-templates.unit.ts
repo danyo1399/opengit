@@ -480,10 +480,10 @@ describe('bots.sqlite forward-only migration v31 -> v32 (TR-1)', () => {
     raw.close()
 
     // Open with v32 migrator
-    expect(BOTS_SCHEMA_VERSION).toBe(41)
+    expect(BOTS_SCHEMA_VERSION).toBe(42)
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(41)
+    expect(db.getSchemaVersion()).toBe(42)
 
     // Verify legacy bot preserved with null instructions & null provenance
     const legacy = db.getBot('legacy-v31')

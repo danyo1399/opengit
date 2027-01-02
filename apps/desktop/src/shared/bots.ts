@@ -170,6 +170,7 @@ export {
   projectTeamMessageText,
   resolveBotTeamId,
   resolveExplicitTeamMention,
+  resolveTeamCardCommentMentions,
   resolveTeamDisplayName,
   resolveTeamEventMentionsForDisplay,
   resolveTeamMemberAttribution,
@@ -178,6 +179,7 @@ export {
   resolveTeamMessageMentions,
   resolveTeamMessageTarget,
   selectTeamRosterParticipants,
+  splitMarkdownCodeSegments,
   TEAM_BROADCAST_ALL_TOKEN,
   validateRespondToTeamArgs,
   validateTeamPostArgs,
@@ -202,8 +204,11 @@ export {
   type BotTeamToolName,
   type BotTurnSettledPayload,
   type FormattedTeamEventForTool,
+  type MarkdownTextSegment,
   type MentionCandidate,
   type ProjectedTeamMemberIdentity,
+  type ResolveTeamCardCommentMentionsErrorCode,
+  type ResolveTeamCardCommentMentionsResult,
   type ResolveTeamMentionResult,
   type ResolveTeamMentionsErrorCode,
   type ResolveTeamMentionsResult,
@@ -3925,6 +3930,15 @@ export function renderBotTurnInstructions(
         [
           '## Active turn: CLI agent watch notification',
           'Follow the outcome-specific next steps in the wake message: act directly on the final assistant response when completed, inform the user (or stop) when waiting on interactive approval (do not use `send_cli_agent_message` to answer approval prompts), surface failures without silently retrying, inspect/resume ended sessions if appropriate, or inspect / re-register `watch_cli_agent` on timeout instead of polling `wait_cli_agent`. Only call `read_cli_agent_messages` when you need full transcript or debugging details.',
+        ].join('\n'),
+      )
+    } else if (bot.activeSystemOrigin.source === 'team-card-mention') {
+      sections.push(
+        [
+          '## Active turn: team card comment mention (informational)',
+          'This is an informational team card comment mention notification with NO `respond_to_team_message` obligation.',
+          'Review the mentioned comment, card snapshot, and any coalesced card updates in the wake message. Call `get_team_card` or `get_team_card_history` only if you need full description, prior comments, or truncated details.',
+          'Reply on the card with `add_team_card_comment` or act on the request if appropriate, or finish normally without unnecessary follow-up edits or team chat messages.',
         ].join('\n'),
       )
     } else if (bot.activeSystemOrigin.source === 'team-card-watch') {

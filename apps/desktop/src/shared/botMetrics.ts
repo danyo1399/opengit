@@ -37,6 +37,7 @@ export const BOT_TURN_CAUSE_KINDS = [
   'background_job',
   'cli_agent_watch',
   'team_card_watch',
+  'team_card_mention',
   'queued_followup',
   'steer',
   'system',
@@ -50,6 +51,7 @@ export const BOT_ROOT_TRIGGER_KINDS = [
   'background_job',
   'cli_agent_watch',
   'team_card_watch',
+  'team_card_mention',
   'system',
 ] as const
 
@@ -1243,6 +1245,8 @@ export function formatCauseKindLabel(causeKind: BotTurnCauseKind | string): stri
       return 'CLI agent watch'
     case 'team_card_watch':
       return 'Team card watch'
+    case 'team_card_mention':
+      return 'Team card mention'
     case 'queued_followup':
       return 'Queued follow-up'
     case 'steer':
@@ -1266,6 +1270,8 @@ export function formatTriggerKindLabel(triggerKind: BotRootTriggerKind | string)
       return 'CLI agent watch'
     case 'team_card_watch':
       return 'Team card watch'
+    case 'team_card_mention':
+      return 'Team card mention'
     case 'system':
       return 'System'
     default:

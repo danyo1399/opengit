@@ -155,7 +155,7 @@ describe('bots.sqlite v20 migration & schema constraints', () => {
     // Reopen through openBotsDb -> upgrades to v20
     const db = openBotsDb(dbPath)
     try {
-      expect(BOTS_SCHEMA_VERSION).toBe(41)
+      expect(BOTS_SCHEMA_VERSION).toBe(42)
       expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
       expect(db.getBot('bot-1111111111')?.name).toBe('Migrated')
 
@@ -1630,7 +1630,7 @@ describe('Manual (on-demand) routines (issue #230)', () => {
     // 2. Open with latest openBotsDb -> upgrades v33 -> v34 cleanly
     const db = openBotsDb(dbPath)
     try {
-      expect(db.getSchemaVersion()).toBe(41)
+      expect(db.getSchemaVersion()).toBe(42)
 
       const cronRow = db.getRoutine('rtn-cron-v33')
       expect(cronRow).toMatchObject({
