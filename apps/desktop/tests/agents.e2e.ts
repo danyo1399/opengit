@@ -3708,4 +3708,193 @@ setInterval(() => {
       await endpoint.close()
     }
   })
+
+  test('isolates nested cross-harness hooks from contaminating a managed Pi session across hook, main, and renderer layers', { timeout: 90_000 }, async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.mkdir(f.path('home'), { recursive: true })
+      const pathExport = `export PATH="${f.path('bin')}:$PATH"\n`
+      for (const rc of ['.zprofile', '.zshrc', '.bash_profile', '.profile']) {
+        await fs.writeFile(path.join(f.path('home'), rc), pathExport)
+      }
+      const agyTranscript = f.path('stray-agy-transcript.jsonl')
+      await fs.writeFile(
+        agyTranscript,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nStray nested agy prompt\n</USER_REQUEST>' }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Stray nested agy response' }),
+        ].join('\n') + '\n',
+      )
+
+      const fakePi = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('0.1.0\\n')
+  process.exit(0)
+}
+
+const notePath = process.env.OPENGIT_AGENT_NOTE
+const spoolPath = process.env.OPENGIT_AGENT_SPOOL
+const hookScript = process.env.OPENGIT_AGENT_HOOK
+const harnessEnv = process.env.OPENGIT_AGENT_HARNESS || ''
+
+function writePiNote(obj) {
+  const payload = JSON.stringify({
+    ...obj,
+    session_id: '01a2ceb9-ca5d-7c55-908f-ea01ae53cf18',
+    opengit_agent: 'pi',
+  })
+  if (spoolPath) fs.appendFileSync(spoolPath, payload + '\\n')
+  if (notePath) {
+    const tmp = notePath + '.' + process.pid
+    fs.writeFileSync(tmp, payload)
+    fs.renameSync(tmp, notePath)
+  }
+}
+
+writePiNote({ hook_event_name: 'SessionStart', source: 'startup' })
+writePiNote({ hook_event_name: 'UserPromptSubmit', prompt: 'Verify QA build' })
+spawnSync('sleep', ['0.4'])
+
+// 1. Run newly installed Antigravity global hooks inside Pi's inherited env: must skip writing spool while preserving JSON replies.
+const agyHooksPath = path.join(process.env.HOME, '.gemini', 'config', 'hooks.json')
+const agyHooks = JSON.parse(fs.readFileSync(agyHooksPath, 'utf8')).opengit
+const preCmd = agyHooks.PreToolUse[0].hooks[0].command
+const stopCmd = agyHooks.Stop[0].command
+const spoolBefore = spoolPath && fs.existsSync(spoolPath) ? fs.readFileSync(spoolPath, 'utf8') : ''
+const prePayload = JSON.stringify({
+  hookEventName: 'PreToolUse',
+  conversationId: '8110a361-31ca-49ee-8581-12022b99dae5',
+  transcriptPath: ${JSON.stringify(agyTranscript)},
+  toolCall: { name: 'run_command', args: { CommandLine: 'echo nested' } },
+})
+const stopPayload = JSON.stringify({
+  hookEventName: 'Stop',
+  conversationId: '8110a361-31ca-49ee-8581-12022b99dae5',
+  transcriptPath: ${JSON.stringify(agyTranscript)},
+  terminationReason: 'model_stop',
+  fullyIdle: true,
+})
+const preRes = spawnSync('/bin/sh', ['-c', preCmd], { input: prePayload, env: process.env, encoding: 'utf8' })
+const stopRes = spawnSync('/bin/sh', ['-c', stopCmd], { input: stopPayload, env: process.env, encoding: 'utf8' })
+const spoolAfter = spoolPath && fs.existsSync(spoolPath) ? fs.readFileSync(spoolPath, 'utf8') : ''
+
+// 2. Simulate a legacy pre-installed unguarded Antigravity global hook writing directly into Pi's note/spool.
+if (hookScript && notePath) {
+  spawnSync(hookScript, [notePath], { input: prePayload, env: process.env, encoding: 'utf8' })
+  spawnSync(hookScript, [notePath], { input: stopPayload, env: process.env, encoding: 'utf8' })
+}
+spawnSync('sleep', ['0.4'])
+
+fs.writeFileSync(
+  ${JSON.stringify(f.path('cross-harness-verified.json'))},
+  JSON.stringify({
+    harnessEnv,
+    preStatus: preRes.status,
+    preStdout: preRes.stdout.trim(),
+    preStderr: preRes.stderr,
+    stopStatus: stopRes.status,
+    stopStdout: stopRes.stdout.trim(),
+    stopStderr: stopRes.stderr,
+    newHookSkippedSpool: spoolBefore === spoolAfter,
+  }),
+)
+
+while (!fs.existsSync(${JSON.stringify(f.path('finish-pi'))})) {
+  spawnSync('sleep', ['0.1'])
+}
+writePiNote({ hook_event_name: 'Stop', last_assistant_message: 'Pi QA done' })
+spawnSync('sleep', ['0.3'])
+`
+      await fs.writeFile(path.join(f.path('bin'), 'pi'), fakePi, { mode: 0o755 })
+      await fs.chmod(path.join(f.path('bin'), 'pi'), 0o755)
+    })
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    const cspViolations: string[] = []
+    page.on('console', (msg) => {
+      if (/Content Security Policy|Refused to/i.test(msg.text())) cspViolations.push(msg.text())
+    })
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Install Antigravity global hooks in the isolated test HOME.
+    const installRes = await page.evaluate(() => window.opengit.invoke('app.installAgentPlugin', ['antigravity']))
+    expect(installRes.ok).toBe(true)
+
+    // Start a managed Pi session directly on the existing checkout.
+    await showAgents(page)
+    await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'pi', exact: true }).click()
+
+    const verificationFile = fixture.path('cross-harness-verified.json')
+    await waitFor(() => exists(verificationFile), (ready) => ready, 'nested cross-harness verification to complete', 20_000)
+    const verified = JSON.parse(await fs.readFile(verificationFile, 'utf8')) as {
+      harnessEnv: string
+      preStatus: number
+      preStdout: string
+      preStderr: string
+      stopStatus: number
+      stopStdout: string
+      stopStderr: string
+      newHookSkippedSpool: boolean
+    }
+    expect(verified).toEqual({
+      harnessEnv: 'pi',
+      preStatus: 0,
+      preStdout: '{"decision":"allow"}',
+      preStderr: '',
+      stopStatus: 0,
+      stopStdout: '{}',
+      stopStderr: '',
+      newHookSkippedSpool: true,
+    })
+
+    // Confirm main-process record, messages, and saved sessions remained uncontaminated even after legacy hook payload writes.
+    const inspectState = () =>
+      page.evaluate(async () => {
+        const list = await window.opengit.invoke<Array<{ id: string; harnessId: string; harnessSessionId: string | null; status: string }>>(
+          'cliAgents.list',
+          [{ includeEnded: true }],
+        )
+        const saved = await window.opengit.invoke<Array<{ agentId: string; sessionId: string }>>('app.getSavedAgentSessions', [])
+        const pi = list.ok ? list.value.find((entry) => entry.harnessId === 'pi') : null
+        const msgs = pi
+          ? await window.opengit.invoke<{ messages: Array<{ text: string }> }>('cliAgents.messages', [pi.id, { limit: 50 }])
+          : null
+        return {
+          agents: list.ok ? list.value : [],
+          pi,
+          saved: saved.ok ? saved.value : [],
+          messages: msgs && msgs.ok ? msgs.value.messages : [],
+        }
+      })
+
+    await expect
+      .poll(async () => (await inspectState()).pi?.harnessSessionId)
+      .toBe('01a2ceb9-ca5d-7c55-908f-ea01ae53cf18')
+
+    const stateWhileRunning = await inspectState()
+    expect(stateWhileRunning.agents.every((a) => a.harnessSessionId !== '8110a361-31ca-49ee-8581-12022b99dae5')).toBe(true)
+    expect(stateWhileRunning.saved.some((s) => s.sessionId === '8110a361-31ca-49ee-8581-12022b99dae5')).toBe(false)
+    expect(stateWhileRunning.messages.some((m) => m.text.includes('Stray nested agy'))).toBe(false)
+
+    // Allow Pi to emit its own Stop hook and exit cleanly; verify Pi session identity remains intact.
+    await fs.writeFile(fixture.path('finish-pi'), 'ok\n')
+    await expect.poll(async () => (await inspectState()).pi?.status).toBe('idle')
+    const stateAfterStop = await inspectState()
+    expect(stateAfterStop.pi?.harnessId).toBe('pi')
+    expect(stateAfterStop.pi?.harnessSessionId).toBe('01a2ceb9-ca5d-7c55-908f-ea01ae53cf18')
+    expect(stateAfterStop.saved.some((s) => s.sessionId === '8110a361-31ca-49ee-8581-12022b99dae5')).toBe(false)
+    expect(stateAfterStop.messages.some((m) => m.text.includes('Stray nested agy'))).toBe(false)
+    expect(cspViolations).toEqual([])
+  })
 })

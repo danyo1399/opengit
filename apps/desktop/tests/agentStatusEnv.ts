@@ -11,6 +11,7 @@ export const AGENT_STATUS_ENV_VARS = [
   'OPENGIT_AGENT_NOTE',
   'OPENGIT_AGENT_HOOK',
   'OPENGIT_AGENT_SPOOL',
+  'OPENGIT_AGENT_HARNESS',
 ] as const
 
 export type AgentStatusEnvVar = (typeof AGENT_STATUS_ENV_VARS)[number]
@@ -23,6 +24,7 @@ export function snapshotAgentStatusEnv(env: NodeJS.ProcessEnv = process.env): Sa
     OPENGIT_AGENT_NOTE: env.OPENGIT_AGENT_NOTE,
     OPENGIT_AGENT_HOOK: env.OPENGIT_AGENT_HOOK,
     OPENGIT_AGENT_SPOOL: env.OPENGIT_AGENT_SPOOL,
+    OPENGIT_AGENT_HARNESS: env.OPENGIT_AGENT_HARNESS,
   }
 }
 

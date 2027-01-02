@@ -381,7 +381,11 @@ fs.appendFileSync(
     hasPlugin,
     hasHooks,
     mcpUrl,
-    envHookPresent: 'OPENGIT_AGENT_HOOK' in process.env || 'OPENGIT_AGENT_NOTE' in process.env || 'OPENGIT_AGENT_SPOOL' in process.env,
+    envHookPresent:
+      'OPENGIT_AGENT_HOOK' in process.env ||
+      'OPENGIT_AGENT_NOTE' in process.env ||
+      'OPENGIT_AGENT_SPOOL' in process.env ||
+      'OPENGIT_AGENT_HARNESS' in process.env,
     botSpoolPresent: Boolean(spoolPath),
     agentsMdExists: fs.existsSync(path.join(cwd, 'AGENTS.md')),
     disableAutoUpdateEnv: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,

@@ -2,7 +2,7 @@
  * The built-in terminal panel: shells in the repository, shown under the commit graph.
  */
 import type { StoreApi } from 'zustand'
-import { cleanSessionTitle, findAgentByName } from '@shared/agents'
+import { cleanSessionTitle, findAgentById, findAgentByName } from '@shared/agents'
 import type { AgentHooks, AgentStatus, CliAgentStartupState } from '@shared/agentStatus'
 import type { TerminalAgentLaunchOptions } from '@shared/api'
 import {
@@ -298,6 +298,10 @@ export function agentStatusHeard(
 ): void {
   const before = store.getState().terminals.find((tab) => tab.id === id)
   const detected = agent ? findAgentByName(agent) : undefined
+  // Defense-in-depth: ignore cross-harness status events for tabs already bound to a known harness.
+  if (before?.agent?.id && findAgentById(before.agent.id) && detected && detected.id !== before.agent.id) {
+    return
+  }
   let persistChanged = false
   store.setState((state) => ({
     terminals: state.terminals.map((tab) => {
@@ -687,6 +691,10 @@ export function adoptedAgentStatusHeard(
   if (!current) return
   const beforeActivity = current.tab.agent?.status?.activity
   const detected = agent ? findAgentByName(agent) : undefined
+  // Defense-in-depth: ignore cross-harness status events for adopted tabs already bound to a known harness.
+  if (current.tab.agent?.id && findAgentById(current.tab.agent.id) && detected && detected.id !== current.tab.agent.id) {
+    return
+  }
   useApp.setState((state) => ({
     adoptedTerminals: state.adoptedTerminals.map((entry) => {
       if (entry.tab.id !== id || !entry.tab.agent) return entry

@@ -35,6 +35,8 @@ const TOOLS = { shell: 'Bash', bash: 'Bash', read: 'Read', edit: 'Edit', multied
 
 async function setup(ctx) {
   const noop = async () => {}
+  const harness = process.env.OPENGIT_AGENT_HARNESS
+  if (harness && harness !== 'opencode') return noop
   const note = process.env.OPENGIT_AGENT_NOTE
   const spool = process.env.OPENGIT_AGENT_SPOOL
   // OpenCode may look at a plugin with no context; whatever goes wrong, it must not fail OpenCode.

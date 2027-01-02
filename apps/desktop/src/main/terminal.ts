@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
 import type { TerminalAgentOpenOptions, TerminalApi, TerminalHandle } from '../shared/api'
-import { buildResumeSessionCommand, buildSessionCommand, shellQuote } from '../shared/agents'
+import { buildResumeSessionCommand, buildSessionCommand, findAgentById, shellQuote } from '../shared/agents'
 import { ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV } from '../shared/antigravityVersion'
 import { buildCliAgentLaunchConfig, type CliAgentLaunchConfig } from '../shared/cliAgents'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
@@ -539,10 +539,15 @@ export function buildTerminalEnv(
   statusEnv?: Record<string, string>,
   options?: { harnessId?: string | null },
 ): Record<string, string> {
-  const harnessEnv =
-    options?.harnessId === 'antigravity'
-      ? { [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: '1' }
-      : undefined
+  const knownHarness =
+    (options?.harnessId ? findAgentById(options.harnessId)?.id : undefined) ??
+    (statusEnv?.OPENGIT_AGENT_HARNESS ? findAgentById(statusEnv.OPENGIT_AGENT_HARNESS)?.id : undefined)
+  const harnessEnv: Record<string, string | undefined> = {
+    // Always clear any inherited OPENGIT_AGENT_HARNESS from base/process.env unless
+    // this terminal explicitly declares a known harness marker.
+    OPENGIT_AGENT_HARNESS: knownHarness,
+    ...(knownHarness === 'antigravity' ? { [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: '1' } : {}),
+  }
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries({ ...base, ...credentials, ...statusEnv, ...harnessEnv })) {
     if (value !== undefined) env[key] = value
@@ -844,7 +849,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
         // Every shell can tell what an agent in it is doing, by an agent plugin's hook; an agent started for a
         // session that can tell also gets the settings that make it, for the command that starts it. Not made,
         // for want of a folder to keep it in: the shell runs without, an agent in it known only by its shell.
-        const status = await openAgentStatus(id, agent?.hooks).catch((error: unknown) => {
+        const status = await openAgentStatus(id, agent?.hooks, agent?.harnessId).catch((error: unknown) => {
           log.warn('agent status could not be set up; the shell runs without it', { id, error })
           recordActivityError({ scope: 'repository', repoPath: cwd, label: 'Terminal: Agent status', error })
           return undefined

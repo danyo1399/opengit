@@ -16,17 +16,35 @@
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { findAgentById } from '../shared/agents'
 import { CLAUDE_HOOK_EVENTS } from '../shared/agentStatus'
 import { PI_EXTENSION_FILE, PI_EXTENSION_MARK, PI_STATUS_EXTENSION } from '../shared/piStatusExtension'
 import type { AgentPluginInfo } from '../shared/types'
 import { listAgents } from './tooling'
 
-/** What every hook runs: the note script of the terminal it runs in, if it runs in one of opengit's; else nothing. */
+const SAFE_HARNESS_ID = /^[a-z0-9_-]+$/
+
+function assertValidHarnessId(harnessId: string): string {
+  if (!findAgentById(harnessId) || !SAFE_HARNESS_ID.test(harnessId)) {
+    throw new Error(`Invalid harness id for agent plugin hook: ${JSON.stringify(harnessId)}`)
+  }
+  return harnessId
+}
+
+/**
+ * What a hook for `harnessId` runs: the note script of the terminal it runs in,
+ * when running in an opengit terminal whose `OPENGIT_AGENT_HARNESS` is either
+ * unset (plain/custom terminal) or matches `harnessId`; else nothing.
+ */
 // Never failing and never saying anything: Copilot denies a tool whose hook fails.
-export const PLUGIN_COMMAND = '[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; exit 0'
+export function pluginCommandFor(harnessId: string): string {
+  const safeHarness = assertValidHarnessId(harnessId)
+  return `[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && { [ -z "$OPENGIT_AGENT_HARNESS" ] || [ "$OPENGIT_AGENT_HARNESS" = "${safeHarness}" ]; } && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; exit 0`
+}
+
 /** Antigravity hooks must answer with a JSON object on stdout (and `PreToolUse` requires a `decision`). */
 export const antigravityHookCommand = (reply: string): string =>
-  `[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; printf '%s\\n' '${reply}'; exit 0`
+  `[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && { [ -z "$OPENGIT_AGENT_HARNESS" ] || [ "$OPENGIT_AGENT_HARNESS" = "antigravity" ]; } && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; printf '%s\\n' '${reply}'; exit 0`
 /** How a hook of opengit's is known again, to say it is there and to take it away. */
 const MARK = 'OPENGIT_AGENT_HOOK'
 let tempSeq = 0
@@ -91,7 +109,7 @@ const PLUGIN_AGENTS: readonly PluginAgent[] = [
 /** Copilot's hooks file of opengit's: a version, and the hook at each moment, as a command for its shell. */
 function copilotHooks(): string {
   const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd']
-  const hook = { type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }
+  const hook = { type: 'command', bash: pluginCommandFor('copilot'), timeoutSec: 10 }
   return `${JSON.stringify({ version: 1, hooks: Object.fromEntries(events.map((event) => [event, [hook]])) }, null, 2)}\n`
 }
 
@@ -166,7 +184,12 @@ export function withoutPlugin(settings: HookSettings, shape: HookShape = 'claude
 }
 
 /** The settings with opengit's hook at each of `events`, beside the user's own hooks there, held as `shape` holds them. */
-export function withPlugin(settings: HookSettings, events: readonly string[], shape: HookShape = 'claude'): HookSettings {
+export function withPlugin(
+  settings: HookSettings,
+  events: readonly string[],
+  shape: HookShape = 'claude',
+  harnessId: string = shape === 'cursor' ? 'cursor' : shape === 'antigravity' ? 'antigravity' : 'claude',
+): HookSettings {
   const clean = withoutPlugin(settings, shape)
   if (shape === 'antigravity') {
     const group: Record<string, unknown> = {}
@@ -182,7 +205,8 @@ export function withPlugin(settings: HookSettings, events: readonly string[], sh
     return { ...clean, opengit: group }
   }
   const hooks = { ...(clean.hooks ?? {}) }
-  const entry: HookEntry = shape === 'cursor' ? { command: PLUGIN_COMMAND } : { hooks: [{ type: 'command', command: PLUGIN_COMMAND }] }
+  const command = pluginCommandFor(harnessId)
+  const entry: HookEntry = shape === 'cursor' ? { command } : { hooks: [{ type: 'command', command }] }
   for (const event of events) hooks[event] = [...(hooks[event] ?? []), entry]
   // Cursor reads a hooks file only where it says which version it is.
   return shape === 'cursor' ? { version: 1, ...clean, hooks } : { ...clean, hooks }
@@ -230,7 +254,7 @@ export async function installAgentPlugin(id: string): Promise<void> {
     await writeFileAtomic(file, agent.source)
     return
   }
-  await writeSettings(file, withPlugin(await readSettings(file), agent.events!, agent.shape))
+  await writeSettings(file, withPlugin(await readSettings(file), agent.events!, agent.shape, agent.id))
 }
 
 export async function uninstallAgentPlugin(id: string): Promise<void> {

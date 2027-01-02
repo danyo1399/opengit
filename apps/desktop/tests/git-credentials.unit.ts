@@ -218,6 +218,7 @@ describe('terminal spawn environment', () => {
       { harnessId: 'antigravity' },
     )
     expect(agyEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+    expect(agyEnv.OPENGIT_AGENT_HARNESS).toBe('antigravity')
 
     const claudeEnv = buildTerminalEnv(
       { PATH: '/usr/bin' },
@@ -226,6 +227,32 @@ describe('terminal spawn environment', () => {
       { harnessId: 'claude' },
     )
     expect('AGY_CLI_DISABLE_AUTO_UPDATE' in claudeEnv).toBe(false)
+    expect(claudeEnv.OPENGIT_AGENT_HARNESS).toBe('claude')
+
+    // Plain and custom terminals must explicitly clear any inherited OPENGIT_AGENT_HARNESS from process.env/base.
+    const plainEnv = buildTerminalEnv(
+      { PATH: '/usr/bin', OPENGIT_AGENT_HARNESS: 'pi' },
+      {},
+      { OPENGIT_AGENT_NOTE: '/tmp/n.json' },
+    )
+    expect('OPENGIT_AGENT_HARNESS' in plainEnv).toBe(false)
+
+    const customEnv = buildTerminalEnv(
+      { PATH: '/usr/bin', OPENGIT_AGENT_HARNESS: 'pi' },
+      {},
+      { OPENGIT_AGENT_NOTE: '/tmp/n.json' },
+      { harnessId: 'custom' },
+    )
+    expect('OPENGIT_AGENT_HARNESS' in customEnv).toBe(false)
+
+    // Known harness overrides any stale inherited OPENGIT_AGENT_HARNESS from base.
+    const overriddenEnv = buildTerminalEnv(
+      { PATH: '/usr/bin', OPENGIT_AGENT_HARNESS: 'antigravity' },
+      {},
+      { OPENGIT_AGENT_NOTE: '/tmp/n.json', OPENGIT_AGENT_HARNESS: 'pi' },
+      { harnessId: 'pi' },
+    )
+    expect(overriddenEnv.OPENGIT_AGENT_HARNESS).toBe('pi')
   })
 
   it('injects AGY_CLI_DISABLE_AUTO_UPDATE=1 for Antigravity terminal launches and forwards PTY output to cliAgents.handleTerminalData', async () => {

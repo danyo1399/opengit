@@ -35,6 +35,8 @@ function textOf(message: any): string {
 }
 
 export default function (pi: any) {
+  const harness = process.env.OPENGIT_AGENT_HARNESS
+  if (harness && harness !== 'pi') return
   const note = process.env.OPENGIT_AGENT_NOTE
   if (!note) return
   const spool = process.env.OPENGIT_AGENT_SPOOL

@@ -9,7 +9,7 @@
  */
 import { existsSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import path from 'node:path'
-import { findAgentByName } from '../shared/agents'
+import { findAgentById, findAgentByName } from '../shared/agents'
 import { antigravityHookEvent, type AgentStatus } from '../shared/agentStatus'
 import {
   createAntigravityApprovalPromptDetector,
@@ -1270,6 +1270,13 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         log.warn('failed to lazily record cli agent from hook note', { terminalId, error })
         return undefined
       }
+    }
+
+    // Reject cross-harness hook notes arriving on a terminal already bound to a different known harness
+    // before recording consumed event IDs, mutating Antigravity PTY state, updating metadata/status,
+    // capturing conversation transcripts, or notifying lifecycle observers.
+    if (findAgentById(current.harnessId) && detected && detected.id !== current.harnessId) {
+      return undefined
     }
 
     recordConsumedEventId(terminalId, eventId)

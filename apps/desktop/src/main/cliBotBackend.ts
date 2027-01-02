@@ -1100,6 +1100,7 @@ export function createAntigravityCliBotAdapter(
       delete env.OPENGIT_AGENT_HOOK
       delete env.OPENGIT_AGENT_NOTE
       delete env.OPENGIT_AGENT_SPOOL
+      delete env.OPENGIT_AGENT_HARNESS
       env.OPENGIT_CLI_BOT_SPOOL = spoolPath
       env.OPENGIT_CLI_BOT_ID = botId
       env[ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV] = '1'
@@ -1137,6 +1138,7 @@ export function createAntigravityCliBotAdapter(
       delete env.OPENGIT_AGENT_HOOK
       delete env.OPENGIT_AGENT_NOTE
       delete env.OPENGIT_AGENT_SPOOL
+      delete env.OPENGIT_AGENT_HARNESS
       env[ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV] = '1'
       return {
         command: commandPath,

@@ -8,6 +8,9 @@ const mocks = vi.hoisted(() => ({
   resume: vi.fn(),
   adopt: vi.fn(),
   toast: vi.fn(),
+  syncSavedAgentSessions: vi.fn(),
+  notifyAdd: vi.fn(),
+  suggestAgentSessionMetadata: vi.fn(async () => ({ sessionName: 'Auto Named' })),
   appState: {
     repoStores: {} as Record<string, any>,
     adoptedTerminals: [] as any[],
@@ -17,11 +20,14 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@renderer/api/client', () => ({
-  api: { cliAgents: { resume: mocks.resume } },
+  api: {
+    cliAgents: { resume: mocks.resume },
+    ai: { suggestAgentSessionMetadata: mocks.suggestAgentSessionMetadata },
+  },
   errorMessage: (error: Error) => error.message,
 }))
 vi.mock('@renderer/state/appStore', () => ({
-  syncSavedAgentSessions: vi.fn(),
+  syncSavedAgentSessions: mocks.syncSavedAgentSessions,
   useApp: {
     getState: () => mocks.appState,
     setState: (update: any) => {
@@ -38,7 +44,7 @@ vi.mock('@renderer/state/uiStore', () => ({
 vi.mock('@renderer/state/notificationsStore', () => ({
   clearTerminalInteraction: vi.fn(),
   repoContextLabel: vi.fn(() => ''),
-  useNotifications: { getState: () => ({ add: vi.fn() }) },
+  useNotifications: { getState: () => ({ add: mocks.notifyAdd }) },
 }))
 vi.mock('../src/renderer/src/state/actions/terminal', () => ({
   adoptCliAgentSession: mocks.adopt,
@@ -456,5 +462,187 @@ describe('duplicate adoption completion freshness', () => {
       onlyActivateIfTabId: 'repo:/repo',
     })
     delete (mocks.appState as Record<string, unknown>).activeTabId
+  })
+})
+
+describe('renderer cross-harness mismatch defense-in-depth', () => {
+  beforeEach(() => {
+    mocks.syncSavedAgentSessions.mockReset()
+    mocks.notifyAdd.mockReset()
+    mocks.suggestAgentSessionMetadata.mockReset()
+    mocks.appState.repoStores = {}
+    mocks.appState.adoptedTerminals = []
+  })
+
+  it('ignores mismatched known-harness events early in agentStatusHeard without mutating state, syncing saved sessions, auto-naming, or notifying', async () => {
+    await withActualTerminalActions(async (terminalActions) => {
+      const initialTab = {
+        id: 'term-pi-1',
+        title: 'pi · QA',
+        exitCode: null,
+        cwd: '/repo',
+        agent: {
+          id: 'pi',
+          name: 'pi',
+          task: 'Verify QA',
+          cliAgentId: 'pi-agent-1',
+          sessionId: '01a2ceb9-ca5d-7c55-908f-ea01ae53cf18',
+          savedAt: 1000,
+          origin: 'bot' as const,
+          startupState: 'ready' as const,
+          pendingTurn: true,
+          status: { activity: 'working' as const, detail: 'Bash: agy check', at: 1000 },
+        },
+      }
+      const store = createStore<any>()(() => ({
+        path: '/repo',
+        info: { path: '/repo', mainWorktreePath: '/repo', isLinkedWorktree: false },
+        worktrees: [],
+        terminals: [initialTab],
+        activeTerminal: 'term-pi-1',
+        terminalOpen: true,
+      }))
+      mocks.appState.repoStores = { '/repo': store }
+
+      // Mismatched Antigravity event arrives on the Pi tab -> ignored completely.
+      terminalActions.agentStatusHeard(
+        store,
+        'term-pi-1',
+        { activity: 'done', detail: 'Nested agy finished', at: 2000 },
+        'Antigravity CLI',
+        '8110a361-31ca-49ee-8581-12022b99dae5',
+        'Nested agy prompt',
+        'stray-cli-agent-id',
+        'unverified',
+        false,
+      )
+
+      expect(store.getState().terminals[0].agent).toEqual(initialTab.agent)
+      expect(mocks.syncSavedAgentSessions).not.toHaveBeenCalled()
+      expect(mocks.suggestAgentSessionMetadata).not.toHaveBeenCalled()
+      expect(mocks.notifyAdd).not.toHaveBeenCalled()
+
+      // Legitimate same-harness Pi session ID update & completion still works normally.
+      terminalActions.agentStatusHeard(
+        store,
+        'term-pi-1',
+        { activity: 'done', detail: 'Pi finished', at: 3000 },
+        'pi',
+        'pi-session-2',
+        undefined,
+        'pi-agent-1',
+        'ready',
+        false,
+      )
+      expect(store.getState().terminals[0].agent).toMatchObject({
+        id: 'pi',
+        sessionId: 'pi-session-2',
+        status: { activity: 'done', detail: 'Pi finished', at: 3000 },
+        pendingTurn: false,
+      })
+      expect(mocks.syncSavedAgentSessions).toHaveBeenCalledTimes(1)
+      expect(mocks.notifyAdd).toHaveBeenCalledTimes(1)
+
+      // Plain terminal manual discovery and custom terminal events remain unaffected.
+      const plainStore = createStore<any>()(() => ({
+        path: '/repo',
+        info: { path: '/repo', mainWorktreePath: '/repo', isLinkedWorktree: false },
+        worktrees: [],
+        terminals: [
+          { id: 'term-plain', title: 'zsh', exitCode: null, cwd: '/repo' },
+          {
+            id: 'term-custom',
+            title: 'Custom',
+            exitCode: null,
+            cwd: '/repo',
+            agent: { id: 'custom', name: 'Custom', task: '', status: { activity: 'ready', detail: 'Ready', at: 100 } },
+          },
+        ],
+        activeTerminal: 'term-plain',
+        terminalOpen: true,
+      }))
+      terminalActions.agentStatusHeard(
+        plainStore,
+        'term-plain',
+        { activity: 'ready', detail: 'Waiting for a task', at: 4000 },
+        'Claude Code',
+        'claude-plain-1',
+      )
+      expect(plainStore.getState().terminals[0].agent).toMatchObject({
+        id: 'claude',
+        name: 'Claude Code',
+        sessionId: 'claude-plain-1',
+      })
+      terminalActions.agentStatusHeard(
+        plainStore,
+        'term-custom',
+        { activity: 'working', detail: 'Running tool', at: 4100 },
+        'Codex',
+        'codex-1',
+      )
+      expect(plainStore.getState().terminals[1].agent).toMatchObject({
+        sessionId: 'codex-1',
+        status: { activity: 'working', detail: 'Running tool', at: 4100 },
+      })
+    })
+  })
+
+  it('ignores mismatched known-harness events early in adoptedAgentStatusHeard without mutating state or notifying', async () => {
+    await withActualTerminalActions(async (terminalActions) => {
+      const initialAgent = {
+        id: 'pi',
+        name: 'pi',
+        task: 'Verify QA',
+        cliAgentId: 'pi-agent-adopted',
+        sessionId: 'pi-sess-1',
+        origin: 'bot' as const,
+        startupState: 'ready' as const,
+        pendingTurn: true,
+        status: { activity: 'working' as const, detail: 'Working', at: 1000 },
+      }
+      mocks.appState.adoptedTerminals = [
+        {
+          repoPath: '/repo',
+          tab: {
+            id: 'term-adopted-pi',
+            title: 'pi',
+            exitCode: null,
+            cwd: '/repo',
+            agent: { ...initialAgent },
+          },
+        },
+      ]
+
+      terminalActions.adoptedAgentStatusHeard(
+        'term-adopted-pi',
+        { activity: 'failed', detail: 'Nested agy failed', at: 2000 },
+        'Antigravity CLI',
+        'agy-stray-1',
+        'stray-agent',
+        'unverified',
+        false,
+      )
+
+      expect(mocks.appState.adoptedTerminals[0].tab.agent).toEqual(initialAgent)
+      expect(mocks.notifyAdd).not.toHaveBeenCalled()
+
+      // Matching harness still updates adopted tab and notifies.
+      terminalActions.adoptedAgentStatusHeard(
+        'term-adopted-pi',
+        { activity: 'done', detail: 'Pi done', at: 3000 },
+        'pi',
+        'pi-sess-2',
+        'pi-agent-adopted',
+        'ready',
+        false,
+      )
+      expect(mocks.appState.adoptedTerminals[0].tab.agent).toMatchObject({
+        id: 'pi',
+        sessionId: 'pi-sess-2',
+        status: { activity: 'done', detail: 'Pi done', at: 3000 },
+        pendingTurn: false,
+      })
+      expect(mocks.notifyAdd).toHaveBeenCalledTimes(1)
+    })
   })
 })

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { PLUGIN_COMMAND, agentPlugins, antigravityHookCommand, installAgentPlugin, uninstallAgentPlugin, withPlugin, withoutPlugin } from '../src/main/agentPlugins'
+import { agentPlugins, antigravityHookCommand, installAgentPlugin, pluginCommandFor, uninstallAgentPlugin, withPlugin, withoutPlugin } from '../src/main/agentPlugins'
 import { NOTE_SCRIPT, agentOfNote } from '../src/main/agentStatus'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../src/shared/agentPluginAutoInstall'
 import { agentStatusText, statusFromHook } from '../src/shared/agentStatus'
@@ -69,12 +69,20 @@ describe('agent plugins', () => {
     expect(added.model).toBe('opus')
     expect(added.hooks?.Stop).toHaveLength(2)
     expect(added.hooks?.Stop?.[0]).toEqual(user.hooks.Stop[0])
-    expect(added.hooks?.SessionStart?.[0].hooks?.[0].command).toBe(PLUGIN_COMMAND)
+    expect(added.hooks?.SessionStart?.[0].hooks?.[0].command).toBe(pluginCommandFor('claude'))
     // Added twice, it is there once.
     expect(withPlugin(added, ['SessionStart', 'Stop']).hooks?.Stop).toHaveLength(2)
     expect(withoutPlugin(added)).toEqual(user)
     // With no hooks of the user's, none are left behind.
     expect(withoutPlugin(withPlugin({ model: 'x' }, ['Stop']))).toEqual({ model: 'x' })
+    // Claude and Codex share the 'claude' hook shape but emit distinct harness markers.
+    const codexAdded = withPlugin({}, ['Stop'], 'claude', 'codex')
+    expect(codexAdded.hooks?.Stop?.[0].hooks?.[0].command).toBe(pluginCommandFor('codex'))
+    expect(pluginCommandFor('claude')).not.toBe(pluginCommandFor('codex'))
+    // Reject invalid/unknown harness IDs before shell interpolation.
+    expect(() => pluginCommandFor('custom')).toThrow(/Invalid harness id/)
+    expect(() => pluginCommandFor('claude; echo pwned')).toThrow(/Invalid harness id/)
+    expect(() => pluginCommandFor('')).toThrow(/Invalid harness id/)
   })
 
   it('installs and uninstalls into each agent’s own file, and says which are installed', async () => {
@@ -90,9 +98,12 @@ describe('agent plugins', () => {
     ])
     await installAgentPlugin('claude')
     await installAgentPlugin('codex')
-    expect(Object.keys((read(claudeFile) as { hooks: object }).hooks)).toContain('PermissionRequest')
-    expect(Object.keys((read(claudeFile) as { hooks: object }).hooks)).toContain('PostToolUse')
-    expect(Object.keys((read(join(dir, 'codex', 'hooks.json')) as { hooks: object }).hooks)).toEqual([
+    const claudeInstalled = read(claudeFile) as { hooks: Record<string, { hooks: { command: string }[] }[]> }
+    const codexInstalled = read(join(dir, 'codex', 'hooks.json')) as { hooks: Record<string, { hooks: { command: string }[] }[]> }
+    expect(Object.keys(claudeInstalled.hooks)).toContain('PermissionRequest')
+    expect(Object.keys(claudeInstalled.hooks)).toContain('PostToolUse')
+    expect(claudeInstalled.hooks.Stop[0].hooks[0].command).toBe(pluginCommandFor('claude'))
+    expect(Object.keys(codexInstalled.hooks)).toEqual([
       'SessionStart',
       'UserPromptSubmit',
       'PreToolUse',
@@ -101,6 +112,7 @@ describe('agent plugins', () => {
       'Stop',
       'SessionEnd',
     ])
+    expect(codexInstalled.hooks.Stop[0].hooks[0].command).toBe(pluginCommandFor('codex'))
     expect((await agentPlugins()).filter((plugin) => plugin.installed).map((plugin) => plugin.id)).toEqual(['claude', 'codex'])
     await uninstallAgentPlugin('claude')
     expect(read(claudeFile)).toEqual({})
@@ -116,14 +128,14 @@ describe('agent plugins', () => {
     const installed = read(file) as { version: number; hooks: Record<string, { command: string }[]> }
     expect(installed.version).toBe(1)
     expect(Object.keys(installed.hooks).sort()).toEqual(['afterFileEdit', 'beforeSubmitPrompt', 'postToolUse', 'sessionEnd', 'sessionStart', 'stop'])
-    expect(installed.hooks.stop).toEqual([{ command: './hooks/ding.sh', timeout: 5 }, { command: PLUGIN_COMMAND }])
+    expect(installed.hooks.stop).toEqual([{ command: './hooks/ding.sh', timeout: 5 }, { command: pluginCommandFor('cursor') }])
     // None that answers whether a tool may run: the plugin must never answer for the user.
     for (const permission of ['preToolUse', 'beforeShellExecution', 'beforeMCPExecution', 'beforeReadFile']) expect(installed.hooks[permission]).toBeUndefined()
     expect((await agentPlugins()).find((plugin) => plugin.id === 'cursor')?.installed).toBe(true)
     await uninstallAgentPlugin('cursor')
     expect(read(file)).toEqual(user)
     // A new file says its version, as Cursor wants.
-    expect(withPlugin({}, ['stop'], 'cursor')).toEqual({ version: 1, hooks: { stop: [{ command: PLUGIN_COMMAND }] } })
+    expect(withPlugin({}, ['stop'], 'cursor')).toEqual({ version: 1, hooks: { stop: [{ command: pluginCommandFor('cursor') }] } })
   })
 
   it('reads what Cursor’s notes say', () => {
@@ -149,22 +161,67 @@ describe('agent plugins', () => {
     expect((await agentPlugins()).find((plugin) => plugin.id === 'claude')?.note).toMatch(/not a JSON object/)
   })
 
-  it('runs the note script in opengit’s terminals, and nothing anywhere else', () => {
-    const script = join(dir, 'note.sh')
+  it('runs the note script in opengit’s terminals when harness matches or is unset, and skips mismatched or missing-hook envs', () => {
+    const quotedDir = join(dir, `it's a "quoted" dir`)
+    mkdirSync(quotedDir, { recursive: true })
+    const script = join(quotedDir, 'note.sh')
     writeFileSync(script, '#!/bin/sh\ncat > "$1"\n')
     chmodSync(script, 0o755)
-    const note = join(dir, 'note.json')
-    // Use spawnSync because /bin/sh exits 0 without reading stdin outside opengit, which can raise EPIPE on execFileSync.
-    const run = (env: Record<string, string>) =>
-      spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], { input: '{"hook_event_name":"Stop"}', env: { PATH: process.env.PATH ?? '', ...env }, encoding: 'utf8' })
-    // Outside opengit: no output, no failure, no note.
-    const outside = run({})
-    expect([outside.status, outside.stdout, outside.stderr]).toEqual([0, '', ''])
-    expect(existsSync(note)).toBe(false)
-    // In one of its terminals: the note is written, and still nothing is said.
-    const inside = run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })
-    expect([inside.status, inside.stdout, inside.stderr]).toEqual([0, '', ''])
-    expect(read(note)).toEqual({ hook_event_name: 'Stop' })
+    const note = join(quotedDir, 'note.json')
+    for (const harnessId of ['claude', 'codex', 'cursor', 'copilot'] as const) {
+      const command = pluginCommandFor(harnessId)
+      const run = (env: Record<string, string>) =>
+        spawnSync('/bin/sh', ['-c', command], { input: '{"hook_event_name":"Stop"}', env: { PATH: process.env.PATH ?? '', ...env }, encoding: 'utf8' })
+
+      // Outside opengit: no output, no failure, no note.
+      rmSync(note, { force: true })
+      const outside = run({})
+      expect([outside.status, outside.stdout, outside.stderr]).toEqual([0, '', ''])
+      expect(existsSync(note)).toBe(false)
+
+      // Unset OPENGIT_AGENT_HOOK with matching OPENGIT_AGENT_HARNESS: POSIX grouping must still no-op cleanly.
+      const missingHookWithMatch = run({ OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_HARNESS: harnessId })
+      expect([missingHookWithMatch.status, missingHookWithMatch.stdout, missingHookWithMatch.stderr]).toEqual([0, '', ''])
+      expect(existsSync(note)).toBe(false)
+
+      // Mismatched OPENGIT_AGENT_HARNESS: skips writing, exits 0 silently.
+      const otherHarness = harnessId === 'claude' ? 'pi' : 'claude'
+      const mismatched = run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_HARNESS: otherHarness })
+      expect([mismatched.status, mismatched.stdout, mismatched.stderr]).toEqual([0, '', ''])
+      expect(existsSync(note)).toBe(false)
+
+      // Plain/custom terminal (OPENGIT_AGENT_HARNESS unset): writes note cleanly even with spaces/apostrophes/quotes in paths.
+      const plain = run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })
+      expect([plain.status, plain.stdout, plain.stderr]).toEqual([0, '', ''])
+      expect(read(note)).toEqual({ hook_event_name: 'Stop' })
+
+      // Matching OPENGIT_AGENT_HARNESS: writes note cleanly.
+      rmSync(note, { force: true })
+      const matching = run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_HARNESS: harnessId })
+      expect([matching.status, matching.stdout, matching.stderr]).toEqual([0, '', ''])
+      expect(read(note)).toEqual({ hook_event_name: 'Stop' })
+    }
+  })
+
+  it('continues detecting and uninstalling legacy global hooks that lack OPENGIT_AGENT_HARNESS checks', async () => {
+    const legacyCommand = '[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; exit 0'
+    const claudeFile = join(dir, 'claude', 'settings.json')
+    mkdirSync(join(dir, 'claude'), { recursive: true })
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        hooks: {
+          Stop: [
+            { hooks: [{ type: 'command', command: 'say done' }] },
+            { hooks: [{ type: 'command', command: legacyCommand }] },
+          ],
+        },
+      }),
+    )
+    expect((await agentPlugins()).find((plugin) => plugin.id === 'claude')?.installed).toBe(true)
+    await uninstallAgentPlugin('claude')
+    expect(read(claudeFile)).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }] } })
+    expect((await agentPlugins()).find((plugin) => plugin.id === 'claude')?.installed).toBe(false)
   })
 
   it('installs pi’s plugin as an extension of its own, and takes away only opengit’s', async () => {
@@ -203,8 +260,19 @@ describe('agent plugins', () => {
     expect(existsSync(spool)).toBe(false)
     clearAgentStatusEnv()
 
+    // Mismatched OPENGIT_AGENT_HARNESS: no-op without registering handlers or writing note/spool.
     process.env.OPENGIT_AGENT_NOTE = note
     process.env.OPENGIT_AGENT_SPOOL = spool
+    process.env.OPENGIT_AGENT_HARNESS = 'antigravity'
+    extension(pi)
+    expect(handlers.size).toBe(0)
+    expect(existsSync(note)).toBe(false)
+    expect(existsSync(spool)).toBe(false)
+    clearAgentStatusEnv()
+
+    process.env.OPENGIT_AGENT_NOTE = note
+    process.env.OPENGIT_AGENT_SPOOL = spool
+    process.env.OPENGIT_AGENT_HARNESS = 'pi'
     extension(pi)
     let currentSessionId = 'pi-session-1'
     const ctx = { sessionManager: { getSessionId: () => currentSessionId } }
@@ -290,9 +358,40 @@ describe('agent plugins', () => {
     expect(existsSync(note)).toBe(false)
     const outsideStop = run(antigravityHookCommand('{}'), {})
     expect([outsideStop.status, outsideStop.stdout.trim(), outsideStop.stderr]).toEqual([0, '{}', ''])
-    // Inside opengit: writes note, still replies with valid JSON and no stderr.
+    // Inside opengit (plain terminal, OPENGIT_AGENT_HARNESS unset): writes note, still replies with valid JSON and no stderr.
     const inside = run(antigravityHookCommand('{"decision":"allow"}'), { OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })
     expect([inside.status, inside.stdout.trim(), inside.stderr]).toEqual([0, '{"decision":"allow"}', ''])
+    expect(read(note)).toMatchObject({ hookEventName: 'PreToolUse' })
+    // Inside a mismatched-harness terminal (e.g. Pi): skips writing note, still replies with expected JSON and exits 0.
+    rmSync(note, { force: true })
+    const mismatchedPre = run(antigravityHookCommand('{"decision":"allow"}'), {
+      OPENGIT_AGENT_HOOK: script,
+      OPENGIT_AGENT_NOTE: note,
+      OPENGIT_AGENT_HARNESS: 'pi',
+    })
+    expect([mismatchedPre.status, mismatchedPre.stdout.trim(), mismatchedPre.stderr]).toEqual([0, '{"decision":"allow"}', ''])
+    expect(existsSync(note)).toBe(false)
+    const mismatchedPost = run(antigravityHookCommand('{}'), {
+      OPENGIT_AGENT_HOOK: script,
+      OPENGIT_AGENT_NOTE: note,
+      OPENGIT_AGENT_HARNESS: 'pi',
+    })
+    expect([mismatchedPost.status, mismatchedPost.stdout.trim(), mismatchedPost.stderr]).toEqual([0, '{}', ''])
+    expect(existsSync(note)).toBe(false)
+    // Unset OPENGIT_AGENT_HOOK + matching OPENGIT_AGENT_HARNESS='antigravity': POSIX grouping skips execution and preserves JSON reply.
+    const missingHookMatching = run(antigravityHookCommand('{"decision":"allow"}'), {
+      OPENGIT_AGENT_NOTE: note,
+      OPENGIT_AGENT_HARNESS: 'antigravity',
+    })
+    expect([missingHookMatching.status, missingHookMatching.stdout.trim(), missingHookMatching.stderr]).toEqual([0, '{"decision":"allow"}', ''])
+    expect(existsSync(note)).toBe(false)
+    // Matching OPENGIT_AGENT_HARNESS='antigravity': writes note and replies with valid JSON.
+    const matching = run(antigravityHookCommand('{"decision":"allow"}'), {
+      OPENGIT_AGENT_HOOK: script,
+      OPENGIT_AGENT_NOTE: note,
+      OPENGIT_AGENT_HARNESS: 'antigravity',
+    })
+    expect([matching.status, matching.stdout.trim(), matching.stderr]).toEqual([0, '{"decision":"allow"}', ''])
     expect(read(note)).toMatchObject({ hookEventName: 'PreToolUse' })
     // Missing hook script: never fails and still replies with valid JSON.
     const missing = run(antigravityHookCommand('{"decision":"allow"}'), { OPENGIT_AGENT_HOOK: join(dir, 'missing.sh'), OPENGIT_AGENT_NOTE: note })
@@ -312,6 +411,9 @@ describe('agent plugins', () => {
       modelName: 'gemini-3.6-flash-medium',
     }
     expect(agentOfNote(base)).toBe('Antigravity CLI')
+    // Minimal camelCase Antigravity hook payloads (without artifactDirectoryPath or default transcriptPath) are still identified.
+    expect(agentOfNote({ hookEventName: 'Stop', conversationId: 'conv-minimal' })).toBe('Antigravity CLI')
+    expect(agentOfNote({ conversationId: 'conv-only' })).toBe('Antigravity CLI')
     // With explicit hookEventName (Antigravity CLI v1.5.6+):
     expect(told({ ...base, hookEventName: 'SessionStart' })).toEqual(['ready', 'Ready'])
     expect(told({ ...base, hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'Add a greeting\nplease' })).toEqual(['working', 'On: Add a greeting'])
@@ -348,7 +450,7 @@ describe('agent plugins', () => {
       'ErrorOccurred',
       'SessionEnd',
     ])
-    expect(hooks.hooks.PreToolUse).toEqual([{ type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }])
+    expect(hooks.hooks.PreToolUse).toEqual([{ type: 'command', bash: pluginCommandFor('copilot'), timeoutSec: 10 }])
     expect((await agentPlugins()).find((plugin) => plugin.id === 'copilot')?.installed).toBe(true)
     await uninstallAgentPlugin('copilot')
     expect(existsSync(file)).toBe(false)
@@ -370,7 +472,7 @@ describe('agent plugins', () => {
 
   it('never fails and never prints, whatever the note script does', () => {
     // A hook whose script is gone: Copilot would deny the tool if it failed.
-    const run = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], {
+    const run = spawnSync('/bin/sh', ['-c', pluginCommandFor('copilot')], {
       env: { ...withoutAgentStatusEnv(process.env), OPENGIT_AGENT_HOOK: join(dir, 'missing.sh'), OPENGIT_AGENT_NOTE: join(dir, 'n.json') },
       input: '{}',
     })
@@ -411,6 +513,23 @@ describe('agent plugins', () => {
     await (await plugin.setup(undefined))()
     expect(existsSync(note)).toBe(false)
     expect(existsSync(spool)).toBe(false)
+    // Mismatched OPENGIT_AGENT_HARNESS: returns noop without subscribing or writing note/spool.
+    let subscribedWhenMismatched = false
+    process.env.OPENGIT_AGENT_HARNESS = 'pi'
+    await (
+      await plugin.setup({
+        event: {
+          subscribe: () => {
+            subscribedWhenMismatched = true
+            return ctx.event.subscribe({ signal: new AbortController().signal })
+          },
+        },
+      })
+    )()
+    expect(subscribedWhenMismatched).toBe(false)
+    expect(existsSync(note)).toBe(false)
+    expect(existsSync(spool)).toBe(false)
+    process.env.OPENGIT_AGENT_HARNESS = 'opencode'
 
     const stop = await plugin.setup(ctx)
     const told = () => {
@@ -464,7 +583,7 @@ describe('agent plugins', () => {
       { hook_event_name: 'Stop', last_assistant_message: 'All done' },
     ]
     for (const payload of payloads) {
-      const res = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], {
+      const res = spawnSync('/bin/sh', ['-c', pluginCommandFor('claude')], {
         // Pretty-printed JSON with raw newlines must still compact cleanly onto one JSONL line.
         input: JSON.stringify(payload, null, 2),
         env: { PATH: process.env.PATH ?? '', OPENGIT_AGENT_HOOK: hookScript, OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_SPOOL: spool },
@@ -597,12 +716,14 @@ describe('agent plugins', () => {
       process.env.OPENGIT_AGENT_NOTE = sentinelNote
       process.env.OPENGIT_AGENT_SPOOL = sentinelSpool
       process.env.OPENGIT_AGENT_HOOK = sentinelHook
+      process.env.OPENGIT_AGENT_HARNESS = 'pi'
 
       const restoreSentinel = isolateAgentStatusEnv()
       try {
         expect(process.env.OPENGIT_AGENT_NOTE).toBeUndefined()
         expect(process.env.OPENGIT_AGENT_SPOOL).toBeUndefined()
         expect(process.env.OPENGIT_AGENT_HOOK).toBeUndefined()
+        expect(process.env.OPENGIT_AGENT_HARNESS).toBeUndefined()
 
         // 1. pi extension with cleared vars is a complete no-op.
         const piFile = join(dir, 'pi-sentinel-ext.ts')
@@ -683,10 +804,11 @@ describe('agent plugins', () => {
         restoreSentinel()
       }
 
-      // All three inherited sentinel env vars are restored intact after isolation cleanup.
+      // All four inherited sentinel env vars are restored intact after isolation cleanup.
       expect(process.env.OPENGIT_AGENT_NOTE).toBe(sentinelNote)
       expect(process.env.OPENGIT_AGENT_SPOOL).toBe(sentinelSpool)
       expect(process.env.OPENGIT_AGENT_HOOK).toBe(sentinelHook)
+      expect(process.env.OPENGIT_AGENT_HARNESS).toBe('pi')
       expect(existsSync(sentinelSpool)).toBe(false)
       expect(existsSync(sentinelNote)).toBe(false)
     } finally {

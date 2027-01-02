@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,7 +41,7 @@ import {
 import { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId } from '@renderer/ui/AgentIcon'
 import { agentTerminalLabel, sessionTip } from '@renderer/util/agentSession'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
-import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, resumedAgentStatus, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
+import { CLAUDE_HOOK_EVENTS, CLAUDE_HOOK_GUARD_SCRIPT, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, resumedAgentStatus, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
 import {
   createAntigravityApprovalPromptDetector,
   detectAntigravityApprovalPrompt,
@@ -272,12 +272,76 @@ describe('statusFromHook', () => {
 })
 
 describe('claudeHookSettings', () => {
-  it('makes Claude Code note each moment that says what is going on, by running what it is given: told what the moment was on its input', () => {
+  it('guards Claude --settings hooks with OPENGIT_AGENT_HARNESS while preserving direct argv execution and apostrophe-safe paths', () => {
     const tell = { command: '/bin/sh', args: ['/data/agent-status/note.sh', "/data/agent-status/it's.json"] }
-    const settings = JSON.parse(claudeHookSettings(tell)) as { hooks: Record<string, unknown> }
+    const settings = JSON.parse(claudeHookSettings(tell)) as {
+      hooks: Record<string, Array<{ hooks: Array<{ type: string; command: string; args: string[] }> }>>
+    }
     expect(Object.keys(settings.hooks)).toEqual([...CLAUDE_HOOK_EVENTS])
-    // Run directly with its arguments, not through a shell: nothing in a folder's name can go wrong.
-    for (const event of CLAUDE_HOOK_EVENTS) expect(settings.hooks[event], event).toEqual([{ hooks: [{ type: 'command', ...tell }] }])
+    for (const event of CLAUDE_HOOK_EVENTS) {
+      expect(settings.hooks[event], event).toEqual([
+        {
+          hooks: [
+            {
+              type: 'command',
+              command: '/bin/sh',
+              args: ['-c', CLAUDE_HOOK_GUARD_SCRIPT, '_', tell.command, ...tell.args],
+            },
+          ],
+        },
+      ])
+    }
+
+    // Execute the generated argv directly via spawnSync (matching stand-in Claude harnesses)
+    // with spaces and apostrophes in paths.
+    const tmp = mkdtempSync(join(tmpdir(), "opengit-claude-it's-"))
+    try {
+      const noteScript = join(tmp, "note's script.sh")
+      const noteFile = join(tmp, "it's note.json")
+      writeFileSync(noteScript, '#!/bin/sh\ncat > "$1"\n', { mode: 0o755 })
+      chmodSync(noteScript, 0o755)
+      const generated = JSON.parse(claudeHookSettings({ command: '/bin/sh', args: [noteScript, noteFile] })) as {
+        hooks: Record<string, Array<{ hooks: Array<{ command: string; args: string[] }> }>>
+      }
+      const hook = generated.hooks.Stop[0].hooks[0]
+      const runHook = (env: Record<string, string>) =>
+        spawnSync(hook.command, hook.args, {
+          input: '{"hook_event_name":"Stop"}',
+          env: { PATH: process.env.PATH ?? '', ...env },
+          encoding: 'utf8',
+        })
+
+      // Mismatched harness: skips execution, writes no note, exits 0 silently.
+      const mismatched = runHook({ OPENGIT_AGENT_HARNESS: 'pi' })
+      expect([mismatched.status, mismatched.stdout, mismatched.stderr]).toEqual([0, '', ''])
+      expect(existsSync(noteFile)).toBe(false)
+
+      // Unset harness (plain/custom terminal): writes note cleanly with apostrophe paths.
+      const unset = runHook({})
+      expect([unset.status, unset.stdout, unset.stderr]).toEqual([0, '', ''])
+      expect(JSON.parse(readFileSync(noteFile, 'utf8'))).toEqual({ hook_event_name: 'Stop' })
+
+      // Matching harness: writes note cleanly.
+      rmSync(noteFile, { force: true })
+      const matching = runHook({ OPENGIT_AGENT_HARNESS: 'claude' })
+      expect([matching.status, matching.stdout, matching.stderr]).toEqual([0, '', ''])
+      expect(JSON.parse(readFileSync(noteFile, 'utf8'))).toEqual({ hook_event_name: 'Stop' })
+
+      // Missing script still exits 0 silently.
+      const missingHook = (
+        JSON.parse(claudeHookSettings({ command: '/bin/sh', args: [join(tmp, 'missing.sh'), noteFile] })) as {
+          hooks: Record<string, Array<{ hooks: Array<{ command: string; args: string[] }> }>>
+        }
+      ).hooks.Stop[0].hooks[0]
+      const missingRes = spawnSync(missingHook.command, missingHook.args, {
+        input: '{}',
+        env: { PATH: process.env.PATH ?? '', OPENGIT_AGENT_HARNESS: 'claude' },
+        encoding: 'utf8',
+      })
+      expect([missingRes.status, missingRes.stdout, missingRes.stderr]).toEqual([0, '', ''])
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
 

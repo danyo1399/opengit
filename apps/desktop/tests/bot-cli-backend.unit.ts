@@ -536,6 +536,56 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(existsSync(settingsPath)).toBe(false)
     })
 
+    it('strips OPENGIT_AGENT_HARNESS alongside OPENGIT_AGENT_HOOK/NOTE/SPOOL in both buildInteractiveLaunch and buildTurnLaunch', async () => {
+      const botHome = await makeTempDir('opengit-bot-env-strip-')
+      const adapter = createAntigravityCliBotAdapter({ antigravityBin: 'agy', platform: 'darwin' })
+      const prev = {
+        OPENGIT_AGENT_HOOK: process.env.OPENGIT_AGENT_HOOK,
+        OPENGIT_AGENT_NOTE: process.env.OPENGIT_AGENT_NOTE,
+        OPENGIT_AGENT_SPOOL: process.env.OPENGIT_AGENT_SPOOL,
+        OPENGIT_AGENT_HARNESS: process.env.OPENGIT_AGENT_HARNESS,
+      }
+      process.env.OPENGIT_AGENT_HOOK = '/tmp/note.sh'
+      process.env.OPENGIT_AGENT_NOTE = '/tmp/note.json'
+      process.env.OPENGIT_AGENT_SPOOL = '/tmp/note.spool.jsonl'
+      process.env.OPENGIT_AGENT_HARNESS = 'pi'
+      try {
+        const interactiveSpec = adapter.buildInteractiveLaunch({
+          commandPath: 'agy',
+          homeDir: botHome,
+          conversationId: null,
+          model: 'gemini-2.5-pro',
+          reasoningEffort: null,
+          logFilePath: path.join(botHome, 'logs', 'antigravity.log'),
+          spoolPath: path.join(botHome, '.agents', 'plugins', 'opengit-bot', 'hooks.spool.jsonl'),
+          botId: 'bot-strip-1',
+        })
+        expect('OPENGIT_AGENT_HOOK' in interactiveSpec.env).toBe(false)
+        expect('OPENGIT_AGENT_NOTE' in interactiveSpec.env).toBe(false)
+        expect('OPENGIT_AGENT_SPOOL' in interactiveSpec.env).toBe(false)
+        expect('OPENGIT_AGENT_HARNESS' in interactiveSpec.env).toBe(false)
+
+        const turnSpec = adapter.buildTurnLaunch({
+          commandPath: 'agy',
+          homeDir: botHome,
+          prompt: 'Check status',
+          conversationId: null,
+          model: 'gemini-2.5-pro',
+          reasoningEffort: null,
+        })
+        expect(turnSpec.env).toBeDefined()
+        expect('OPENGIT_AGENT_HOOK' in turnSpec.env!).toBe(false)
+        expect('OPENGIT_AGENT_NOTE' in turnSpec.env!).toBe(false)
+        expect('OPENGIT_AGENT_SPOOL' in turnSpec.env!).toBe(false)
+        expect('OPENGIT_AGENT_HARNESS' in turnSpec.env!).toBe(false)
+      } finally {
+        for (const [key, value] of Object.entries(prev)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+    })
+
     it('normalizes Antigravity call_mcp_tool calls for opengit bot tools and third-party MCP tools', () => {
       expect(
         normalizeAntigravityToolCall('call_mcp_tool', {

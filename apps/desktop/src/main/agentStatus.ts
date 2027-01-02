@@ -9,6 +9,7 @@
  */
 import { closeSync, openSync, promises as fs, readSync, statSync, watch as watchFolder } from 'node:fs'
 import path from 'node:path'
+import { findAgentById } from '../shared/agents'
 import {
   claudeHookSettings,
   promptFromHook,
@@ -157,11 +158,18 @@ export function agentOfNote(note: unknown): string | undefined {
   if (own === OPENCODE_NOTE_AGENT) return 'OpenCode'
   // Cursor says so in every note, its own hooks' and the Claude Code hooks it runs too.
   if (typeof (note as { cursor_version?: unknown } | null)?.cursor_version === 'string') return 'Cursor'
-  // Antigravity CLI uses camelCase `transcriptPath` (under ~/.gemini/antigravity-cli/) and `artifactDirectoryPath`.
-  const agyTranscript = (note as { transcriptPath?: unknown } | null)?.transcriptPath
+  // Antigravity CLI uses camelCase `hookEventName`, `conversationId`, `transcriptPath`, and `artifactDirectoryPath`.
+  const agy = note as {
+    hookEventName?: unknown
+    conversationId?: unknown
+    transcriptPath?: unknown
+    artifactDirectoryPath?: unknown
+  } | null
   if (
-    (typeof agyTranscript === 'string' && /[\\/]antigravity(?:-cli|-ide)?[\\/]/.test(agyTranscript)) ||
-    typeof (note as { artifactDirectoryPath?: unknown } | null)?.artifactDirectoryPath === 'string'
+    typeof agy?.hookEventName === 'string' ||
+    typeof agy?.conversationId === 'string' ||
+    (typeof agy?.transcriptPath === 'string' && /[\\/]antigravity(?:-cli|-ide)?[\\/]/.test(agy.transcriptPath)) ||
+    typeof agy?.artifactDirectoryPath === 'string'
   ) {
     return 'Antigravity CLI'
   }
@@ -369,7 +377,11 @@ async function announce(id: string): Promise<void> {
  * environment. For an agent of kind `hooks`, started for a session, also the
  * settings that make its hooks run without a plugin, which it is started with.
  */
-export async function openAgentStatus(id: string, hooks?: AgentHooks): Promise<{ settings?: string; env: Record<string, string> }> {
+export async function openAgentStatus(
+  id: string,
+  hooks?: AgentHooks,
+  harnessId?: string | null,
+): Promise<{ settings?: string; env: Record<string, string> }> {
   const note = noteOf(id)
   const spool = spoolOf(id)
   const hook = await ensureScript()
@@ -392,7 +404,16 @@ export async function openAgentStatus(id: string, hooks?: AgentHooks): Promise<{
   // Watched in its folder, as the note arrives under another name and is moved into place.
   watching.set(id, { last: '', spoolOffset: 0, spoolRemainder: '', draining: false, drainQueued: false })
   watchNotes()
-  return { settings, env: { OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_HOOK: hook, OPENGIT_AGENT_SPOOL: spool } }
+  const knownHarness = harnessId ? findAgentById(harnessId)?.id : undefined
+  return {
+    settings,
+    env: {
+      OPENGIT_AGENT_NOTE: note,
+      OPENGIT_AGENT_HOOK: hook,
+      OPENGIT_AGENT_SPOOL: spool,
+      ...(knownHarness ? { OPENGIT_AGENT_HARNESS: knownHarness } : {}),
+    },
+  }
 }
 
 /** Stop reading a session's notes, drain any final spooled events, and clean up its temp files. */

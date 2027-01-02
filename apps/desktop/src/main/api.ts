@@ -417,8 +417,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       reason: note.reason,
       rawNote: note.rawNote,
     })
-    // Managed terminals rely on the lifecycle observer's committed status
-    // projection. Do not publish the raw note when that transition failed.
+    // Managed and bound-agent terminals rely on committed transitions from handleHookNote.
+    // Suppress raw agent:status broadcasts when handleHookNote rejects a mismatched-harness note
+    // or fails to commit a transition.
     return managed && !cliAgentId ? false : cliAgentId
   })
   const terminal = createTerminalApi({ cliAgents: cliAgentsService.terminalHooks })

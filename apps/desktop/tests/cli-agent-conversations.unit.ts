@@ -2055,4 +2055,202 @@ describe('Antigravity PTY approval prompt detection in cliAgents (issue #237)', 
     service.terminalHooks.handleTerminalClosed('term-agy', 0)
     expect((await service.cliAgentsApi.get(agyAgent.id))?.endedAt).not.toBeNull()
   })
+
+  it('rejects cross-harness hook notes on active known-harness records with zero mutations while preserving custom/unknown upgrades and same-harness updates', async () => {
+    const dataDir = await makeTempDir('opengit-cross-harness-')
+    const agyTranscriptFile = path.join(dataDir, 'agy-stray-transcript.jsonl')
+    writeFileSync(
+      agyTranscriptFile,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nStray nested agy prompt\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Stray nested agy answer' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const publishedStatuses: Array<Record<string, unknown>> = []
+    const eventBus = createEventBus()
+    eventBus.subscribe('agent.status', (payload) => {
+      publishedStatuses.push(payload as Record<string, unknown>)
+    })
+    let tick = 20_000
+    const service = createCliAgentsService({ dataDir: () => dataDir, eventBus, now: () => ++tick })
+    service.open()
+    closeables.push(() => {
+      service.shutdown()
+      eventBus.dispose()
+    })
+
+    const observerUpdates: Array<{ agentId: string; noteAgent?: string }> = []
+    const observerExits: string[] = []
+    service.setLifecycleObserver({
+      onSessionUpdated: (agent, _terminalId, note) => {
+        observerUpdates.push({ agentId: agent.id, noteAgent: note.agentName })
+      },
+      onSessionExited: (agent) => {
+        observerExits.push(agent.id)
+      },
+    })
+
+    // 1. Incident shape: managed Pi terminal receives nested Antigravity hooks (PreToolUse, ask_permission, Stop, SessionEnd).
+    const piAgent = service.terminalHooks.createFromTerminal('term-pi-incident', {
+      harnessId: 'pi',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Run QA checks',
+      harnessSessionId: '01a2ceb9-ca5d-7c55-908f-ea01ae53cf18',
+      initialStatus: 'working',
+    })!
+    const snapshotBefore = await service.cliAgentsApi.get(piAgent.id)
+    const messagesBefore = (await service.cliAgentsApi.messages(piAgent.id)).messages
+    const updatesBefore = observerUpdates.length
+    const statusesBefore = publishedStatuses.length
+
+    for (const mismatchedNote of [
+      {
+        status: { activity: 'waiting' as const, detail: 'Allow nested command?', at: ++tick },
+        agentName: 'Antigravity CLI',
+        sessionId: '8110a361-31ca-49ee-8581-12022b99dae5',
+        prompt: 'Stray prompt should never overwrite',
+        rawNote: {
+          hookEventName: 'PreToolUse',
+          event_id: 'shared-evt-1',
+          conversationId: '8110a361-31ca-49ee-8581-12022b99dae5',
+          transcriptPath: agyTranscriptFile,
+          toolCall: { name: 'ask_permission', args: { Reason: 'Allow nested command?' } },
+        },
+      },
+      {
+        status: { activity: 'done' as const, detail: 'Finished', at: ++tick },
+        agentName: 'Antigravity CLI',
+        sessionId: '8110a361-31ca-49ee-8581-12022b99dae5',
+        rawNote: {
+          hookEventName: 'Stop',
+          event_id: 'shared-evt-2',
+          conversationId: '8110a361-31ca-49ee-8581-12022b99dae5',
+          transcriptPath: agyTranscriptFile,
+          terminationReason: 'model_stop',
+          fullyIdle: true,
+        },
+      },
+      {
+        status: { activity: 'ended' as const, detail: 'Session ended', at: ++tick },
+        agentName: 'Antigravity CLI',
+        sessionId: '8110a361-31ca-49ee-8581-12022b99dae5',
+        reason: 'quit',
+        rawNote: {
+          hookEventName: 'SessionEnd',
+          event_id: 'shared-evt-3',
+          conversationId: '8110a361-31ca-49ee-8581-12022b99dae5',
+        },
+      },
+    ]) {
+      expect(service.handleHookNote('term-pi-incident', mismatchedNote)).toBeUndefined()
+    }
+
+    // Verify ZERO mutations: record, seq, messages, PTY state, status broadcasts, lifecycle observer.
+    expect(await service.cliAgentsApi.get(piAgent.id)).toEqual(snapshotBefore)
+    expect((await service.cliAgentsApi.messages(piAgent.id)).messages).toEqual(messagesBefore)
+    expect(observerUpdates).toHaveLength(updatesBefore)
+    expect(observerExits).toEqual([])
+    expect(publishedStatuses).toHaveLength(statusesBefore)
+
+    // Antigravity PTY state must not have been initialized or activated for the Pi terminal.
+    service.terminalHooks.handleTerminalData?.('term-pi-incident', 'Grant requested permission?\r\n  tool:run_command\r\n')
+    expect(publishedStatuses).toHaveLength(statusesBefore)
+    expect((await service.cliAgentsApi.get(piAgent.id))?.activity).toBeNull()
+
+    // Legitimate same-harness Pi update (including session ID rotation and reusing event_id 'shared-evt-1') succeeds!
+    const acceptedId = service.handleHookNote('term-pi-incident', {
+      status: { activity: 'done', detail: 'Pi completed QA', at: ++tick },
+      agentName: 'pi',
+      sessionId: '01a2ceb9-ca5d-7c55-908f-pi-rotated-2',
+      rawNote: {
+        hook_event_name: 'Stop',
+        event_id: 'shared-evt-1',
+        session_id: '01a2ceb9-ca5d-7c55-908f-pi-rotated-2',
+        opengit_agent: 'pi',
+        last_assistant_message: 'Pi completed QA',
+      },
+    })
+    expect(acceptedId).toBe(piAgent.id)
+    const afterPiUpdate = await service.cliAgentsApi.get(piAgent.id)
+    expect(afterPiUpdate?.harnessId).toBe('pi')
+    expect(afterPiUpdate?.harnessSessionId).toBe('01a2ceb9-ca5d-7c55-908f-pi-rotated-2')
+    expect(afterPiUpdate?.status).toBe('idle')
+    expect(afterPiUpdate?.activity).toBe('Pi completed QA')
+
+    // Hook notes without a conflicting agentName on the Pi terminal are still accepted.
+    expect(
+      service.handleHookNote('term-pi-incident', {
+        status: { activity: 'working', detail: 'Bash: pnpm test', at: ++tick },
+        rawNote: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm test' } },
+      }),
+    ).toBe(piAgent.id)
+    expect((await service.cliAgentsApi.get(piAgent.id))?.activity).toBe('Bash: pnpm test')
+
+    // 2. Existing custom/unknown records upgrade on first known harness note, then reject subsequent mismatches.
+    for (const initialHarness of ['custom', 'unknown'] as const) {
+      const termId = `term-${initialHarness}`
+      const rec = service.terminalHooks.createFromTerminal(termId, {
+        harnessId: initialHarness,
+        repoPath: '/repo',
+        worktreePath: null,
+        cwd: '/repo',
+        branch: 'main',
+        initialStatus: 'idle',
+      })!
+      expect(
+        service.handleHookNote(termId, {
+          status: { activity: 'ready', detail: 'Waiting for a task', at: ++tick },
+          agentName: 'Claude Code',
+          sessionId: `claude-upgraded-${initialHarness}`,
+          rawNote: { hook_event_name: 'SessionStart', session_id: `claude-upgraded-${initialHarness}` },
+        }),
+      ).toBe(rec.id)
+      expect((await service.cliAgentsApi.get(rec.id))?.harnessId).toBe('claude')
+      expect((await service.cliAgentsApi.get(rec.id))?.harnessSessionId).toBe(`claude-upgraded-${initialHarness}`)
+
+      // Subsequent mismatched Codex note is rejected.
+      expect(
+        service.handleHookNote(termId, {
+          status: { activity: 'working', detail: 'Codex stray', at: ++tick },
+          agentName: 'Codex',
+          sessionId: 'codex-stray-1',
+          rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'codex-stray-1' },
+        }),
+      ).toBeUndefined()
+      expect((await service.cliAgentsApi.get(rec.id))?.harnessId).toBe('claude')
+      expect((await service.cliAgentsApi.get(rec.id))?.harnessSessionId).toBe(`claude-upgraded-${initialHarness}`)
+    }
+
+    // 3. Plain terminal manual discovery binds on first hook note, then rejects subsequent different-harness notes.
+    service.terminalHooks.registerTerminalContext('term-plain-discovery', {
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+    })
+    const plainId = service.handleHookNote('term-plain-discovery', {
+      status: { activity: 'ready', detail: 'Waiting for a task', at: ++tick },
+      agentName: 'Cursor',
+      sessionId: 'cursor-plain-1',
+      rawNote: { hook_event_name: 'sessionStart', conversation_id: 'cursor-plain-1', cursor_version: '2026.10.22' },
+    })
+    expect(plainId).toBeTruthy()
+    expect((await service.cliAgentsApi.get(plainId!))?.harnessId).toBe('cursor')
+
+    expect(
+      service.handleHookNote('term-plain-discovery', {
+        status: { activity: 'working', detail: 'Antigravity stray', at: ++tick },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-plain-stray',
+        rawNote: { hookEventName: 'PreInvocation', conversationId: 'agy-plain-stray' },
+      }),
+    ).toBeUndefined()
+    expect((await service.cliAgentsApi.get(plainId!))?.harnessId).toBe('cursor')
+    expect((await service.cliAgentsApi.get(plainId!))?.harnessSessionId).toBe('cursor-plain-1')
+  })
 })

@@ -278,14 +278,23 @@ export function statusFromHook(note: unknown, at: number): AgentStatus | null {
 /** The moments of a Claude Code session whose notes say what is going on. */
 export const CLAUDE_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const
 
+/** POSIX shell guard used by per-session Claude `--settings` hooks to skip emission when owned by another harness. */
+export const CLAUDE_HOOK_GUARD_SCRIPT =
+  'if [ -z "$OPENGIT_AGENT_HARNESS" ] || [ "$OPENGIT_AGENT_HARNESS" = "claude" ]; then "$@" 2>/dev/null; fi; exit 0'
+
 /**
  * Settings for Claude Code, in the shape of its settings files, that make it
  * note each of those moments: given to it with `--settings`, beside whatever
  * settings of the user's it reads, its hooks merging with theirs. The note is
- * made by running `command` with `args`, told on its input what the moment was.
+ * made by running `command` with `args` through a POSIX harness-marker guard,
+ * preserving direct argv passing for path safety and exiting 0 cleanly.
  */
 export function claudeHookSettings(note: { command: string; args: string[] }): string {
-  const hook = { type: 'command', command: note.command, args: note.args }
+  const hook = {
+    type: 'command',
+    command: '/bin/sh',
+    args: ['-c', CLAUDE_HOOK_GUARD_SCRIPT, '_', note.command, ...note.args],
+  }
   return JSON.stringify({ hooks: Object.fromEntries(CLAUDE_HOOK_EVENTS.map((event) => [event, [{ hooks: [hook] }]])) })
 }
 
