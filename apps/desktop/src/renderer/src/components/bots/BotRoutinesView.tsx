@@ -13,6 +13,7 @@ import {
   ChevronRight,
   Globe,
   LoaderCircle,
+  PauseCircle,
   Play,
   Trash2,
 } from 'lucide-react'
@@ -50,10 +51,12 @@ function statusLabel(status: RoutineStatus): string {
 
 function RoutineRow({
   botId,
+  botDisabled,
   routine,
   timezone,
 }: {
   botId: string
+  botDisabled: boolean
   routine: BotRoutine
   timezone: string
 }) {
@@ -103,7 +106,7 @@ function RoutineRow({
   }
 
   const handleRunNow = async () => {
-    if (runningNow || deleting) return
+    if (runningNow || deleting || botDisabled) return
     setRunningNow(true)
     try {
       await runBotRoutineNow(botId, routine.id)
@@ -143,6 +146,16 @@ function RoutineRow({
               ? `Retrying (${routine.pendingRetryAttempt}/${routine.maxAttempts})`
               : statusLabel(routine.status)}
           </span>
+          {botDisabled && !autoFinished && (
+            <span
+              className="og-bots__routine-bot-disabled-badge"
+              data-testid="bot-routine-bot-disabled-badge"
+              title="Paused because this bot is disabled; per-routine enabled state is preserved"
+            >
+              <PauseCircle className="og-bots__routine-inline-icon" aria-hidden />
+              <span>Paused (bot disabled)</span>
+            </span>
+          )}
         </div>
 
         {!isManual && (
@@ -177,9 +190,11 @@ function RoutineRow({
         {!isManual && (
           <span data-testid="bot-routine-next-run">
             <strong>Next:</strong>{' '}
-            {routine.nextRunAt !== null
-              ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
-              : 'Not scheduled'}
+            {botDisabled
+              ? 'Paused (bot disabled)'
+              : routine.nextRunAt !== null
+                ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+                : 'Not scheduled'}
           </span>
         )}
         <span data-testid="bot-routine-last-run">
@@ -228,7 +243,8 @@ function RoutineRow({
         <button
           type="button"
           className="og-bots__routine-action-btn"
-          disabled={runningNow || deleting}
+          disabled={runningNow || deleting || botDisabled}
+          title={botDisabled ? 'Enable the bot before running routines' : undefined}
           onClick={() => void handleRunNow()}
           data-testid="bot-routine-run-now"
         >
@@ -286,7 +302,10 @@ export function BotRoutinesView({
   const loading = useBots((state) => Boolean(state.routinesLoadingByBot[bot.id]))
   const loadError = useBots((state) => state.routinesErrorByBot[bot.id] ?? null)
   const loadBotRoutines = useBots((state) => state.loadBotRoutines)
+  const setBotDisabled = useBots((state) => state.setBotDisabled)
+  const degraded = useBots((state) => state.degraded)
   const userTimezone = useApp((state) => state.settings.userContext.timezone)
+  const botDisabled = Boolean(bot.disabled)
 
   const timezone = safeRoutineTimezone(userTimezone)
 
@@ -332,6 +351,29 @@ export function BotRoutinesView({
         </button>
       </div>
 
+      {botDisabled && (
+        <div
+          className="og-bots__disabled-banner og-bots__routines-disabled-banner"
+          role="status"
+          data-testid="bot-routines-disabled-banner"
+        >
+          <PauseCircle className="og-bots__disabled-banner-icon" aria-hidden />
+          <span className="og-bots__disabled-banner-text">
+            Bot is disabled — scheduled routines are paused and Run now is unavailable. Per-routine enabled flags are preserved.
+          </span>
+          <button
+            type="button"
+            className="og-bots__disabled-enable-btn"
+            disabled={Boolean(degraded)}
+            data-testid="bot-routines-enable-bot-btn"
+            onClick={() => void setBotDisabled(bot.id, false)}
+          >
+            <Play className="og-bots__disabled-enable-icon" aria-hidden />
+            <span>Enable</span>
+          </button>
+        </div>
+      )}
+
       <div className="og-bots__routines-body">
         {!loaded && loadError ? (
           <div className="og-bots__routines-empty og-bots__routines-empty--error" data-testid="bot-routines-error">
@@ -358,7 +400,13 @@ export function BotRoutinesView({
         ) : (
           <ul className="og-bots__routines-list" data-testid="bot-routines-list">
             {sortedRoutines.map((routine) => (
-              <RoutineRow key={routine.id} botId={bot.id} routine={routine} timezone={timezone} />
+              <RoutineRow
+                key={routine.id}
+                botId={bot.id}
+                botDisabled={botDisabled}
+                routine={routine}
+                timezone={timezone}
+              />
             ))}
           </ul>
         )}

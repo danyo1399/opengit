@@ -22,6 +22,8 @@ import {
   Keyboard,
   LoaderCircle,
   Minimize2,
+  PauseCircle,
+  Play,
   RotateCcw,
   Terminal as TerminalIcon,
 } from 'lucide-react'
@@ -33,6 +35,7 @@ import {
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { toast } from '@renderer/state/uiStore'
 import { writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
@@ -107,9 +110,12 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
   const controlModeRef = useRef<CliBotTerminalControlMode>('readonly')
   const theme = useApp((state) => state.settings.theme)
   const uiScale = useApp((state) => state.settings.uiScale)
+  const degraded = useBots((state) => state.degraded)
+  const setBotDisabled = useBots((state) => state.setBotDisabled)
+  const botDisabled = Boolean(bot.disabled)
 
   const [controlMode, setControlMode] = useState<CliBotTerminalControlMode>('readonly')
-  const [attaching, setAttaching] = useState(true)
+  const [attaching, setAttaching] = useState(!botDisabled)
   const [attachError, setAttachError] = useState<string | null>(null)
   const [live, setLive] = useState(false)
   const [status, setStatus] = useState<CliBotSessionStatus>(bot.cliSessionStatus ?? 'idle')
@@ -122,6 +128,16 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
   controlModeRef.current = controlMode
 
   useEffect(() => {
+    if (botDisabled) {
+      setAttaching(false)
+      setAttachError(null)
+      setLive(false)
+      setStatus('ended')
+      setManualControlActive(false)
+      setPid(null)
+      setControlMode('readonly')
+      return
+    }
     const place = hostRef.current
     if (!place) return
     let cancelled = false
@@ -258,7 +274,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
       fitRef.current = null
       void api.bots.detachCliTerminal(bot.id, attachmentId).catch(() => undefined)
     }
-  }, [bot.id])
+  }, [bot.id, botDisabled])
 
   useEffect(() => {
     const terminal = termRef.current
@@ -297,12 +313,16 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
   }
 
   const canRunIdleActions =
-    !bot.busy && !bot.compacting && !manualControlActive && status !== 'working' && status !== 'compacting' && (bot.queuedCount ?? 0) === 0
+    !botDisabled && !bot.busy && !bot.compacting && !manualControlActive && status !== 'working' && status !== 'compacting' && (bot.queuedCount ?? 0) === 0
   const canStartNewConversation =
     !bot.busy && !bot.compacting && !manualControlActive && status !== 'working' && status !== 'compacting'
 
   return (
-    <section className="og-bots__cli-terminal" data-testid="bot-cli-terminal-view">
+    <section
+      className="og-bots__cli-terminal"
+      data-testid="bot-cli-terminal-view"
+      data-disabled={botDisabled ? 'true' : 'false'}
+    >
       <div className="og-bots__cli-terminal-bar">
         <button
           type="button"
@@ -322,12 +342,12 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
         <span
           className={cx(
             'og-bots__cli-status-pill',
-            `og-bots__cli-status-pill--${status}`,
+            botDisabled ? 'og-bots__cli-status-pill--disabled' : `og-bots__cli-status-pill--${status}`,
           )}
           data-testid="bot-cli-terminal-status"
-          data-status={status}
+          data-status={botDisabled ? 'disabled' : status}
         >
-          {statusLabel(status)}
+          {botDisabled ? 'Disabled' : statusLabel(status)}
         </span>
 
         <button
@@ -338,7 +358,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
           )}
           data-testid="bot-cli-terminal-control-toggle"
           data-control-mode={controlMode}
-          disabled={!live}
+          disabled={botDisabled || !live}
           onClick={() => setControlMode((prev) => (prev === 'readonly' ? 'interactive' : 'readonly'))}
         >
           {controlMode === 'interactive' ? (
@@ -354,6 +374,34 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
           )}
         </button>
       </div>
+
+      {botDisabled ? (
+        <div
+          className="og-bots__cli-terminal-disabled"
+          role="status"
+          data-testid="bot-cli-terminal-disabled"
+        >
+          <PauseCircle className="og-bots__cli-terminal-disabled-icon" aria-hidden />
+          <div className="og-bots__cli-terminal-disabled-copy">
+            <strong>CLI terminal paused while bot is disabled</strong>
+            <p>
+              No CLI session is spawned or attached while this bot is disabled. Enable the bot to resume
+              its persistent CLI terminal session.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="og-bots__disabled-enable-btn"
+            disabled={Boolean(degraded)}
+            data-testid="bot-cli-terminal-enable-btn"
+            onClick={() => void setBotDisabled(bot.id, false)}
+          >
+            <Play className="og-bots__disabled-enable-icon" aria-hidden />
+            <span>Enable bot</span>
+          </button>
+        </div>
+      ) : (
+      <>
 
       <div
         className={cx(
@@ -474,6 +522,8 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }
       <pre className="og-sr-only" data-testid="bot-cli-terminal-text">
         {plainScrollback.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, '')}
       </pre>
+      </>
+      )}
     </section>
   )
 }

@@ -833,7 +833,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
   })
 
   it('upgrades a real v37 bots.sqlite database cleanly to v41', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(43)
+    expect(BOTS_SCHEMA_VERSION).toBe(44)
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'v37.sqlite')
 
@@ -856,7 +856,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
 
     const upgraded = openBotsDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(43)
+    expect(upgraded.getSchemaVersion()).toBe(44)
     expect(upgraded.getBot('existing-leader')?.name).toBe('Existing Leader')
 
     const svc = createBotTeamCardsService({ getDb: () => upgraded })
@@ -1839,7 +1839,7 @@ describe('Team Cards / Boards domain, replay, concurrency, authorization, and to
       // Upgrade via openBotsDb -> runs v40 migration!
       const migrated = openBotsDb(dbPath)
       closeables.push(() => migrated.close())
-      expect(migrated.getSchemaVersion()).toBe(43)
+      expect(migrated.getSchemaVersion()).toBe(44)
 
       // labels_json column is dropped
       const checkRaw = openSqliteConnection(dbPath)
@@ -2452,7 +2452,7 @@ describe('Team Card Watchers, Outbox, Migrations v40->v41 & Shared Helpers (#246
 
       const upgraded = openBotsDb(dbPath)
       closeables.push(() => upgraded.close())
-      expect(upgraded.getSchemaVersion()).toBe(43)
+      expect(upgraded.getSchemaVersion()).toBe(44)
 
       const svc = createBotTeamCardsService({ getDb: () => upgraded })
       const leaderCaller = { kind: 'bot' as const, callerBotId: 'mig-v41-leader' }

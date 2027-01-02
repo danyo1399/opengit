@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#agents", "#attachments", "#bots", "#compaction", "#mcp", "#migrations", "#terminal", "#tools"]
 created: 2026-12-28
-updated: 2027-01-01
+updated: 2027-01-02
 related: [docs/specs/bots/bots.md, docs/specs/bots/bot-templates.md, docs/specs/bots/dedicated-bots-window.md, docs/specs/bots/tasks.md, docs/specs/bots/cli-agent-management.md, docs/specs/bots/message-attachments.md, docs/specs/app/cli-agent-conversations.md, docs/specs/app/sqlite-migrations.md]
 ---
 
@@ -127,6 +127,8 @@ This specification adds a per-bot implementation backend so any top-level bot or
 
 - **FR-29** — CLI-backed bots calling `start_cli_agent` through the local MCP bridge must provide a non-empty initial `task` or `prompt` alias. The bot-facing MCP schema and runtime validation must enforce this contract before launch-side effects; interactive no-task PTY use remains an owner/human action, and typing a prompt manually is not a bot launch substitute.
 
+- **FR-30** — Disabled CLI-backed bots (`docs/specs/bots/bots.md` FR-82) must never spawn or resume a persistent CLI PTY session on app startup, UI selection, opening the CLI Terminal view, manual compaction, or incoming prompts/DMs/team/card/background/watch wakes (validating harness availability via lightweight harness checks while queueing durably into `bot.inbox`). Disabling an active CLI-backed bot must immediately abort any in-flight CLI turn or compaction and stop/dispose its live CLI PTY process without deleting unstarted queued inbox items, while leaving any independently spawned managed CLI agents unaffected. Server-side CLI terminal attachment must reject disabled bots, and the Desktop CLI Terminal view must suppress auto-attach and render a clear paused/disabled state with an owner-only Enable action until re-enabled.
+
 ## Technical requirements
 
 - **TR-1** — Maintain a backend selection boundary in the bots service that drives live bot sessions through either the Pi SDK backend or a CLI-agent bot backend while reusing the single durable inbox, serialization, communication-guard, team, routine, attachment, idle-compaction anchor, and event-broadcast pipeline without duplication. Isolate harness-specific availability detection, per-bot workspace MCP (with per-launch session binding rotation and post-response `initialize`/`tools/list` readiness notification) and launch-isolated hook wiring, persistent interactive PTY lifecycle (hidden PTY ownership, launch-serialized readiness without pre-output fallback timers, cursor-preserving cross-chunk ready-screen and loading/auth screen detection, chunk-resetting output-quiet settle, bounded 30-second readiness timeout with non-destructive unverified state, live-PTY retention, and late-readiness recovery, parallel bounded 10-second MCP readiness gating for automated prompt dispatch with graceful degraded fallback while keeping terminal attachment and compaction non-blocking on MCP, bounded 30-second prompt-acceptance tracking with stale-event, mismatched-conversation, dying-process, and local-echo filtering, safe multiline/special-key input writes, resize, attach/detach, scrollback sanitization, cancellation, per-bot log file path, persistent non-sensitive lifecycle diagnostics surviving CLI restarts, and clean restart/resume), and transcript/hook parsing behind a reusable CLI harness adapter interface ready for future harnesses.
@@ -153,6 +155,7 @@ This specification adds a per-bot implementation backend so any top-level bot or
 | Requirement | How it is shown |
 | --- | --- |
 | FR-29 | Unit tests and CLI MCP bridge schema/runtime parity checks verifying non-empty bot task validation before launch side effects and owner-only interactive no-task compatibility |
+| FR-30 | Unit tests and Electron E2E tests verifying disabled CLI-backed bots never spawn/resume PTY sessions on startup, UI open, CLI terminal view open, manual compact, or incoming prompts/wakes, immediately stop live PTY on disable without deleting queued inbox items, reject server-side terminal attachment, render paused/disabled CLI terminal state without auto-attach, and resume queued work when re-enabled |
 | FR-1 | Unit tests verifying v24-to-v25 `bots.sqlite` migration preserves legacy bots as `pi` and persists CLI backend, harness, model, reasoning effort, session ID, and launch snapshot cleanly across restarts |
 | FR-2 | Electron and Remote Web E2E tests verifying Create/Edit Bot backend selection, fixed backend on edit, editable CLI model and reasoning effort, CLI badges and `compacting`/manual-control indicators, hidden Pi model/reasoning/Steer controls, exposed Desktop terminal and Desktop/Remote Web Compact/**New conversation** actions, and unavailable-CLI warning/banner display |
 | FR-3 | Unit tests and Electron E2E test verifying `create_bot` creates Antigravity CLI-backed sub-bots with optional model/reasoning, defaults to Pi when omitted, and rejects unsupported backends/harnesses/fields |

@@ -48,9 +48,11 @@ import {
   LoaderCircle,
   MessagesSquare,
   Paperclip,
+  PauseCircle,
   Pencil,
   Pin,
   PinOff,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -734,6 +736,7 @@ function BotListPanel({
   const openBot = useRemoteBots((state) => state.openBot)
   const toggleParentExpanded = useRemoteBots((state) => state.toggleParentExpanded)
   const setBotPinned = useRemoteBots((state) => state.setBotPinned)
+  const setBotDisabled = useRemoteBots((state) => state.setBotDisabled)
   const createGroup = useRemoteBots((state) => state.createGroup)
   const renameGroup = useRemoteBots((state) => state.renameGroup)
   const reorderGroups = useRemoteBots((state) => state.reorderGroups)
@@ -1034,17 +1037,22 @@ function BotListPanel({
   ) => {
     const { bot, depth, children, childActivity } = row
     const inPinnedSection = options.inPinnedSection ?? false
-    const preview = bot.compacting
-      ? 'Compacting…'
-      : bot.cliManualControl
-        ? 'Manual terminal control…'
-        : bot.waitingApproval
-          ? 'Waiting for approval…'
-          : bot.busy
-            ? 'Working…'
-            : bot.lastMessage || 'No messages yet'
+    const queuedCount = bot.queuedCount ?? 0
+    const preview = bot.disabled
+      ? queuedCount > 0
+        ? `Disabled · ${queuedCount} queued`
+        : 'Disabled'
+      : bot.compacting
+        ? 'Compacting…'
+        : bot.cliManualControl
+          ? 'Manual terminal control…'
+          : bot.waitingApproval
+            ? 'Waiting for approval…'
+            : bot.busy
+              ? 'Working…'
+              : bot.lastMessage || 'No messages yet'
     const isActivePreview = Boolean(
-      bot.busy || bot.waitingApproval || bot.compacting || bot.cliManualControl,
+      !bot.disabled && (bot.busy || bot.waitingApproval || bot.compacting || bot.cliManualControl),
     )
     const timestamp = bot.lastMessageAt ?? bot.createdAt
     const compactTime = formatCompactRelativeTime(timestamp)
@@ -1068,7 +1076,6 @@ function BotListPanel({
       : ''
     const isSelected = activeBotId === bot.id
     const isMenuOpen = botMenuTargetId === bot.id
-    const queuedCount = bot.queuedCount ?? 0
     const activeTasksCount = bot.activeTasks?.activeCount ?? 0
     const teamMemberCount = !isSubBot ? (bot.team?.memberCount ?? 0) : 0
     const teamActiveMemberCount = !isSubBot ? (bot.team?.activeMemberCount ?? 0) : 0
@@ -1086,6 +1093,7 @@ function BotListPanel({
     const rowClassName = cx(
       'rw-bot-row',
       bot.pinned && 'rw-bot-row--pinned',
+      bot.disabled && 'rw-bot-row--disabled',
       isSelected && 'rw-bot-row--selected',
       isMenuOpen && 'rw-bot-row--menu-open',
       hasChildren && 'rw-bot-row--parent',
@@ -1103,6 +1111,7 @@ function BotListPanel({
       'data-group-id': bot.groupId ?? '',
       'data-sub-bot': isSubBot ? 'true' : 'false',
       'data-pinned': bot.pinned ? 'true' : 'false',
+      'data-disabled': bot.disabled ? 'true' : 'false',
       'data-busy': bot.busy ? 'true' : 'false',
       'data-unread': String(bot.unread),
       'data-queued-count': String(queuedCount),
@@ -1155,6 +1164,16 @@ function BotListPanel({
                 <span className="rw-bot-row__name" title={bot.name}>
                   {bot.name}
                 </span>
+                {bot.disabled && (
+                  <span
+                    className="rw-disabled-badge"
+                    data-testid="bot-disabled-badge"
+                    title="Bot is disabled — routines are paused and incoming messages are queued until enabled"
+                  >
+                    <PauseCircle className="rw-icon-2xs" aria-hidden />
+                    <span>Disabled</span>
+                  </span>
+                )}
                 {bot.adminAccess && (
                   <span
                     className="rw-admin-badge"
@@ -1274,17 +1293,21 @@ function BotListPanel({
                     <span
                       className={cx(
                         'rw-queued-badge',
-                        bot.queueBlockedReason && 'rw-queued-badge--blocked',
+                        bot.disabled && 'rw-queued-badge--paused',
+                        !bot.disabled && bot.queueBlockedReason && 'rw-queued-badge--blocked',
                       )}
                       data-testid="bot-queued-badge"
                       data-count={String(queuedCount)}
-                      data-blocked={bot.queueBlockedReason ? 'true' : 'false'}
+                      data-paused={bot.disabled ? 'true' : 'false'}
+                      data-blocked={!bot.disabled && bot.queueBlockedReason ? 'true' : 'false'}
                       title={
-                        bot.queueBlockedReason
-                          ? `${queuedCount} queued · ${bot.queueBlockedReason}`
-                          : `${queuedCount} queued`
+                        bot.disabled
+                          ? `${queuedCount} queued · Paused while bot is disabled`
+                          : bot.queueBlockedReason
+                            ? `${queuedCount} queued · ${bot.queueBlockedReason}`
+                            : `${queuedCount} queued`
                       }
-                      aria-label={`${queuedCount} queued`}
+                      aria-label={bot.disabled ? `${queuedCount} queued (paused)` : `${queuedCount} queued`}
                     >
                       <Clock className="rw-icon-2xs" aria-hidden />
                       <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
@@ -1671,6 +1694,7 @@ function BotListPanel({
           onOpenMembers={(targetId) => void openBot(targetId, { subView: 'members' })}
           onMarkRead={(targetId) => void markRead(targetId)}
           onTogglePin={(target) => void setBotPinned(target.id, !target.pinned)}
+          onToggleDisabled={(target) => void setBotDisabled(target.id, !target.disabled)}
           onMoveToSection={onMoveBotToSection}
           onEdit={onEditBot}
           onNewConversation={onNewConversation}
@@ -1841,6 +1865,7 @@ function BotChatPanel({
     loadMessagesAround,
     loadLatestMessages,
     setBotPinned,
+    setBotDisabled,
     markRead,
     sendPrompt,
     steerQueuedMessage,
@@ -2532,13 +2557,14 @@ function BotChatPanel({
   const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && hasPendingImages)
   const canCompact = isCliBot
     ? Boolean(
-        !busy &&
+        !bot.disabled &&
+          !busy &&
           !bot.cliManualControl &&
           !cliUnavailable &&
           (bot.queuedCount ?? 0) === 0 &&
           Boolean(bot.cliHasCompactableHistory ?? bot.hasSession),
       )
-    : Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
+    : Boolean(!bot.disabled && !busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
   const canStartNewConversation = Boolean(
     !busy && !bot.cliManualControl,
   )
@@ -2742,6 +2768,16 @@ function BotChatPanel({
         <span className="rw-topbar__title" title={bot.name} data-testid="bot-chat-title">
           {bot.name}
         </span>
+        {bot.disabled && (
+          <span
+            className="rw-disabled-badge rw-disabled-badge--header"
+            data-testid="bot-disabled-badge"
+            title="Bot is disabled — routines are paused and incoming messages are queued until enabled"
+          >
+            <PauseCircle className="rw-icon-2xs" aria-hidden />
+            <span>Disabled</span>
+          </span>
+        )}
         {bot.adminAccess && (
           <span
             className="rw-admin-badge rw-admin-badge--header"
@@ -2920,6 +2956,34 @@ function BotChatPanel({
           </span>
         </div>
       </header>
+
+      {bot.disabled && (
+        <div
+          className="rw-disabled-banner"
+          role="status"
+          data-testid="bot-disabled-banner"
+          data-queued-count={String(bot.queuedCount ?? queuedMessages.length)}
+        >
+          <PauseCircle className="rw-icon-xs" aria-hidden />
+          <span className="rw-disabled-banner__text">
+            This bot is disabled. Routines are paused and incoming messages are queued
+            {(bot.queuedCount ?? queuedMessages.length) > 0
+              ? ` (${bot.queuedCount ?? queuedMessages.length} queued)`
+              : ''}{' '}
+            until enabled.
+          </span>
+          <button
+            type="button"
+            className="rw-btn rw-btn--sm rw-disabled-banner__btn"
+            disabled={Boolean(degraded)}
+            data-testid="bot-disabled-enable-btn"
+            onClick={() => void setBotDisabled(bot.id, false)}
+          >
+            <Play className="rw-icon-2xs" aria-hidden />
+            <span>Enable</span>
+          </button>
+        </div>
+      )}
 
       {isSubBot && (
         <div
@@ -3471,26 +3535,42 @@ function BotChatPanel({
           </div>
 
           {queuedMessages.length > 0 && (
-            <section className="rw-queued" aria-label="Queued messages" data-testid="bot-queued">
+            <section
+              className={cx('rw-queued', bot.disabled && 'rw-queued--paused')}
+              aria-label="Queued messages"
+              data-testid="bot-queued"
+              data-paused={bot.disabled ? 'true' : 'false'}
+            >
               <div className="rw-queued__head">
                 <Clock className="rw-icon-xs" aria-hidden />
                 <span>Queued ({queuedMessages.length})</span>
+                {bot.disabled && (
+                  <span
+                    className="rw-queued__paused-pill"
+                    data-testid="bot-queued-paused-indicator"
+                  >
+                    <PauseCircle className="rw-icon-2xs" aria-hidden />
+                    <span>Paused · bot disabled</span>
+                  </span>
+                )}
               </div>
               <div className="rw-queued__list">
                 {queuedMessages.map((item) => {
-                  const canSteer = !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
-                  const showSteer = !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                  const canSteer = !bot.disabled && !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                  const showSteer = !bot.disabled && !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                  const showBlocked = !bot.disabled && Boolean(item.blockedReason)
                   return (
                     <div
                       key={item.id}
                       className={cx(
                         'rw-queued__item',
                         item.steering && 'rw-queued__item--steering',
-                        item.blockedReason && 'rw-queued__item--blocked',
+                        showBlocked && 'rw-queued__item--blocked',
                       )}
                       data-testid="bot-queued-item"
                       data-steering={item.steering ? 'true' : 'false'}
-                      data-blocked={item.blockedReason ? 'true' : 'false'}
+                      data-blocked={showBlocked ? 'true' : 'false'}
+                      data-paused={bot.disabled ? 'true' : 'false'}
                     >
                       <div className="rw-queued__content">
                         <div className="rw-queued__meta">
@@ -3514,7 +3594,7 @@ function BotChatPanel({
                           />
                         ) : null}
                         {item.text && <div className="rw-queued__text selectable">{item.text}</div>}
-                        {item.blockedReason && (
+                        {showBlocked && item.blockedReason && (
                           <div
                             className="rw-queued__status rw-queued__status--blocked"
                             data-testid="bot-queued-blocked"
@@ -3523,7 +3603,7 @@ function BotChatPanel({
                             <span>{item.blockedReason}</span>
                           </div>
                         )}
-                        {!item.blockedReason && item.waitingRetry && (
+                        {!bot.disabled && !item.blockedReason && item.waitingRetry && (
                           <div
                             className="rw-queued__status rw-queued__status--retry"
                             data-testid="bot-queued-retry"
@@ -3820,6 +3900,7 @@ function BotChatPanel({
           onToggleTraces={() => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)}
           onMarkRead={() => void markRead(bot.id)}
           onTogglePin={() => void setBotPinned(bot.id, !bot.pinned)}
+          onToggleDisabled={() => void setBotDisabled(bot.id, !bot.disabled)}
           onMoveToSection={() => onMoveBotToSection(bot)}
           onCompact={() => onCompactBot(bot)}
           onEdit={() => onEditBot(bot)}

@@ -451,7 +451,7 @@ export interface CopyAttachmentsOptions {
   homeDir: string
   attachments: AgentAttachment[]
   store: BotsDb
-  prepareAttachments: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
+  prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
   /** When false, skips inline image preparation and adds a non-vision fallback note in the manifest. Defaults to true. */
   modelSupportsImages?: boolean
   /** When true, only copies/dedupes files into the durable store and skips preparing base64 images / inline file contents (deferred to dispatch). */
@@ -612,13 +612,15 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
           if (!modelSupportsImages) {
             nonVisionFallback = true
             omittedInlineImageIds.add(record.id)
-          } else {
+          } else if (prepareAttachments) {
             const preparedImg = await prepareAttachments([{ path: record.storedPath }]).catch(() => null)
             if (preparedImg && preparedImg.images.length > 0) {
               images.push(...preparedImg.images)
             } else {
               omittedInlineImageIds.add(record.id)
             }
+          } else {
+            omittedInlineImageIds.add(record.id)
           }
         } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
           const bytes = await fs.readFile(record.storedPath).catch(() => null)

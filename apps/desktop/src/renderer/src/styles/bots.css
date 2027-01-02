@@ -692,6 +692,12 @@
   color: var(--warn, #d97706);
 }
 
+.og-bots__queued-badge--paused {
+  background: color-mix(in srgb, var(--text-muted) 14%, var(--bg-raised));
+  border-color: color-mix(in srgb, var(--text-muted) 38%, var(--border-soft));
+  color: var(--text-muted);
+}
+
 .og-bots__queued-badge-icon {
   width: 10px;
   height: 10px;
@@ -5309,6 +5315,149 @@
   width: 11px;
   height: 11px;
   flex-shrink: 0;
+}
+
+.og-bots__list-item--disabled .og-bots__row-btn,
+.og-bots__team-participant--disabled .og-bots__team-participant-btn {
+  opacity: 0.72;
+}
+
+.og-bots__disabled-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.og-bots__disabled-badge--header {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.og-bots__disabled-badge-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.og-bots__disabled-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--text-muted) 10%, var(--bg-panel));
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__disabled-banner-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-bots__disabled-banner-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.og-bots__disabled-enable-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.og-bots__disabled-enable-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.og-bots__disabled-enable-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.og-bots__disabled-enable-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.og-bots__routine-bot-disabled-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-muted) 32%, transparent);
+  white-space: nowrap;
+}
+
+.og-bots__cli-status-pill--disabled {
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border-color: color-mix(in srgb, var(--text-muted) 32%, transparent);
+}
+
+.og-bots__cli-terminal-disabled {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.og-bots__cli-terminal-disabled-icon {
+  width: 28px;
+  height: 28px;
+  opacity: 0.75;
+}
+
+.og-bots__cli-terminal-disabled-copy {
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-bots__cli-terminal-disabled-copy strong {
+  color: var(--text);
+  font-size: var(--font-size-sm);
+}
+
+.og-bots__cli-terminal-disabled-copy p {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
 }
 
 .og-bot-admin-section {

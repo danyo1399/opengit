@@ -298,6 +298,7 @@ export interface RemoteBotsStore {
   removeBotAvatarImage: (botId: string) => Promise<RemoteWebBotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<RemoteWebBotSummary | null>
   setBotAdminAccess: (botId: string, adminAccess: boolean) => Promise<RemoteWebBotSummary | null>
+  setBotDisabled: (botId: string, disabled: boolean) => Promise<RemoteWebBotSummary | null>
   createGroup: (name?: string) => Promise<BotGroup | null>
   renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
   deleteGroup: (groupId: string) => Promise<boolean>
@@ -2301,6 +2302,23 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         get().pushToast(
           'error',
           adminAccess ? 'Could not grant Admin access' : 'Could not revoke Admin access',
+          remoteErrorMessage(cause),
+        )
+        return null
+      }
+    },
+
+    setBotDisabled: async (botId, disabled) => {
+      try {
+        const updated = await remoteApi.setBotDisabled(botId, disabled)
+        set((state) => ({
+          bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+        }))
+        return updated
+      } catch (cause) {
+        get().pushToast(
+          'error',
+          disabled ? 'Could not disable bot' : 'Could not enable bot',
           remoteErrorMessage(cause),
         )
         return null

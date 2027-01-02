@@ -1471,6 +1471,86 @@ body,
   padding: 2px 7px;
 }
 
+.rw-bot-row--disabled .rw-bot-row__btn,
+.rw-team__participant--disabled .rw-team__participant-btn {
+  opacity: 0.72;
+}
+
+.rw-disabled-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent);
+  white-space: nowrap;
+}
+
+.rw-disabled-badge--header {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.rw-disabled-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--text-muted) 10%, var(--bg-raised));
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.rw-disabled-banner__text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.rw-disabled-banner__btn {
+  flex: none;
+}
+
+.rw-routine-bot-disabled-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-muted) 32%, transparent);
+  white-space: nowrap;
+}
+
+.rw-queued--paused {
+  border-top-color: color-mix(in srgb, var(--text-muted) 30%, var(--border-soft));
+}
+
+.rw-queued__paused-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, var(--bg-raised));
+  border: 1px solid color-mix(in srgb, var(--text-muted) 32%, var(--border-soft));
+  white-space: nowrap;
+}
+
 .rw-admin-section {
   display: flex;
   flex-direction: column;
@@ -1727,6 +1807,12 @@ body,
   background: color-mix(in srgb, var(--warn, #d97706) 16%, var(--bg-raised));
   border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-soft));
   color: var(--warn, #d97706);
+}
+
+.rw-queued-badge--paused {
+  background: color-mix(in srgb, var(--text-muted) 14%, var(--bg-raised));
+  border-color: color-mix(in srgb, var(--text-muted) 38%, var(--border-soft));
+  color: var(--text-muted);
 }
 
 .rw-unread-badge {

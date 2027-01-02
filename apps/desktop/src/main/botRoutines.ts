@@ -91,11 +91,13 @@ export interface RoutineTriggerDispatchInput {
 export type RoutineTriggerDispatchResult =
   | { status: 'dispatched' }
   | { status: 'queued' }
-  | { status: 'dropped_unavailable' | 'dropped_unknown_bot' | 'dropped_no_model'; reason: string }
+  | { status: 'dropped_unavailable' | 'dropped_unknown_bot' | 'dropped_no_model' | 'dropped_disabled'; reason: string }
 
 export interface RoutineTurnSettlement {
   aborted: boolean
   manualAbort: boolean
+  /** True when the turn was aborted because the owner disabled the bot (zero retry, preserves per-routine `enabled`). */
+  disableAbort?: boolean
   turnError?: string | null
 }
 
@@ -160,6 +162,7 @@ export interface RoutineService {
   reconcileOnStartup(): void
   onTimezoneChanged(nextTimezone?: string): void
   onBotDeleted(botId: string): void
+  onBotDisabledChanged(botId: string, disabled: boolean): void
   onRoutineTurnSettled(runId: string, settlement: RoutineTurnSettlement): void
   cancelQueuedRoutineRun(runId: string, reason?: string): void
   refreshRoutineTriggerForDispatch(input: {
@@ -457,6 +460,10 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     return options.bots.getBotName?.(botId) ?? db.getBot(botId)?.name ?? botId
   }
 
+  const isBotDisabled = (db: BotsDb | null, botId: string): boolean => {
+    return Boolean(db?.getBot(botId)?.disabled)
+  }
+
   const getPendingRetryJobPayload = (routineId: string): RoutineFireJobPayload | null => {
     const scheduled = options.jobs.getScheduled(routineSchedulerKey(routineId))
     if (!scheduled || scheduled.state !== 'queued') return null
@@ -467,15 +474,18 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
 
   const toBotRoutineDto = (db: BotsDb, record: BotRoutineRecord, timezone: string): BotRoutine => {
     const activeRun = db.getActiveRoutineRun(record.id)
-    const pendingRetry = record.scheduleKind === 'manual' ? null : getPendingRetryJobPayload(record.id)
+    const botDisabled = isBotDisabled(db, record.botId)
+    const pendingRetry = record.scheduleKind === 'manual' || botDisabled ? null : getPendingRetryJobPayload(record.id)
     const pendingRetryAttempt = pendingRetry && typeof pendingRetry.attempt === 'number' ? pendingRetry.attempt : null
     const status = deriveRoutineStatus(record, { activeRun, pendingRetryAttempt })
-    const effectiveNextRunAt = resolveEffectiveRoutineNextRunAt(record, {
-      activeRun,
-      pendingRetryAttempt,
-      timezone,
-      nowMs: now(),
-    })
+    const effectiveNextRunAt = botDisabled
+      ? null
+      : resolveEffectiveRoutineNextRunAt(record, {
+          activeRun,
+          pendingRetryAttempt,
+          timezone,
+          nowMs: now(),
+        })
     return {
       ...record,
       nextRunAt: effectiveNextRunAt,
@@ -552,6 +562,10 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       ...(params.lineage ? { lineage: params.lineage } : {}),
     }
     const db = options.getDb()
+    if (isBotDisabled(db, routine.botId)) {
+      cancelFireJob(routine.id)
+      return
+    }
     const resolvedBotName = options.bots.getBotName?.(routine.botId) ?? db?.getBot(routine.botId)?.name ?? undefined
     const trimmedBotName = resolvedBotName?.trim() || undefined
     options.jobs.schedule<RoutineFireJobPayload>(ROUTINE_FIRE_JOB_KIND, payload, {
@@ -695,6 +709,16 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     })
 
     if (result.status !== 'dispatched' && result.status !== 'queued') {
+      if (result.status === 'dropped_disabled') {
+        finalizeRunInternal(run.id, {
+          aborted: true,
+          manualAbort: false,
+          disableAbort: true,
+          turnError: null,
+        })
+        const updatedRun = db.getRoutineRun(run.id) ?? run
+        return { run: updatedRun, dispatched: false }
+      }
       // Bot unavailable / deleted / no model: finalize immediately as non-retryable failure.
       const state = inFlightRuns.get(run.id)
       if (state) {
@@ -713,6 +737,48 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     return { run, dispatched: true }
   }
 
+  const markMissedOneOffSkipped = (
+    db: BotsDb,
+    routine: BotRoutineRecord,
+    nowMs: number,
+  ): boolean => {
+    if (routine.scheduleKind !== 'once' || routine.runAt === null || routine.runAt > nowMs) {
+      return false
+    }
+    const existing = db.getRoutineRunByOccurrence(routine.id, routine.runAt, 1)
+    if (existing) {
+      if (routine.nextRunAt !== null) {
+        db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+      }
+      cancelFireJob(routine.id)
+      return false
+    }
+    db.createRoutineRun({
+      id: `run-${randomUUID()}`,
+      routineId: routine.id,
+      scheduledFor: routine.runAt,
+      attempt: 1,
+      maxAttempts: ROUTINE_MAX_ATTEMPTS,
+      status: 'skipped',
+      triggerKind: 'scheduled',
+      retryable: false,
+      summary: null,
+      error: 'Skipped: bot was disabled',
+      startedAt: nowMs,
+      finishedAt: nowMs,
+    })
+    db.updateRoutine(routine.id, {
+      lastRunAt: nowMs,
+      lastRunStatus: 'skipped',
+      lastRunError: 'Skipped: bot was disabled',
+      nextRunAt: null,
+      updatedAt: nowMs,
+    })
+    db.pruneRoutineRuns(routine.id, { now: nowMs })
+    cancelFireJob(routine.id)
+    return true
+  }
+
   const advanceRecurringAfterSkipOrSettle = (
     db: BotsDb,
     routine: BotRoutineRecord,
@@ -720,6 +786,13 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     timezone: string,
   ): void => {
     if (routine.scheduleKind !== 'cron' || !routine.cronExpression) return
+    if (isBotDisabled(db, routine.botId)) {
+      if (routine.nextRunAt !== null) {
+        db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: now() })
+      }
+      cancelFireJob(routine.id)
+      return
+    }
     try {
       const nextAt = computeNextCronOccurrence(routine.cronExpression, timezone, afterMs)
       const updated = db.updateRoutine(routine.id, {
@@ -800,6 +873,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const reported = inFlight?.reported ?? null
     const scheduleRevisionAtStart = inFlight?.scheduleRevisionAtStart
     const routineAtSettle = db.getRoutine(run.routineId)
+    const botDisabled = Boolean(routineAtSettle && isBotDisabled(db, routineAtSettle.botId))
     const isManualNonRetryable = run.triggerKind === 'manual' || routineAtSettle?.scheduleKind === 'manual'
 
     let finalStatus: 'succeeded' | 'failed' | 'cancelled'
@@ -807,7 +881,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     let finalError: string | null = null
     let finalRetryable: boolean | null = null
 
-    if (settlement.manualAbort) {
+    if (settlement.disableAbort || (botDisabled && (settlement.aborted || settlement.manualAbort))) {
+      finalStatus = 'cancelled'
+      finalError = 'Cancelled: bot disabled'
+      finalRetryable = false
+    } else if (settlement.manualAbort) {
       finalStatus = 'cancelled'
       finalError = 'Cancelled by user'
       finalRetryable = false
@@ -872,6 +950,26 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
 
     if (!refreshed.enabled) {
       db.updateRoutine(refreshed.id, { nextRunAt: null, updatedAt: finishedAt })
+      cancelFireJob(refreshed.id)
+      broadcastBotRoutines(db, refreshed.botId, timezone)
+      return
+    }
+
+    if (botDisabled) {
+      // Bot is disabled: never schedule retries, never mutate per-routine `enabled`, and never re-arm fire jobs.
+      if (finalStatus === 'succeeded' && refreshed.scheduleKind === 'once') {
+        db.updateRoutine(refreshed.id, {
+          completedAt: finishedAt,
+          failedAt: null,
+          nextRunAt: null,
+          updatedAt: finishedAt,
+        })
+      } else {
+        db.updateRoutine(refreshed.id, {
+          nextRunAt: null,
+          updatedAt: finishedAt,
+        })
+      }
       cancelFireJob(refreshed.id)
       broadcastBotRoutines(db, refreshed.botId, timezone)
       return
@@ -945,6 +1043,17 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           advanceRecurringAfterSkipOrSettle(db, refreshed, finishedAt, timezone)
         }
       }
+    } else if (settlement.disableAbort) {
+      // Aborted due to bot disable: preserve per-routine `enabled` flag and never schedule a retry.
+      if (refreshed.scheduleKind === 'once') {
+        db.updateRoutine(refreshed.id, {
+          nextRunAt: null,
+          updatedAt: finishedAt,
+        })
+        cancelFireJob(refreshed.id)
+      } else {
+        advanceRecurringAfterSkipOrSettle(db, refreshed, finishedAt, timezone)
+      }
     } else {
       // Manual user abort -> cancelled, no automatic retry, advance normal schedule.
       if (refreshed.scheduleKind === 'once') {
@@ -1004,8 +1113,20 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
         if (!routine || routine.botId !== payload.botId) {
           return { skipped: true, reason: 'routine-deleted' }
         }
-        if (!db.getBot(routine.botId)) {
+        const bot = db.getBot(routine.botId)
+        if (!bot) {
           return { skipped: true, reason: 'bot-deleted' }
+        }
+        if (bot.disabled) {
+          cancelFireJob(routine.id)
+          const nowMs = now()
+          if (routine.scheduleKind === 'once' && routine.runAt !== null && routine.runAt <= nowMs) {
+            markMissedOneOffSkipped(db, routine, nowMs)
+          } else if (routine.nextRunAt !== null) {
+            db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+          }
+          broadcastBotRoutines(db, routine.botId, currentTimezone())
+          return { skipped: true, reason: 'bot-disabled' }
         }
         if (routine.scheduleKind === 'manual') {
           return { skipped: true, reason: 'routine-manual' }
@@ -1101,6 +1222,31 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
         continue
       }
 
+      const bot = routine ? db.getBot(routine.botId) : null
+      if (bot?.disabled) {
+        // Pre-crash interrupted non-queued routine run for a disabled bot: finalize as cancelled with zero retry.
+        db.updateRoutineRun(run.id, {
+          status: 'cancelled',
+          error: 'Cancelled: bot disabled',
+          retryable: false,
+          finishedAt: nowMs,
+        })
+        if (routine) {
+          affectedBots.add(routine.botId)
+          db.updateRoutine(routine.id, {
+            lastRunAt: run.startedAt,
+            lastRunStatus: 'cancelled',
+            lastRunError: 'Cancelled: bot disabled',
+            lastRunSummary: run.summary,
+            nextRunAt: null,
+            updatedAt: nowMs,
+          })
+          db.pruneRoutineRuns(routine.id, { now: nowMs })
+          cancelFireJob(routine.id)
+        }
+        continue
+      }
+
       const updatedRun =
         db.updateRoutineRun(run.id, {
           status: 'failed',
@@ -1174,13 +1320,24 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       }
     }
 
-    // 2. Schedule all enabled routines and catch up overdue ones once.
+    // 2. Schedule all enabled routines and catch up overdue ones once (skipping disabled bots).
     const enabledRoutines = db.listEnabledRoutines()
     for (const routine of enabledRoutines) {
       if (routine.scheduleKind === 'manual') continue
       if (retryScheduledRoutines.has(routine.id)) continue
-      if (!db.getBot(routine.botId)) continue
+      const bot = db.getBot(routine.botId)
+      if (!bot) continue
       affectedBots.add(routine.botId)
+
+      if (bot.disabled) {
+        cancelFireJob(routine.id)
+        if (routine.scheduleKind === 'once' && routine.runAt !== null && routine.runAt <= nowMs) {
+          markMissedOneOffSkipped(db, routine, nowMs)
+        } else if (routine.nextRunAt !== null) {
+          db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+        }
+        continue
+      }
 
       // If a pending retry job is already queued in opengit.sqlite for this routine, preserve it.
       const pendingRetry = getPendingRetryJobPayload(routine.id)
@@ -1269,6 +1426,13 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     for (const routine of allRoutines) {
       botIds.add(routine.botId)
       if (!isRoutineRunnable(routine)) continue
+      if (isBotDisabled(db, routine.botId)) {
+        cancelFireJob(routine.id)
+        if (routine.nextRunAt !== null) {
+          db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+        }
+        continue
+      }
       if (routine.scheduleKind === 'manual') {
         // Manual (on-demand) routines have no schedule to recompute.
         continue
@@ -1323,6 +1487,94 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
   }
 
+  const onBotDisabledChanged = (botId: string, disabled: boolean): void => {
+    const db = options.getDb()
+    if (!db) return
+    const nowMs = now()
+    const timezone = currentTimezone()
+    const routines = db.listRoutinesForBot(botId)
+
+    if (disabled) {
+      for (const routine of routines) {
+        cancelFireJob(routine.id)
+        if (routine.scheduleKind !== 'manual' && routine.nextRunAt !== null) {
+          db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+        }
+      }
+      broadcastBotRoutines(db, botId, timezone)
+      return
+    }
+
+    // Enabling: skip missed one-offs and reschedule enabled future one-off & recurring routines
+    // to their next strictly future occurrence without catch-up.
+    for (const routine of routines) {
+      if (routine.scheduleKind === 'manual') continue
+      if (!isRoutineRunnable(routine)) {
+        cancelFireJob(routine.id)
+        if (routine.nextRunAt !== null) {
+          db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+        }
+        continue
+      }
+
+      if (routine.scheduleKind === 'once') {
+        if (routine.runAt === null) {
+          cancelFireJob(routine.id)
+          if (routine.nextRunAt !== null) {
+            db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+          }
+          continue
+        }
+        const alreadyRan = db.getRoutineRunByOccurrence(routine.id, routine.runAt, 1)
+        if (alreadyRan) {
+          cancelFireJob(routine.id)
+          if (routine.nextRunAt !== null) {
+            db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+          }
+          continue
+        }
+        if (routine.runAt <= nowMs) {
+          markMissedOneOffSkipped(db, routine, nowMs)
+        } else {
+          const updated =
+            db.updateRoutine(routine.id, {
+              nextRunAt: routine.runAt,
+              updatedAt: nowMs,
+            }) ?? routine
+          upsertFireJob(updated, {
+            runAt: routine.runAt,
+            scheduledFor: routine.runAt,
+            attempt: 1,
+            triggerKind: 'scheduled',
+          })
+        }
+      } else if (routine.cronExpression) {
+        try {
+          const nextAt = computeNextCronOccurrence(routine.cronExpression, timezone, nowMs)
+          const updated =
+            db.updateRoutine(routine.id, {
+              nextRunAt: nextAt,
+              updatedAt: nowMs,
+            }) ?? routine
+          upsertFireJob(updated, {
+            runAt: nextAt,
+            scheduledFor: nextAt,
+            attempt: 1,
+            triggerKind: 'scheduled',
+          })
+        } catch (error) {
+          options.onLog?.(
+            `routine ${routine.id}: enable reschedule failed: ${error instanceof Error ? error.message : String(error)}`,
+          )
+          db.updateRoutine(routine.id, { nextRunAt: null, updatedAt: nowMs })
+          cancelFireJob(routine.id)
+        }
+      }
+    }
+
+    broadcastBotRoutines(db, botId, timezone)
+  }
+
   const recordUserRoutineActivity = (botId: string, label: string, detail: string): void => {
     recordActivity({
       scope: 'bot',
@@ -1367,7 +1619,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     actor: 'user' | 'bot' = 'user',
   ): { routine: BotRoutine; previewRuns: number[] } => {
     const db = requireDb()
-    if (!db.getBot(botId)) {
+    const bot = db.getBot(botId)
+    if (!bot) {
       throw new Error(`Bot not found: ${botId}`)
     }
     const existingCount = db.countRoutinesForBot(botId)
@@ -1395,12 +1648,12 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       runAt: scheduleRes.runAt,
       cronExpression: scheduleRes.cronExpression,
       enabled: true,
-      nextRunAt: scheduleRes.nextRunAt,
+      nextRunAt: bot.disabled ? null : scheduleRes.nextRunAt,
       createdAt: nowMs,
       updatedAt: nowMs,
     })
 
-    if (scheduleRes.scheduleKind !== 'manual' && scheduleRes.nextRunAt !== null) {
+    if (!bot.disabled && scheduleRes.scheduleKind !== 'manual' && scheduleRes.nextRunAt !== null) {
       upsertFireJob(created, {
         runAt: scheduleRes.nextRunAt,
         scheduledFor: scheduleRes.nextRunAt,
@@ -1497,6 +1750,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       previewRuns = [existing.runAt]
     }
 
+    const botDisabled = isBotDisabled(db, botId)
     const updated = db.updateRoutine(routineId, {
       name: nextName,
       instructions: nextInstructions,
@@ -1504,7 +1758,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       runAt,
       cronExpression,
       enabled,
-      nextRunAt,
+      nextRunAt: botDisabled ? null : nextRunAt,
       completedAt,
       failedAt,
       scheduleRevision,
@@ -1524,7 +1778,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             cancelQueuedRoutineRunInternal(db, cancelledRunId, 'Cancelled: routine converted to manual', nowMs)
           }
         }
-      } else if (isRoutineRunnable(updated) && updated.nextRunAt !== null) {
+      } else if (!botDisabled && isRoutineRunnable(updated) && updated.nextRunAt !== null) {
         upsertFireJob(updated, {
           runAt: updated.nextRunAt,
           scheduledFor: updated.nextRunAt,
@@ -1584,6 +1838,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     }
 
     // Enabling: validate that there is a valid future occurrence.
+    const botDisabled = isBotDisabled(db, botId)
     if (existing.scheduleKind === 'once') {
       if (isRoutineAutoFinished(existing)) {
         throw new Error(
@@ -1597,15 +1852,19 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       }
       const updated = db.updateRoutine(routineId, {
         enabled: true,
-        nextRunAt: existing.runAt,
+        nextRunAt: botDisabled ? null : existing.runAt,
         updatedAt: nowMs,
       })!
-      upsertFireJob(updated, {
-        runAt: existing.runAt,
-        scheduledFor: existing.runAt,
-        attempt: 1,
-        triggerKind: 'scheduled',
-      })
+      if (!botDisabled) {
+        upsertFireJob(updated, {
+          runAt: existing.runAt,
+          scheduledFor: existing.runAt,
+          attempt: 1,
+          triggerKind: 'scheduled',
+        })
+      } else {
+        cancelFireJob(routineId)
+      }
       const dto = toBotRoutineDto(db, updated, timezone)
       if (actor === 'user') {
         recordUserRoutineActivity(botId, 'Routine enabled', `${dto.name} · next ${formatLocalDateTimeWithZone(existing.runAt, timezone)}`)
@@ -1623,15 +1882,19 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       enabled: true,
       completedAt: null,
       failedAt: null,
-      nextRunAt: nextAt,
+      nextRunAt: botDisabled ? null : nextAt,
       updatedAt: nowMs,
     })!
-    upsertFireJob(updated, {
-      runAt: nextAt,
-      scheduledFor: nextAt,
-      attempt: 1,
-      triggerKind: 'scheduled',
-    })
+    if (!botDisabled) {
+      upsertFireJob(updated, {
+        runAt: nextAt,
+        scheduledFor: nextAt,
+        attempt: 1,
+        triggerKind: 'scheduled',
+      })
+    } else {
+      cancelFireJob(routineId)
+    }
     const dto = toBotRoutineDto(db, updated, timezone)
     if (actor === 'user') {
       recordUserRoutineActivity(botId, 'Routine enabled', `${dto.name} · next ${formatLocalDateTimeWithZone(nextAt, timezone)}`)
@@ -1666,6 +1929,10 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const existing = db.getRoutineForBot(botId, routineId)
     if (!existing) {
       throw new Error(`Routine "${routineId}" was not found for this bot.`)
+    }
+    const bot = db.getBot(botId)
+    if (bot?.disabled) {
+      throw new Error(`Bot "${bot.name}" is disabled. Enable the bot before running routines.`)
     }
     const nowMs = now()
     // Ensure unique (routine_id, scheduled_for, attempt) even if triggered multiple times in same ms.
@@ -2349,7 +2616,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     return typeof options.jobs.isDegraded === 'function' ? options.jobs.isDegraded() : false
   }
 
-  const scheduleBootstrappedRoutines = (_botId: string, routines: readonly BotRoutineRecord[]): void => {
+  const scheduleBootstrappedRoutines = (botId: string, routines: readonly BotRoutineRecord[]): void => {
+    if (isBotDisabled(options.getDb(), botId)) return
     const scheduledIds: string[] = []
     try {
       for (const routine of routines) {
@@ -2389,6 +2657,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     reconcileOnStartup,
     onTimezoneChanged,
     onBotDeleted,
+    onBotDisabledChanged,
     onRoutineTurnSettled: finalizeRunInternal,
     cancelQueuedRoutineRun,
     refreshRoutineTriggerForDispatch,

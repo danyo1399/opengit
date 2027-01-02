@@ -26,9 +26,11 @@ import {
   Minimize2,
   Moon,
   Paperclip,
+  PauseCircle,
   Pencil,
   Pin,
   PinOff,
+  Play,
   RotateCcw,
   Sun,
   Trash2,
@@ -69,6 +71,7 @@ export interface BotOverflowSheetProps {
   onToggleTraces: () => void
   onMarkRead: () => void
   onTogglePin: () => void
+  onToggleDisabled?: () => void
   onMoveToSection: () => void
   onCompact: () => void
   onEdit: () => void
@@ -108,6 +111,7 @@ export function BotOverflowSheet({
   onToggleTraces,
   onMarkRead,
   onTogglePin,
+  onToggleDisabled,
   onMoveToSection,
   onCompact,
   onEdit,
@@ -541,10 +545,32 @@ export function BotOverflowSheet({
               </button>
             )}
 
+            {onToggleDisabled && (
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={degraded}
+                data-testid="bot-menu-disabled"
+                onClick={() => {
+                  onClose({ restoreFocus: true })
+                  onToggleDisabled()
+                }}
+              >
+                {bot.disabled ? (
+                  <Play className="rw-icon" aria-hidden />
+                ) : (
+                  <PauseCircle className="rw-icon" aria-hidden />
+                )}
+                <span className="rw-menu-item__label">
+                  {bot.disabled ? 'Enable bot' : 'Disable bot'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               className="rw-menu-item"
-              disabled={!canCompact || degraded}
+              disabled={!canCompact || Boolean(bot.disabled) || degraded}
               data-testid="bot-menu-compact"
               onClick={() => {
                 onClose({ restoreFocus: false })

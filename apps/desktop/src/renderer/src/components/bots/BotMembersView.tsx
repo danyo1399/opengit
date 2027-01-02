@@ -28,9 +28,12 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUpRight,
+  Clock,
   FileText,
   Hourglass,
   LoaderCircle,
+  PauseCircle,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -721,7 +724,7 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
   const detail = useBots((state) => state.teamsById[bot.id] ?? null)
   const loading = useBots((state) => Boolean(state.teamLoadingById[bot.id]))
   const error = useBots((state) => state.teamErrorById[bot.id] ?? null)
-  const { loadTeam, abortBot, openBot } = useBots.getState()
+  const { loadTeam, abortBot, openBot, setBotDisabled } = useBots.getState()
 
   const [drawerBotId, setDrawerBotId] = useState<string | null>(null)
   const [showDeletedTeamId, setShowDeletedTeamId] = useState<string | null>(null)
@@ -739,7 +742,7 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
         .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
         .map(
           (b) =>
-            `${b.id}:${b.name}:${b.busy ? 1 : 0}:${b.compacting ? 1 : 0}:${b.cliManualControl ? 1 : 0}:${b.waitingApproval ? 1 : 0}:${b.queuedCount ?? 0}:${b.unread}:${b.backend ?? 'pi'}:${b.cliModel ?? ''}`,
+            `${b.id}:${b.name}:${b.disabled ? 1 : 0}:${b.busy ? 1 : 0}:${b.compacting ? 1 : 0}:${b.cliManualControl ? 1 : 0}:${b.waitingApproval ? 1 : 0}:${b.queuedCount ?? 0}:${b.unread}:${b.backend ?? 'pi'}:${b.cliModel ?? ''}`,
         )
         .join('|'),
     [allBots, bot.id],
@@ -959,8 +962,10 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                 const isLeft = p.status === 'left'
                 const isSelected = drawerBotId === p.botId
                 const summary = botsById.get(p.botId)
+                const isDisabled = !isLeft && Boolean(summary?.disabled ?? p.disabled)
                 const isCliParticipant = summary?.backend === 'cli-agent'
                 const unreadCount = summary?.unread ?? 0
+                const queuedCount = summary?.queuedCount ?? p.queuedCount
                 const collisionWarning = !isLeft
                   ? (p.nameCollisionWarning ?? collisionsByBotId.get(p.botId) ?? null)
                   : null
@@ -976,12 +981,14 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                     className={cx(
                       'og-bots__team-participant',
                       isLeft && 'og-bots__team-participant--left',
+                      isDisabled && 'og-bots__team-participant--disabled',
                       isSelected && 'og-bots__team-participant--selected',
                     )}
                     data-testid="bot-team-participant"
                     data-bot-id={p.botId}
                     data-role={p.role}
                     data-status={p.status}
+                    data-disabled={isDisabled ? 'true' : 'false'}
                   >
                     <button
                       type="button"
@@ -1035,9 +1042,35 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                               {summary?.cliModel || cliBotHarnessDisplayName(summary?.cliHarnessId)}
                             </span>
                           )}
-                          <span className={cx('og-bots__team-status', `og-bots__team-status--${p.status}`)}>
-                            {statusLabel(p.status)}
-                          </span>
+                          {isDisabled ? (
+                            <span
+                              className="og-bots__disabled-badge"
+                              data-testid="bot-disabled-badge"
+                              title="Bot is disabled — routines are paused and incoming messages are queued until enabled"
+                            >
+                              <PauseCircle className="og-bots__disabled-badge-icon" aria-hidden />
+                              <span>Disabled</span>
+                            </span>
+                          ) : (
+                            <span className={cx('og-bots__team-status', `og-bots__team-status--${p.status}`)}>
+                              {statusLabel(p.status)}
+                            </span>
+                          )}
+                          {queuedCount > 0 && !isLeft && (
+                            <span
+                              className={cx(
+                                'og-bots__queued-badge',
+                                isDisabled && 'og-bots__queued-badge--paused',
+                              )}
+                              data-testid="team-member-queued"
+                              data-count={String(queuedCount)}
+                              data-paused={isDisabled ? 'true' : 'false'}
+                              title={isDisabled ? `${queuedCount} queued · Paused while bot is disabled` : `${queuedCount} queued`}
+                            >
+                              <Clock className="og-bots__queued-badge-icon" aria-hidden />
+                              <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
+                            </span>
+                          )}
                           {!isLeft && (p.activeTasks?.activeCount ?? summary?.activeTasks?.activeCount ?? 0) > 0 && (() => {
                             const activeTasksSummary = p.activeTasks ?? summary?.activeTasks ?? null
                             const count = activeTasksSummary?.activeCount ?? 0
@@ -1084,6 +1117,15 @@ export function BotMembersView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                           active={isSelected}
                           onClick={() => setDrawerBotId((cur) => (cur === p.botId ? null : p.botId))}
                           data-testid="team-member-transcript"
+                        />
+                        <IconButton
+                          icon={isDisabled ? Play : PauseCircle}
+                          label={isDisabled ? `Enable ${p.name}` : `Disable ${p.name}`}
+                          tip={isDisabled ? `Enable ${p.name}` : `Disable ${p.name}`}
+                          size="sm"
+                          disabled={Boolean(degraded)}
+                          onClick={() => void setBotDisabled(p.botId, !isDisabled)}
+                          data-testid="team-member-toggle-disabled"
                         />
                         <IconButton
                           icon={Square}

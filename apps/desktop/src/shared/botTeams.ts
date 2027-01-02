@@ -416,6 +416,8 @@ export interface BotTeamParticipant {
   name: string
   role: 'leader' | 'member'
   status: 'active' | 'waiting' | 'idle' | 'left'
+  /** True when the participant bot is currently disabled by the owner. */
+  disabled?: boolean
   busy: boolean
   compacting: boolean
   waitingApproval: boolean

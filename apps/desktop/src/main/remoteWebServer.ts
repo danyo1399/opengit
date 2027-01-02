@@ -279,6 +279,7 @@ type OptionalRemoteBotsApiMethods =
   | 'assignMemoryTag'
   | 'removeMemoryTag'
   | 'setAdminAccess'
+  | 'setDisabled'
   | 'listTeamBoards'
   | 'getTeamBoard'
   | 'listTeamCards'
@@ -2901,6 +2902,24 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           throw new HttpError(501, 'Admin access management is unavailable.')
         }
         const updated = await options.bots.setAdminAccess(botId, body.adminAccess)
+        sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
+        return
+      }
+
+      // POST /api/bots/:botId/disabled
+      if (segments.length === 4 && sub === 'disabled') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || typeof body.disabled !== 'boolean') {
+          throw new HttpError(400, 'disabled must be a boolean.')
+        }
+        if (!options.bots.setDisabled) {
+          throw new HttpError(501, 'Bot disable management is unavailable.')
+        }
+        const updated = await options.bots.setDisabled(botId, body.disabled)
         sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
         return
       }

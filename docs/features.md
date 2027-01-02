@@ -501,7 +501,10 @@ guardrails),
 `apps/desktop/tests/bot-appearance.unit.ts`,
 `apps/desktop/tests/bot-knowledge-view.unit.ts`,
 `apps/desktop/tests/bot-memory-documents.unit.ts`,
-`apps/desktop/tests/bot-skill-scripts.unit.ts`, and
+`apps/desktop/tests/bot-skill-scripts.unit.ts`,
+`apps/desktop/tests/bot-disabled.unit.ts` (owner-controlled persisted bot enabled/disabled state in `bots.sqlite` schema v44 `bots.disabled`, owner-only IPC `bots.setDisabled` and CSRF-protected Remote Web `POST /api/bots/:botId/disabled`, `update_bot` rejection of `disabled`/`enabled` and `stop_bot` queue protection, zero-spawn durable queueing across user prompts, DMs, team wakes, team settles, background-job wakes, CLI watches, and Team Card watcher/mention/reminder wakes with attachment persistence across restarts, inbox dispatch/fast-path/steer/compaction/CLI-attach/live-session gating, immediate queue-preserving disable abort releasing `pendingSteers` and cancelling active routine runs with zero retry while preserving per-routine `enabled` flags and running background jobs/CLI agents, routine fire-job suppression/missed one-off skipping/strictly future recurring rescheduling, and enable FIFO + outbox + routine reconciliation),
+`apps/desktop/tests/bots-disabled.e2e.ts` (Desktop Electron E2E coverage for bot Disable/Enable menus and banners, Disabled badges across list/header/Members, durable queueing with paused queue indicator distinct from missing-model blocked state, restart persistence, routine paused state and disabled Run now, CLI terminal paused state without auto-attach, and FIFO resume on enable),
+`apps/desktop/tests/remote-web-bots-disabled.e2e.ts` (Remote Web Playwright E2E coverage for `POST /api/bots/:botId/disabled`, Disable/Enable menus and banners, Disabled badges, paused queue count, paused routines with disabled Run now, live SSE sync, and zero inline styles/CSP violations), and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 **Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,

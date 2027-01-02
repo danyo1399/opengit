@@ -1202,6 +1202,8 @@ export interface BotsApi {
   setPinned(botId: string, pinned: boolean): Promise<BotSummary>
   /** Grant or revoke user-only Admin access for a bot or sub-bot (no inheritance). */
   setAdminAccess(botId: string, adminAccess: boolean): Promise<BotSummary>
+  /** Disable or enable a bot (owner-only toggle; gates routines and dispatch while durably queueing events). */
+  setDisabled(botId: string, disabled: boolean): Promise<BotSummary>
   /** Create a custom bot section (appended after existing custom sections; auto-names when `name` is omitted). */
   createGroup(name?: string): Promise<BotGroup>
   /** Rename a custom bot section (case-insensitive uniqueness per profile; rejects built-in sections). */

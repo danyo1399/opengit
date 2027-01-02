@@ -345,6 +345,13 @@ export const remoteApi = {
     })
   },
 
+  setBotDisabled(botId: string, disabled: boolean): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/disabled`, {
+      method: 'POST',
+      body: { disabled },
+    })
+  },
+
   createGroup(name?: string): Promise<BotGroup> {
     return requestJson<BotGroup>('/api/bot-groups', {
       method: 'POST',

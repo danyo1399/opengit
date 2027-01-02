@@ -1311,7 +1311,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
     const current = db.getBot(botId)
     if (!current) throw new Error('That bot no longer exists.')
+    if (current.disabled) throw new Error(`Bot "${current.name}" is disabled.`)
     return current
+  }
+
+  function isBotDisabled(botId: string): boolean {
+    if (closed || !db) return false
+    try {
+      return Boolean(db.getBot(botId)?.disabled)
+    } catch {
+      return false
+    }
   }
 
   let internalOpengitDb: SharedOpengitDb | null = null
@@ -1538,6 +1548,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     for (const botId of blockedBots.keys()) {
       excluded.add(botInboxPartitionKey(botId))
+    }
+    const store = tryEnsureDb()
+    if (store) {
+      for (const bot of store.listBots()) {
+        if (bot.disabled) {
+          excluded.add(botInboxPartitionKey(bot.id))
+        }
+      }
     }
     for (const live of resolvedLive.values()) {
       if (live.disposed) continue
@@ -2778,7 +2796,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ? (cliAvail?.reason ?? 'Antigravity CLI is unavailable.')
       : BOT_INBOX_NO_MODEL_REASON
     const queueBlockedReason =
-      queuedCount > 0
+      !record.disabled && queuedCount > 0
         ? (blockedBots.get(record.id) ?? (!resolvedModel ? unavailableFallbackReason : null))
         : null
     const team =
@@ -2834,6 +2852,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       unread: record.unread,
       pinned: record.pinned && record.parentBotId === null,
       adminAccess: record.adminAccess,
+      disabled: record.disabled,
       avatarKind: hasValidAvatarImage ? 'image' : 'emoji',
       avatarColor: record.avatarColor,
       avatarEmoji: record.avatarEmoji,
@@ -4218,6 +4237,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cliModel: record.cliModel,
       cliReasoningEffort: record.cliReasoningEffort,
       state: busy ? 'running' : 'idle',
+      disabled: record.disabled,
       busy,
       compacting: activeLive ? activeLive.compacting : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
@@ -4862,6 +4882,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
     }
+    if (record.disabled) {
+      releaseClaimWithoutPenalty({ payload: { ...item, steering: false } })
+      return { dispatched: false }
+    }
 
     // Idempotency: if this inbox message was already dispatched to `bot_messages` before a crash,
     // never replay the already-started model turn.
@@ -4902,9 +4926,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
-    if (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+    const recordAfterModels = tryEnsureDb()?.getBot(botId)
+    if (deletingBots.has(botId) || !recordAfterModels) {
       ackClaim()
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+      return { dispatched: false }
+    }
+    if (recordAfterModels.disabled) {
+      releaseClaimWithoutPenalty({ payload: { ...item, steering: false } })
       return { dispatched: false }
     }
     const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
@@ -4938,9 +4967,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         releaseClaimWithoutPenalty()
         return { dispatched: false }
       }
-      if (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+      const recordOnErr = tryEnsureDb()?.getBot(botId)
+      if (deletingBots.has(botId) || !recordOnErr) {
         ackClaim()
         cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+        return { dispatched: false }
+      }
+      if (recordOnErr.disabled) {
+        releaseClaimWithoutPenalty({ payload: { ...item, steering: false } })
         return { dispatched: false }
       }
       throw error
@@ -4949,9 +4983,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
-    if (live.disposed || deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+    const recordAfterLive = tryEnsureDb()?.getBot(botId)
+    if (deletingBots.has(botId) || !recordAfterLive) {
       ackClaim()
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+      return { dispatched: false }
+    }
+    if (recordAfterLive.disabled) {
+      releaseClaimWithoutPenalty({ payload: { ...item, steering: false } })
+      return { dispatched: false }
+    }
+    if (live.disposed) {
+      releaseClaimWithoutPenalty({ payload: { ...item, steering: false } })
       return { dispatched: false }
     }
     if (!live.handle.model) {
@@ -5005,7 +5048,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       // Defer starting compaction until after the caller releases `dispatchingBots` so
       // synchronous compaction throws still drain cleanly in `runIdleCompaction`'s `finally`.
       queueMicrotask(() => {
-        if (closed || live.disposed || live.transcript.busy || live.runToken !== scheduledRunToken) {
+        if (closed || live.disposed || live.transcript.busy || live.runToken !== scheduledRunToken || isBotDisabled(botId)) {
           live.compacting = false
           if (!closed) broadcastList()
           return
@@ -5034,9 +5077,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
-    if (live.disposed || deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+    const recordAfterPrepare = tryEnsureDb()?.getBot(botId)
+    if (deletingBots.has(botId) || !recordAfterPrepare) {
       ackClaim()
       cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
+      return { dispatched: false }
+    }
+    if (recordAfterPrepare.disabled || live.disposed) {
+      releaseClaimWithoutPenalty({ payload: { ...cleanItem, steering: false } })
       return { dispatched: false }
     }
     if (prepared.item.waitTaskId) {
@@ -5088,7 +5136,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(message.payload), message.id)
       return
     }
-    if (dispatchingBots.has(botId)) {
+    if (dispatchingBots.has(botId) || isBotDisabled(botId)) {
       ctx.release({ decrementAttempt: true })
       return
     }
@@ -5145,7 +5193,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
     }
 
+    const botRecord = store.getBot(botId)
+    const botDisabled = Boolean(botRecord?.disabled)
     const canAttemptImmediate =
+      !botDisabled &&
       !dispatchingBots.has(botId) &&
       !clearingBots.has(botId) &&
       !blockedBots.has(botId) &&
@@ -5266,8 +5317,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const projected = projectInboxMessageToQueued(botId, msgForProjection, store)
     emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
     broadcastList()
-    // Ensure background consumer wakes if the bot became idle concurrently.
-    inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+    // Ensure background consumer wakes if the bot became idle concurrently (never wake for disabled bots).
+    if (!isBotDisabled(botId)) {
+      inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+    }
     return { queued: true, inboxId }
   }
 
@@ -5303,34 +5356,59 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     clearAllIdleTimers(botId)
-    const live = await ensureLiveSession(botId)
-    if (!live.handle.model) {
-      if (record.backend === 'cli-agent') {
-        const harnesses = await cliBackendRegistry.listHarnesses()
-        const avail = resolveCliHarnessInfoForRecord(record, harnesses)
-        throw new Error(avail.reason ?? `${cliBotHarnessDisplayName(record.cliHarnessId)} is not available.`)
+    let targetHomeDir: string
+    let modelSupportsImages: boolean
+    let live: LiveBotSession | null = null
+    if (record.disabled) {
+      // Zero-spawn queueing for disabled bots: validate model/harness via lightweight
+      // `resolveModelForRecord` without hydrating or spawning a live Pi/CLI session.
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      if (closed) return { queued: false }
+      if (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+        throw new Error('That bot no longer exists.')
       }
-      throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
-    }
-    if (live.transcript.busy && !allowQueueWhenBusy) {
-      throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+      const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
+      if (!resolvedModel) {
+        if (record.backend === 'cli-agent') {
+          const avail = resolveCliHarnessInfoForRecord(record, cliHarnesses)
+          throw new Error(avail.reason ?? `${cliBotHarnessDisplayName(record.cliHarnessId)} is not available.`)
+        }
+        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+      }
+      targetHomeDir = botHomeDir(botId)
+      modelSupportsImages = Boolean(resolvedModel.images)
+    } else {
+      live = await ensureLiveSession(botId)
+      if (!live.handle.model) {
+        if (record.backend === 'cli-agent') {
+          const harnesses = await cliBackendRegistry.listHarnesses()
+          const avail = resolveCliHarnessInfoForRecord(record, harnesses)
+          throw new Error(avail.reason ?? `${cliBotHarnessDisplayName(record.cliHarnessId)} is not available.`)
+        }
+        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+      }
+      if (live.transcript.busy && !allowQueueWhenBusy) {
+        throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+      }
+      targetHomeDir = live.homeDir
+      modelSupportsImages = Boolean(live.handle.model?.images)
     }
 
     const copied =
       attachments.length > 0
         ? await copyAttachmentsToBotStore({
             botId,
-            homeDir: live.homeDir,
+            homeDir: targetHomeDir,
             attachments,
             store,
-            prepareAttachments: (atts) => live.handle.prepareAttachments(atts),
-            modelSupportsImages: Boolean(live.handle.model?.images),
+            prepareAttachments: live ? (atts) => live!.handle.prepareAttachments(atts) : undefined,
+            modelSupportsImages,
             skipModelMaterialization: true,
             thumbnailGenerator: options.thumbnailGenerator,
             now,
           })
         : null
-    if (closed || deletingBots.has(botId) || live.disposed || !tryEnsureDb()?.getBot(botId)) {
+    if (closed || deletingBots.has(botId) || (live !== null && live.disposed) || !tryEnsureDb()?.getBot(botId)) {
       if (copied?.newlyCreatedIds.length) {
         cleanupUnlinkedAttachments(botId, copied.newlyCreatedIds)
       }
@@ -6010,24 +6088,55 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const targetIsCliBot = target.backend === 'cli-agent'
-    const targetLive = await ensureLiveSession(resolvedTargetBotId)
-    if (!targetLive.handle.model) {
-      if (targetIsCliBot) {
-        const harnesses = await cliBackendRegistry.listHarnesses()
-        const avail = resolveCliHarnessInfoForRecord(target, harnesses)
+    let targetHomeDir: string
+    let targetModelSupportsImages: boolean
+    let targetLive: LiveBotSession | null = null
+    if (target.disabled) {
+      // Zero-spawn queueing for disabled DM recipients: validate model/harness via lightweight
+      // `resolveModelForRecord` without hydrating or spawning a live Pi/CLI session.
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const resolvedModel = resolveModelForRecord(target, models, defaultModel, cliHarnesses)
+      if (!resolvedModel) {
+        if (targetIsCliBot) {
+          const avail = resolveCliHarnessInfoForRecord(target, cliHarnesses)
+          return {
+            ok: false,
+            code: 'no_model',
+            reason:
+              avail.reason ??
+              `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+          }
+        }
         return {
           ok: false,
           code: 'no_model',
-          reason:
-            avail.reason ??
-            `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+          reason: `Target bot "${target.name}" has no AI model configured.`,
         }
       }
-      return {
-        ok: false,
-        code: 'no_model',
-        reason: `Target bot "${target.name}" has no AI model configured.`,
+      targetHomeDir = botHomeDir(resolvedTargetBotId)
+      targetModelSupportsImages = targetIsCliBot ? false : Boolean(resolvedModel.images)
+    } else {
+      targetLive = await ensureLiveSession(resolvedTargetBotId)
+      if (!targetLive.handle.model) {
+        if (targetIsCliBot) {
+          const harnesses = await cliBackendRegistry.listHarnesses()
+          const avail = resolveCliHarnessInfoForRecord(target, harnesses)
+          return {
+            ok: false,
+            code: 'no_model',
+            reason:
+              avail.reason ??
+              `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+          }
+        }
+        return {
+          ok: false,
+          code: 'no_model',
+          reason: `Target bot "${target.name}" has no AI model configured.`,
+        }
       }
+      targetHomeDir = targetLive.homeDir
+      targetModelSupportsImages = targetIsCliBot ? false : Boolean(targetLive.handle.model.images)
     }
 
     // Fail fast if durable inbox storage (`opengit.sqlite`) is degraded before modifying recipient attachments.
@@ -6045,19 +6154,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       try {
         prepared = await prepareAttachmentsForRecipient({
           recipientBotId: resolvedTargetBotId,
-          recipientHomeDir: targetLive.homeDir,
+          recipientHomeDir: targetHomeDir,
           store,
           items: validatedAttachments.items,
-          modelSupportsImages: targetIsCliBot ? false : Boolean(targetLive.handle.model.images),
+          modelSupportsImages: targetModelSupportsImages,
           forceStoreExternalPaths: targetIsCliBot,
           cliBackend: targetIsCliBot,
           skipModelMaterialization: true,
-          prepareImageForModel: targetIsCliBot
-            ? undefined
-            : targetLive.handle.prepareImageForModel
-              ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
-              : undefined,
-          prepareAttachments: targetIsCliBot ? undefined : (atts) => targetLive.handle.prepareAttachments(atts),
+          prepareImageForModel:
+            targetIsCliBot || !targetLive
+              ? undefined
+              : targetLive.handle.prepareImageForModel
+                ? (filePath) => targetLive!.handle.prepareImageForModel!(filePath)
+                : undefined,
+          prepareAttachments:
+            targetIsCliBot || !targetLive ? undefined : (atts) => targetLive!.handle.prepareAttachments(atts),
           mediaRegistry,
           thumbnailGenerator: options.thumbnailGenerator,
           now,
@@ -7022,9 +7133,42 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     // 3. Verify EVERY woken recipient has an available AI model / CLI harness BEFORE preparing any recipient copies.
-    const liveByRecipientId = new Map<string, LiveBotSession>()
+    // Disabled recipients are validated via lightweight `resolveModelForRecord` without spawning a live session.
+    const recipientInfoById = new Map<
+      string,
+      { homeDir: string; modelSupportsImages: boolean; live: LiveBotSession | null }
+    >()
+    const hasDisabledRecipient = wokenRecipients.some((target) => target.disabled)
+    const cachedModelsForDisabled = hasDisabledRecipient ? await currentModels() : null
     for (const target of wokenRecipients) {
       const targetIsCliBot = target.backend === 'cli-agent'
+      if (target.disabled) {
+        const { models, defaultModel, cliHarnesses } = cachedModelsForDisabled!
+        const resolvedModel = resolveModelForRecord(target, models, defaultModel, cliHarnesses)
+        if (!resolvedModel) {
+          if (targetIsCliBot) {
+            const avail = resolveCliHarnessInfoForRecord(target, cliHarnesses)
+            return {
+              ok: false,
+              code: 'no_model',
+              reason:
+                avail.reason ??
+                `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+            }
+          }
+          return {
+            ok: false,
+            code: 'no_model',
+            reason: `Target bot "${target.name}" has no AI model configured.`,
+          }
+        }
+        recipientInfoById.set(target.id, {
+          homeDir: botHomeDir(target.id),
+          modelSupportsImages: targetIsCliBot ? false : Boolean(resolvedModel.images),
+          live: null,
+        })
+        continue
+      }
       let targetLive: LiveBotSession
       try {
         targetLive = await ensureLiveSession(target.id)
@@ -7053,7 +7197,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           reason: `Target bot "${target.name}" has no AI model configured.`,
         }
       }
-      liveByRecipientId.set(target.id, targetLive)
+      recipientInfoById.set(target.id, {
+        homeDir: targetLive.homeDir,
+        modelSupportsImages: targetIsCliBot ? false : Boolean(targetLive.handle.model?.images),
+        live: targetLive,
+      })
     }
 
     // Re-check DB/inbox availability after async awaits before entering commit phase.
@@ -7083,24 +7231,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (validatedAttachments?.ok && validatedAttachments.items.length > 0 && wokenRecipients.length > 0) {
       for (const target of wokenRecipients) {
-        const targetLive = liveByRecipientId.get(target.id)!
+        const recipientInfo = recipientInfoById.get(target.id)!
+        const targetLive = recipientInfo.live
         const targetIsCliBot = target.backend === 'cli-agent'
         try {
           const prepared = await prepareAttachmentsForRecipient({
             recipientBotId: target.id,
-            recipientHomeDir: targetLive.homeDir,
+            recipientHomeDir: recipientInfo.homeDir,
             store,
             items: validatedAttachments.items,
-            modelSupportsImages: targetIsCliBot ? false : Boolean(targetLive.handle.model?.images),
+            modelSupportsImages: recipientInfo.modelSupportsImages,
             forceStoreExternalPaths: targetIsCliBot,
             cliBackend: targetIsCliBot,
             skipModelMaterialization: true,
-            prepareImageForModel: targetIsCliBot
-              ? undefined
-              : targetLive.handle.prepareImageForModel
-                ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
-                : undefined,
-            prepareAttachments: targetIsCliBot ? undefined : (atts) => targetLive.handle.prepareAttachments(atts),
+            prepareImageForModel:
+              targetIsCliBot || !targetLive
+                ? undefined
+                : targetLive.handle.prepareImageForModel
+                  ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
+                  : undefined,
+            prepareAttachments:
+              targetIsCliBot || !targetLive ? undefined : (atts) => targetLive.handle.prepareAttachments(atts),
             mediaRegistry,
             thumbnailGenerator: options.thumbnailGenerator,
             now,
@@ -7702,14 +7853,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return
     }
 
-    let parentLive: LiveBotSession
-    try {
-      parentLive = await ensureLiveSession(input.parentId)
-    } catch (error) {
+    const parentRecord = tryEnsureDb()?.getBot(input.parentId) ?? null
+    if (!parentRecord || isBotUnavailable(input.parentId)) return
+    if (parentRecord.disabled) {
+      // Zero-spawn queueing for disabled team leaders: validate model/harness via lightweight
+      // `resolveModelForRecord` without hydrating or spawning a live Pi/CLI session.
+      const { models, defaultModel, cliHarnesses } = await currentModels()
       if (isBotUnavailable(input.parentId)) return
-      throw error
+      const resolvedModel = resolveModelForRecord(parentRecord, models, defaultModel, cliHarnesses)
+      if (!resolvedModel) return
+    } else {
+      let parentLive: LiveBotSession
+      try {
+        parentLive = await ensureLiveSession(input.parentId)
+      } catch (error) {
+        if (isBotUnavailable(input.parentId) || isBotDisabled(input.parentId)) return
+        throw error
+      }
+      if (!parentLive.handle.model || parentLive.disposed || isBotUnavailable(input.parentId)) return
     }
-    if (!parentLive.handle.model || parentLive.disposed || isBotUnavailable(input.parentId)) return
 
     // Re-check coalescing after async hydration in case another settle queued while hydrating.
     if (tryCoalesceTeamSettleWakeInDurableInbox(input.parentId, settleEntry)) {
@@ -8569,6 +8731,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!record) {
       return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" does not exist.` }
     }
+    if (record.disabled) {
+      return { status: 'dropped_disabled', reason: `Bot "${record.name}" is disabled.` }
+    }
 
     const { models, defaultModel, cliHarnesses } = await currentModels()
     const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
@@ -8959,6 +9124,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           unread: 0,
           pinned: false,
           adminAccess: false,
+          disabled: false,
           avatarKind: 'emoji',
           avatarColor,
           avatarEmoji,
@@ -9546,6 +9712,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         cliModel: snapshot.cliModel,
         cliReasoningEffort: snapshot.cliReasoningEffort,
         state: snapshot.state,
+        disabled: snapshot.disabled,
         busy: snapshot.busy,
         compacting: snapshot.compacting,
         waitingApproval: snapshot.waitingApproval,
@@ -9923,6 +10090,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
     const target = resolved.bot
+    if (target.disabled) {
+      // Never clear a disabled bot's durable queue; a disabled bot has no active live run.
+      return {
+        ok: true,
+        botId: target.id,
+        botName: target.name,
+        wasRunning: false,
+      }
+    }
     const live = resolvedLive.get(target.id)
     const wasRunning = Boolean(live && !live.disposed && (live.transcript.busy || live.compacting))
     if (live && !live.disposed) {
@@ -9945,7 +10121,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function claimReadyHeadForBot(botId: string, workerId = 'bot-drain'): QueueMessage<BotInboxItem> | null {
-    if (closed) return null
+    if (closed || isBotDisabled(botId)) return null
     const nowMs = now()
     let queued: QueueMessage<BotInboxItem>[]
     try {
@@ -9970,6 +10146,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
     if (closed || session.disposed || session.runToken !== expectedRunToken) return false
+    if (isBotDisabled(session.botId)) return false
     if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) return false
     if (isSessionBusyOrManual(session)) return false
     if (dispatchingBots.has(session.botId) || blockedBots.has(session.botId)) return false
@@ -9980,7 +10157,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     currentlyDispatchingInboxIds.add(claimed.id)
     void (async () => {
       try {
-        if (closed || session.disposed || session.runToken !== expectedRunToken) {
+        if (closed || session.disposed || session.runToken !== expectedRunToken || isBotDisabled(session.botId)) {
           inboxQueues.releaseClaim(claimed.id, {
             claimedBy: claimed.claimedBy ?? undefined,
             decrementAttempt: true,
@@ -10032,6 +10209,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (closed || session.disposed || !session.handle.compact) return
     if (isCliSessionHandle(session.handle) && session.handle.manualControlActive) return
     const record = tryEnsureDb()?.getBot(session.botId) ?? null
+    if (record?.disabled) return
     const isCliBot = record?.backend === 'cli-agent' || isCliSessionHandle(session.handle)
     const startToken = session.runToken
     const anchorAt = session.idleCompactionAnchorAt ?? record?.idleCompactionAnchorAt ?? null
@@ -10098,9 +10276,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           applyPendingMcpReload(session)
           applyPendingModelAndReasoningSync(session)
         }
-        if (!closed && !deletingBots.has(session.botId) && getDurableQueuedCount(session.botId) > 0) {
+        if (!closed && !deletingBots.has(session.botId) && !isBotDisabled(session.botId) && getDurableQueuedCount(session.botId) > 0) {
           inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
-        } else if (!disposedForAdminReload && !closed && !session.disposed) {
+        } else if (!disposedForAdminReload && !closed && !session.disposed && !isBotDisabled(session.botId)) {
           session.idleSinceAt = now()
           armIdleDisposeTimer(session.botId, session)
           evictLruIdleLiveSessions()
@@ -10111,7 +10289,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function armIdleTimer(botId: string, record: BotRecord, session: LiveBotSession): void {
     clearIdleTimer(botId)
-    if (closed || session.disposed) return
+    if (closed || session.disposed || record.disabled) return
     if (!session.handle.compact) return
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
     const isBusyForIdleTimer = (s: LiveBotSession): boolean =>
@@ -10137,6 +10315,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const current = ensureDb().getBot(botId)
       if (
         !current ||
+        current.disabled ||
         !botsSettings.proactiveIdleCompact ||
         botsSettings.resumeCompactIdleMs <= 0
       ) {
@@ -11100,7 +11279,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         for (const steer of unsettledSteers) {
           stopSteerHeartbeat(steer)
         }
-        if (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+        if ((session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) || isBotDisabled(session.botId)) {
           let frontAt = frontAvailableAtForBot(session.botId) - unsettledSteers.length
           for (const steer of unsettledSteers) {
             try {
@@ -11148,7 +11327,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             currentlyDispatchingInboxIds.add(firstSteer.inboxId)
             queueMicrotask(() => {
               try {
-                if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
+                if (
+                  session.disposed ||
+                  closed ||
+                  deletingBots.has(session.botId) ||
+                  session.runToken !== token ||
+                  isBotDisabled(session.botId)
+                ) {
                   try {
                     inboxQueues.releaseClaim<BotInboxItem>(firstSteer.inboxId, {
                       claimedBy: firstSteer.claimedBy,
@@ -11236,6 +11421,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (
         !resumeDueBeforeNextTurn &&
         !manualPausedNow &&
+        !preNextRecord?.disabled &&
         !(session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) &&
         !dispatchingBots.has(session.botId) &&
         !blockedBots.has(session.botId)
@@ -11262,6 +11448,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     closed ||
                     deletingBots.has(session.botId) ||
                     session.runToken !== token ||
+                    isBotDisabled(session.botId) ||
                     (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle))
                   ) {
                     try {
@@ -11272,7 +11459,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     } catch {
                       // Ignore during shutdown.
                     }
-                    if (!session.disposed && !closed && !deletingBots.has(session.botId) && session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+                    if (
+                      !session.disposed &&
+                      !closed &&
+                      !deletingBots.has(session.botId) &&
+                      !isBotDisabled(session.botId) &&
+                      session.pendingAdminToolsReload &&
+                      !isCliSessionHandle(session.handle)
+                    ) {
                       emit(session, event, { settledOrigin })
                       applyPendingAdminToolsReload(session)
                       if (getDurableQueuedCount(session.botId) > 0) {
@@ -11329,6 +11523,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     closed ||
                     deletingBots.has(session.botId) ||
                     session.runToken !== token ||
+                    isBotDisabled(session.botId) ||
                     (session.pendingAdminToolsReload && !isCliSessionHandle(session.handle))
                   ) {
                     try {
@@ -11339,7 +11534,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     } catch {
                       // Ignore during shutdown.
                     }
-                    if (!session.disposed && !closed && !deletingBots.has(session.botId) && session.pendingAdminToolsReload && !isCliSessionHandle(session.handle)) {
+                    if (
+                      !session.disposed &&
+                      !closed &&
+                      !deletingBots.has(session.botId) &&
+                      !isBotDisabled(session.botId) &&
+                      session.pendingAdminToolsReload &&
+                      !isCliSessionHandle(session.handle)
+                    ) {
                       emit(session, event, { settledOrigin })
                       applyPendingAdminToolsReload(session)
                       if (getDurableQueuedCount(session.botId) > 0) {
@@ -12344,6 +12546,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   async function ensureLiveSession(botId: string): Promise<LiveBotSession> {
     if (closed) throw new Error('Bots service has shut down.')
     if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
+    const currentRecord = tryEnsureDb()?.getBot(botId) ?? null
+    if (currentRecord?.disabled) {
+      throw new Error(`Bot "${currentRecord.name}" is disabled.`)
+    }
     const existing = liveSessions.get(botId)
     if (existing) {
       const resolved = resolvedLive.get(botId)
@@ -12410,6 +12616,138 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         started.handle.dispose()
       }
     }
+    try {
+      options.onBotSessionEnded?.(botId)
+    } catch {
+      // Best-effort cleanup when a bot session ends.
+    }
+  }
+
+  /**
+   * Abort any active turn/compaction and dispose the live Pi/CLI session for a bot
+   * being disabled WITHOUT deleting unstarted queued `bot.inbox` items. Releases
+   * any active `pendingSteers` back to `queued` (mirroring graceful `shutdown()`).
+   */
+  async function disposeLiveSessionForDisable(botId: string): Promise<void> {
+    clearAllIdleTimers(botId)
+    botEventCoalescer.flush(botId)
+    denyPendingForBot(botId)
+    cancelledCliAttachments.delete(botId)
+    cliSessionStatuses.delete(botId)
+
+    const livePromise = liveSessions.get(botId)
+    liveSessions.delete(botId)
+    const resolved = resolvedLive.get(botId)
+    resolvedLive.delete(botId)
+
+    const teardownSession = async (live: LiveBotSession): Promise<void> => {
+      const wasBusyOrCompacting = Boolean(
+        live.transcript.busy ||
+          live.compacting ||
+          live.handle.isStreaming ||
+          live.handle.isCompacting ||
+          (isCliSessionHandle(live.handle) && live.handle.manualControlActive),
+      )
+      const activeOrigin = live.activeOrigin
+      const activeLineage = live.activeLineage
+      const abortedWaitTaskIds = [...live.activeWaitTaskIds]
+      const hadPendingCompactionStart = live.hasPendingCompactionStart
+      const compactionTerminalEmitted = live.compactionTerminalEmitted
+
+      live.runToken++
+      live.pendingResponseObligation = null
+      live.pendingImageDescriptions.length = 0
+      rollbackStagedAttachments(live)
+
+      // Release any active steer claims back to `queued` without deleting queued items.
+      const activeSteers = live.pendingSteers.splice(0)
+      for (const steer of activeSteers) {
+        stopSteerHeartbeat(steer)
+        try {
+          const released = inboxQueues.releaseClaim<BotInboxItem>(steer.inboxId, {
+            claimedBy: steer.claimedBy,
+            decrementAttempt: true,
+            availableAt: steer.originalAvailableAt,
+            payload: { ...steer.item, steering: false },
+          })
+          emitQueuedEventForBot(botId, { type: 'queued_removed', id: steer.inboxId })
+          if (released) {
+            const projected = projectInboxMessageToQueued(botId, released, tryEnsureDb())
+            emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+          }
+        } catch {
+          // Best-effort steer release.
+        }
+      }
+
+      live.handle.clearQueue?.()
+      live.disposed = true
+      live.unsubscribe()
+      await abortHandle(live.handle)
+      live.handle.dispose()
+
+      if (wasBusyOrCompacting) {
+        clearActiveTurn(live)
+        live.transcript.busy = false
+        live.compacting = false
+        const finAt = now()
+        if (hadPendingCompactionStart && !compactionTerminalEmitted) {
+          emitAppEvent('bots:event', { botId, event: { type: 'notice', tone: 'info', text: 'Compaction cancelled.', at: finAt } })
+        }
+        if (botsSettings.recordAiMetrics && activeLineage) {
+          try {
+            tryEnsureDb()?.metrics.finishTurn({
+              turnId: activeLineage.turnId,
+              finishedAt: finAt,
+              status: 'aborted',
+              errorCategory: 'aborted',
+              errorMessage: null,
+            })
+            emitAppEvent('bots:metrics', {
+              botId,
+              traceId: activeLineage.traceId,
+              turnId: activeLineage.turnId,
+              at: finAt,
+            })
+          } catch {
+            // Best-effort metric persistence.
+          }
+        }
+        emitAppEvent('bots:event', { botId, event: { type: 'settled', aborted: true, at: finAt } })
+        const rec = tryEnsureDb()?.getBot(botId) ?? null
+        options.eventBus?.publish('bot.settled', {
+          botId,
+          aborted: true,
+          ...(rec?.parentBotId ? { parentBotId: rec.parentBotId } : {}),
+          at: finAt,
+        })
+        reconcileSettledWaitTasks({
+          waitTaskIds: abortedWaitTaskIds,
+          aborted: true,
+          manualAbort: true,
+          turnError: null,
+          finishedAt: finAt,
+        })
+        if (activeOrigin?.kind === 'system' && activeOrigin.source === 'routine' && activeOrigin.runId) {
+          options.getRoutineService?.()?.onRoutineTurnSettled(activeOrigin.runId, {
+            aborted: true,
+            manualAbort: true,
+            disableAbort: true,
+            turnError: null,
+          })
+        }
+      }
+    }
+
+    if (resolved) {
+      await teardownSession(resolved)
+    } else if (livePromise) {
+      const started = await livePromise.catch(() => null)
+      if (started && !started.disposed) {
+        await teardownSession(started)
+      }
+    }
+
     try {
       options.onBotSessionEnded?.(botId)
     } catch {
@@ -12591,12 +12929,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { models, defaultModel, cliHarnesses } = await currentModels()
     if (closed) return
     let unblockedAny = false
+    let enabledCandidateCount = 0
     for (const botId of candidateIds) {
       const record = store.getBot(botId)
       if (!record) {
         blockedBots.delete(botId)
         continue
       }
+      if (record.disabled) continue
+      enabledCandidateCount++
       const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
       if (!resolvedModel) continue
       if (blockedBots.delete(botId)) {
@@ -12616,7 +12957,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
     }
-    if (unblockedAny || candidateIds.size > 0) {
+    if (unblockedAny || enabledCandidateCount > 0) {
       inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
       if (unblockedAny) broadcastList()
     }
@@ -13157,6 +13498,59 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return summary
     },
 
+    async setDisabled(botId: string, disabled: boolean) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) throw new Error('That bot no longer exists.')
+      if (typeof disabled !== 'boolean') {
+        throw new Error('disabled must be a boolean.')
+      }
+      const startedAt = now()
+      const changed = existing.disabled !== disabled
+      const updated = store.setBotDisabled(botId, disabled, startedAt)
+      if (!updated) throw new Error('That bot no longer exists.')
+
+      if (disabled) {
+        // Persist gate first (above), then abort active turn/compaction & dispose live session
+        // WITHOUT deleting unstarted queued `bot.inbox` items, and suspend scheduled routines.
+        await disposeLiveSessionForDisable(botId)
+        options.getRoutineService?.()?.onBotDisabledChanged(botId, true)
+      } else {
+        // Clear disabled gate, reschedule routines (skipping missed one-offs / strictly future recurring),
+        // reconcile pending Team Card outbox rows, and wake the durable inbox consumer for FIFO drain.
+        options.getRoutineService?.()?.onBotDisabledChanged(botId, false)
+        await unblockAndDrainInbox([botId])
+        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        trackBackgroundTask(
+          reconcileTeamCardOutboxForBot(botId).catch((error) => {
+            log.warn('team card outbox reconciliation failed on bot enable', { botId, error })
+          }),
+          botId,
+        )
+      }
+
+      if (changed) {
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: disabled ? 'User: Disable bot' : 'User: Enable bot',
+          detail: disabled
+            ? `Disabled ${updated.name} (${updated.id})`
+            : `Enabled ${updated.name} (${updated.id})`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+      }
+
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
+      broadcastList()
+      return summary
+    },
+
     async createGroup(name?: string): Promise<BotGroup> {
       const store = ensureDb()
       if (name !== undefined && typeof name !== 'string') {
@@ -13665,6 +14059,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async steerQueued(botId: string, queueId: string) {
+      if (isBotDisabled(botId)) return
       const live = resolvedLive.get(botId)
       if (!live || live.disposed || live.compacting || !live.handle.isStreaming) return
       if (isCliSessionHandle(live.handle)) {
@@ -13751,7 +14146,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw error
       }
 
-      if (closed || live.disposed || live.compacting || !live.handle.isStreaming) {
+      if (closed || live.disposed || live.compacting || !live.handle.isStreaming || isBotDisabled(botId)) {
         try {
           inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
             claimedBy,
@@ -13814,7 +14209,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (pendingIdx >= 0) live.pendingSteers.splice(pendingIdx, 1)
         stopSteerHeartbeat(steerEntry)
         live.handle.clearQueue?.()
-        if (live.compacting) {
+        if (live.compacting || isBotDisabled(botId)) {
           const released = inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
             claimedBy,
             decrementAttempt: true,
@@ -13829,7 +14224,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           return
         }
         const record = ensureDb().getBot(botId)
-        if (record) {
+        if (record && !record.disabled) {
           if (steerEntry.item.waitTaskId) {
             const waitTask = tryEnsureDb()?.getWaitTask(steerEntry.item.waitTaskId)
             if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
@@ -13990,6 +14385,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
+      if (record.disabled) {
+        throw new Error(`Bot "${record.name}" is disabled. Enable it before compacting its conversation.`)
+      }
 
       const existingLive = resolvedLive.get(botId)
       if (
@@ -14106,6 +14504,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
+      if (record.disabled) {
+        throw new Error(`Bot "${record.name}" is disabled. Enable it before opening its CLI terminal.`)
+      }
       if (record.backend !== 'cli-agent') {
         throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
       }
@@ -15222,6 +15623,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           name: record.name,
           role,
           status,
+          disabled: record.disabled,
           busy,
           compacting,
           waitingApproval,
@@ -15254,6 +15656,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           name: left.name,
           role: 'member',
           status: 'left',
+          disabled: false,
           busy: false,
           compacting: false,
           waitingApproval: false,

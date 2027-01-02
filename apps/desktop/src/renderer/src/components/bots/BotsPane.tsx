@@ -43,9 +43,11 @@ import {
   MessagesSquare,
   Minimize2,
   Paperclip,
+  PauseCircle,
   Pencil,
   Pin,
   PinOff,
+  Play,
   Plus,
   Reply,
   RotateCcw,
@@ -248,6 +250,7 @@ export function BotListView({
     openBot,
     toggleParentExpanded,
     setBotPinned,
+    setBotDisabled,
     createGroup,
     renameGroup,
     reorderGroups,
@@ -575,6 +578,7 @@ export function BotListView({
               icon: <Minimize2 />,
               disabled:
                 Boolean(degraded) ||
+                Boolean(bot.disabled) ||
                 bot.cliHarnessAvailable === false ||
                 bot.busy ||
                 bot.compacting ||
@@ -588,10 +592,16 @@ export function BotListView({
             {
               label: 'Compact now…',
               icon: <Minimize2 />,
-              disabled: Boolean(degraded) || bot.busy || bot.compacting || !bot.piSessionFile,
+              disabled: Boolean(degraded) || Boolean(bot.disabled) || bot.busy || bot.compacting || !bot.piSessionFile,
               onSelect: () => void openCompactBotDialog(bot),
             },
           ]),
+      {
+        label: bot.disabled ? 'Enable bot' : 'Disable bot',
+        icon: bot.disabled ? <Play /> : <PauseCircle />,
+        disabled: Boolean(degraded),
+        onSelect: () => void setBotDisabled(bot.id, !bot.disabled),
+      },
       {
         label: 'New conversation…',
         icon: <RotateCcw />,
@@ -624,15 +634,20 @@ export function BotListView({
 
   const renderBotRow = (row: BotRenderRow<BotSummary>) => {
     const { bot, depth, children, childActivity } = row
-    const preview = bot.compacting
-      ? 'Compacting…'
-      : bot.cliManualControl
-        ? 'Manual terminal control…'
-        : bot.waitingApproval
-          ? 'Waiting for approval…'
-          : bot.busy
-            ? 'Working…'
-            : bot.lastMessage || 'No messages yet'
+    const queuedCount = bot.queuedCount ?? 0
+    const preview = bot.disabled
+      ? queuedCount > 0
+        ? `Disabled · ${queuedCount} queued`
+        : 'Disabled'
+      : bot.compacting
+        ? 'Compacting…'
+        : bot.cliManualControl
+          ? 'Manual terminal control…'
+          : bot.waitingApproval
+            ? 'Waiting for approval…'
+            : bot.busy
+              ? 'Working…'
+              : bot.lastMessage || 'No messages yet'
     const timestamp = bot.lastMessageAt ?? bot.createdAt
     const parentName =
       row.parentName !== null
@@ -651,7 +666,6 @@ export function BotListView({
     const collapsedChildActivityLabel = hasCollapsedChildActivity
       ? formatCollapsedSubBotActivityLabel(childActivity)
       : ''
-    const queuedCount = bot.queuedCount ?? 0
     const memberCount = bot.team?.memberCount ?? 0
     const activeMemberCount = bot.team?.activeMemberCount ?? 0
     const teamLatestSeq = bot.team?.latestSeq ?? 0
@@ -663,6 +677,7 @@ export function BotListView({
     const rowClassName = cx(
       'og-bots__list-item',
       bot.pinned && 'og-bots__list-item--pinned',
+      bot.disabled && 'og-bots__list-item--disabled',
       isActiveRow && 'og-bots__list-item--active',
       hasChildren && 'og-bots__list-item--parent',
       isExpanded && 'og-bots__list-item--parent-expanded',
@@ -682,6 +697,7 @@ export function BotListView({
       'data-member-count': String(memberCount),
       'data-team-activity': hasTeamActivity ? 'true' : 'false',
       'data-pinned': bot.pinned ? 'true' : 'false',
+      'data-disabled': bot.disabled ? 'true' : 'false',
       'data-busy': bot.busy ? 'true' : 'false',
       'data-unread': String(bot.unread),
       'data-queued-count': String(queuedCount),
@@ -732,6 +748,16 @@ export function BotListView({
                   <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
                 )}
                 <span className="og-bots__row-name">{bot.name}</span>
+                {bot.disabled && (
+                  <span
+                    className="og-bots__disabled-badge"
+                    data-testid="bot-disabled-badge"
+                    title="Bot is disabled — routines are paused and incoming messages are queued until enabled"
+                  >
+                    <PauseCircle className="og-bots__disabled-badge-icon" aria-hidden />
+                    <span>Disabled</span>
+                  </span>
+                )}
                 {bot.adminAccess && (
                   <span
                     className="og-bots__admin-badge"
@@ -852,17 +878,21 @@ export function BotListView({
                     <span
                       className={cx(
                         'og-bots__queued-badge',
-                        bot.queueBlockedReason && 'og-bots__queued-badge--blocked',
+                        bot.disabled && 'og-bots__queued-badge--paused',
+                        !bot.disabled && bot.queueBlockedReason && 'og-bots__queued-badge--blocked',
                       )}
                       data-testid="bot-queued-badge"
                       data-count={String(queuedCount)}
-                      data-blocked={bot.queueBlockedReason ? 'true' : 'false'}
+                      data-paused={bot.disabled ? 'true' : 'false'}
+                      data-blocked={!bot.disabled && bot.queueBlockedReason ? 'true' : 'false'}
                       title={
-                        bot.queueBlockedReason
-                          ? `${queuedCount} queued · ${bot.queueBlockedReason}`
-                          : `${queuedCount} queued`
+                        bot.disabled
+                          ? `${queuedCount} queued · Paused while bot is disabled`
+                          : bot.queueBlockedReason
+                            ? `${queuedCount} queued · ${bot.queueBlockedReason}`
+                            : `${queuedCount} queued`
                       }
-                      aria-label={`${queuedCount} queued`}
+                      aria-label={bot.disabled ? `${queuedCount} queued (paused)` : `${queuedCount} queued`}
                     >
                       <Clock className="og-bots__queued-badge-icon" aria-hidden />
                       <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
@@ -2151,13 +2181,14 @@ function BotChatView({
   )
   const canCompact = isCliBot
     ? Boolean(
-        !busy &&
+        !bot.disabled &&
+          !busy &&
           !bot.cliManualControl &&
           !cliUnavailable &&
           (bot.queuedCount ?? 0) === 0 &&
           bot.cliHasCompactableHistory,
       )
-    : Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
+    : Boolean(!bot.disabled && !busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
   const canStartNewConversation = Boolean(
     !degraded && !busy && !bot.cliManualControl,
   )
@@ -2289,6 +2320,12 @@ function BotChatView({
             },
           ]),
       {
+        label: bot.disabled ? 'Enable bot' : 'Disable bot',
+        icon: bot.disabled ? <Play /> : <PauseCircle />,
+        disabled: Boolean(degraded),
+        onSelect: () => void useBots.getState().setBotDisabled(bot.id, !bot.disabled),
+      },
+      {
         label: 'New conversation…',
         icon: <RotateCcw />,
         danger: true,
@@ -2404,6 +2441,16 @@ function BotChatView({
         <span className="og-bots__title" data-testid="bot-chat-title">
           {bot.name}
         </span>
+        {bot.disabled && (
+          <span
+            className="og-bots__disabled-badge og-bots__disabled-badge--header"
+            data-testid="bot-disabled-badge"
+            title="Bot is disabled — routines are paused and incoming messages are queued until enabled"
+          >
+            <PauseCircle className="og-bots__disabled-badge-icon" aria-hidden />
+            <span>Disabled</span>
+          </span>
+        )}
         {bot.adminAccess && (
           <span
             className="og-bots__admin-badge og-bots__admin-badge--header"
@@ -2644,6 +2691,34 @@ function BotChatView({
                       : `Waiting (${activeTasksCount} ${activeTasksCount === 1 ? 'task' : 'tasks'})`}
             </span>
           )}
+        </div>
+      )}
+
+      {bot.disabled && (
+        <div
+          className="og-bots__disabled-banner"
+          role="status"
+          data-testid="bot-disabled-banner"
+          data-queued-count={String(bot.queuedCount ?? queuedMessages.length)}
+        >
+          <PauseCircle className="og-bots__disabled-banner-icon" aria-hidden />
+          <span className="og-bots__disabled-banner-text">
+            This bot is disabled. Routines are paused and incoming messages are queued
+            {(bot.queuedCount ?? queuedMessages.length) > 0
+              ? ` (${bot.queuedCount ?? queuedMessages.length} queued)`
+              : ''}{' '}
+            until enabled.
+          </span>
+          <button
+            type="button"
+            className="og-bots__disabled-enable-btn"
+            disabled={Boolean(degraded)}
+            data-testid="bot-disabled-enable-btn"
+            onClick={() => void useBots.getState().setBotDisabled(bot.id, false)}
+          >
+            <Play className="og-bots__disabled-enable-icon" aria-hidden />
+            <span>Enable</span>
+          </button>
         </div>
       )}
 
@@ -3290,29 +3365,45 @@ function BotChatView({
         </div>
 
         {queuedMessages.length > 0 && (
-          <section className="og-chat__queued" aria-label="Queued messages" data-testid="bot-queued">
+          <section
+            className={cx('og-chat__queued', bot.disabled && 'og-chat__queued--paused')}
+            aria-label="Queued messages"
+            data-testid="bot-queued"
+            data-paused={bot.disabled ? 'true' : 'false'}
+          >
             <div className="og-chat__queued-head">
               <span className="og-chat__queued-label">
                 <Clock className="og-chat__queued-icon" aria-hidden />
                 Queued
                 <span className="og-chat__queued-count">{queuedMessages.length}</span>
               </span>
+              {bot.disabled && (
+                <span
+                  className="og-chat__queued-paused-pill"
+                  data-testid="bot-queued-paused-indicator"
+                >
+                  <PauseCircle className="og-chat__queued-status-icon" aria-hidden />
+                  <span>Paused · bot disabled</span>
+                </span>
+              )}
             </div>
             <div ref={queuedListRef} className="og-chat__queued-list">
               {queuedMessages.map((item) => {
-                const canSteer = !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
-                const showSteer = !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                const canSteer = !bot.disabled && !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                const showSteer = !bot.disabled && !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                const showBlocked = !bot.disabled && Boolean(item.blockedReason)
                 return (
                   <div
                     key={item.id}
                     className={cx(
                       'og-chat__queued-item',
                       item.steering && 'og-chat__queued-item--steering',
-                      item.blockedReason && 'og-chat__queued-item--blocked',
+                      showBlocked && 'og-chat__queued-item--blocked',
                     )}
                     data-testid="bot-queued-item"
                     data-steering={item.steering ? 'true' : 'false'}
-                    data-blocked={item.blockedReason ? 'true' : 'false'}
+                    data-blocked={showBlocked ? 'true' : 'false'}
+                    data-paused={bot.disabled ? 'true' : 'false'}
                   >
                     <div className="og-chat__queued-content">
                       <div className="og-chat__queued-meta">
@@ -3338,7 +3429,7 @@ function BotChatView({
                         />
                       ) : null}
                       {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
-                      {item.blockedReason && (
+                      {showBlocked && item.blockedReason && (
                         <div
                           className="og-chat__queued-status og-chat__queued-status--blocked"
                           data-testid="bot-queued-blocked"
@@ -3347,7 +3438,7 @@ function BotChatView({
                           <span>{item.blockedReason}</span>
                         </div>
                       )}
-                      {!item.blockedReason && item.waitingRetry && (
+                      {!bot.disabled && !item.blockedReason && item.waitingRetry && (
                         <div
                           className="og-chat__queued-status og-chat__queued-status--retry"
                           data-testid="bot-queued-retry"

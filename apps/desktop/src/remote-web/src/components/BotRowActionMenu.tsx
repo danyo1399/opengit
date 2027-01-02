@@ -11,9 +11,11 @@ import {
   FolderInput,
   Kanban,
   MessagesSquare,
+  PauseCircle,
   Pencil,
   Pin,
   PinOff,
+  Play,
   RotateCcw,
   Trash2,
   Users,
@@ -30,6 +32,7 @@ export interface BotRowActionMenuProps {
   onOpenMembers: (botId: string) => void
   onMarkRead: (botId: string) => void
   onTogglePin: (bot: RemoteWebBotSummary) => void
+  onToggleDisabled?: (bot: RemoteWebBotSummary) => void
   onMoveToSection: (bot: RemoteWebBotSummary) => void
   onEdit: (bot: RemoteWebBotSummary) => void
   onNewConversation: (bot: RemoteWebBotSummary) => void
@@ -46,6 +49,7 @@ export function BotRowActionMenu({
   onOpenMembers,
   onMarkRead,
   onTogglePin,
+  onToggleDisabled,
   onMoveToSection,
   onEdit,
   onNewConversation,
@@ -220,6 +224,25 @@ export function BotRowActionMenu({
             >
               <FolderInput className="rw-icon" aria-hidden />
               <span className="rw-menu-item__label">Move to section…</span>
+            </button>
+          )}
+
+          {onToggleDisabled && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rw-menu-item"
+              disabled={degraded}
+              data-testid="bot-context-disabled"
+              onClick={() => {
+                onClose({ restoreFocus: true })
+                onToggleDisabled(bot)
+              }}
+            >
+              {bot.disabled ? <Play className="rw-icon" aria-hidden /> : <PauseCircle className="rw-icon" aria-hidden />}
+              <span className="rw-menu-item__label">
+                {bot.disabled ? 'Enable bot' : 'Disable bot'}
+              </span>
             </button>
           )}
 

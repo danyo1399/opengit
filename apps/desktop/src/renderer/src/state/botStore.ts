@@ -219,6 +219,7 @@ export interface BotStoreState {
   removeBotAvatarImage: (botId: string) => Promise<BotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<BotSummary | null>
   setBotAdminAccess: (botId: string, adminAccess: boolean) => Promise<BotSummary | null>
+  setBotDisabled: (botId: string, disabled: boolean) => Promise<BotSummary | null>
   createGroup: (name?: string) => Promise<BotGroup | null>
   renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
   deleteGroup: (groupId: string) => Promise<boolean>
@@ -1629,6 +1630,23 @@ export const useBots = create<BotStoreState>()((set, get) => {
         toast(
           'error',
           adminAccess ? 'Could not grant Admin access' : 'Could not revoke Admin access',
+          errorMessage(cause),
+        )
+        return null
+      }
+    },
+
+    setBotDisabled: async (botId, disabled) => {
+      try {
+        const updated = await api.bots.setDisabled(botId, disabled)
+        set((state) => ({
+          bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+        }))
+        return updated
+      } catch (cause) {
+        toast(
+          'error',
+          disabled ? 'Could not disable bot' : 'Could not enable bot',
           errorMessage(cause),
         )
         return null

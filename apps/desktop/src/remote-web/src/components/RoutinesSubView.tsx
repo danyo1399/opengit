@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Globe,
   LoaderCircle,
+  PauseCircle,
   Play,
   Trash2,
 } from 'lucide-react'
@@ -47,10 +48,12 @@ function statusLabel(status: RoutineStatus): string {
 
 function RemoteRoutineRow({
   botId,
+  botDisabled,
   routine,
   timezone,
 }: {
   botId: string
+  botDisabled: boolean
   routine: BotRoutine
   timezone: string
 }) {
@@ -100,7 +103,7 @@ function RemoteRoutineRow({
   }
 
   const handleRunNow = async () => {
-    if (runningNow || deleting) return
+    if (runningNow || deleting || botDisabled) return
     setRunningNow(true)
     try {
       await runBotRoutineNow(botId, routine.id)
@@ -140,6 +143,16 @@ function RemoteRoutineRow({
               ? `Retrying (${routine.pendingRetryAttempt}/${routine.maxAttempts})`
               : statusLabel(routine.status)}
           </span>
+          {botDisabled && !autoFinished && (
+            <span
+              className="rw-routine-bot-disabled-badge"
+              data-testid="bot-routine-bot-disabled-badge"
+              title="Paused because this bot is disabled; per-routine enabled state is preserved"
+            >
+              <PauseCircle className="rw-icon rw-icon--xs" aria-hidden />
+              <span>Paused (bot disabled)</span>
+            </span>
+          )}
         </div>
 
         {!isManual && (
@@ -167,9 +180,11 @@ function RemoteRoutineRow({
         {!isManual && (
           <span data-testid="bot-routine-next-run">
             <strong>Next:</strong>{' '}
-            {routine.nextRunAt !== null
-              ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
-              : 'Not scheduled'}
+            {botDisabled
+              ? 'Paused (bot disabled)'
+              : routine.nextRunAt !== null
+                ? `${formatLocalDateTimeWithZone(routine.nextRunAt, timezone)}${routine.activeRun ? ' (provisional)' : ''}`
+                : 'Not scheduled'}
           </span>
         )}
         <span data-testid="bot-routine-last-run">
@@ -218,7 +233,8 @@ function RemoteRoutineRow({
         <button
           type="button"
           className="rw-btn rw-btn--sm"
-          disabled={runningNow || deleting}
+          disabled={runningNow || deleting || botDisabled}
+          title={botDisabled ? 'Enable the bot before running routines' : undefined}
           onClick={() => void handleRunNow()}
           data-testid="bot-routine-run-now"
         >
@@ -276,7 +292,10 @@ export function RoutinesSubView({
   const loading = useRemoteBots((state) => Boolean(state.routinesLoadingByBot[bot.id]))
   const loadError = useRemoteBots((state) => state.routinesErrorByBot[bot.id] ?? null)
   const profileTimezone = useRemoteBots((state) => state.profileTimezone)
+  const degraded = useRemoteBots((state) => state.degraded)
   const loadBotRoutines = useRemoteBots((state) => state.loadBotRoutines)
+  const setBotDisabled = useRemoteBots((state) => state.setBotDisabled)
+  const botDisabled = Boolean(bot.disabled)
 
   const timezone = safeRoutineTimezone(profileTimezone || routines?.[0]?.timezone)
 
@@ -317,6 +336,29 @@ export function RoutinesSubView({
         <span className="rw-routines__tz-hint">Change in Desktop Preferences › Bots → About me</span>
       </div>
 
+      {botDisabled && (
+        <div
+          className="rw-disabled-banner rw-routines__disabled-banner"
+          role="status"
+          data-testid="bot-routines-disabled-banner"
+        >
+          <PauseCircle className="rw-icon-xs" aria-hidden />
+          <span className="rw-disabled-banner__text">
+            Bot is disabled — scheduled routines are paused and Run now is unavailable. Per-routine enabled flags are preserved.
+          </span>
+          <button
+            type="button"
+            className="rw-btn rw-btn--sm rw-disabled-banner__btn"
+            disabled={Boolean(degraded)}
+            data-testid="bot-routines-enable-bot-btn"
+            onClick={() => void setBotDisabled(bot.id, false)}
+          >
+            <Play className="rw-icon-2xs" aria-hidden />
+            <span>Enable</span>
+          </button>
+        </div>
+      )}
+
       <div className="rw-subview__body">
         {!loaded && loadError ? (
           <div className="rw-routines__empty rw-routines__empty--error" data-testid="bot-routines-error">
@@ -343,7 +385,13 @@ export function RoutinesSubView({
         ) : (
           <ul className="rw-routines__list" data-testid="bot-routines-list">
             {sortedRoutines.map((routine) => (
-              <RemoteRoutineRow key={routine.id} botId={bot.id} routine={routine} timezone={timezone} />
+              <RemoteRoutineRow
+                key={routine.id}
+                botId={bot.id}
+                botDisabled={botDisabled}
+                routine={routine}
+                timezone={timezone}
+              />
             ))}
           </ul>
         )}

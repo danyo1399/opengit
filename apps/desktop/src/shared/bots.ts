@@ -1947,6 +1947,8 @@ export interface BotSummary {
   pinned: boolean
   /** User-granted admin delegate privilege (owner-only toggle, default false, no sub-bot inheritance). */
   adminAccess?: boolean
+  /** Owner-controlled disabled state (gates routines and inbox dispatch while durably queueing events). */
+  disabled?: boolean
   avatarKind: BotAvatarKind
   avatarColor: BotAvatarColorId
   avatarEmoji: string

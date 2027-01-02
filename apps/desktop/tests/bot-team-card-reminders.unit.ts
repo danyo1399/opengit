@@ -1248,10 +1248,10 @@ describe('Team Cards due dates, recurring cadences, and durable reminders (#248)
     raw.close()
 
     // Upgrade v42 -> v43 via openBotsDb
-    expect(BOTS_SCHEMA_VERSION).toBe(43)
+    expect(BOTS_SCHEMA_VERSION).toBe(44)
     const upgraded = openBotsDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(upgraded.getSchemaVersion()).toBe(43)
+    expect(upgraded.getSchemaVersion()).toBe(44)
     expect(existsSync(dbPath)).toBe(true)
 
     const legacyCard = upgraded.teamCards.getCard('leader', 'crd-legacy')
@@ -1273,7 +1273,7 @@ describe('Team Cards due dates, recurring cadences, and durable reminders (#248)
     rawV1.close()
     const fromV1 = openBotsDb(v1Path)
     closeables.push(() => fromV1.close())
-    expect(fromV1.getSchemaVersion()).toBe(43)
+    expect(fromV1.getSchemaVersion()).toBe(44)
 
     // Bot tools create_team_card & update_team_card scheduling via BotToolRegistry
     const service = createBotTeamCardsService({

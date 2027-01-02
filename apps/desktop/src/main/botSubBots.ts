@@ -1248,6 +1248,7 @@ export interface SubBotStatusSnapshot {
   cliModel?: string | null
   cliReasoningEffort?: string | null
   state: 'running' | 'idle'
+  disabled?: boolean
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
@@ -1329,6 +1330,7 @@ export interface BotProfileSnapshot {
   cliModel?: string | null
   cliReasoningEffort?: string | null
   state: 'running' | 'idle'
+  disabled?: boolean
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
@@ -1800,7 +1802,8 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         `- Team mention: ${mentionDisplay ?? 'unavailable (rename required)'}`,
         `- Handles: ${handleDisplay}${handleNote}`,
         ...(s.teamNameWarning ? [`- Warning: ${s.teamNameWarning}`] : []),
-        `- State: ${s.state}${s.compacting ? ' (compacting)' : ''}${s.waitingApproval ? ' (waiting for approval)' : ''}`,
+        `- State: ${s.state}${s.disabled ? ' (disabled)' : ''}${s.compacting ? ' (compacting)' : ''}${s.waitingApproval ? ' (waiting for approval)' : ''}`,
+        `- Disabled: ${s.disabled ? 'yes' : 'no'}`,
         `- Parent: ${s.parentBotId ?? 'none'} (depth ${s.depth})`,
         `- Unread: ${s.unread}`,
         `- Queued: ${s.queuedCount}`,
@@ -1970,6 +1973,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         const handleDisplay = formatBotHandleDisplay({ id: b.id, name: b.name }, handleMeta)
         const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
         const last = b.lastMessage ? `last: "${sanitizeInlineListText(b.lastMessage)}"` : 'no messages yet'
+        const disabledTag = b.disabled ? ', disabled' : ''
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
         const isCallerTeamLeader =
           b.relationship === 'leader' ||
@@ -1993,7 +1997,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         const aboutInline = sanitizeInlineListText(b.about)
         const aboutSuffix = aboutInline ? `, about: "${aboutInline}"` : ''
         const warningSuffix = b.teamNameWarning ? ` [WARNING: ${b.teamNameWarning}]` : ''
-        return `- ${safeName} (${handleDisplay}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}${warningSuffix}`
+        return `- ${safeName} (${handleDisplay}) — ${relation}, section: ${safeSection}, ${b.state}${disabledTag}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}${warningSuffix}`
       })
       const warningBanner =
         result.teamNameCollisions && result.teamNameCollisions.length > 0
@@ -2111,7 +2115,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
             })()
           : `top-level (depth ${b.depth})`
       const sectionLine = b.sectionId ? `${safeSection} (${b.sectionId})` : safeSection
-      const stateLine = `${b.state}${b.compacting ? ' (compacting)' : ''}${b.waitingApproval ? ' (waiting for approval)' : ''}`
+      const stateLine = `${b.state}${b.disabled ? ' (disabled)' : ''}${b.compacting ? ' (compacting)' : ''}${b.waitingApproval ? ' (waiting for approval)' : ''}`
       const modelLine =
         b.backend === 'cli-agent'
           ? `cli-agent/${b.cliHarnessId ?? 'antigravity'}${b.cliModel ? ` (${b.cliModel})` : ' (default)'}${b.cliReasoningEffort ? `, effort: ${b.cliReasoningEffort}` : ''}`
@@ -2135,6 +2139,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         `- Relationship: ${b.relationship}`,
         `- Section: ${sectionLine}`,
         `- State: ${stateLine}`,
+        `- Disabled: ${b.disabled ? 'yes' : 'no'}`,
         `- Unread: ${b.unread}`,
         `- Queued: ${b.queuedCount}`,
         `- Model: ${modelLine}`,
@@ -2330,6 +2335,13 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         if (key === 'adminAccess' || key === 'admin_access') {
           return {
             text: `Field "${key}" is owner-only and cannot be modified via update_bot. Only the human user can grant or revoke Admin access in the Edit bot dialog.`,
+            details: { updated: false, code: 'invalid_args', field: key },
+            isError: true,
+          }
+        }
+        if (key === 'disabled' || key === 'enabled') {
+          return {
+            text: `Field "${key}" is owner-only and cannot be modified via update_bot. Only the human user can disable or enable a bot from Desktop or Remote Web.`,
             details: { updated: false, code: 'invalid_args', field: key },
             isError: true,
           }
