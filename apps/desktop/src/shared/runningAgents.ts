@@ -90,10 +90,10 @@ export function terminalAgentAttentionReason(
 ): AgentAttentionReason | null {
   if (tab.exitCode !== null || !tab.agent) return null
   const activity = tab.agent.status?.activity
+  if (activity === 'waiting') return 'waiting-approval'
   const startupState = tab.agent.startupState
   if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return null
-  if (tab.agent.pendingTurn && activity !== 'waiting') return null
-  if (activity === 'waiting') return 'waiting-approval'
+  if (tab.agent.pendingTurn) return null
   if (activity !== 'ready' && activity !== 'done' && activity !== 'failed') return null
   if (!checkout) return null
 
@@ -123,10 +123,10 @@ export function terminalAgentRunningState(
   startupState?: CliAgentStartupState,
   pendingTurn?: boolean,
 ): RunningAgentState {
-  if (pendingTurn) return status?.activity === 'waiting' ? 'waiting' : 'working'
+  if (status?.activity === 'waiting') return 'waiting'
+  if (pendingTurn) return 'working'
   if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return 'running'
   if (status?.activity === 'ended') return 'stopped'
-  if (status?.activity === 'waiting') return 'waiting'
   if (status?.activity === 'working') return 'working'
   return 'running'
 }
@@ -143,12 +143,15 @@ export function terminalAgentRunningDetail(
   startupState?: CliAgentStartupState,
   pendingTurn?: boolean,
 ): string {
-  if (pendingTurn) return status?.activity === 'waiting' ? 'Waiting for input' : 'Task in progress'
+  const fromStatus = status?.detail ? firstNonEmptyLine(status.detail) : ''
+  if (status?.activity === 'waiting') return fromStatus || 'Waiting for input'
+  if (pendingTurn) {
+    if (status?.activity === 'working' && fromStatus) return fromStatus
+    return 'Task in progress'
+  }
   if (startupState === 'unverified') return 'Startup unverified — readiness not confirmed'
   if (startupState === 'starting' || startupState === 'booting') return 'Starting agent…'
-  const fromStatus = status?.detail ? firstNonEmptyLine(status.detail) : ''
   if (fromStatus) return fromStatus
-  if (status?.activity === 'waiting') return 'Waiting for input'
   if (status?.activity === 'working') return 'Working'
   if (status?.activity === 'ready') return 'Ready for input'
   if (status?.activity === 'done') return 'Finished'

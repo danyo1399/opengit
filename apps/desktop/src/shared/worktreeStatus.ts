@@ -224,6 +224,7 @@ export interface AgentSessionStatusLike {
 export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
+  if (activity === 'waiting') return false
   // Pending work and unverified startup remain active even if a raw hook
   // carries a terminal activity before its SQLite transition is known.
   if (tab.agent.pendingTurn) return true
@@ -240,10 +241,11 @@ export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
 export function isAttentionAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
+  if (activity === 'waiting') return true
   const startupState = tab.agent.startupState
-  if (tab.agent.pendingTurn && activity !== 'waiting') return false
+  if (tab.agent.pendingTurn) return false
   if (startupState === 'starting' || startupState === 'booting' || startupState === 'unverified') return false
-  return activity === 'waiting' || activity === 'ready'
+  return activity === 'ready'
 }
 
 /**

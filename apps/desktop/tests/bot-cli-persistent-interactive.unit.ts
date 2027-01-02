@@ -2982,9 +2982,11 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
     expect(timeoutEv?.observedChunkCount).toBe(0)
     expect(timeoutEv?.sessionStartObserved).toBe(false)
 
-    const termFailEv = persisted.find(
+    const termFailEvents = persisted.filter(
       (e) => e.type === 'terminal_failure' && e.failureKind === 'readiness_timeout',
     )
+    expect(termFailEvents).toHaveLength(1)
+    const termFailEv = termFailEvents[0]
     expect(termFailEv).toBeDefined()
     expect(termFailEv?.launchAttempt).toBe(1)
     expect(termFailEv?.turnId).toBe(timeoutEv?.turnId)
@@ -3460,17 +3462,22 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.diagnostics.some((d) => d.type === 'readiness_timeout')).toBe(true)
     }
 
-    // (c) attachTerminal() hitting readiness_timeout -> rejects, detached, status reset to error (not starting)
+    // (c) attachTerminal() hitting readiness_timeout -> stays attached to the live unverified PTY (status error, prompt still blocked)
     {
       const f = await createControlledSessionFixture({
         timings: { readinessTimeoutMs: 160, readyAfterOutputMs: 600 },
       })
-      await expect(f.handle.attachTerminal({ attachmentId: 'timeout-att' })).rejects.toThrow(
-        /did not become ready within/i,
-      )
-      expect(f.handle.terminalAttached).toBe(false)
+      const attached = await f.handle.attachTerminal({ attachmentId: 'timeout-att' })
+      expect(attached.attached).toBe(true)
+      expect(attached.live).toBe(true)
+      expect(f.handle.terminalAttached).toBe(true)
       expect(f.handle.cliSessionStatus).toBe('error')
       expect(f.handle.isLiveProcess).toBe(true)
+      // Automated prompt dispatch remains refused while unverified.
+      await f.handle.prompt('Should not dispatch while unverified')
+      expect(f.spawned[0].promptWrites).toHaveLength(0)
+      expect(f.handle.cliSessionStatus).toBe('error')
+      f.handle.detachTerminal('timeout-att')
     }
 
     // (d) restartProcessCleanly() (via updateCliConfig) hitting readiness_timeout -> status reset out of starting, no wedged activePty
@@ -3573,8 +3580,11 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.handle.manualControlActive).toBe(false)
       expect(f.handle.isStreaming).toBe(false)
 
-      await expect(attachP).rejects.toThrow(/did not become ready within/i)
-      expect(f.handle.terminalAttached).toBe(false)
+      const attached = await attachP
+      expect(attached.attached).toBe(true)
+      expect(attached.live).toBe(true)
+      expect(attached.status).toBe('error')
+      expect(f.handle.terminalAttached).toBe(true)
       expect(f.handle.manualControlActive).toBe(false)
       expect(f.handle.isStreaming).toBe(false)
       expect(f.handle.isLiveProcess).toBe(true)
@@ -3607,6 +3617,7 @@ describe('CLI bot readiness state machine & bounded readiness timeout (Issue #22
       expect(f.events.some((e) => e.type === 'text' && e.delta.includes('Subsequent turn succeeded cleanly.'))).toBe(
         true,
       )
+      f.handle.detachTerminal('pre-ready-write-timeout-att')
     }
 
     // (b) Silent CLI + attachTerminal + writeTerminal('hello\r') echoed back + startup abort() ->

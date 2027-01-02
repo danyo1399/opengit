@@ -81,13 +81,16 @@ function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
   }
   const normalizedRepo = entry.scope === 'repository' ? normalizeRepo(entry.repoPath) : null
   const scope: ActivityScope = normalizedRepo ? 'repository' : 'application'
+  // Repository git activity (commit messages, branch names, file paths) must
+  // keep credential redaction without replacing unrelated text that mentions
+  // `session_id` / `session-id` with an AI provider error placeholder.
   const line: ActivityEntry = {
     ...entry,
     scope,
     repoPath: normalizedRepo,
-    label: sanitizeActivityText(entry.label),
-    detail: sanitizeActivityText(entry.detail),
-    error: sanitizeActivityError(entry.error),
+    label: scope === 'repository' ? redact(entry.label ?? '') : sanitizeActivityText(entry.label),
+    detail: scope === 'repository' ? redact(entry.detail ?? '') : sanitizeActivityText(entry.detail),
+    error: scope === 'repository' ? (entry.error ? redact(entry.error) : '') : sanitizeActivityError(entry.error),
     id: nextId++,
   }
   const log = scope === 'application' ? application : repositories.get(normalizedRepo!) ?? []

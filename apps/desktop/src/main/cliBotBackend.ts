@@ -276,9 +276,12 @@ export class CliBotReadinessTimeoutError extends CliBotLaunchError {
       observedOutputBytes: number
       observedChunkCount: number
       sessionStartObserved: boolean
+      diagnosticAlreadyEmitted?: boolean
     },
   ) {
-    super(message, 'readiness_timeout', { diagnosticAlreadyEmitted: false })
+    super(message, 'readiness_timeout', {
+      diagnosticAlreadyEmitted: Boolean(evidence.diagnosticAlreadyEmitted),
+    })
     this.name = 'CliBotReadinessTimeoutError'
     this.timeoutMs = evidence.timeoutMs
     this.elapsedMs = evidence.elapsedMs
@@ -3871,6 +3874,7 @@ export async function createCliBotSessionHandle(
       observedOutputBytes,
       observedChunkCount,
       sessionStartObserved,
+      diagnosticAlreadyEmitted: true,
     })
     emitLifecycleDiagnostic({
       type: 'terminal_failure',
@@ -3881,6 +3885,10 @@ export async function createCliBotSessionHandle(
       resumed: currentLaunchResumed,
       conversationId,
       failureKind: 'readiness_timeout',
+      sessionStartObserved,
+      observedOutput,
+      observedOutputBytes,
+      observedChunkCount,
       reason: msg,
       timeoutMs: readinessTimeoutMs,
       elapsedMs,
@@ -3922,7 +3930,17 @@ export async function createCliBotSessionHandle(
 
       // FR-1: Never allow a live `activePty` to bypass an in-flight `launchPromise` or unresolved readiness wait.
       if (launchPromise) {
-        await launchPromise
+        try {
+          await launchPromise
+        } catch (err) {
+          if (opts?.allowUnverified && !disposed && ptyUnverified && activePty?.isLive()) {
+            if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+              activePty.resize(ptyCols, ptyRows)
+            }
+            return activePty
+          }
+          throw err
+        }
         if (disposed) throw new Error('CLI bot session has been disposed.')
         if (
           !opts?.skipRestartWait &&
@@ -3946,14 +3964,29 @@ export async function createCliBotSessionHandle(
 
       if (activePty?.isLive()) {
         if (!ptyReady && activeReadyPromise) {
-          await activeReadyPromise
+          try {
+            await activeReadyPromise
+          } catch (err) {
+            if (opts?.allowUnverified && !disposed && ptyUnverified && activePty?.isLive()) {
+              if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+                activePty.resize(ptyCols, ptyRows)
+              }
+              return activePty
+            }
+            throw err
+          }
           continue
         }
         if (!ptyReady && !activeReadyPromise) {
           // A timed-out interactive process remains alive and observable. Do
           // not kill it or spin; automated dispatch still refuses to write.
           if (ptyUnverified) {
-            if (opts?.allowUnverified) return activePty
+            if (opts?.allowUnverified) {
+              if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+                activePty.resize(ptyCols, ptyRows)
+              }
+              return activePty
+            }
             throw unverifiedReadinessError ?? new Error('CLI bot startup readiness is unverified.')
           }
           // Defensive guard: never spin in the while loop on a live-but-unready PTY with no readiness waiter.
@@ -4242,7 +4275,18 @@ export async function createCliBotSessionHandle(
       launchPromise = null
     })
 
-    const launchedPty = await launchPromise
+    let launchedPty: HiddenPtySession
+    try {
+      launchedPty = await launchPromise
+    } catch (err) {
+      if (opts?.allowUnverified && !disposed && ptyUnverified && activePty?.isLive()) {
+        if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+          activePty.resize(ptyCols, ptyRows)
+        }
+        return activePty
+      }
+      throw err
+    }
     if (
       !opts?.skipRestartWait &&
       !disposed &&
@@ -4335,23 +4379,25 @@ export async function createCliBotSessionHandle(
         }
         const msg = err instanceof Error ? err.message : String(err)
         if (err instanceof CliBotReadinessTimeoutError) {
-          emitLifecycleDiagnostic({
-            type: 'terminal_failure',
-            launchAttempt: currentLaunchAttempt,
-            turnId,
-            requestId,
-            dispatchAttempt,
-            resumed: currentLaunchResumed,
-            conversationId,
-            failureKind: 'readiness_timeout',
-            sessionStartObserved: err.sessionStartObserved,
-            observedOutput: err.observedOutput,
-            observedOutputBytes: err.observedOutputBytes,
-            observedChunkCount: err.observedChunkCount,
-            timeoutMs: err.timeoutMs,
-            elapsedMs: err.elapsedMs,
-            reason: msg,
-          })
+          if (!err.diagnosticAlreadyEmitted) {
+            emitLifecycleDiagnostic({
+              type: 'terminal_failure',
+              launchAttempt: currentLaunchAttempt,
+              turnId,
+              requestId,
+              dispatchAttempt,
+              resumed: currentLaunchResumed,
+              conversationId,
+              failureKind: 'readiness_timeout',
+              sessionStartObserved: err.sessionStartObserved,
+              observedOutput: err.observedOutput,
+              observedOutputBytes: err.observedOutputBytes,
+              observedChunkCount: err.observedChunkCount,
+              timeoutMs: err.timeoutMs,
+              elapsedMs: err.elapsedMs,
+              reason: msg,
+            })
+          }
         } else if (!(err instanceof CliBotLaunchError && err.diagnosticAlreadyEmitted)) {
           emitLifecycleDiagnostic({
             type: 'terminal_failure',

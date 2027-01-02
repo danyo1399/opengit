@@ -225,6 +225,19 @@ describe('needsAttention and isSettled', () => {
       expect(isAttentionAgentSession(tab)).toBe(false)
       expect(isStoppedAgentSession(tab)).toBe(false)
     }
+    // Waiting for approval always takes precedence over pendingTurn and non-ready startupState.
+    for (const startupState of ['booting', 'unverified', 'ready'] as const) {
+      const waitingTab = {
+        exitCode: null,
+        agent: {
+          pendingTurn: true,
+          startupState,
+          status: { activity: 'waiting' as const },
+        },
+      }
+      expect(isRunningAgentSession(waitingTab)).toBe(false)
+      expect(isAttentionAgentSession(waitingTab)).toBe(true)
+    }
   })
 
   it('keeps unverified sessions running when stale activity says done, failed, or ended', () => {

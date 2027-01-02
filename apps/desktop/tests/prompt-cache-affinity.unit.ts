@@ -1842,6 +1842,21 @@ describe('end-to-end wire dispatch, off suppression, compaction/complete omissio
     expect(broadcastEntries[2]?.detail).toBe('Rate limit exceeded')
     expect(broadcastEntries[2]?.error).toBe('429 Too Many Requests')
 
+    // Repository git activity mentioning session_id/session-id is preserved (only secrets are redacted).
+    recordActivity({
+      scope: 'repository',
+      repoPath: '/tmp/demo-repo',
+      at: now + 2,
+      label: 'Commit: fix session_id parsing',
+      detail: 'Updated src/session_id.ts',
+      durationMs: 25,
+      ok: true,
+      error: '',
+    })
+    expect(broadcastEntries[3]?.label).toBe('Commit: fix session_id parsing')
+    expect(broadcastEntries[3]?.detail).toBe('Updated src/session_id.ts')
+    clearActivity('repository', '/tmp/demo-repo')
+
     // 5) Diagnostic log formatting scrubs affinity tokens from messages, errors, and object keys.
     const logLine = formatLine(new Date(now), 'warn', 'ai-backend', 'Request failed on prompt_cache_key', {
       error: new Error('400 Unsupported header: x-session-affinity and session_id'),

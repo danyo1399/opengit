@@ -4035,4 +4035,61 @@ describe('stopSession optional managed worktree cleanup (issue #184)', () => {
     expect(promptPathMatch?.[1]).toBeTruthy()
     expect(await fs.readFile(promptPathMatch![1], 'utf8')).toBe(longSingleLineTask)
   })
+
+  it('recovers managed Antigravity PTY readiness after a boot-time PTY approval prompt enter/exit sequence', async () => {
+    const h = await createRuntimeHarness({
+      installedAgents: ['antigravity'],
+      timings: { startupReadinessTimeoutMs: 5_000 },
+    })
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'antigravity',
+      },
+      { kind: 'owner' },
+    )
+    expect(started.startupState).toBe('booting')
+
+    // Simulate terminal.ts ordering: cliAgents.handleTerminalData runs BEFORE session.dataListeners.
+    // 1. Approval prompt appears during boot -> PTY waiting (startupState remains booting).
+    const approvalChunk = '⚠️  Grant requested permission?\r\n  tool:update_steps\r\n❯ Allow once\r\n'
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, approvalChunk)
+    h.terminal.emitOutput(started.terminalId, approvalChunk)
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      liveActivity: 'waiting',
+    })
+
+    // 2. User approves and Antigravity renders its ready screen -> handleTerminalData emits PTY working,
+    // then session.dataListeners emits the same chunk to the PTY readiness detector.
+    const readyChunk = '\x1b[2J\x1b[HAntigravity\r\n❯ \r\n? for shortcuts   shift+tab to switch modes\r\n'
+    h.cliAgents.terminalHooks.handleTerminalData?.(started.terminalId, readyChunk)
+    h.terminal.emitOutput(started.terminalId, readyChunk)
+
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({
+      startupState: 'ready',
+      liveActivity: 'ready',
+    })
+    const rec = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(rec?.status).toBe('idle')
+    expect(rec?.activity).toBe('Waiting for a task')
+  })
+
+  it('persists Waiting for a task in SQLite for custom interactive no-task launches', async () => {
+    const h = await createRuntimeHarness()
+    const started = await h.runtime.startSession(
+      {
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'custom',
+        command: 'my-custom-cli',
+      },
+      { kind: 'owner' },
+    )
+    expect(started.startupState).toBe('ready')
+    expect(started.activity).toBe('Waiting for a task')
+    const rec = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(rec?.activity).toBe('Waiting for a task')
+  })
 })

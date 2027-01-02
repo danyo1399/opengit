@@ -4,7 +4,13 @@ import type { TerminalTab } from '@renderer/state/repoStore'
 export function sessionTip(tab: Pick<TerminalTab, 'exitCode' | 'agent'>, folder: string): string {
   const name = tab.agent?.name ?? 'Agent'
   const label = tab.agent?.sessionName ? `${tab.agent.sessionName} (${name})` : name
-  if (tab.agent?.pendingTurn && tab.agent.status?.activity !== 'waiting') {
+  if (tab.agent?.status?.activity === 'waiting') {
+    return `${label}: ${tab.agent.status.detail || 'Waiting for input'}`
+  }
+  if (tab.agent?.pendingTurn) {
+    if (tab.agent.status?.activity === 'working' && tab.agent.status.detail) {
+      return `${label}: ${tab.agent.status.detail}`
+    }
     return `${label}: Task in progress`
   }
   if (tab.agent?.startupState === 'unverified') {

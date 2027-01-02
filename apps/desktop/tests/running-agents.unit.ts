@@ -100,6 +100,26 @@ describe('runningAgents helpers', () => {
     expect(
       terminalAgentRunningState({ activity: 'waiting', detail: 'Needs approval', at: 1 }, undefined, true),
     ).toBe('waiting')
+    // Live working and waiting details remain visible during a pending turn.
+    expect(
+      terminalAgentRunningDetail({ activity: 'working', detail: 'Bash: pnpm test', at: 1 }, '', 'ready', true),
+    ).toBe('Bash: pnpm test')
+    expect(
+      terminalAgentRunningDetail({ activity: 'waiting', detail: 'Needs your permission: bash', at: 1 }, '', 'booting', true),
+    ).toBe('Needs your permission: bash')
+    // Approval prompts surface as waiting even while startupState is booting/unverified.
+    for (const startupState of ['booting', 'unverified'] as const) {
+      const waitingTab = {
+        exitCode: null,
+        agent: {
+          startupState,
+          status: { activity: 'waiting' as const, detail: 'Needs your permission', at: 1 },
+        },
+      }
+      expect(terminalAgentRunningState(waitingTab.agent.status, startupState, false)).toBe('waiting')
+      expect(terminalAgentRunningDetail(waitingTab.agent.status, '', startupState, false)).toBe('Needs your permission')
+      expect(terminalAgentAttentionReason(waitingTab, undefined)).toBe('waiting-approval')
+    }
   })
 
   test('unverified startup remains running despite stale terminal activities', () => {

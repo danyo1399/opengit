@@ -817,9 +817,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       !binding.pendingInitialTask &&
       !binding.pendingFollowUpTurn &&
       !binding.hasSeenAnyHook &&
-      !binding.hasSeenReadyHook &&
-      binding.liveActivity !== 'working' &&
-      binding.liveActivity !== 'waiting'
+      !binding.hasSeenReadyHook
     )
   }
 
@@ -835,6 +833,11 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const binding = state.binding
     if (!isPtyReadinessEligible(binding)) {
       cleanupPtyReadiness(binding.terminalId)
+      return
+    }
+    // Pause promotion while an interactive PTY approval prompt is actively on
+    // screen, without disarming the readiness detector or clearing its timer.
+    if (binding.liveActivity === 'waiting') {
       return
     }
     const ready = detectAntigravityPtySignals(state.detector.getWindow(), { allowBarePrompt: false }).some(
@@ -917,7 +920,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       binding.pendingInitialTask ||
       binding.pendingFollowUpTurn ||
       binding.hasSeenReadyHook ||
-      binding.liveActivity === 'working' ||
+      (binding.hasSeenAnyHook && binding.liveActivity === 'working') ||
       binding.liveActivity === 'waiting'
     ) {
       return false
@@ -1064,6 +1067,15 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           if (activity === 'working' || activity === 'waiting') {
             if (binding.pendingInitialTask) binding.initialTaskStarted = true
             if (binding.pendingFollowUpTurn) binding.followUpTurnStarted = true
+            // If a PTY approval prompt timed out while waiting and the user just
+            // cleared it (transitioning to PTY working), re-arm the bounded
+            // readiness timeout so a subsequent hang still transitions cleanly.
+            if (note.source === 'pty' && activity === 'working') {
+              const ptyState = ptyReadinessByTerminalId.get(binding.terminalId)
+              if (ptyState && ptyState.acceptReady && !ptyState.timeoutTimer && !ptyState.transitionCommitted) {
+                armPtyReadinessTimeout(ptyState)
+              }
+            }
           } else if (activity === 'done' || activity === 'failed' || activity === 'ended') {
             if (activity === 'done') binding.hasSeenReadyHook = true
             binding.pendingInitialTask = false
@@ -2274,29 +2286,30 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
     if (liveByAgentId.get(cliAgentId) === binding && binding.startupCommandIssued) {
       if (binding.startupState === 'starting') {
+        // Owner-controlled custom commands have no harness readiness hook.
+        // Once their non-empty startup command is written, retain the
+        // interactive Running state; placeholder-only empty commands never
+        // enter this branch and still use the bounded unverified fallback.
+        const isCustomInteractive = !hasInitialTask && agentSelection.harnessId === CUSTOM_AGENT
+        const initialDetail = isCustomInteractive ? 'Waiting for a task' : 'Starting agent…'
         const marked = deps.cliAgents.markStartupIssued(cliAgentId, {
           working: hasInitialTask,
-          detail: 'Starting agent…',
+          detail: initialDetail,
         })
         if (marked) {
-          // Owner-controlled custom commands have no harness readiness hook.
-          // Once their non-empty startup command is written, retain the
-          // interactive Running state; placeholder-only empty commands never
-          // enter this branch and still use the bounded unverified fallback.
-          const isCustomInteractive = !hasInitialTask && agentSelection.harnessId === CUSTOM_AGENT
           binding.startupState = isCustomInteractive ? 'ready' : 'booting'
-          binding.liveDetail = isCustomInteractive ? 'Waiting for a task' : 'Starting agent…'
+          binding.liveDetail = initialDetail
           binding.liveUpdatedAt = now()
           notifyWaiters(cliAgentId, 'updated')
         }
-      } else if (!hasStartupCommand && hasInitialTask && !binding.hasSeenHook) {
-        deps.cliAgents.markStartupIssued(cliAgentId, {
-          working: true,
-          detail: 'Starting agent…',
-        })
       }
       const ptyState = ptyReadinessByTerminalId.get(handle.id)
       if (ptyState) activatePtyReadiness(ptyState)
+    } else if (liveByAgentId.get(cliAgentId) === binding && !hasStartupCommand && hasInitialTask && !binding.hasSeenHook) {
+      deps.cliAgents.markStartupIssued(cliAgentId, {
+        working: true,
+        detail: 'Starting agent…',
+      })
     }
     // Empty placeholder-only interactive commands have no write to await, but
     // still need the same bounded unverified fallback as other launches.
