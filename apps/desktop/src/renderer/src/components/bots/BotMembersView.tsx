@@ -72,7 +72,7 @@ import { TranscriptActivity } from '@renderer/components/chat/ChatTranscriptItem
 import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
 import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/components/chat/useTranscriptVirtualizer'
 import { cx } from '@renderer/util/cx'
-import { BOTS_CLOSE_OVERLAY_EVENT } from '@renderer/util/windowNavigation'
+import { BOTS_CLOSE_OVERLAY_EVENT, navigateToCliSessions } from '@renderer/util/windowNavigation'
 import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
 import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
 import { joinPath } from '@renderer/util/paths'
@@ -447,7 +447,10 @@ export function ParticipantTranscriptDrawer({
     const matchedRaw = messageId ? transcriptItemById.get(messageId) : undefined
     const matchedText =
       matchedRaw &&
-      (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant' || matchedRaw.kind === 'outgoing_bot_message')
+      (matchedRaw.kind === 'user' ||
+        matchedRaw.kind === 'assistant' ||
+        matchedRaw.kind === 'outgoing_bot_message' ||
+        matchedRaw.kind === 'outgoing_cli_agent_message')
         ? matchedRaw.text.trim()
         : matchedRaw?.kind === 'notification'
           ? (matchedRaw.title ? `${matchedRaw.title}\n\n${matchedRaw.message}` : matchedRaw.message).trim()
@@ -641,7 +644,10 @@ export function ParticipantTranscriptDrawer({
                               })
                             : undefined
                         const numericMessageId =
-                          item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                          item.kind === 'user' ||
+                          item.kind === 'assistant' ||
+                          item.kind === 'outgoing_bot_message' ||
+                          item.kind === 'outgoing_cli_agent_message'
                             ? parseNumericMessageId(item.id)
                             : null
                         const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
@@ -663,6 +669,7 @@ export function ParticipantTranscriptDrawer({
                               quoteAuthorLabel={quoteAuthorLabel}
                               pin={pin}
                               readOnly
+                              onOpenCliSession={navigateToCliSessions}
                               onPreviewImage={openMessageImagePreview}
                               onOpenFile={handleOpenBotFile}
                               onOpenFilePath={handleOpenAbsolutePath}

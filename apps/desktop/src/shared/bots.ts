@@ -2760,6 +2760,12 @@ export function transcriptItemDedupKey(item: AgentTranscriptItem): string | null
       return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
     case 'outgoing_bot_message':
       return item.id ? `outgoing:${item.id}` : item.toolCallId ? `outgoing:${item.toolCallId}` : null
+    case 'outgoing_cli_agent_message':
+      return item.id
+        ? `outgoing-cli:${item.id}`
+        : item.toolCallId
+          ? `outgoing-cli:${item.toolCallId}`
+          : null
     case 'tool':
       return item.id ? `tool:${item.id}` : null
     case 'approval':
@@ -2845,7 +2851,8 @@ export function applyLiveEventsToPaginationState(
       event.type === 'message_end' ||
       event.type === 'notice' ||
       event.type === 'notification' ||
-      event.type === 'outgoing_bot_message'
+      event.type === 'outgoing_bot_message' ||
+      event.type === 'outgoing_cli_agent_message'
     ) {
       const id = parsePositiveIntId(event.messageId)
       if (id !== null) {
@@ -2887,7 +2894,8 @@ export function transcriptHasMessageId(
         item.kind === 'assistant' ||
         item.kind === 'notice' ||
         item.kind === 'notification' ||
-        item.kind === 'outgoing_bot_message') &&
+        item.kind === 'outgoing_bot_message' ||
+        item.kind === 'outgoing_cli_agent_message') &&
       item.id === target
     ) {
       return true
@@ -2927,7 +2935,12 @@ export function collectReferencedAttachmentIds(
 export function collectPageMessageIds(items: readonly AgentTranscriptItem[]): number[] {
   const ids = new Set<number>()
   for (const item of items) {
-    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') {
+    if (
+      item.kind === 'user' ||
+      item.kind === 'assistant' ||
+      item.kind === 'outgoing_bot_message' ||
+      item.kind === 'outgoing_cli_agent_message'
+    ) {
       const id = parsePositiveIntId(item.id)
       if (id !== null) ids.add(id)
     }

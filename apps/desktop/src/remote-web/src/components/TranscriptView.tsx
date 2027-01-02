@@ -22,6 +22,7 @@ import {
   Pin,
   PinOff,
   Reply,
+  Terminal,
   Wrench,
   X,
 } from 'lucide-react'
@@ -966,7 +967,8 @@ export const TranscriptBubble = memo(function TranscriptBubble({
     item.kind === 'user' ||
     item.kind === 'assistant' ||
     item.kind === 'notification' ||
-    item.kind === 'outgoing_bot_message'
+    item.kind === 'outgoing_bot_message' ||
+    item.kind === 'outgoing_cli_agent_message'
       ? item.id
       : undefined
   const collapseResetKey = buildMessageCollapseResetKey(botId, itemMessageId, collapseSessionEpoch)
@@ -1579,6 +1581,165 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   ) : (
                     <CheckCheck className="rw-icon-xs" aria-hidden />
                   )}
+                  <span>{statusText}</span>
+                </span>
+                {pinLabel && pin && (
+                  <span
+                    className="rw-pin-badge"
+                    title={pinLabel}
+                    aria-label={pinLabel}
+                    data-testid="bot-message-pinned-indicator"
+                    data-pinned-by-kind={pin.pinnedBy.kind}
+                  >
+                    <Pin className="rw-icon-xs" aria-hidden />
+                  </span>
+                )}
+                {item.at !== undefined && <time data-testid="bot-message-time">{formatBotMessageTime(item.at)}</time>}
+              </div>
+              {(canPin || canQuote || item.text.trim()) && (
+                <div className="rw-bubble__actions">
+                  {canPin && numericId !== null && (
+                    <button
+                      type="button"
+                      className={cx('rw-action-btn', isPinned && 'rw-action-btn--active')}
+                      aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                      data-testid="bot-pin-btn"
+                      data-pinned={isPinned ? 'true' : 'false'}
+                      onClick={() => onTogglePin(numericId, !isPinned)}
+                    >
+                      {isPinned ? (
+                        <PinOff className="rw-icon" aria-hidden />
+                      ) : (
+                        <Pin className="rw-icon" aria-hidden />
+                      )}
+                    </button>
+                  )}
+                  {canQuote && (
+                    <button
+                      type="button"
+                      className="rw-action-btn"
+                      aria-label="Quote message"
+                      data-testid="bot-quote-btn"
+                      onClick={() =>
+                        onQuote({
+                          messageId: item.id!,
+                          author: 'bot',
+                          authorBotId: botId,
+                          authorBotName: botName,
+                          sourceBotId: botId,
+                          excerpt: makeQuoteExcerpt(quoteSourceText),
+                        })
+                      }
+                    >
+                      <Reply className="rw-icon" aria-hidden />
+                    </button>
+                  )}
+                  {item.text.trim() && <CopyButton text={item.text} />}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )
+    }
+    case 'outgoing_cli_agent_message': {
+      const targetName = item.cliAgentName?.trim() || item.harnessName?.trim() || item.cliAgentId
+      const numericId = parseNumericMessageId(item.id)
+      const quoteSourceText = item.text.trim()
+      const canQuote = Boolean(item.id && quoteSourceText)
+      const canPin = Boolean(numericId)
+      const statusText =
+        item.deliveryKind === 'started'
+          ? 'Started'
+          : item.deliveryKind === 'resumed'
+            ? 'Resumed'
+            : 'Sent'
+      const statusTip =
+        item.deliveryKind === 'started'
+          ? 'CLI agent session started with initial task'
+          : item.deliveryKind === 'resumed'
+            ? 'CLI agent session resumed with initial prompt'
+            : 'Follow-up prompt sent to CLI agent session'
+      const harnessBadge =
+        item.templateName && item.harnessName && item.templateName !== item.harnessName
+          ? `${item.templateName} · ${item.harnessName}`
+          : item.templateName || item.harnessName || item.harnessId || null
+      const contextParts = [item.repoLabel, item.worktreeLabel, item.branch].filter(
+        (part): part is string => Boolean(part && part.trim()),
+      )
+      return (
+        <div
+          className={cx(
+            'rw-msg-row rw-msg-row--outgoing-bot rw-msg-row--outgoing-cli',
+            highlighted && 'rw-msg-row--highlight',
+          )}
+          data-testid="bot-message-outgoing-cli"
+          data-cli-agent-id={item.cliAgentId}
+          data-delivery-kind={item.deliveryKind}
+          data-tool-name={item.toolName}
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <div
+            className={cx(
+              'rw-bubble rw-bubble--outgoing-cli selectable',
+              isPinned && 'rw-bubble--pinned',
+            )}
+          >
+            <div className="rw-outgoing-head rw-outgoing-cli-head" data-testid="bot-outgoing-cli-header">
+              <span className="rw-outgoing-cli-icon" aria-hidden>
+                <Terminal className="rw-icon-xs" aria-hidden />
+              </span>
+              <span
+                className="rw-outgoing-recipient"
+                data-testid="bot-outgoing-cli-recipient"
+                title={`CLI agent session ${item.cliAgentId}`}
+              >
+                To {targetName}
+              </span>
+              {harnessBadge && (
+                <span className="rw-outgoing-role" data-testid="bot-outgoing-cli-harness">
+                  {harnessBadge}
+                </span>
+              )}
+              {item.cliAgentId && (
+                <span
+                  className="rw-outgoing-cli-id"
+                  data-testid="bot-outgoing-cli-id"
+                  title={item.cliAgentId}
+                >
+                  {item.cliAgentId}
+                </span>
+              )}
+              {contextParts.length > 0 && (
+                <span className="rw-outgoing-cli-context" data-testid="bot-outgoing-cli-context">
+                  {contextParts.join(' · ')}
+                </span>
+              )}
+            </div>
+            {item.text && (
+              <div className="rw-outgoing-body" data-testid="bot-outgoing-cli-body">
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
+                >
+                  <MarkdownContent source={item.text} />
+                </CollapsibleMessageBody>
+              </div>
+            )}
+            <div className="rw-bubble__footer">
+              <div className="rw-bubble__meta">
+                <span
+                  className="rw-outgoing-status rw-outgoing-status--delivered"
+                  title={statusTip}
+                  data-testid="bot-outgoing-cli-status"
+                  data-delivery-kind={item.deliveryKind}
+                >
+                  <CheckCheck className="rw-icon-xs" aria-hidden />
                   <span>{statusText}</span>
                 </span>
                 {pinLabel && pin && (

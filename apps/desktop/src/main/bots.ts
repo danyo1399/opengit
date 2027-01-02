@@ -607,8 +607,11 @@ interface LiveBotSession {
   lastChatExchangeId: string | null
   /** In-flight tool call metric metadata keyed by `toolCallId` (handles parallel calls, denials, blocks, and skill inputs). */
   pendingToolMetrics: Map<string, PendingToolMetricMeta>
-  /** Unlinked outgoing direct bot messages awaiting CLI transcript-sync tool reconciliation (keyed by toolName). */
-  pendingUnlinkedOutgoingByToolName: Map<string, Array<{ outgoingMessageId: string; mcpToolCallId?: string }>>
+  /** Unlinked outgoing direct bot or CLI-agent messages awaiting CLI transcript-sync tool reconciliation (keyed by toolName). */
+  pendingUnlinkedOutgoingByToolName: Map<
+    string,
+    Array<{ outgoingMessageId: string; mcpToolCallId?: string; cliAgentId?: string }>
+  >
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
   /** True while an unmatched live compaction-start notice is awaiting a terminal compaction notice. */
@@ -888,6 +891,128 @@ function formatCompactionFailureNotice(error: unknown): string {
   return `Compaction failed: ${detail}`
 }
 
+function parseJsonObjectSafe(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function isToolEligibleForOutgoingReconciliation(
+  tool: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  output: string,
+): boolean {
+  if (tool.name === 'message_bot' || tool.name === 'respond_to_message') {
+    return tool.summary !== 'no response'
+  }
+  if (tool.name === 'send_cli_agent_message') {
+    return true
+  }
+  if (tool.name === 'start_cli_agent') {
+    const parsedArgs = parseJsonObjectSafe(tool.rawArgs)
+    if (parsedArgs) {
+      const task = typeof parsedArgs.task === 'string' ? parsedArgs.task.trim() : ''
+      const prompt = typeof parsedArgs.prompt === 'string' ? parsedArgs.prompt.trim() : ''
+      if (!task && !prompt) return false
+    }
+    return true
+  }
+  if (tool.name === 'resume_cli_agent') {
+    // Explicit unwritten initial message (e.g. readiness timeout or failed writePrompt) must never link or steal.
+    if (/^Initial message sent:\s*no\b/im.test(output)) return false
+    const parsedArgs = parseJsonObjectSafe(tool.rawArgs)
+    if (parsedArgs) {
+      if (typeof parsedArgs.message !== 'string' || !parsedArgs.message.trim()) return false
+    } else if (!/^Initial message sent:\s*yes\b/im.test(output)) {
+      const hasPromptInSummary = tool.summary.includes(': ')
+      const hasPromptInInput = Boolean(tool.input && tool.input.trim())
+      if (!hasPromptInSummary && !hasPromptInInput) return false
+    }
+    // If output has full structured resume_cli_agent text without `Initial message sent: yes`, it was bare or unwritten.
+    if (
+      /^Resumed\s+/m.test(output) &&
+      /^cliAgentId:/m.test(output) &&
+      !/^Initial message sent:\s*yes\b/im.test(output)
+    ) {
+      return false
+    }
+    return true
+  }
+  return false
+}
+
+function extractToolCliAgentIdForReconciliation(
+  tool: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  output: string,
+): string | undefined {
+  const parsedArgs = parseJsonObjectSafe(tool.rawArgs)
+  if (parsedArgs && typeof parsedArgs.cliAgentId === 'string' && parsedArgs.cliAgentId.trim()) {
+    return parsedArgs.cliAgentId.trim()
+  }
+  const outputMatch = /^cliAgentId:\s*(\S+)/m.exec(output)
+  if (outputMatch?.[1]) return outputMatch[1].trim()
+  if (tool.name === 'send_cli_agent_message' || tool.name === 'resume_cli_agent') {
+    const colonIdx = tool.summary.indexOf(': ')
+    const candidate = (colonIdx >= 0 ? tool.summary.slice(0, colonIdx) : tool.summary).trim()
+    if (candidate && !/\s/.test(candidate)) return candidate
+  }
+  return undefined
+}
+
+function takePendingOutgoingForTool(
+  pendingList: Array<{ outgoingMessageId: string; mcpToolCallId?: string; cliAgentId?: string }>,
+  tool: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  output: string,
+  allItems: readonly AgentTranscriptItem[],
+): { outgoingMessageId: string; mcpToolCallId?: string; cliAgentId?: string } | undefined {
+  if (pendingList.length === 0) return undefined
+
+  // 1. Exact mcpToolCallId match always wins.
+  const exactIdx = pendingList.findIndex((entry) => entry.mcpToolCallId && entry.mcpToolCallId === tool.id)
+  if (exactIdx >= 0) {
+    return pendingList.splice(exactIdx, 1)[0]
+  }
+
+  // 2. For CLI-agent prompt tools, match by target cliAgentId when known so one session's tool call
+  // cannot steal a pending outgoing row emitted for a different session.
+  if (
+    tool.name === 'send_cli_agent_message' ||
+    tool.name === 'start_cli_agent' ||
+    tool.name === 'resume_cli_agent'
+  ) {
+    const toolCliAgentId = extractToolCliAgentIdForReconciliation(tool, output)
+    if (toolCliAgentId) {
+      const cliIdx = pendingList.findIndex((entry) => entry.cliAgentId === toolCliAgentId)
+      if (cliIdx >= 0) {
+        return pendingList.splice(cliIdx, 1)[0]
+      }
+      if (pendingList.every((entry) => Boolean(entry.cliAgentId))) {
+        return undefined
+      }
+    }
+  }
+
+  // 3. Fallback FIFO, avoiding entries whose mcpToolCallId already corresponds to another tool row in the transcript.
+  const otherToolIds = new Set<string>()
+  for (const item of allItems) {
+    if (item.kind === 'tool' && item.id !== tool.id) {
+      otherToolIds.add(item.id)
+    }
+  }
+  const fallbackIdx = pendingList.findIndex(
+    (entry) => !entry.mcpToolCallId || !otherToolIds.has(entry.mcpToolCallId),
+  )
+  if (fallbackIdx >= 0) {
+    return pendingList.splice(fallbackIdx, 1)[0]
+  }
+  return undefined
+}
+
 function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt: number): { text: string; at: number } | null {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
@@ -898,6 +1023,12 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
     if (item.kind === 'outgoing_bot_message') {
       const body = item.text.trim() || formatAttachmentSummaryPreview(item.attachments)
       const recipient = item.targetBotName?.trim() || item.targetBotId
+      const combined = recipient && body ? `To ${recipient}: ${body}` : body || (recipient ? `To ${recipient}` : '')
+      if (combined) return { text: botMessagePreview(combined), at: item.at ?? fallbackAt }
+    }
+    if (item.kind === 'outgoing_cli_agent_message') {
+      const body = item.text.trim()
+      const recipient = item.cliAgentName?.trim() || item.cliAgentId
       const combined = recipient && body ? `To ${recipient}: ${body}` : body || (recipient ? `To ${recipient}` : '')
       if (combined) return { text: botMessagePreview(combined), at: item.at ?? fallbackAt }
     }
@@ -3449,6 +3580,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
       case 'outgoing_bot_message':
         return item.id ? `outgoing:${item.id}` : item.toolCallId ? `outgoing:${item.toolCallId}` : null
+      case 'outgoing_cli_agent_message':
+        return item.id
+          ? `outgoing-cli:${item.id}`
+          : item.toolCallId
+            ? `outgoing-cli:${item.toolCallId}`
+            : null
       case 'tool':
         return item.id ? `tool:${item.id}` : null
       case 'approval':
@@ -3473,7 +3610,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       item.kind === 'assistant' ||
       item.kind === 'notice' ||
       item.kind === 'notification' ||
-      item.kind === 'outgoing_bot_message'
+      item.kind === 'outgoing_bot_message' ||
+      item.kind === 'outgoing_cli_agent_message'
     ) {
       const numeric = parseNumericId(item.id)
       if (numeric !== undefined) return numeric
@@ -6017,7 +6155,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const rawText = item.text.trim()
-    const rawContent = rawText || formatAttachmentSummaryPreview(item.attachments, 240)
+    const rawAttachments = 'attachments' in item ? item.attachments : undefined
+    const rawContent = rawText || formatAttachmentSummaryPreview(rawAttachments, 240)
     const excerpt = makeQuoteExcerpt(rawContent, 240)
     if (!excerpt) {
       return {
@@ -10637,11 +10776,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           currentTool?.kind === 'tool' &&
           !stamped.isError &&
           !currentTool.linkedOutgoingMessageId &&
-          (currentTool.name === 'message_bot' || currentTool.name === 'respond_to_message') &&
-          currentTool.summary !== 'no response'
+          isToolEligibleForOutgoingReconciliation(currentTool, stamped.output)
         ) {
           const pendingList = session.pendingUnlinkedOutgoingByToolName.get(currentTool.name)
-          const pending = pendingList?.shift()
+          const pending = pendingList
+            ? takePendingOutgoingForTool(pendingList, currentTool, stamped.output, items)
+            : undefined
           if (pendingList && pendingList.length === 0) {
             session.pendingUnlinkedOutgoingByToolName.delete(currentTool.name)
           }
@@ -10654,10 +10794,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const nextItems = items.slice()
             nextItems[idx] = updatedTool
             const outgoingIdx = nextItems.findIndex(
-              (entry) => entry.kind === 'outgoing_bot_message' && entry.id === reconciledOutgoingId,
+              (entry) =>
+                (entry.kind === 'outgoing_bot_message' || entry.kind === 'outgoing_cli_agent_message') &&
+                entry.id === reconciledOutgoingId,
             )
             if (outgoingIdx >= 0) {
-              const outItem = nextItems[outgoingIdx] as Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }>
+              const outItem = nextItems[outgoingIdx] as Extract<
+                AgentTranscriptItem,
+                { kind: 'outgoing_bot_message' | 'outgoing_cli_agent_message' }
+              >
               const updatedOut: AgentTranscriptItem = { ...outItem, toolCallId: currentTool.id }
               nextItems[outgoingIdx] = updatedOut
               const outRowId = getItemRowId(session, outItem)
@@ -10934,6 +11079,101 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return messageId
     }
 
+    if (stamped.type === 'outgoing_cli_agent_message') {
+      const existingIdx = prevItems.findIndex(
+        (entry) =>
+          entry.kind === 'outgoing_cli_agent_message' &&
+          ((stamped.messageId !== undefined && entry.id === stamped.messageId) ||
+            (stamped.toolCallId !== undefined && entry.toolCallId === stamped.toolCallId)),
+      )
+      if (existingIdx >= 0) {
+        const existingItem = prevItems[existingIdx] as Extract<
+          AgentTranscriptItem,
+          { kind: 'outgoing_cli_agent_message' }
+        >
+        const existingRowId = getItemRowId(session, existingItem)
+        const updatedEntry = items[existingIdx]
+        if (existingRowId !== undefined && updatedEntry && updatedEntry !== existingItem) {
+          setItemRowId(session, updatedEntry, existingRowId)
+          store.updateMessage(existingRowId, updatedEntry, updatedEntry.at ?? at)
+        }
+        return existingRowId !== undefined ? String(existingRowId) : existingItem.id
+      }
+
+      const idx = items.length - 1
+      let messageId: string | undefined
+      const rowId = persistItemAt(session, idx, at, emitOptions?.reservedMessageId)
+      if (rowId !== null) {
+        messageId = String(rowId)
+        const currentItem = items[idx]
+        if (currentItem?.kind === 'outgoing_cli_agent_message') {
+          const nextItem: AgentTranscriptItem = { ...currentItem, id: messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
+          let matchedToolIdx = -1
+          if (stamped.toolCallId) {
+            matchedToolIdx = nextItems.findIndex((entry, entryIdx) => {
+              if (entry.kind !== 'tool' || entry.id !== stamped.toolCallId || entry.status === 'error') {
+                return false
+              }
+              const prevEntry = prevItems[entryIdx]
+              return !(prevEntry?.kind === 'tool' && prevEntry.linkedOutgoingMessageId)
+            })
+            if (matchedToolIdx >= 0) {
+              const matchedTool = nextItems[matchedToolIdx] as Extract<AgentTranscriptItem, { kind: 'tool' }>
+              const updatedTool: AgentTranscriptItem = {
+                ...matchedTool,
+                linkedOutgoingMessageId: messageId,
+              }
+              nextItems[matchedToolIdx] = updatedTool
+              const toolRowId = getItemRowId(session, matchedTool)
+              if (toolRowId !== undefined) {
+                setItemRowId(session, updatedTool, toolRowId)
+                store.updateMessage(toolRowId, updatedTool, matchedTool.at ?? at)
+              }
+            }
+          }
+          if (matchedToolIdx < 0) {
+            const list = session.pendingUnlinkedOutgoingByToolName.get(stamped.toolName) ?? []
+            list.push({
+              outgoingMessageId: messageId,
+              ...(stamped.toolCallId ? { mcpToolCallId: stamped.toolCallId } : {}),
+              cliAgentId: stamped.cliAgentId,
+            })
+            session.pendingUnlinkedOutgoingByToolName.set(stamped.toolName, list)
+          }
+          session.transcript = {
+            ...session.transcript,
+            items: nextItems,
+          }
+          setItemRowId(session, nextItem, rowId)
+          store.updateMessage(rowId, nextItem, at)
+        }
+      }
+      const bodyPreview = stamped.text.trim()
+      const recipient = stamped.cliAgentName?.trim() || stamped.cliAgentId
+      const listPreview = botMessagePreview(
+        recipient && bodyPreview ? `To ${recipient}: ${bodyPreview}` : bodyPreview || (recipient ? `To ${recipient}` : ''),
+      )
+      const record = store.getBot(session.botId)
+      if (record) {
+        store.updateBot(session.botId, {
+          ...(listPreview ? { lastMessage: listPreview } : {}),
+          lastMessageAt: at,
+          updatedAt: at,
+        })
+      }
+      if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
+        trimLiveTranscriptWindow(session, { allowDuringTurn: true })
+      }
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: { ...stamped, ...(messageId ? { messageId } : {}), timestamp: at },
+      })
+      broadcastList()
+      return messageId
+    }
+
     if (stamped.type === 'settled') {
       if (!session.compacting) {
         session.hasPendingCompactionStart = false
@@ -10971,7 +11211,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               item.kind === 'user' ||
               item.kind === 'notice' ||
               item.kind === 'notification' ||
-              item.kind === 'outgoing_bot_message') &&
+              item.kind === 'outgoing_bot_message' ||
+              item.kind === 'outgoing_cli_agent_message') &&
             !item.id
           ) {
             const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }

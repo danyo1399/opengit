@@ -164,6 +164,7 @@ export const AgentChatTranscriptItem = memo(function Item({
         </div>
       )
     case 'outgoing_bot_message':
+    case 'outgoing_cli_agent_message':
       return null
   }
 })

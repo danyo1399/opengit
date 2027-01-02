@@ -1363,7 +1363,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               data.event.type === 'text' ||
               data.event.type === 'message_end' ||
               data.event.type === 'notification' ||
-              data.event.type === 'outgoing_bot_message')
+              data.event.type === 'outgoing_bot_message' ||
+              data.event.type === 'outgoing_cli_agent_message')
           ) {
             set((current) => {
               if (current.conversationClearedAtByBot[data.botId] === undefined) return current

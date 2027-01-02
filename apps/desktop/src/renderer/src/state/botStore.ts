@@ -1527,7 +1527,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           event.type === 'text' ||
           event.type === 'message_end' ||
           event.type === 'notification' ||
-          event.type === 'outgoing_bot_message')
+          event.type === 'outgoing_bot_message' ||
+          event.type === 'outgoing_cli_agent_message')
       ) {
         set((current) => {
           if (current.conversationClearedAtByBot[botId] === undefined) return current

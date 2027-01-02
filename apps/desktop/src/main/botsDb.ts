@@ -32,6 +32,8 @@ import {
   type OutgoingBotMessageDeliveryStatus,
   type OutgoingBotMessageTargetRole,
   type OutgoingBotMessageToolName,
+  type OutgoingCliAgentMessageDeliveryKind,
+  type OutgoingCliAgentMessageToolName,
 } from '../shared/agentChat'
 import { projectLegacyAntigravityToolItem } from '../shared/antigravityTools'
 import {
@@ -303,6 +305,19 @@ export interface BotReadableMessage {
     toolName: OutgoingBotMessageToolName
     toolCallId?: string
     recipientMessageId?: string
+  }
+  outgoingCliAgent?: {
+    cliAgentId: string
+    cliAgentName?: string
+    harnessId?: string
+    harnessName?: string
+    templateName?: string
+    branch?: string
+    repoLabel?: string
+    worktreeLabel?: string
+    deliveryKind: OutgoingCliAgentMessageDeliveryKind
+    toolName: OutgoingCliAgentMessageToolName
+    toolCallId?: string
   }
 }
 
@@ -786,6 +801,8 @@ function rowToMessagePin(row: Record<string, unknown>): BotMessagePin {
     } else if (parsed?.kind === 'outgoing_bot_message') {
       rawExcerpt =
         parsed.text.trim() || formatAttachmentSummaryPreview(parsed.attachments)
+    } else if (parsed?.kind === 'outgoing_cli_agent_message') {
+      rawExcerpt = parsed.text.trim()
     }
   }
   const excerpt = botMessagePreview(rawExcerpt, 200)
@@ -1030,6 +1047,7 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): {
     case 'notification':
       return { role: 'assistant', kind: 'notification', toolName: null }
     case 'outgoing_bot_message':
+    case 'outgoing_cli_agent_message':
       return { role: 'assistant', kind: 'text', toolName: null }
   }
 }
@@ -1089,6 +1107,19 @@ export function extractMessageSearchText(item: AgentTranscriptItem): string {
         const id = att.attachmentId?.trim()
         if (id) parts.push(id)
       }
+      return parts.join(' ')
+    }
+    case 'outgoing_cli_agent_message': {
+      const parts: string[] = []
+      const recipient = item.cliAgentName?.trim() || item.cliAgentId.trim()
+      if (recipient) parts.push(`To ${recipient}`)
+      const cliAgentId = item.cliAgentId.trim()
+      if (cliAgentId && cliAgentId !== recipient) parts.push(cliAgentId)
+      if (item.templateName?.trim()) parts.push(item.templateName.trim())
+      if (item.harnessName?.trim()) parts.push(item.harnessName.trim())
+      if (item.branch?.trim()) parts.push(item.branch.trim())
+      const text = item.text.trim()
+      if (text) parts.push(text)
       return parts.join(' ')
     }
   }
@@ -1295,6 +1326,47 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       ...(quote ? { quote } : {}),
       ...(chain ? { chain } : {}),
       ...(recipientMessageId ? { recipientMessageId } : {}),
+      at: row.at,
+    }
+  }
+  if (kind === 'outgoing_cli_agent_message') {
+    const cliAgentId = typeof obj.cliAgentId === 'string' ? obj.cliAgentId.trim() : ''
+    const cliAgentName =
+      typeof obj.cliAgentName === 'string' && obj.cliAgentName.trim() ? obj.cliAgentName.trim() : undefined
+    const harnessId =
+      typeof obj.harnessId === 'string' && obj.harnessId.trim() ? obj.harnessId.trim() : undefined
+    const harnessName =
+      typeof obj.harnessName === 'string' && obj.harnessName.trim() ? obj.harnessName.trim() : undefined
+    const templateName =
+      typeof obj.templateName === 'string' && obj.templateName.trim() ? obj.templateName.trim() : undefined
+    const branch = typeof obj.branch === 'string' && obj.branch.trim() ? obj.branch.trim() : undefined
+    const repoLabel =
+      typeof obj.repoLabel === 'string' && obj.repoLabel.trim() ? obj.repoLabel.trim() : undefined
+    const worktreeLabel =
+      typeof obj.worktreeLabel === 'string' && obj.worktreeLabel.trim() ? obj.worktreeLabel.trim() : undefined
+    const deliveryKind: OutgoingCliAgentMessageDeliveryKind =
+      obj.deliveryKind === 'started' || obj.deliveryKind === 'resumed' ? obj.deliveryKind : 'sent'
+    const toolName: OutgoingCliAgentMessageToolName =
+      obj.toolName === 'start_cli_agent' || obj.toolName === 'resume_cli_agent'
+        ? obj.toolName
+        : 'send_cli_agent_message'
+    const toolCallId =
+      typeof obj.toolCallId === 'string' && obj.toolCallId.trim() ? obj.toolCallId.trim() : undefined
+    return {
+      kind: 'outgoing_cli_agent_message',
+      id: String(row.id),
+      text: typeof obj.text === 'string' ? obj.text : '',
+      cliAgentId,
+      ...(cliAgentName ? { cliAgentName } : {}),
+      ...(harnessId ? { harnessId } : {}),
+      ...(harnessName ? { harnessName } : {}),
+      ...(templateName ? { templateName } : {}),
+      ...(branch ? { branch } : {}),
+      ...(repoLabel ? { repoLabel } : {}),
+      ...(worktreeLabel ? { worktreeLabel } : {}),
+      deliveryKind,
+      toolName,
+      ...(toolCallId ? { toolCallId } : {}),
       at: row.at,
     }
   }
@@ -4928,10 +5000,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     `SELECT id, payload FROM bot_messages WHERE bot_id = ? AND kind = 'notice' ORDER BY id DESC`,
   )
   const stmtHasConversationalMessageAfter = db.prepare(
-    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') != 'outgoing_bot_message') LIMIT 1`,
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') NOT IN ('outgoing_bot_message', 'outgoing_cli_agent_message')) LIMIT 1`,
   )
   const stmtHasAnyConversationalMessage = db.prepare(
-    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') != 'outgoing_bot_message') LIMIT 1`,
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') NOT IN ('outgoing_bot_message', 'outgoing_cli_agent_message')) LIMIT 1`,
   )
   const stmtListConversationalMessagesAfter = db.prepare(
     `SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') ORDER BY id ASC`,
@@ -6884,6 +6956,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
                 excerptRaw = target && body ? `To ${target}: ${body}` : body || (target ? `To ${target}` : '')
                 break
               }
+              case 'outgoing_cli_agent_message': {
+                const target = parsed.cliAgentName?.trim() || parsed.cliAgentId
+                const body = parsed.text.trim()
+                excerptRaw = target && body ? `To ${target}: ${body}` : body || (target ? `To ${target}` : '')
+                break
+              }
             }
           }
         }
@@ -7063,6 +7141,27 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               toolName: item.toolName,
               ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
               ...(item.recipientMessageId ? { recipientMessageId: item.recipientMessageId } : {}),
+            },
+          }
+        case 'outgoing_cli_agent_message':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.text,
+            outgoingCliAgent: {
+              cliAgentId: item.cliAgentId,
+              ...(item.cliAgentName ? { cliAgentName: item.cliAgentName } : {}),
+              ...(item.harnessId ? { harnessId: item.harnessId } : {}),
+              ...(item.harnessName ? { harnessName: item.harnessName } : {}),
+              ...(item.templateName ? { templateName: item.templateName } : {}),
+              ...(item.branch ? { branch: item.branch } : {}),
+              ...(item.repoLabel ? { repoLabel: item.repoLabel } : {}),
+              ...(item.worktreeLabel ? { worktreeLabel: item.worktreeLabel } : {}),
+              deliveryKind: item.deliveryKind,
+              toolName: item.toolName,
+              ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
             },
           }
       }
@@ -7250,8 +7349,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       for (const rawRow of rows) {
         const msgRow = rowToMessageRow(rawRow)
         const parsed = parsePersistedItem(msgRow)
-        // Outgoing direct bot messages are UI/search mirror records and must not alter model/compaction context stats.
-        if (parsed?.kind === 'outgoing_bot_message') continue
+        // Outgoing direct bot / CLI-agent prompt messages are UI/search mirror records and must not alter model/compaction context stats.
+        if (parsed?.kind === 'outgoing_bot_message' || parsed?.kind === 'outgoing_cli_agent_message') continue
         uncompactedCount++
         if (!parsed) continue
         if (parsed.kind === 'user') {

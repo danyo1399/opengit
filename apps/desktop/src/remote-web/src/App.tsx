@@ -2575,6 +2575,10 @@ function BotChatPanel({
         const target = botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId
         return `To ${target}`
       }
+      if (item?.kind === 'outgoing_cli_agent_message') {
+        const target = item.cliAgentName ?? item.cliAgentId
+        return `To ${target}`
+      }
       if (role === 'assistant') return bot.name
       if (item?.kind === 'user' && item.origin?.kind === 'bot') {
         return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
@@ -3508,12 +3512,16 @@ function BotChatPanel({
                           (item.kind === 'user' ||
                             item.kind === 'assistant' ||
                             item.kind === 'notification' ||
-                            item.kind === 'outgoing_bot_message') &&
+                            item.kind === 'outgoing_bot_message' ||
+                            item.kind === 'outgoing_cli_agent_message') &&
                             ((item.id && highlightedId === item.id) ||
                               (item.kind === 'notification' && highlightedId === item.notificationId)),
                         )
                         const numericId =
-                          item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                          item.kind === 'user' ||
+                          item.kind === 'assistant' ||
+                          item.kind === 'outgoing_bot_message' ||
+                          item.kind === 'outgoing_cli_agent_message'
                             ? parseNumericMessageId(item.id)
                             : null
                         const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined

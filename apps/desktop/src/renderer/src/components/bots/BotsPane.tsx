@@ -126,6 +126,7 @@ import {
   BOTS_CLOSE_OVERLAY_EVENT,
   navigateToActivity,
   navigateToBotsDashboard,
+  navigateToCliSessions,
   navigateToPreferences,
 } from '@renderer/util/windowNavigation'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -1759,6 +1760,10 @@ function BotChatView({
         const target = botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId
         return `To ${target}`
       }
+      if (item?.kind === 'outgoing_cli_agent_message') {
+        const target = item.cliAgentName ?? item.cliAgentId
+        return `To ${target}`
+      }
       if (role === 'assistant') return bot.name
       if (item?.kind === 'user' && item.origin?.kind === 'bot') {
         return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
@@ -2121,11 +2126,16 @@ function BotChatView({
     const messageId = rowEl?.dataset.messageId ?? ''
     const isUser = rowEl?.dataset.testid === 'bot-message-user'
     const isBot = rowEl?.dataset.testid === 'bot-message-assistant'
-    const isOutgoing = rowEl?.dataset.testid === 'bot-message-outgoing'
+    const isOutgoing =
+      rowEl?.dataset.testid === 'bot-message-outgoing' ||
+      rowEl?.dataset.testid === 'bot-message-outgoing-cli'
     const matchedRaw = messageId ? transcriptItemById.get(messageId) : undefined
     const matchedItem =
       matchedRaw &&
-      (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant' || matchedRaw.kind === 'outgoing_bot_message')
+      (matchedRaw.kind === 'user' ||
+        matchedRaw.kind === 'assistant' ||
+        matchedRaw.kind === 'outgoing_bot_message' ||
+        matchedRaw.kind === 'outgoing_cli_agent_message')
         ? matchedRaw
         : undefined
     const messageText = matchedItem?.text.trim() ?? ''
@@ -2138,7 +2148,9 @@ function BotChatView({
             matchedItem.kind === 'assistant' &&
             !matchedItem.streaming &&
             (matchedItem.text.trim() || matchedItem.error)) ||
-          (isOutgoing && matchedItem.kind === 'outgoing_bot_message')),
+          (isOutgoing &&
+            (matchedItem.kind === 'outgoing_bot_message' ||
+              matchedItem.kind === 'outgoing_cli_agent_message'))),
     )
     const messageItems: MenuItem[] = []
     if (selected || messageText || isPinnable) {
@@ -3299,12 +3311,16 @@ function BotChatView({
                         (item.kind === 'user' ||
                           item.kind === 'assistant' ||
                           item.kind === 'notification' ||
-                          item.kind === 'outgoing_bot_message') &&
+                          item.kind === 'outgoing_bot_message' ||
+                          item.kind === 'outgoing_cli_agent_message') &&
                           ((item.id && highlightedId === item.id) ||
                             (item.kind === 'notification' && highlightedId === item.notificationId)),
                       )
                       const numericMessageId =
-                        item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                        item.kind === 'user' ||
+                        item.kind === 'assistant' ||
+                        item.kind === 'outgoing_bot_message' ||
+                        item.kind === 'outgoing_cli_agent_message'
                           ? parseNumericMessageId(item.id)
                           : null
                       const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
@@ -3330,6 +3346,7 @@ function BotChatView({
                             onTogglePin={handleTogglePin}
                             onQuote={handleQuote}
                             onJumpToMessage={jumpToMessage}
+                            onOpenCliSession={navigateToCliSessions}
                             onAnswerApproval={answerApproval}
                             onPreviewImage={openMessageImagePreview}
                             onOpenFile={handleOpenBotFile}

@@ -127,11 +127,23 @@ function isItemRunningTool(
   )
 }
 
+function isLinkedOutgoingItem(
+  item: AgentTranscriptItem,
+): item is Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' | 'outgoing_cli_agent_message' }> & {
+  toolCallId: string
+} {
+  return (
+    (item.kind === 'outgoing_bot_message' || item.kind === 'outgoing_cli_agent_message') &&
+    Boolean(item.toolCallId)
+  )
+}
+
 function getLookupId(item: AgentTranscriptItem): string | null {
   return (item.kind === 'user' ||
     item.kind === 'assistant' ||
     item.kind === 'notification' ||
-    item.kind === 'outgoing_bot_message') &&
+    item.kind === 'outgoing_bot_message' ||
+    item.kind === 'outgoing_cli_agent_message') &&
     item.id
     ? item.id
     : null
@@ -142,7 +154,8 @@ function getVisibleMessageId(item: AgentTranscriptItem): string | null {
     item.kind === 'assistant' ||
     item.kind === 'notice' ||
     item.kind === 'notification' ||
-    item.kind === 'outgoing_bot_message') &&
+    item.kind === 'outgoing_bot_message' ||
+    item.kind === 'outgoing_cli_agent_message') &&
     item.id
     ? item.id
     : null
@@ -190,6 +203,7 @@ function projectBotSingleItem(
     case 'notice':
     case 'notification':
     case 'outgoing_bot_message':
+    case 'outgoing_cli_agent_message':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {
@@ -253,6 +267,7 @@ function projectAgentSingleItem(
     case 'notice':
     case 'notification':
     case 'outgoing_bot_message':
+    case 'outgoing_cli_agent_message':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {
@@ -428,12 +443,12 @@ export function projectBotTranscriptIncremental(
       const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
       const prevLen = prev.sourceItems.length
 
-      // If any removed or added `outgoing_bot_message` changes the linked tool set,
+      // If any removed or added outgoing message changes the linked tool set,
       // check whether an earlier kept item (< fromIndex) could be affected; if so, rebuild cleanly.
       let linkedSetChanged = false
       for (let i = fromIndex; i < prevLen; i++) {
         const oldItem = prev.sourceItems[i]
-        if (oldItem.kind === 'outgoing_bot_message' && oldItem.toolCallId) {
+        if (isLinkedOutgoingItem(oldItem)) {
           linkedSetChanged = true
           break
         }
@@ -441,7 +456,7 @@ export function projectBotTranscriptIncremental(
       if (!linkedSetChanged) {
         for (let i = fromIndex; i < items.length; i++) {
           const item = items[i]
-          if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+          if (isLinkedOutgoingItem(item) && !prev._linkedToolCallIds.has(item.toolCallId)) {
             linkedSetChanged = true
             break
           }
@@ -568,7 +583,7 @@ export function projectBotTranscriptIncremental(
       let addedNewLinked = false
       for (let i = 0; i < added; i++) {
         const item = items[i]
-        if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+        if (isLinkedOutgoingItem(item) && !prev._linkedToolCallIds.has(item.toolCallId)) {
           addedNewLinked = true
           break
         }
@@ -577,7 +592,7 @@ export function projectBotTranscriptIncremental(
         const merged = new Set(prev._linkedToolCallIds)
         for (let i = 0; i < added; i++) {
           const item = items[i]
-          if (item.kind === 'outgoing_bot_message' && item.toolCallId) {
+          if (isLinkedOutgoingItem(item)) {
             merged.add(item.toolCallId)
           }
         }
@@ -777,7 +792,7 @@ export function projectAgentTranscriptIncremental(
       let linkedSetChanged = false
       for (let i = fromIndex; i < prevLen; i++) {
         const oldItem = prev.sourceItems[i]
-        if (oldItem.kind === 'outgoing_bot_message' && oldItem.toolCallId) {
+        if (isLinkedOutgoingItem(oldItem)) {
           linkedSetChanged = true
           break
         }
@@ -785,7 +800,7 @@ export function projectAgentTranscriptIncremental(
       if (!linkedSetChanged) {
         for (let i = fromIndex; i < items.length; i++) {
           const item = items[i]
-          if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+          if (isLinkedOutgoingItem(item) && !prev._linkedToolCallIds.has(item.toolCallId)) {
             linkedSetChanged = true
             break
           }

@@ -1140,6 +1140,31 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
       ...(item.at !== undefined ? { at: item.at } : {}),
     }
   }
+  if (item.kind === 'outgoing_cli_agent_message') {
+    const safeCliAgentName = sanitizeCliAgentContextLabelForWeb(item.cliAgentName)
+    const safeHarnessName = sanitizeCliAgentContextLabelForWeb(item.harnessName)
+    const safeTemplateName = sanitizeCliAgentContextLabelForWeb(item.templateName)
+    const safeBranch = sanitizeCliAgentContextLabelForWeb(item.branch)
+    const safeRepoLabel = sanitizeCliAgentContextLabelForWeb(item.repoLabel, { pathBasename: true })
+    const safeWorktreeLabel = sanitizeCliAgentContextLabelForWeb(item.worktreeLabel, { pathBasename: true })
+    return {
+      kind: 'outgoing_cli_agent_message',
+      ...(item.id ? { id: item.id } : {}),
+      text: item.text,
+      cliAgentId: item.cliAgentId,
+      ...(safeCliAgentName ? { cliAgentName: safeCliAgentName } : {}),
+      ...(item.harnessId ? { harnessId: item.harnessId } : {}),
+      ...(safeHarnessName ? { harnessName: safeHarnessName } : {}),
+      ...(safeTemplateName ? { templateName: safeTemplateName } : {}),
+      ...(safeBranch ? { branch: safeBranch } : {}),
+      ...(safeRepoLabel ? { repoLabel: safeRepoLabel } : {}),
+      ...(safeWorktreeLabel ? { worktreeLabel: safeWorktreeLabel } : {}),
+      deliveryKind: item.deliveryKind,
+      toolName: item.toolName,
+      ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+      ...(item.at !== undefined ? { at: item.at } : {}),
+    }
+  }
   if (item.kind === 'tool' && item.rawArgs !== undefined) {
     const { rawArgs, ...rest } = item
     return {
@@ -1294,6 +1319,32 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
       ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
     }
   }
+  if (event.type === 'outgoing_cli_agent_message') {
+    const safeCliAgentName = sanitizeCliAgentContextLabelForWeb(event.cliAgentName)
+    const safeHarnessName = sanitizeCliAgentContextLabelForWeb(event.harnessName)
+    const safeTemplateName = sanitizeCliAgentContextLabelForWeb(event.templateName)
+    const safeBranch = sanitizeCliAgentContextLabelForWeb(event.branch)
+    const safeRepoLabel = sanitizeCliAgentContextLabelForWeb(event.repoLabel, { pathBasename: true })
+    const safeWorktreeLabel = sanitizeCliAgentContextLabelForWeb(event.worktreeLabel, { pathBasename: true })
+    return {
+      type: 'outgoing_cli_agent_message',
+      text: event.text,
+      cliAgentId: event.cliAgentId,
+      ...(safeCliAgentName ? { cliAgentName: safeCliAgentName } : {}),
+      ...(event.harnessId ? { harnessId: event.harnessId } : {}),
+      ...(safeHarnessName ? { harnessName: safeHarnessName } : {}),
+      ...(safeTemplateName ? { templateName: safeTemplateName } : {}),
+      ...(safeBranch ? { branch: safeBranch } : {}),
+      ...(safeRepoLabel ? { repoLabel: safeRepoLabel } : {}),
+      ...(safeWorktreeLabel ? { worktreeLabel: safeWorktreeLabel } : {}),
+      deliveryKind: event.deliveryKind,
+      toolName: event.toolName,
+      ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+      ...(event.messageId ? { messageId: event.messageId } : {}),
+      ...(event.at !== undefined ? { at: event.at } : {}),
+      ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
+    }
+  }
   if (event.type === 'tool_start' && event.rawArgs !== undefined) {
     const { rawArgs, ...rest } = event
     const totalChars = event.rawArgsTotalChars ?? rawArgs.length
@@ -1312,9 +1363,27 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
 const LOCAL_PATH_PATTERN =
   /(?:[A-Za-z]:\\[^\s"'<>|]+|\\\\[^\s"'<>|]+\\[^\s"'<>|]+|(?<![A-Za-z0-9_.:])\/(?:Users|home|var|tmp|private|opt|etc|Volumes|Library|Applications|root|srv|mnt)\/[^\s"'<>|),;]+)/g
 
+const ABSOLUTE_LOCAL_PATH_PREFIX_RE = /^(?:\/|~\/|[A-Za-z]:[\\/]|\\\\)/
+
 /** Remove absolute local filesystem paths from a human-readable string. */
 export function stripLocalPathsFromText(text: string): string {
   return text.replace(LOCAL_PATH_PATTERN, '[local path]')
+}
+
+function sanitizeCliAgentContextLabelForWeb(
+  value: string | undefined,
+  options?: { pathBasename?: boolean },
+): string | undefined {
+  if (typeof value !== 'string') return undefined
+  let trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (options?.pathBasename && ABSOLUTE_LOCAL_PATH_PREFIX_RE.test(trimmed)) {
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean)
+    trimmed = segments.at(-1) ?? ''
+    if (!trimmed) return undefined
+  }
+  const stripped = stripLocalPathsFromText(trimmed).trim()
+  return stripped || undefined
 }
 
 /** Convert an unknown server error into a safe client-facing message free of stack traces and local paths. */

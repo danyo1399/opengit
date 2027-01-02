@@ -603,6 +603,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         sections.push(
           `Outgoing direct message to: ${target}${roleSuffix} (${statusLabel}, via ${message.outgoing.toolName}${hopSuffix})`,
         )
+      } else if (message.outgoingCliAgent) {
+        const cli = message.outgoingCliAgent
+        const target =
+          cli.cliAgentName && cli.cliAgentName !== cli.cliAgentId
+            ? `${cli.cliAgentName} (${cli.cliAgentId})`
+            : cli.cliAgentId
+        const metaParts = [cli.deliveryKind, `via ${cli.toolName}`]
+        if (cli.templateName) metaParts.push(`template: ${cli.templateName}`)
+        else if (cli.harnessName) metaParts.push(cli.harnessName)
+        if (cli.branch) metaParts.push(`branch: ${cli.branch}`)
+        sections.push(`Outgoing CLI agent prompt to: ${target} (${metaParts.join(', ')})`)
       }
       if (message.quote) {
         const quoteWho =

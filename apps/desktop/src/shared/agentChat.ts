@@ -175,6 +175,15 @@ export type OutgoingBotMessageToolName = 'message_bot' | 'respond_to_message'
 /** Relationship/role context of the direct message recipient relative to the sender bot. */
 export type OutgoingBotMessageTargetRole = 'parent' | 'sub-bot' | 'peer'
 
+/** Delivery action for an outgoing bot-to-CLI-agent prompt (`send_cli_agent_message`, `start_cli_agent`, `resume_cli_agent`). */
+export type OutgoingCliAgentMessageDeliveryKind = 'sent' | 'started' | 'resumed'
+
+/** Originating CLI-agent tool that produced an outgoing bot-to-CLI-agent prompt. */
+export type OutgoingCliAgentMessageToolName =
+  | 'send_cli_agent_message'
+  | 'start_cli_agent'
+  | 'resume_cli_agent'
+
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
   | {
@@ -295,6 +304,24 @@ export type AgentChatEvent =
       quote?: MessageQuote
       chain?: MessageChainMeta
       recipientMessageId?: string
+      messageId?: string
+      at?: number
+      timestamp?: number
+    }
+  | {
+      type: 'outgoing_cli_agent_message'
+      text: string
+      cliAgentId: string
+      cliAgentName?: string
+      harnessId?: string
+      harnessName?: string
+      templateName?: string
+      branch?: string
+      repoLabel?: string
+      worktreeLabel?: string
+      deliveryKind: OutgoingCliAgentMessageDeliveryKind
+      toolName: OutgoingCliAgentMessageToolName
+      toolCallId?: string
       messageId?: string
       at?: number
       timestamp?: number
@@ -424,6 +451,37 @@ export type AgentTranscriptItem =
       /** Optional recipient-side persisted message ID when immediately dispatched. */
       recipientMessageId?: string
       /** Epoch ms timestamp when the outgoing message was accepted for delivery. */
+      at?: number
+    }
+  | {
+      kind: 'outgoing_cli_agent_message'
+      /** Optional stable message identifier (SQLite row id in the sender's `bot_messages`). */
+      id?: string
+      /** Full sender-local Markdown prompt text (never truncated tool input). */
+      text: string
+      /** Target managed CLI agent session ID. */
+      cliAgentId: string
+      /** Snapshot of target agent/session display name at send time. */
+      cliAgentName?: string
+      /** Target harness ID (e.g. `claude`, `codex`, `antigravity`). */
+      harnessId?: string
+      /** Snapshot of human-friendly harness display name (e.g. `Claude Code`). */
+      harnessName?: string
+      /** Optional CLI Agent Template display name snapshot. */
+      templateName?: string
+      /** Optional git branch name (display-safe). */
+      branch?: string
+      /** Optional display-safe repository label (basename; never raw local path over Remote Web). */
+      repoLabel?: string
+      /** Optional display-safe worktree label (basename; never raw local path over Remote Web). */
+      worktreeLabel?: string
+      /** Delivery action (`sent`, `started`, or `resumed`). */
+      deliveryKind: OutgoingCliAgentMessageDeliveryKind
+      /** Originating tool name (`send_cli_agent_message`, `start_cli_agent`, or `resume_cli_agent`). */
+      toolName: OutgoingCliAgentMessageToolName
+      /** Originating tool call ID used to suppress the duplicate generic tool chip in display projections. */
+      toolCallId?: string
+      /** Epoch ms timestamp when the outgoing prompt was accepted/written. */
       at?: number
     }
 
@@ -3310,6 +3368,100 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         items: appendClosingStreaming(outgoingItem, event.at),
       }
     }
+    case 'outgoing_cli_agent_message': {
+      const resolvedAt = event.timestamp !== undefined ? event.timestamp : event.at
+      const outgoingItem: Extract<AgentTranscriptItem, { kind: 'outgoing_cli_agent_message' }> = {
+        kind: 'outgoing_cli_agent_message',
+        text: event.text,
+        cliAgentId: event.cliAgentId,
+        ...(event.cliAgentName ? { cliAgentName: event.cliAgentName } : {}),
+        ...(event.harnessId ? { harnessId: event.harnessId } : {}),
+        ...(event.harnessName ? { harnessName: event.harnessName } : {}),
+        ...(event.templateName ? { templateName: event.templateName } : {}),
+        ...(event.branch ? { branch: event.branch } : {}),
+        ...(event.repoLabel ? { repoLabel: event.repoLabel } : {}),
+        ...(event.worktreeLabel ? { worktreeLabel: event.worktreeLabel } : {}),
+        deliveryKind: event.deliveryKind,
+        toolName: event.toolName,
+        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+        ...(event.messageId ? { id: event.messageId } : {}),
+        ...(resolvedAt !== undefined ? { at: resolvedAt } : {}),
+      }
+      const existingIdx = items.findIndex(
+        (item) =>
+          item.kind === 'outgoing_cli_agent_message' &&
+          ((event.messageId !== undefined && item.id === event.messageId) ||
+            (event.toolCallId !== undefined && item.toolCallId === event.toolCallId)),
+      )
+      if (existingIdx >= 0) {
+        const existing = items[existingIdx] as Extract<AgentTranscriptItem, { kind: 'outgoing_cli_agent_message' }>
+        const merged: Extract<AgentTranscriptItem, { kind: 'outgoing_cli_agent_message' }> = {
+          ...existing,
+          ...outgoingItem,
+          ...(existing.id && !outgoingItem.id ? { id: existing.id } : {}),
+          ...(existing.toolCallId && !outgoingItem.toolCallId ? { toolCallId: existing.toolCallId } : {}),
+          ...(existing.at !== undefined && outgoingItem.at === undefined ? { at: existing.at } : {}),
+        }
+        const toolIdx = merged.toolCallId
+          ? items.findIndex(
+              (item) =>
+                item.kind === 'tool' &&
+                item.id === merged.toolCallId &&
+                item.status !== 'error' &&
+                !item.linkedOutgoingMessageId,
+            )
+          : -1
+        const itemChanged =
+          merged.id !== existing.id ||
+          merged.toolCallId !== existing.toolCallId ||
+          merged.text !== existing.text ||
+          merged.cliAgentName !== existing.cliAgentName ||
+          merged.at !== existing.at
+        if (!itemChanged && toolIdx < 0) return transcript
+        const nextItems = items.slice()
+        let firstChanged = existingIdx
+        if (itemChanged) nextItems[existingIdx] = merged
+        if (toolIdx >= 0) {
+          const targetTool = nextItems[toolIdx] as ToolItem
+          nextItems[toolIdx] = { ...targetTool, linkedOutgoingMessageId: merged.id ?? merged.toolCallId }
+          if (toolIdx < firstChanged) firstChanged = toolIdx
+        }
+        return {
+          ...transcript,
+          items: withChange(nextItems, firstChanged),
+        }
+      }
+      if (event.toolCallId) {
+        const toolIdx = items.findIndex(
+          (item) =>
+            item.kind === 'tool' &&
+            item.id === event.toolCallId &&
+            item.status !== 'error' &&
+            !item.linkedOutgoingMessageId,
+        )
+        if (toolIdx >= 0) {
+          const linkedId = event.messageId ?? event.toolCallId
+          const nextItems = items.slice()
+          const targetTool = nextItems[toolIdx] as ToolItem
+          nextItems[toolIdx] = { ...targetTool, linkedOutgoingMessageId: linkedId }
+          if (streaming) {
+            nextItems[items.length - 1] = {
+              ...clearPreparingTool(closeThinking(streaming, event.at)),
+              streaming: false,
+            }
+          }
+          nextItems.push(outgoingItem)
+          return {
+            ...transcript,
+            items: withChange(nextItems, toolIdx),
+          }
+        }
+      }
+      return {
+        ...transcript,
+        items: appendClosingStreaming(outgoingItem, event.at),
+      }
+    }
     case 'settled': {
       // Whatever was still going is over: a message left open, a tool that never reported back.
       let firstChanged = -1
@@ -3409,14 +3561,23 @@ export function transcriptItemKey(item: AgentTranscriptItem, index: number): str
         : item.toolCallId
           ? `outgoing:${item.toolCallId}`
           : `outgoing:${index}`
+    case 'outgoing_cli_agent_message':
+      return item.id
+        ? `outgoing-cli:${item.id}`
+        : item.toolCallId
+          ? `outgoing-cli:${item.toolCallId}`
+          : `outgoing-cli:${index}`
   }
 }
 
-/** Collect toolCallIds referenced by `outgoing_bot_message` items for linked tool-chip suppression. */
+/** Collect toolCallIds referenced by outgoing bot or CLI-agent message items for linked tool-chip suppression. */
 export function collectLinkedOutgoingToolCallIds(items: readonly AgentTranscriptItem[]): ReadonlySet<string> {
   let set: Set<string> | null = null
   for (const item of items) {
-    if (item.kind === 'outgoing_bot_message' && item.toolCallId) {
+    if (
+      (item.kind === 'outgoing_bot_message' || item.kind === 'outgoing_cli_agent_message') &&
+      item.toolCallId
+    ) {
       if (!set) set = new Set<string>()
       set.add(item.toolCallId)
     }
@@ -3471,6 +3632,7 @@ export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], mi
       case 'notice':
       case 'notification':
       case 'outgoing_bot_message':
+      case 'outgoing_cli_agent_message':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {
@@ -3539,6 +3701,7 @@ export function visibleBotTranscriptItems(
       case 'notice':
       case 'notification':
       case 'outgoing_bot_message':
+      case 'outgoing_cli_agent_message':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {

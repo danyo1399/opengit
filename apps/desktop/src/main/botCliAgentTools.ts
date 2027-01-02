@@ -21,7 +21,11 @@ import {
   findAgentById,
   validateSessionName,
 } from '../shared/agents'
-import { toolSummary } from '../shared/agentChat'
+import {
+  toolSummary,
+  type OutgoingCliAgentMessageDeliveryKind,
+  type OutgoingCliAgentMessageToolName,
+} from '../shared/agentChat'
 import {
   cliAgentLaunchedByBotIdOf,
   cliAgentOriginOf,
@@ -132,6 +136,70 @@ function sanitizeNullableText(text: string | null | undefined): string | null {
   if (typeof text !== 'string') return null
   const cleaned = sanitizeText(text)
   return cleaned
+}
+
+function pathBaseLabel(rawPath: string | null | undefined): string | undefined {
+  if (typeof rawPath !== 'string') return undefined
+  const trimmed = rawPath.trim()
+  if (!trimmed) return undefined
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean)
+  return segments.at(-1) || undefined
+}
+
+function shouldEmitOutgoingCliAgentMessage(ctx: BotToolContext, caller: CliAgentCaller): boolean {
+  return caller.kind === 'bot' && ctx.actor?.kind !== 'workflow' && typeof ctx.emit === 'function'
+}
+
+function emitOutgoingCliAgentMessage(
+  ctx: BotToolContext,
+  caller: CliAgentCaller,
+  input: {
+    text: string
+    cliAgentId: string
+    sessionName?: string | null
+    harnessId?: string | null
+    harnessName?: string | null
+    templateName?: string | null
+    branch?: string | null
+    repoPath?: string | null
+    worktreePath?: string | null
+    deliveryKind: OutgoingCliAgentMessageDeliveryKind
+    toolName: OutgoingCliAgentMessageToolName
+  },
+): void {
+  if (!shouldEmitOutgoingCliAgentMessage(ctx, caller)) return
+  const trimmedText = input.text.trim()
+  if (!trimmedText) return
+  const harnessId = typeof input.harnessId === 'string' && input.harnessId.trim() ? input.harnessId.trim() : undefined
+  const harnessName =
+    (typeof input.harnessName === 'string' && input.harnessName.trim() ? input.harnessName.trim() : undefined) ??
+    (harnessId ? findAgentById(harnessId)?.name : undefined)
+  const sessionName =
+    typeof input.sessionName === 'string' && input.sessionName.trim() ? input.sessionName.trim() : undefined
+  const cliAgentName = sessionName || harnessName || input.cliAgentId
+  const templateName =
+    typeof input.templateName === 'string' && input.templateName.trim() ? input.templateName.trim() : undefined
+  const branch = typeof input.branch === 'string' && input.branch.trim() ? input.branch.trim() : undefined
+  const repoLabel = pathBaseLabel(input.repoPath)
+  const worktreeLabel =
+    input.worktreePath && input.worktreePath !== input.repoPath ? pathBaseLabel(input.worktreePath) : undefined
+
+  ctx.emit({
+    type: 'outgoing_cli_agent_message',
+    text: trimmedText,
+    cliAgentId: input.cliAgentId,
+    ...(cliAgentName ? { cliAgentName } : {}),
+    ...(harnessId ? { harnessId } : {}),
+    ...(harnessName ? { harnessName } : {}),
+    ...(templateName ? { templateName } : {}),
+    ...(branch ? { branch } : {}),
+    ...(repoLabel ? { repoLabel } : {}),
+    ...(worktreeLabel ? { worktreeLabel } : {}),
+    deliveryKind: input.deliveryKind,
+    toolName: input.toolName,
+    ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
+    at: Date.now(),
+  })
 }
 
 function truncateText(text: string, maxLines = MAX_OUTPUT_LINES, maxBytes = MAX_OUTPUT_BYTES): { text: string; truncated: boolean } {
@@ -1047,6 +1115,21 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
 
         const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
         const tpl = result.config?.template ?? null
+        if (typeof task === 'string' && task.trim()) {
+          emitOutgoingCliAgentMessage(ctx, caller, {
+            text: task,
+            cliAgentId: result.cliAgentId,
+            sessionName: result.sessionName,
+            harnessId: result.harnessId,
+            harnessName: result.agentName,
+            templateName: tpl?.templateName ?? null,
+            branch: result.branch,
+            repoPath: result.repoPath,
+            worktreePath: result.worktreePath,
+            deliveryKind: 'started',
+            toolName: 'start_cli_agent',
+          })
+        }
         const lines: string[] = [
           `Started ${result.agentName} (${result.harnessId})`,
           ...(tpl ? [`Template: ${tpl.templateName} (id: ${tpl.templateId}, rev ${tpl.revision})`] : []),
@@ -1162,6 +1245,20 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
       try {
         const result = await runtime.sendMessage(cliAgentId, text, caller)
+        const targetRecord = (await cliAgents.cliAgentsApi.get(cliAgentId)) ?? existing
+        emitOutgoingCliAgentMessage(ctx, caller, {
+          text,
+          cliAgentId: result.cliAgentId,
+          sessionName: targetRecord?.sessionName ?? null,
+          harnessId: targetRecord?.harnessId ?? null,
+          harnessName: targetRecord?.config?.agentName ?? null,
+          templateName: targetRecord?.config?.template?.templateName ?? null,
+          branch: targetRecord?.branch ?? null,
+          repoPath: targetRecord?.repoPath ?? null,
+          worktreePath: targetRecord?.worktreePath ?? null,
+          deliveryKind: 'sent',
+          toolName: 'send_cli_agent_message',
+        })
         return {
           text: `Sent follow-up prompt to CLI agent ${result.cliAgentId} (status: ${result.status}${result.activity ? `, activity: ${sanitizeText(result.activity)}` : ''}). Use watch_cli_agent to be woken automatically when it finishes (or wait_cli_agent for a short wait) and read_cli_agent_messages to inspect output.`,
           repoPath: existing?.repoPath ?? null,
@@ -1222,6 +1319,21 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           caller,
         )
         const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
+        if (message && result.messageSent === true) {
+          emitOutgoingCliAgentMessage(ctx, caller, {
+            text: message,
+            cliAgentId: result.cliAgentId,
+            sessionName: result.sessionName ?? existing?.sessionName ?? null,
+            harnessId: result.harnessId,
+            harnessName: result.agentName,
+            templateName: result.config?.template?.templateName ?? existing?.config?.template?.templateName ?? null,
+            branch: result.branch,
+            repoPath: result.repoPath,
+            worktreePath: result.worktreePath,
+            deliveryKind: 'resumed',
+            toolName: 'resume_cli_agent',
+          })
+        }
         const lines: string[] = [
           `Resumed ${result.agentName} (${result.harnessId})`,
           `cliAgentId: ${result.cliAgentId}`,

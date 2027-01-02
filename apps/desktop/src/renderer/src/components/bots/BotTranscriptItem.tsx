@@ -4,7 +4,19 @@
  * transcript drawer (`BotTeamView`).
  */
 import { memo } from 'react'
-import { Bell, CalendarClock, CheckCheck, ChevronRight, Clock, Info, Pin, PinOff, Reply } from 'lucide-react'
+import {
+  ArrowUpRight,
+  Bell,
+  CalendarClock,
+  CheckCheck,
+  ChevronRight,
+  Clock,
+  Info,
+  Pin,
+  PinOff,
+  Reply,
+  Terminal,
+} from 'lucide-react'
 import type { AgentTranscriptItem, MessageQuote } from '@shared/agentChat'
 import {
   fallbackBotAvatarColor,
@@ -220,6 +232,7 @@ export interface BotTranscriptItemProps {
   onTogglePin?: (messageId: number, pinned: boolean) => void
   onQuote?: (quote: MessageQuote) => void
   onJumpToMessage?: (messageId: string) => void
+  onOpenCliSession?: (cliAgentId: string) => void
   onAnswerApproval?: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
   onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
   onOpenFile: (rel: string) => void
@@ -253,6 +266,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
   onTogglePin,
   onQuote,
   onJumpToMessage,
+  onOpenCliSession,
   onAnswerApproval,
   onPreviewImage,
   onOpenFile,
@@ -275,7 +289,8 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
     item.kind === 'user' ||
     item.kind === 'assistant' ||
     item.kind === 'notification' ||
-    item.kind === 'outgoing_bot_message'
+    item.kind === 'outgoing_bot_message' ||
+    item.kind === 'outgoing_cli_agent_message'
       ? item.id
       : undefined
   const collapseResetKey = buildMessageCollapseResetKey(botId, itemMessageId, collapseSessionEpoch)
@@ -1003,6 +1018,188 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 )}
                 <span>{statusText}</span>
               </span>
+              {pinLabel && pin && (
+                <span
+                  className="og-bots__msg-pin-badge"
+                  title={pinLabel}
+                  data-tip={pinLabel}
+                  aria-label={pinLabel}
+                  data-testid="bot-message-pinned-indicator"
+                  data-pinned-by-kind={pin.pinnedBy.kind}
+                >
+                  <Pin className="og-bots__msg-pin-icon" aria-hidden />
+                </span>
+              )}
+              {item.at !== undefined && (
+                <time className="og-bots__timestamp" data-testid="bot-message-time">
+                  {formatBotMessageTime(item.at)}
+                </time>
+              )}
+            </div>
+            {(canPin || canQuote || item.text.trim()) && (
+              <div className="og-bots__bubble-actions">
+                {canPin && numericId !== null && (
+                  <button
+                    type="button"
+                    className={cx('og-bots__action-btn', isPinned && 'og-bots__action-btn--active')}
+                    aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-tip={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-testid="bot-pin-btn"
+                    data-pinned={isPinned ? 'true' : 'false'}
+                    onClick={() => onTogglePin!(numericId, !isPinned)}
+                  >
+                    {isPinned ? <PinOff className="og-btn__icon" aria-hidden /> : <Pin className="og-btn__icon" aria-hidden />}
+                  </button>
+                )}
+                {canQuote && (
+                  <button
+                    type="button"
+                    className="og-bots__action-btn"
+                    aria-label="Quote message"
+                    data-tip="Quote message"
+                    data-testid="bot-quote-btn"
+                    onClick={() =>
+                      onQuote!({
+                        messageId: item.id!,
+                        author: 'bot',
+                        authorBotId: botId,
+                        authorBotName: botName,
+                        sourceBotId: botId,
+                        excerpt: makeQuoteExcerpt(quoteSourceText),
+                      })
+                    }
+                  >
+                    <Reply className="og-btn__icon" aria-hidden />
+                  </button>
+                )}
+                {item.text.trim() && (
+                  <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )
+    }
+    case 'outgoing_cli_agent_message': {
+      const targetName = item.cliAgentName?.trim() || item.harnessName?.trim() || item.cliAgentId
+      const numericId = parseNumericMessageId(item.id)
+      const quoteSourceText = item.text.trim()
+      const canQuote = allowMutations && Boolean(item.id && quoteSourceText && onQuote)
+      const canPin = allowMutations && Boolean(numericId && onTogglePin)
+      const statusText =
+        item.deliveryKind === 'started'
+          ? 'Started'
+          : item.deliveryKind === 'resumed'
+            ? 'Resumed'
+            : 'Sent'
+      const statusTip =
+        item.deliveryKind === 'started'
+          ? 'CLI agent session started with initial task'
+          : item.deliveryKind === 'resumed'
+            ? 'CLI agent session resumed with initial prompt'
+            : 'Follow-up prompt sent to CLI agent session'
+      const harnessBadge =
+        item.templateName && item.harnessName && item.templateName !== item.harnessName
+          ? `${item.templateName} · ${item.harnessName}`
+          : item.templateName || item.harnessName || item.harnessId || null
+      const contextParts = [item.repoLabel, item.worktreeLabel, item.branch].filter(
+        (part): part is string => Boolean(part && part.trim()),
+      )
+      return (
+        <div
+          className={cx(
+            'og-bots__row og-bots__row--outgoing-bot og-bots__row--outgoing-cli',
+            highlighted && 'og-bots__row--highlight',
+          )}
+          data-testid="bot-message-outgoing-cli"
+          data-cli-agent-id={item.cliAgentId}
+          data-delivery-kind={item.deliveryKind}
+          data-tool-name={item.toolName}
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <div
+            className={cx(
+              'og-bots__bubble og-bots__bubble--outgoing-cli selectable',
+              isPinned && 'og-bots__bubble--pinned',
+            )}
+          >
+            <div className="og-bots__outgoing-header og-bots__outgoing-cli-header" data-testid="bot-outgoing-cli-header">
+              <span className="og-bots__outgoing-cli-icon" aria-hidden>
+                <Terminal className="og-bots__outgoing-cli-icon-svg" aria-hidden />
+              </span>
+              <span
+                className="og-bots__outgoing-recipient"
+                data-testid="bot-outgoing-cli-recipient"
+                title={`CLI agent session ${item.cliAgentId}`}
+                data-tip={`CLI agent session ${item.cliAgentId}`}
+              >
+                To {targetName}
+              </span>
+              {harnessBadge && (
+                <span className="og-bots__outgoing-role" data-testid="bot-outgoing-cli-harness">
+                  {harnessBadge}
+                </span>
+              )}
+              {item.cliAgentId && (
+                <span
+                  className="og-bots__outgoing-cli-id"
+                  data-testid="bot-outgoing-cli-id"
+                  title={item.cliAgentId}
+                  data-tip={item.cliAgentId}
+                >
+                  {item.cliAgentId}
+                </span>
+              )}
+              {contextParts.length > 0 && (
+                <span className="og-bots__outgoing-cli-context" data-testid="bot-outgoing-cli-context">
+                  {contextParts.join(' · ')}
+                </span>
+              )}
+            </div>
+            {item.text && (
+              <div className="og-bots__outgoing-body" data-testid="bot-outgoing-cli-body">
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                  maxLines={messageCollapseMaxLines}
+                >
+                  <BotMarkdownBody
+                    source={item.text}
+                    botHomeDir={botHomeDir}
+                    onOpenFile={onOpenFile}
+                  />
+                </CollapsibleMessageBody>
+              </div>
+            )}
+            <div className="og-bots__bubble-meta og-bots__outgoing-meta">
+              <span
+                className="og-bots__outgoing-status og-bots__outgoing-status--delivered"
+                title={statusTip}
+                data-tip={statusTip}
+                data-testid="bot-outgoing-cli-status"
+                data-delivery-kind={item.deliveryKind}
+              >
+                <CheckCheck className="og-bots__outgoing-status-icon" aria-hidden />
+                <span>{statusText}</span>
+              </span>
+              {item.cliAgentId && onOpenCliSession && (
+                <button
+                  type="button"
+                  className="og-bots__outgoing-cli-open"
+                  data-testid="bot-outgoing-cli-open-btn"
+                  title={`Open CLI session ${item.cliAgentId}`}
+                  data-tip={`Open CLI session ${item.cliAgentId}`}
+                  onClick={() => onOpenCliSession(item.cliAgentId)}
+                >
+                  <span>Open CLI session</span>
+                  <ArrowUpRight className="og-bots__outgoing-cli-open-icon" aria-hidden />
+                </button>
+              )}
               {pinLabel && pin && (
                 <span
                   className="og-bots__msg-pin-badge"
