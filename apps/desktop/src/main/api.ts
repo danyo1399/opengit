@@ -691,6 +691,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getTasksService: () => botTasksServiceRef,
     getCliAgentTemplatesService: () => cliAgentTemplatesRef,
     dispatchPushNotification: (input) => webPush.dispatchNotification(input),
+    dispatchTeamCardReminderPush: (notification) => webPush.dispatchTeamCardReminder(notification),
     onBotDeleted: (botId) => {
       cliAgentWatchesRef?.onBotDeleted(botId)
       cliAgentTemplatesRef?.onBotDeleted(botId)
@@ -722,6 +723,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   const unsubBotRoutineFailuresForNotifications = events.subscribe('bot.routineFailure', (payload) => {
     botNotifications.handleRoutineFailure(payload)
+  })
+  const unsubBotTeamCardRemindersForNotifications = events.subscribe('bot.teamCardReminder', (payload) => {
+    botNotifications.handleTeamCardReminder(payload)
   })
 
   const parsedTestRetryBackoffMs = process.env.OPENGIT_TEST_ROUTINE_RETRY_BACKOFF_MS
@@ -792,6 +796,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getTheme: () => currentTheme,
     initialSettings: initialSettings.remoteWeb,
     webPush,
+    getNotificationCategories: () => currentNotificationCategories,
+    updateNotificationCategories: async (patch) => {
+      const updated = await app.updateSettings({ notificationCategories: patch })
+      return updated.notificationCategories
+    },
     onStatusChanged: (status) => events.publish('remoteWeb.status', status),
   })
   remoteWebRef = remoteWeb
@@ -975,6 +984,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     shutdown: () => {
       unsubBotEventsForNotifications()
       unsubBotRoutineFailuresForNotifications()
+      unsubBotTeamCardRemindersForNotifications()
       updaterRef?.stop()
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()

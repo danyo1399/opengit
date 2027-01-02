@@ -15,6 +15,8 @@ import {
   type ProjectedTeamMemberIdentity,
 } from './botMentions'
 import type { BotQueuedLineage } from './botMetrics'
+import { formatLocalDateTimeWithZone, safeRoutineTimezone } from './routines'
+import { formatLocalDateTimeInputValue } from './zonedSchedule'
 
 /** All 22 canonical Team Cards bot tool names (verb-first). */
 export const BOT_TEAM_CARD_TOOL_NAMES = [
@@ -112,17 +114,55 @@ export const BOT_CARD_MAX_LABELS = 20
 export const BOT_CARD_LABEL_MAX_CHARS = 40
 export const BOT_CARD_MAX_ASSIGNEES = 20
 export const BOT_CARD_MAX_WATCHERS = 50
+export const BOT_CARD_MAX_REMINDERS = 5
+export const BOT_CARD_REMINDER_MIN_OFFSET_MINUTES = 0
+export const BOT_CARD_REMINDER_MAX_OFFSET_MINUTES = 43_200
+export const BOT_CARD_RECURRENCE_MIN_INTERVAL = 1
+export const BOT_CARD_RECURRENCE_MAX_INTERVAL = 365
+export const BOT_CARD_DUE_SOON_WINDOW_MS = 24 * 60 * 60 * 1_000
 export const BOT_CARD_COMMENT_MAX_BYTES = 16 * 1024
 export const BOT_CARD_LIST_DEFAULT_LIMIT = 50
 export const BOT_CARD_LIST_MAX_LIMIT = 100
 export const BOT_CARD_HISTORY_DEFAULT_LIMIT = 50
 export const BOT_CARD_HISTORY_MAX_LIMIT = 100
 
+/** Structured recurring due-date frequencies. */
+export const BOT_CARD_RECURRENCE_FREQUENCIES = ['daily', 'weekly', 'monthly', 'yearly'] as const
+export type BotCardRecurrenceFrequency = (typeof BOT_CARD_RECURRENCE_FREQUENCIES)[number]
+
+const BOT_CARD_RECURRENCE_FREQUENCY_SET: ReadonlySet<string> = new Set(
+  BOT_CARD_RECURRENCE_FREQUENCIES,
+)
+
+export interface BotCardRecurrence {
+  frequency: BotCardRecurrenceFrequency
+  /** Positive integer cadence interval (`1..365`). */
+  interval: number
+}
+
+/** Derived due-date status for cards with a non-null `dueAt`. */
+export const BOT_CARD_DUE_STATUSES = ['future', 'due-soon', 'overdue', 'complete'] as const
+export type BotCardDueStatus = (typeof BOT_CARD_DUE_STATUSES)[number]
+
+/** Common reminder minute-offset presets offered by Desktop and Remote Web editors. */
+export const BOT_CARD_REMINDER_PRESETS: ReadonlyArray<{ offsetMinutes: number; label: string }> = [
+  { offsetMinutes: 0, label: 'At due time' },
+  { offsetMinutes: 10, label: '10 minutes before' },
+  { offsetMinutes: 30, label: '30 minutes before' },
+  { offsetMinutes: 60, label: '1 hour before' },
+  { offsetMinutes: 1_440, label: '1 day before' },
+  { offsetMinutes: 2_880, label: '2 days before' },
+  { offsetMinutes: 10_080, label: '1 week before' },
+]
+
 /** Origin `source` tag stamped on `MessageOrigin` for Team Card watcher wakes. */
 export const TEAM_CARD_WATCH_ORIGIN_SOURCE = 'team-card-watch'
 
 /** Origin `source` tag stamped on `MessageOrigin` for Team Card comment mention wakes. */
 export const TEAM_CARD_MENTION_ORIGIN_SOURCE = 'team-card-mention'
+
+/** Origin `source` tag stamped on `MessageOrigin` for Team Card scheduled reminder wakes. */
+export const TEAM_CARD_REMINDER_ORIGIN_SOURCE = 'team-card-reminder'
 
 /** Maximum total UTF-8 characters for one formatted Team Card watcher wake message. */
 export const MAX_TEAM_CARD_WAKE_CHARS = 12_000
@@ -328,6 +368,185 @@ export function clampTeamCardsHistoryLimit(limit?: number): number {
   if (rounded < 1) return 1
   if (rounded > BOT_CARD_HISTORY_MAX_LIMIT) return BOT_CARD_HISTORY_MAX_LIMIT
   return rounded
+}
+
+export function isValidBotCardRecurrenceFrequency(
+  value: unknown,
+): value is BotCardRecurrenceFrequency {
+  return typeof value === 'string' && BOT_CARD_RECURRENCE_FREQUENCY_SET.has(value)
+}
+
+/** Validate a structured nullable recurrence rule `{ frequency, interval }` (interval 1..365). */
+export function validateCardRecurrence(raw: unknown): BotCardValidationResult<BotCardRecurrence | null> {
+  if (raw === null) {
+    return { ok: true, value: null }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: `recurrence must be null or an object { frequency: ${BOT_CARD_RECURRENCE_FREQUENCIES.join(' | ')}, interval: 1..${BOT_CARD_RECURRENCE_MAX_INTERVAL} }.`,
+    }
+  }
+  const rec = raw as Record<string, unknown>
+  for (const key of Object.keys(rec)) {
+    if (key !== 'frequency' && key !== 'interval') {
+      return {
+        ok: false,
+        error: `Unexpected field "${key}" in recurrence; only "frequency" and "interval" are allowed.`,
+      }
+    }
+  }
+  if (!isValidBotCardRecurrenceFrequency(rec.frequency)) {
+    return {
+      ok: false,
+      error: `Invalid recurrence frequency "${String(rec.frequency)}". Expected one of: ${BOT_CARD_RECURRENCE_FREQUENCIES.join(', ')}.`,
+    }
+  }
+  const interval = rec.interval
+  if (
+    typeof interval !== 'number' ||
+    !Number.isFinite(interval) ||
+    !Number.isInteger(interval) ||
+    interval < BOT_CARD_RECURRENCE_MIN_INTERVAL ||
+    interval > BOT_CARD_RECURRENCE_MAX_INTERVAL
+  ) {
+    return {
+      ok: false,
+      error: `recurrence.interval must be an integer between ${BOT_CARD_RECURRENCE_MIN_INTERVAL} and ${BOT_CARD_RECURRENCE_MAX_INTERVAL}.`,
+    }
+  }
+  return { ok: true, value: { frequency: rec.frequency, interval } }
+}
+
+/**
+ * Validate a reminder offset array: rejects `null`, non-arrays, non-integers,
+ * negative or `> 43200` minute offsets, and `> BOT_CARD_MAX_REMINDERS` (5)
+ * unique offsets. Deduplicates and sorts ascending.
+ */
+export function validateCardReminders(raw: unknown): BotCardValidationResult<number[]> {
+  if (raw === undefined) {
+    return { ok: true, value: [] }
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: `reminders must be an array of up to ${BOT_CARD_MAX_REMINDERS} integer minute offsets (${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES}..${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES}).`,
+    }
+  }
+  const seen = new Set<number>()
+  const out: number[] = []
+  for (const entry of raw) {
+    if (
+      typeof entry !== 'number' ||
+      !Number.isFinite(entry) ||
+      !Number.isInteger(entry) ||
+      entry < BOT_CARD_REMINDER_MIN_OFFSET_MINUTES ||
+      entry > BOT_CARD_REMINDER_MAX_OFFSET_MINUTES
+    ) {
+      return {
+        ok: false,
+        error: `Each reminder offset must be an integer between ${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES} and ${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES} minutes.`,
+      }
+    }
+    if (seen.has(entry)) continue
+    seen.add(entry)
+    out.push(entry)
+    if (out.length > BOT_CARD_MAX_REMINDERS) {
+      return {
+        ok: false,
+        error: `A card may have at most ${BOT_CARD_MAX_REMINDERS} reminders.`,
+      }
+    }
+  }
+  out.sort((a, b) => a - b)
+  return { ok: true, value: out }
+}
+
+export function areCardRecurrencesEqual(
+  a: BotCardRecurrence | null | undefined,
+  b: BotCardRecurrence | null | undefined,
+): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return a.frequency === b.frequency && a.interval === b.interval
+}
+
+export function areCardRemindersEqual(
+  a: readonly number[] | undefined,
+  b: readonly number[] | undefined,
+): boolean {
+  const listA = a ?? []
+  const listB = b ?? []
+  if (listA.length !== listB.length) return false
+  for (let i = 0; i < listA.length; i++) {
+    if (listA[i] !== listB[i]) return false
+  }
+  return true
+}
+
+/**
+ * Derive display badge status for a card's due date:
+ * - `null` when `dueAt === null`
+ * - `'complete'` when `dueComplete === true`
+ * - `'overdue'` when `dueAt < nowMs` while incomplete
+ * - `'due-soon'` when `dueAt - nowMs <= 24h` while incomplete
+ * - `'future'` otherwise
+ */
+export function deriveCardDueStatus(
+  dueAt: number | null,
+  dueComplete: boolean,
+  nowMs = Date.now(),
+): BotCardDueStatus | null {
+  if (dueAt === null || !Number.isFinite(dueAt)) return null
+  if (dueComplete) return 'complete'
+  if (dueAt < nowMs) return 'overdue'
+  if (dueAt - nowMs <= BOT_CARD_DUE_SOON_WINDOW_MS) return 'due-soon'
+  return 'future'
+}
+
+/** Format a structured recurrence rule into concise human-readable text. */
+export function formatCardRecurrenceLabel(recurrence: BotCardRecurrence | null | undefined): string {
+  if (!recurrence) return 'Does not repeat'
+  const { frequency, interval } = recurrence
+  if (interval === 1) {
+    switch (frequency) {
+      case 'daily':
+        return 'Daily'
+      case 'weekly':
+        return 'Weekly'
+      case 'monthly':
+        return 'Monthly'
+      case 'yearly':
+        return 'Yearly'
+    }
+  }
+  const unit =
+    frequency === 'daily'
+      ? 'days'
+      : frequency === 'weekly'
+        ? 'weeks'
+        : frequency === 'monthly'
+          ? 'months'
+          : 'years'
+  return `Every ${interval} ${unit}`
+}
+
+/** Format a minute offset into a concise human-readable reminder label. */
+export function formatCardReminderOffsetLabel(offsetMinutes: number): string {
+  if (offsetMinutes === 0) return 'At due time'
+  if (offsetMinutes % 10_080 === 0) {
+    const weeks = offsetMinutes / 10_080
+    return weeks === 1 ? '1 week before' : `${weeks} weeks before`
+  }
+  if (offsetMinutes % 1_440 === 0) {
+    const days = offsetMinutes / 1_440
+    return days === 1 ? '1 day before' : `${days} days before`
+  }
+  if (offsetMinutes % 60 === 0) {
+    const hours = offsetMinutes / 60
+    return hours === 1 ? '1 hour before' : `${hours} hours before`
+  }
+  return offsetMinutes === 1 ? '1 minute before' : `${offsetMinutes} minutes before`
 }
 
 /** Immutable append-only event types persisted in `bot_team_card_events`. */
@@ -615,6 +834,16 @@ export interface CardCreatedPayload {
   /** Resolved `{ id, name, color }` snapshots on post-v40 events, or legacy free-form strings on pre-v40 events. */
   labels: Array<BotTeamCardLabelSnapshot | string>
   assignees: StoredCardAssigneeSnapshot[]
+  /** Post-v43 optional UTC due timestamp (absent/null on pre-v43 legacy events). */
+  dueAt?: number | null
+  /** Post-v43 optional completion flag (defaults to false). */
+  dueComplete?: boolean
+  /** Post-v43 optional structured recurrence rule (defaults to null). */
+  recurrence?: BotCardRecurrence | null
+  /** Post-v43 optional wall-clock anchor epoch ms for recurring advancement. */
+  dueAnchorAt?: number | null
+  /** Post-v43 optional sorted unique reminder minute offsets (defaults to []). */
+  reminders?: number[]
   rank: number
   anchor?: BotCardMoveAnchor
   rebalancedRanks?: Record<string, number>
@@ -636,6 +865,12 @@ export type CardUpdatedLabelsChange =
       new: string[]
     }
 
+export interface CardRecurrenceCompletedInfo {
+  completedDueAt: number
+  nextDueAt: number
+  recurrence: BotCardRecurrence
+}
+
 export interface CardUpdatedPayload {
   changes: {
     title?: BotCardFieldDiff<string>
@@ -645,6 +880,12 @@ export interface CardUpdatedPayload {
       added: StoredCardAssigneeSnapshot[]
       removed: StoredCardAssigneeSnapshot[]
     }
+    dueAt?: BotCardFieldDiff<number | null>
+    dueComplete?: BotCardFieldDiff<boolean>
+    recurrence?: BotCardFieldDiff<BotCardRecurrence | null>
+    dueAnchorAt?: BotCardFieldDiff<number | null>
+    reminders?: BotCardFieldDiff<number[]>
+    recurrenceCompleted?: CardRecurrenceCompletedInfo
   }
 }
 
@@ -789,6 +1030,11 @@ export interface BotTeamCardRecord {
   rank: number
   title: string
   description: string
+  dueAt: number | null
+  dueComplete: boolean
+  recurrence: BotCardRecurrence | null
+  dueAnchorAt: number | null
+  reminders: number[]
   archived: boolean
   version: number
   createdAt: number
@@ -1151,6 +1397,22 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
             if (state.cards[id]) state.cards[id].rank = newRank
           }
         }
+        const createdDueAt =
+          typeof ev.payload.dueAt === 'number' && Number.isFinite(ev.payload.dueAt)
+            ? ev.payload.dueAt
+            : null
+        const createdRecurrenceCheck =
+          ev.payload.recurrence !== undefined
+            ? validateCardRecurrence(ev.payload.recurrence)
+            : { ok: true as const, value: null }
+        const createdRemindersCheck =
+          ev.payload.reminders !== undefined
+            ? validateCardReminders(ev.payload.reminders)
+            : { ok: true as const, value: [] }
+        const createdAnchorAt =
+          typeof ev.payload.dueAnchorAt === 'number' && Number.isFinite(ev.payload.dueAnchorAt)
+            ? ev.payload.dueAnchorAt
+            : createdDueAt
         state.cards[cardId] = {
           id: cardId,
           teamId: ev.teamId,
@@ -1159,6 +1421,11 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
           rank: ev.payload.rank,
           title: ev.payload.title,
           description: ev.payload.description,
+          dueAt: createdDueAt,
+          dueComplete: ev.payload.dueComplete === true && createdDueAt !== null,
+          recurrence: createdDueAt !== null && createdRecurrenceCheck.ok ? createdRecurrenceCheck.value : null,
+          dueAnchorAt: createdDueAt !== null ? createdAnchorAt : null,
+          reminders: createdDueAt !== null && createdRemindersCheck.ok ? createdRemindersCheck.value : [],
           archived: false,
           version: 1,
           createdAt: ev.at,
@@ -1220,6 +1487,39 @@ export function replayTeamCardEvents(events: readonly BotTeamCardEvent[]): Repla
           }
           kept.sort((a, b) => a.assignedAt - b.assignedAt || compareBinaryString(a.botId, b.botId))
           state.assignees[card.id] = kept
+        }
+        if (ev.payload.changes.dueAt !== undefined) {
+          card.dueAt =
+            typeof ev.payload.changes.dueAt.new === 'number' &&
+            Number.isFinite(ev.payload.changes.dueAt.new)
+              ? ev.payload.changes.dueAt.new
+              : null
+        }
+        if (ev.payload.changes.dueComplete !== undefined) {
+          card.dueComplete = ev.payload.changes.dueComplete.new === true
+        }
+        if (ev.payload.changes.recurrence !== undefined) {
+          const recCheck = validateCardRecurrence(ev.payload.changes.recurrence.new)
+          card.recurrence = recCheck.ok ? recCheck.value : null
+        }
+        if (ev.payload.changes.dueAnchorAt !== undefined) {
+          card.dueAnchorAt =
+            typeof ev.payload.changes.dueAnchorAt.new === 'number' &&
+            Number.isFinite(ev.payload.changes.dueAnchorAt.new)
+              ? ev.payload.changes.dueAnchorAt.new
+              : null
+        } else if (ev.payload.changes.dueAt !== undefined && !ev.payload.changes.recurrenceCompleted) {
+          card.dueAnchorAt = card.dueAt
+        }
+        if (ev.payload.changes.reminders !== undefined) {
+          const remCheck = validateCardReminders(ev.payload.changes.reminders.new)
+          card.reminders = remCheck.ok ? remCheck.value : []
+        }
+        if (card.dueAt === null) {
+          card.dueComplete = false
+          card.recurrence = null
+          card.dueAnchorAt = null
+          card.reminders = []
         }
         card.version += 1
         card.updatedAt = ev.at
@@ -1602,6 +1902,12 @@ export interface BotTeamCardSummary {
   assignees: ProjectedTeamCardAssignee[]
   watchers: ProjectedTeamCardWatcher[]
   isWatching: boolean
+  dueAt: number | null
+  dueComplete: boolean
+  dueStatus: BotCardDueStatus | null
+  recurrence: BotCardRecurrence | null
+  reminders: number[]
+  nextReminderAt: number | null
   commentCount: number
   archived: boolean
   version: number
@@ -1667,6 +1973,12 @@ export interface BotTeamCardDetail {
   assignees: ProjectedTeamCardAssignee[]
   watchers: ProjectedTeamCardWatcher[]
   isWatching: boolean
+  dueAt: number | null
+  dueComplete: boolean
+  dueStatus: BotCardDueStatus | null
+  recurrence: BotCardRecurrence | null
+  reminders: number[]
+  nextReminderAt: number | null
   comments: BotTeamCardCommentView[]
   commentCount: number
   archived: boolean
@@ -1820,6 +2132,14 @@ export interface CreateTeamCardInput {
   labels?: string[]
   /** Canonical bot IDs or `@handles` (resolved to active team member canonical IDs). */
   assigneeBotIds?: string[]
+  /** Optional due timestamp: UTC epoch ms, ISO-8601 with offset/`Z`, profile-local `YYYY-MM-DDTHH:mm(:ss)`, or `null`. */
+  dueAt?: string | number | null
+  /** Optional completion flag (requires non-null `dueAt`). */
+  dueComplete?: boolean
+  /** Optional structured recurrence rule (requires non-null `dueAt`). */
+  recurrence?: BotCardRecurrence | null
+  /** Optional up to 5 reminder minute offsets `0..43200` (requires non-null `dueAt`). */
+  reminders?: number[]
   beforeId?: string | null
   afterId?: string | null
   position?: 'start' | 'end' | null
@@ -1837,6 +2157,14 @@ export interface UpdateTeamCardInput {
   assigneeBotIds?: string[]
   addAssigneeBotIds?: string[]
   removeAssigneeBotIds?: string[]
+  /** Set due timestamp (ISO-8601, profile-local `YYYY-MM-DDTHH:mm(:ss)`, or UTC epoch ms), or `null` to clear all scheduling fields. */
+  dueAt?: string | number | null
+  /** Toggle completion; setting `true` on a recurring card atomically advances `dueAt` and resets `dueComplete: false`. */
+  dueComplete?: boolean
+  /** Set or clear (`null`) structured recurrence rule (requires non-null `dueAt`). */
+  recurrence?: BotCardRecurrence | null
+  /** Replacement array of up to 5 reminder minute offsets `0..43200` (`[]` clears; `undefined` leaves untouched; requires non-null `dueAt`). */
+  reminders?: number[]
   expectedVersion?: number
 }
 
@@ -1902,6 +2230,7 @@ export function formatTeamCardEventSummary(
   options?: {
     columnNameById?: ReadonlyMap<string, string>
     currentNameById?: ReadonlyMap<string, string>
+    timezone?: string
   },
 ): string {
   const colLabel = (id: string | null | undefined): string => {
@@ -1912,6 +2241,12 @@ export function formatTeamCardEventSummary(
     const map = options?.currentNameById ?? new Map<string, string>()
     const proj = projectTeamCardAssignee(botId, snapshot, map)
     return proj.deleted ? `${proj.displayName} (deleted)` : proj.mention
+  }
+  const formatDueTs = (ts: number | null | undefined): string => {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) return 'none'
+    return options?.timezone
+      ? formatLocalDateTimeWithZone(ts, safeRoutineTimezone(options.timezone))
+      : new Date(ts).toISOString()
   }
 
   switch (ev.type) {
@@ -1994,6 +2329,46 @@ export function formatTeamCardEventSummary(
           parts.push(`unassigned ${removed.map((a) => memberLabel(a.botId, a.nameAtAssign)).join(', ')}`)
         }
       }
+      if (ev.payload.changes.recurrenceCompleted) {
+        const rc = ev.payload.changes.recurrenceCompleted
+        parts.push(
+          `completed recurring due (${formatDueTs(rc.completedDueAt)}) and advanced to ${formatDueTs(rc.nextDueAt)} (${formatCardRecurrenceLabel(rc.recurrence)})`,
+        )
+      } else {
+        if (ev.payload.changes.dueAt) {
+          const { old: oldDue, new: newDue } = ev.payload.changes.dueAt
+          if (oldDue === null && newDue !== null) {
+            parts.push(`set due date to ${formatDueTs(newDue)}`)
+          } else if (oldDue !== null && newDue === null) {
+            parts.push(`cleared due date (was ${formatDueTs(oldDue)})`)
+          } else {
+            parts.push(`changed due date from ${formatDueTs(oldDue)} to ${formatDueTs(newDue)}`)
+          }
+        }
+        if (ev.payload.changes.dueComplete) {
+          parts.push(ev.payload.changes.dueComplete.new ? 'marked due complete' : 'marked due incomplete')
+        }
+      }
+      if (ev.payload.changes.recurrence) {
+        const { old: oldRec, new: newRec } = ev.payload.changes.recurrence
+        if (!oldRec && newRec) {
+          parts.push(`set recurrence to ${formatCardRecurrenceLabel(newRec)}`)
+        } else if (oldRec && !newRec) {
+          parts.push(`cleared recurrence (was ${formatCardRecurrenceLabel(oldRec)})`)
+        } else {
+          parts.push(
+            `changed recurrence from ${formatCardRecurrenceLabel(oldRec)} to ${formatCardRecurrenceLabel(newRec)}`,
+          )
+        }
+      }
+      if (ev.payload.changes.reminders) {
+        const { old: oldRem, new: newRem } = ev.payload.changes.reminders
+        if (newRem.length === 0) {
+          parts.push(`cleared reminders (was ${oldRem.map(formatCardReminderOffsetLabel).join(', ')})`)
+        } else {
+          parts.push(`set reminders to ${newRem.map(formatCardReminderOffsetLabel).join(', ')}`)
+        }
+      }
       return parts.length > 0 ? parts.join('; ') : 'Updated card'
     }
     case 'card.moved':
@@ -2056,14 +2431,29 @@ export interface CardDetailEditDraft {
   description: string
   labelIds: string[]
   assigneeBotIds: string[]
+  dueLocalInput: string
+  dueComplete: boolean
+  recurrenceFrequency: '' | BotCardRecurrenceFrequency
+  recurrenceInterval: string
+  reminders: number[]
 }
 
-export function cardDetailToEditDraft(detail: BotTeamCardDetail): CardDetailEditDraft {
+export function cardDetailToEditDraft(
+  detail: BotTeamCardDetail,
+  timezone?: string,
+): CardDetailEditDraft {
+  const tz = safeRoutineTimezone(timezone)
   return {
     title: detail.title,
     description: detail.description,
     labelIds: detail.labels.map((l) => l.id),
     assigneeBotIds: detail.assignees.map((a) => a.botId),
+    dueLocalInput:
+      detail.dueAt !== null ? formatLocalDateTimeInputValue(detail.dueAt, tz) : '',
+    dueComplete: detail.dueComplete,
+    recurrenceFrequency: detail.recurrence?.frequency ?? '',
+    recurrenceInterval: String(detail.recurrence?.interval ?? 1),
+    reminders: [...detail.reminders],
   }
 }
 
@@ -2081,8 +2471,10 @@ export interface ReconcileCardDetailRefreshResult {
  * - When `editing` is true, updates `cardDetail` (for comments/activity metadata),
  *   prunes any live-deleted board label IDs from `currentDraft.labelIds` when
  *   `validBoardLabelIds` is provided, and strictly preserves unsaved `title`,
- *   `description`, `assigneeBotIds`, and the edit session's original `editBaseVersion`
- *   so saving still detects concurrent version conflicts!
+ *   `description`, `assigneeBotIds`, scheduling fields (`dueLocalInput`,
+ *   `dueComplete`, `recurrenceFrequency`, `recurrenceInterval`, `reminders`),
+ *   and the edit session's original `editBaseVersion` so saving still detects
+ *   concurrent version conflicts!
  */
 export function reconcileCardDetailRefresh(input: {
   incoming: BotTeamCardDetail
@@ -2090,11 +2482,12 @@ export function reconcileCardDetailRefresh(input: {
   currentDraft: CardDetailEditDraft
   editBaseVersion: number | null
   validBoardLabelIds?: ReadonlySet<string>
+  timezone?: string
 }): ReconcileCardDetailRefreshResult {
   if (!input.editing) {
     return {
       cardDetail: input.incoming,
-      draft: cardDetailToEditDraft(input.incoming),
+      draft: cardDetailToEditDraft(input.incoming, input.timezone),
       editBaseVersion: null,
       remoteChangedWhileEditing: false,
     }
@@ -2144,8 +2537,10 @@ export type BotTeamCardNotificationReason = (typeof BOT_TEAM_CARD_NOTIFICATION_R
 
 export type BotTeamCardNotificationStatus = 'pending' | 'delivered' | 'dropped'
 
+export type BotTeamCardWakeEventType = BotTeamCardEventType | 'card.reminder'
+
 export interface BotTeamCardWakeActorSnapshot {
-  kind: BotTeamCardActorKind
+  kind: BotTeamCardActorKind | 'system'
   botId: string | null
   displayName: string
   mention: string | null
@@ -2168,8 +2563,21 @@ export interface BotTeamCardWakeSnapshot {
   columnName: string
   labels: BotTeamCardLabelSnapshot[]
   assignees: BotTeamCardWakeAssigneeSnapshot[]
+  dueAt?: number | null
+  dueComplete?: boolean
+  recurrence?: BotCardRecurrence | null
   archived: boolean
   version: number
+}
+
+export interface BotTeamCardWakeReminderDetail {
+  occurrenceDueAt: number
+  offsetMinutes: number
+  fireAt: number
+  missed: boolean
+  dueFormatted: string
+  timezone: string
+  recurrence: BotCardRecurrence | null
 }
 
 export interface BotTeamCardWakeChangeDetail {
@@ -2188,6 +2596,11 @@ export interface BotTeamCardWakeChangeDetail {
     added: BotTeamCardWakeAssigneeSnapshot[]
     removed: BotTeamCardWakeAssigneeSnapshot[]
   }
+  dueDiff?: BotCardFieldDiff<number | null>
+  dueCompleteDiff?: BotCardFieldDiff<boolean>
+  recurrenceDiff?: BotCardFieldDiff<BotCardRecurrence | null>
+  remindersDiff?: BotCardFieldDiff<number[]>
+  recurrenceCompleted?: CardRecurrenceCompletedInfo
   move?: {
     fromColumnId: string
     fromColumnName: string
@@ -2201,6 +2614,7 @@ export interface BotTeamCardWakeChangeDetail {
     mentions?: BotTeamCardWakeAssigneeSnapshot[]
     mentionAll?: boolean
   }
+  reminder?: BotTeamCardWakeReminderDetail
 }
 
 /**
@@ -2208,7 +2622,7 @@ export interface BotTeamCardWakeChangeDetail {
  * and coalesced inside `BotInboxItem.teamCardWatchEvents`.
  */
 export interface BotTeamCardWakeItem {
-  /** Deterministic per-(team, recipient) dedupe key (e.g. `evt:<teamEventSeq>`). */
+  /** Deterministic per-(team, recipient) dedupe key (e.g. `evt:<teamEventSeq>` or `rem:<cardId>:<dueAt>:<offset>`). */
   sourceKey: string
   teamId: string
   boardId: string
@@ -2218,7 +2632,7 @@ export interface BotTeamCardWakeItem {
   cardId: string
   cardTitle: string
   teamEventSeq: number | null
-  eventType: BotTeamCardEventType
+  eventType: BotTeamCardWakeEventType
   reasons: BotTeamCardNotificationReason[]
   at: number
   actor: BotTeamCardWakeActorSnapshot
@@ -2239,7 +2653,7 @@ export interface BotTeamCardNotificationRecord {
   recipientBotId: string
   sourceKey: string
   teamEventSeq: number | null
-  eventType: BotTeamCardEventType
+  eventType: BotTeamCardWakeEventType
   reasons: BotTeamCardNotificationReason[]
   payload: BotTeamCardWakeItem
   chain: MessageChainMeta | null
@@ -2249,6 +2663,43 @@ export interface BotTeamCardNotificationRecord {
   inboxMessageId: string | null
   createdAt: number
   deliveredAt: number | null
+}
+
+/** Durable scheduled reminder occurrence row persisted in `bot_team_card_reminders`. */
+export interface BotTeamCardReminderOccurrenceRecord {
+  id: number
+  teamId: string
+  boardId: string
+  cardId: string
+  occurrenceDueAt: number
+  offsetMinutes: number
+  fireAt: number
+  status: 'pending' | 'fired' | 'cancelled'
+  missed: boolean
+  createdAt: number
+  updatedAt: number
+  firedAt: number | null
+}
+
+/** Owner-targeted card reminder notification emitted when a due reminder fires. */
+export interface TeamCardOwnerReminderNotification {
+  notificationId: string
+  teamId: string
+  teamName: string
+  boardId: string
+  boardName: string
+  columnId: string
+  columnName: string
+  cardId: string
+  cardTitle: string
+  occurrenceDueAt: number
+  offsetMinutes: number
+  fireAt: number
+  firedAt: number
+  missed: boolean
+  dueFormatted: string
+  timezone: string
+  recurrence: BotCardRecurrence | null
 }
 
 /** Default per-field preview cap for description diffs & comments inside a wake item. */
@@ -2365,6 +2816,7 @@ function truncateSingleLine(text: string, maxChars: number): string {
 }
 
 function formatWakeActor(actor: BotTeamCardWakeActorSnapshot): string {
+  if (actor.kind === 'system') return actor.displayName || 'Scheduled reminder'
   if (actor.kind === 'user') return actor.displayName || 'You'
   if (actor.deleted) return `${actor.displayName} (deleted)`
   return actor.mention ? `${actor.mention} (${actor.displayName})` : actor.displayName
@@ -2398,10 +2850,13 @@ export function getHighestCardNotificationReason(
 
 export interface TeamCardWakeSalienceMeta {
   highestReason: BotTeamCardNotificationReason
-  inboxKind: 'team-card-mention' | 'team-card-watch'
-  originSource: typeof TEAM_CARD_MENTION_ORIGIN_SOURCE | typeof TEAM_CARD_WATCH_ORIGIN_SOURCE
-  causeKind: 'team_card_mention' | 'team_card_watch'
-  triggerKind: 'team_card_mention' | 'team_card_watch'
+  inboxKind: 'team-card-mention' | 'team-card-reminder' | 'team-card-watch'
+  originSource:
+    | typeof TEAM_CARD_MENTION_ORIGIN_SOURCE
+    | typeof TEAM_CARD_REMINDER_ORIGIN_SOURCE
+    | typeof TEAM_CARD_WATCH_ORIGIN_SOURCE
+  causeKind: 'team_card_mention' | 'team_card_reminder' | 'team_card_watch'
+  triggerKind: 'team_card_mention' | 'team_card_reminder' | 'team_card_watch'
 }
 
 /**
@@ -2422,6 +2877,15 @@ export function resolveTeamCardWakeMeta(
       triggerKind: 'team_card_mention',
     }
   }
+  if (highestReason === 'reminder') {
+    return {
+      highestReason,
+      inboxKind: 'team-card-reminder',
+      originSource: TEAM_CARD_REMINDER_ORIGIN_SOURCE,
+      causeKind: 'team_card_reminder',
+      triggerKind: 'team_card_reminder',
+    }
+  }
   return {
     highestReason,
     inboxKind: 'team-card-watch',
@@ -2433,7 +2897,12 @@ export function resolveTeamCardWakeMeta(
 
 export function formatTeamCardWakeOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
   const meta = resolveTeamCardWakeMeta(items)
-  const prefix = meta.highestReason === 'mention' ? 'Card mention' : 'Card watch'
+  const prefix =
+    meta.highestReason === 'mention'
+      ? 'Card mention'
+      : meta.highestReason === 'reminder'
+        ? 'Card reminder'
+        : 'Card watch'
   if (items.length === 0) return prefix
   const uniqueCards = new Set(items.map((i) => i.cardId))
   if (items.length === 1) {
@@ -2441,9 +2910,11 @@ export function formatTeamCardWakeOriginLabel(items: readonly BotTeamCardWakeIte
   }
   if (uniqueCards.size === 1) {
     const title = truncateSingleLine(items[items.length - 1].cardTitle || items[0].cardId, 48)
-    return `${prefix}: ${title} (${items.length} updates)`
+    const noun = meta.highestReason === 'reminder' && items.every((i) => i.reasons.includes('reminder')) ? 'reminders' : 'updates'
+    return `${prefix}: ${title} (${items.length} ${noun})`
   }
-  return `${prefix} (${items.length} updates across ${uniqueCards.size} cards)`
+  const noun = meta.highestReason === 'reminder' && items.every((i) => i.reasons.includes('reminder')) ? 'reminders' : 'updates'
+  return `${prefix} (${items.length} ${noun} across ${uniqueCards.size} cards)`
 }
 
 export function formatTeamCardWatchOriginLabel(items: readonly BotTeamCardWakeItem[]): string {
@@ -2473,8 +2944,23 @@ function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
   } else {
     lines.push('- Assignees: none')
   }
+  if (item.card.dueAt !== undefined && item.card.dueAt !== null) {
+    const recText = item.card.recurrence ? `, repeats ${formatCardRecurrenceLabel(item.card.recurrence)}` : ''
+    const compText = item.card.dueComplete ? ', complete' : ''
+    lines.push(`- Due: ${new Date(item.card.dueAt).toISOString()}${compText}${recText}`)
+  }
   lines.push(`- Summary: ${sanitizeTeamCardWakeText(item.change.summary)}`)
 
+  if (item.change.reminder) {
+    const rem = item.change.reminder
+    const missedBadge = rem.missed ? ' [LATE / MISSED REMINDER — delivered after offline/startup reconciliation]' : ''
+    lines.push(
+      `- Reminder: ${formatCardReminderOffsetLabel(rem.offsetMinutes)} for due ${rem.dueFormatted} (UTC ${new Date(rem.occurrenceDueAt).toISOString()}, scheduled fire ${new Date(rem.fireAt).toISOString()})${missedBadge}`,
+    )
+    if (rem.recurrence) {
+      lines.push(`- Recurrence: ${formatCardRecurrenceLabel(rem.recurrence)}`)
+    }
+  }
   if (item.change.titleDiff) {
     lines.push(
       `- Title diff: "${truncateSingleLine(item.change.titleDiff.old, 120)}" -> "${truncateSingleLine(item.change.titleDiff.new, 120)}"`,
@@ -2513,6 +2999,39 @@ function formatSingleCardWakeBlock(item: BotTeamCardWakeItem): {
       )
     }
   }
+  if (item.change.recurrenceCompleted) {
+    const rc = item.change.recurrenceCompleted
+    lines.push(
+      `- Recurring completion: completed due ${new Date(rc.completedDueAt).toISOString()} -> advanced to ${new Date(rc.nextDueAt).toISOString()} (${formatCardRecurrenceLabel(rc.recurrence)})`,
+    )
+  } else {
+    if (item.change.dueDiff) {
+      const oldStr = item.change.dueDiff.old !== null ? new Date(item.change.dueDiff.old).toISOString() : 'none'
+      const newStr = item.change.dueDiff.new !== null ? new Date(item.change.dueDiff.new).toISOString() : 'none'
+      lines.push(`- Due date diff: ${oldStr} -> ${newStr}`)
+    }
+    if (item.change.dueCompleteDiff) {
+      lines.push(
+        `- Due complete diff: ${item.change.dueCompleteDiff.old ? 'complete' : 'incomplete'} -> ${item.change.dueCompleteDiff.new ? 'complete' : 'incomplete'}`,
+      )
+    }
+  }
+  if (item.change.recurrenceDiff) {
+    lines.push(
+      `- Recurrence diff: ${formatCardRecurrenceLabel(item.change.recurrenceDiff.old)} -> ${formatCardRecurrenceLabel(item.change.recurrenceDiff.new)}`,
+    )
+  }
+  if (item.change.remindersDiff) {
+    const oldRem =
+      item.change.remindersDiff.old.length > 0
+        ? item.change.remindersDiff.old.map(formatCardReminderOffsetLabel).join(', ')
+        : 'none'
+    const newRem =
+      item.change.remindersDiff.new.length > 0
+        ? item.change.remindersDiff.new.map(formatCardReminderOffsetLabel).join(', ')
+        : 'none'
+    lines.push(`- Reminders diff: ${oldRem} -> ${newRem}`)
+  }
   if (item.change.move) {
     lines.push(
       `- Move: "${truncateSingleLine(item.change.move.fromColumnName, 80)}" [\`${item.change.move.fromColumnId}\`] -> "${truncateSingleLine(item.change.move.toColumnName, 80)}" [\`${item.change.move.toColumnId}\`]`,
@@ -2544,8 +3063,8 @@ const TRUNCATION_POINTER_NOTE =
   '\n\n[truncated — call `get_team_card` or `get_team_card_history` to inspect full card details and history]'
 
 /**
- * Format one or more coalesced Team Card watcher/mention notifications in ascending
- * sequence/creation order into a bounded wake prompt (≤ `MAX_TEAM_CARD_WAKE_CHARS`).
+ * Format one or more coalesced Team Card watcher/mention/reminder notifications in
+ * ascending sequence/creation order into a bounded wake prompt (≤ `MAX_TEAM_CARD_WAKE_CHARS`).
  */
 export function formatTeamCardWatchWakeMessage(
   items: readonly BotTeamCardWakeItem[],
@@ -2567,23 +3086,32 @@ export function formatTeamCardWatchWakeMessage(
     const { lines, truncatedDetails } = formatSingleCardWakeBlock(item)
     anyTruncatedDetails = truncatedDetails
     const hasMention = item.reasons.includes('mention')
+    const hasReminder = item.reasons.includes('reminder')
     const hasWatch = item.reasons.includes('watch')
+    const lateTag = item.change.reminder?.missed ? ' (LATE / MISSED)' : ''
     const singleHeader = hasMention
       ? hasWatch
         ? `You were mentioned in a comment on watched team card "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
         : `You were mentioned in a comment on team card "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
-      : `Watched team card updated: "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
+      : hasReminder
+        ? `Scheduled card reminder${lateTag} for team card "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
+        : `Watched team card updated: "${truncateSingleLine(item.card.title, 120)}" [\`${item.cardId}\`] (team \`${item.teamId}\`).`
     raw = [singleHeader, '', ...lines].join('\n')
   } else {
     const uniqueCards = new Set(ordered.map((i) => i.cardId))
     const hasMention = wakeMeta.highestReason === 'mention'
+    const hasReminder = wakeMeta.highestReason === 'reminder'
     const header = hasMention
       ? uniqueCards.size === 1
         ? `${ordered.length} team card updates (including comment mention) on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
         : `${ordered.length} team card updates (including comment mentions) across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
-      : uniqueCards.size === 1
-        ? `${ordered.length} watched card updates on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
-        : `${ordered.length} watched team card updates across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
+      : hasReminder
+        ? uniqueCards.size === 1
+          ? `${ordered.length} team card notifications (including due reminder) on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
+          : `${ordered.length} team card notifications (including due reminders) across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
+        : uniqueCards.size === 1
+          ? `${ordered.length} watched card updates on "${truncateSingleLine(ordered[ordered.length - 1].card.title, 120)}" [\`${ordered[0].cardId}\`] (team \`${ordered[0].teamId}\`):`
+          : `${ordered.length} watched team card updates across ${uniqueCards.size} cards (team \`${ordered[0].teamId}\`):`
 
     const sections = ordered.map((item, idx) => {
       const { lines, truncatedDetails } = formatSingleCardWakeBlock(item)

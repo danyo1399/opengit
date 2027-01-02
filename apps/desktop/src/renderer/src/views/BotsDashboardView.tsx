@@ -1366,6 +1366,7 @@ export function BotsDashboardView() {
               <option value="cli_agent_watch">CLI agent watch</option>
               <option value="team_card_watch">Team card watch</option>
               <option value="team_card_mention">Team card mention</option>
+              <option value="team_card_reminder">Team card reminder</option>
               <option value="system">System</option>
             </select>
           </label>
@@ -1387,6 +1388,7 @@ export function BotsDashboardView() {
               <option value="cli_agent_watch">CLI agent watch</option>
               <option value="team_card_watch">Team card watch</option>
               <option value="team_card_mention">Team card mention</option>
+              <option value="team_card_reminder">Team card reminder</option>
               <option value="queued_followup">Queued follow-up</option>
               <option value="system">System</option>
             </select>

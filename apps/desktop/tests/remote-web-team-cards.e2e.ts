@@ -4,6 +4,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
+import {
+  DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
+  normalizeNotificationCategorySettings,
+  type NotificationCategorySettings,
+} from '../src/shared/notifications'
 import { createBotsApi } from '../src/main/bots'
 import { BotToolRegistry, defaultBotProfileIdentity } from '../src/main/botToolRegistry'
 import { createEventBus } from '../src/main/events'
@@ -76,6 +81,9 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
         unread: 0,
       })
 
+      let storedNotifCategories: NotificationCategorySettings = {
+        ...DEFAULT_NOTIFICATION_CATEGORY_SETTINGS,
+      }
       const rw = createRemoteWebServer({
         dataDir: () => dataDir,
         bots: botsMgr.api,
@@ -85,6 +93,11 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
         allowEphemeralPort: true,
         getTheme: () => 'dark',
         getProfileName: () => 'Remote Cards Test',
+        getNotificationCategories: () => storedNotifCategories,
+        updateNotificationCategories: async (patch) => {
+          storedNotifCategories = normalizeNotificationCategorySettings(patch, storedNotifCategories)
+          return storedNotifCategories
+        },
       })
       cleanups.push(() => rw.close())
       const { apiKey } = await rw.api.generateApiKey()
@@ -632,7 +645,99 @@ describe('Remote Web Team Cards / Boards E2E (issue #240)', () => {
       await botsMgr.api.update('sub-worker-rw', { name: 'RW Worker' })
       await rwMentionDialog.getByTestId('card-detail-close-btn').click()
 
+      // 5h. Card due dates, recurring cadences, reminders, completion/advance, live SSE sync, and Remote Web push preference (#248)
+      const invalidRemindersRest = await restCall(
+        'PATCH',
+        `/api/bots/${leader.id}/cards/${syncCardId}`,
+        { reminders: [10] },
+      )
+      expect(invalidRemindersRest.status).toBe(400)
+
+      const fmtLocalInput = (ms: number) => {
+        const d = new Date(ms)
+        const pad = (n: number) => String(n).padStart(2, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+      }
+      const rwFutureDueMs = Date.now() + 48 * 60 * 60_000
+      const rwOverdueDueMs = Date.now() - 24 * 60 * 60_000
+
+      await page
+        .getByTestId('boards-card')
+        .filter({ hasText: 'Verify SSE live sync' })
+        .getByTestId('boards-card-open-btn')
+        .click()
+      const rwSchedDialog = page.getByTestId('card-detail-dialog')
+      await rwSchedDialog.waitFor()
+      await rwSchedDialog.getByTestId('card-detail-edit-btn').click()
+
+      await rwSchedDialog.getByTestId('card-edit-due-input').fill(fmtLocalInput(rwFutureDueMs))
+      await rwSchedDialog.getByTestId('card-edit-recurrence-frequency').selectOption('weekly')
+      await rwSchedDialog.getByTestId('card-edit-reminder-preset').selectOption('60')
+      await rwSchedDialog.getByTestId('card-edit-reminder-add-preset-btn').click()
+      await rwSchedDialog.getByTestId('card-edit-reminder-custom-input').fill('5')
+      await rwSchedDialog.getByTestId('card-edit-reminder-add-custom-btn').click()
+      await expect.poll(async () => await rwSchedDialog.getByTestId('card-edit-reminder-chip').count()).toBe(2)
+      await rwSchedDialog.getByTestId('card-edit-save-btn').click()
+
+      await rwSchedDialog.getByTestId('card-detail-due-badge').waitFor()
+      expect(await rwSchedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status')).toBe('future')
+      await rwSchedDialog.getByTestId('card-detail-recurrence').filter({ hasText: 'Weekly' }).waitFor()
+      await rwSchedDialog.getByTestId('card-detail-reminders').filter({ hasText: '5 minutes before' }).waitFor()
+      await rwSchedDialog.getByTestId('card-detail-reminders').filter({ hasText: '1 hour before' }).waitFor()
+      await rwSchedDialog.getByTestId('card-detail-next-reminder').waitFor()
+
+      // Complete & advance recurring card
+      const rwDueBefore = await rwSchedDialog.getByTestId('card-detail-due-badge').textContent()
+      await rwSchedDialog.getByTestId('card-due-complete-toggle').click()
+      await expect
+        .poll(async () => await rwSchedDialog.getByTestId('card-detail-due-badge').textContent())
+        .not.toBe(rwDueBefore)
+      expect(await rwSchedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status')).toBe('future')
+
+      await rwSchedDialog.getByTestId('card-tab-history').click()
+      await rwSchedDialog.getByTestId('card-history-item').filter({ hasText: /completed recurring due/i }).waitFor()
+
+      // Live SSE sync: backend clears recurrence & sets overdue dueAt -> badge transitions to overdue live!
+      await botsMgr.api.updateTeamCard(leader.id, syncCardId!, {
+        recurrence: null,
+        dueAt: rwOverdueDueMs,
+      })
+      await expect
+        .poll(async () => await rwSchedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status'))
+        .toBe('overdue')
+
+      // Mark complete -> badge transitions to complete on dialog and card face
+      await rwSchedDialog.getByTestId('card-due-complete-toggle').click()
+      await expect
+        .poll(async () => await rwSchedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status'))
+        .toBe('complete')
+      await rwSchedDialog.getByTestId('card-detail-close-btn').click()
+
+      expect(
+        await page
+          .getByTestId('boards-card')
+          .filter({ hasText: 'Verify SSE live sync' })
+          .getByTestId('card-due-badge')
+          .getAttribute('data-due-status'),
+      ).toBe('complete')
+
       expect(await page.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
+
+      // Open PushNotificationSheet from Remote Web and toggle profile-wide cardReminders preference
+      await page.getByTestId('boards-back-btn').click()
+      await page.getByTestId('bot-menu').click()
+      await page.getByTestId('bot-menu-push').click()
+      const pushSheet = page.getByTestId('remote-push-sheet')
+      await pushSheet.waitFor()
+      const cardRemToggle = pushSheet.getByTestId('remote-push-card-reminders-toggle')
+      await cardRemToggle.waitFor()
+      expect(await cardRemToggle.isChecked()).toBe(true)
+      await cardRemToggle.uncheck()
+      await expect.poll(() => storedNotifCategories.cardReminders).toBe(false)
+      await cardRemToggle.check()
+      await expect.poll(() => storedNotifCategories.cardReminders).toBe(true)
+      expect(await pushSheet.locator('[style]').count()).toBe(0)
+      await pushSheet.getByTestId('remote-push-close').click()
 
       // 6. Verify Boards sub-view is omitted for sub-bots (navigate directly to sub-bot)
       await page.goto(`${status.url!}/b/sub-worker-rw`, { waitUntil: 'domcontentloaded' })

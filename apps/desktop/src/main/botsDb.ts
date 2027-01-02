@@ -434,7 +434,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 42
+export const BOTS_SCHEMA_VERSION = 43
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -4413,6 +4413,66 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
           `ALTER TABLE bot_team_card_comments ADD COLUMN mention_all INTEGER NOT NULL DEFAULT 0;`,
         )
       }
+    },
+  },
+  {
+    version: 43,
+    description:
+      'Add card due date, completion, recurrence, and reminder columns plus durable reminder occurrences and delivery dedupe tables',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_team_cards', 'due_at')) {
+        db.exec('ALTER TABLE bot_team_cards ADD COLUMN due_at INTEGER;')
+      }
+      if (!hasColumn(db, 'bot_team_cards', 'due_complete')) {
+        db.exec('ALTER TABLE bot_team_cards ADD COLUMN due_complete INTEGER NOT NULL DEFAULT 0;')
+      }
+      if (!hasColumn(db, 'bot_team_cards', 'recurrence_json')) {
+        db.exec('ALTER TABLE bot_team_cards ADD COLUMN recurrence_json TEXT;')
+      }
+      if (!hasColumn(db, 'bot_team_cards', 'due_anchor_at')) {
+        db.exec('ALTER TABLE bot_team_cards ADD COLUMN due_anchor_at INTEGER;')
+      }
+      if (!hasColumn(db, 'bot_team_cards', 'reminders_json')) {
+        db.exec(`ALTER TABLE bot_team_cards ADD COLUMN reminders_json TEXT NOT NULL DEFAULT '[]';`)
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_team_cards_due
+          ON bot_team_cards(team_id, archived, due_complete, due_at) WHERE due_at IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_reminders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          team_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          board_id TEXT NOT NULL REFERENCES bot_team_boards(id) ON DELETE CASCADE,
+          card_id TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          occurrence_due_at INTEGER NOT NULL,
+          offset_minutes INTEGER NOT NULL,
+          fire_at INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          missed INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          fired_at INTEGER,
+          UNIQUE (card_id, occurrence_due_at, offset_minutes)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_reminders_pending_fire
+          ON bot_team_card_reminders(status, fire_at ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_reminders_card
+          ON bot_team_card_reminders(team_id, card_id, status);
+
+        CREATE TABLE IF NOT EXISTS bot_team_card_reminder_deliveries (
+          team_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          card_id TEXT NOT NULL REFERENCES bot_team_cards(id) ON DELETE CASCADE,
+          occurrence_due_at INTEGER NOT NULL,
+          offset_minutes INTEGER NOT NULL,
+          recipient_kind TEXT NOT NULL CHECK (recipient_kind IN ('bot', 'user')),
+          recipient_id TEXT NOT NULL,
+          missed INTEGER NOT NULL DEFAULT 0,
+          delivered_at INTEGER NOT NULL,
+          PRIMARY KEY (card_id, occurrence_due_at, offset_minutes, recipient_kind, recipient_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_team_card_reminder_deliveries_team_card
+          ON bot_team_card_reminder_deliveries(team_id, card_id);
+      `)
     },
   },
 ]

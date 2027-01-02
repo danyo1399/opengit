@@ -156,6 +156,7 @@ describe('Preferences › Notifications architecture', () => {
         notificationCategories: {
           userInitiated: false,
           botNotifications: true,
+          cardReminders: true,
           routineSuccess: true,
           automatedCompletions: false,
         },

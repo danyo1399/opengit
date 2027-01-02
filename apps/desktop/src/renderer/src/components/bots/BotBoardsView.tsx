@@ -21,6 +21,8 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Bell,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -32,6 +34,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Repeat,
   Search,
   Tag,
   Trash2,
@@ -40,14 +43,23 @@ import {
 } from 'lucide-react'
 import {
   BOT_CARD_COLORS,
+  BOT_CARD_MAX_REMINDERS,
+  BOT_CARD_RECURRENCE_FREQUENCIES,
+  BOT_CARD_RECURRENCE_MAX_INTERVAL,
+  BOT_CARD_REMINDER_MAX_OFFSET_MINUTES,
+  BOT_CARD_REMINDER_PRESETS,
   cardDetailToEditDraft,
+  deriveCardDueStatus,
   formatBotMessageTime,
+  formatCardRecurrenceLabel,
+  formatCardReminderOffsetLabel,
   pickDefaultBoardLabelColor,
   projectTeamCardMention,
   projectTeamMessageText,
   reconcileCardDetailRefresh,
   resolveVerticalCardMoveAnchor,
   type BotCardColorToken,
+  type BotCardRecurrenceFrequency,
   type BotSummary,
   type BotTeamBoardColumnView,
   type BotTeamBoardDetail,
@@ -60,7 +72,13 @@ import {
   type ProjectedTeamCardMention,
   type ProjectedTeamCardWatcher,
 } from '@shared/bots'
+import {
+  formatLocalDateTime,
+  formatLocalDateTimeWithZone,
+  safeRoutineTimezone,
+} from '@shared/routines'
 import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -173,10 +191,64 @@ function CommentMentionChip({ mention }: { mention: ProjectedTeamCardMention }) 
   )
 }
 
+function DueBadge({
+  card,
+  timezone,
+  detailed = false,
+}: {
+  card: Pick<BotTeamCardSummary, 'dueAt' | 'dueComplete' | 'dueStatus' | 'recurrence' | 'reminders'>
+  timezone: string
+  detailed?: boolean
+}) {
+  if (card.dueAt === null) return null
+  const status = card.dueStatus ?? deriveCardDueStatus(card.dueAt, card.dueComplete) ?? 'future'
+  const dueText = detailed
+    ? formatLocalDateTimeWithZone(card.dueAt, timezone)
+    : formatLocalDateTime(card.dueAt, timezone)
+  const statusTitle =
+    status === 'complete'
+      ? 'Due complete'
+      : status === 'overdue'
+        ? 'Overdue'
+        : status === 'due-soon'
+          ? 'Due within 24 hours'
+          : 'Upcoming due date'
+  const recTitle = card.recurrence ? ` · ${formatCardRecurrenceLabel(card.recurrence)}` : ''
+  const remTitle =
+    card.reminders.length > 0
+      ? ` · ${card.reminders.length} reminder${card.reminders.length === 1 ? '' : 's'}`
+      : ''
+  return (
+    <span
+      className={cx('og-cards-due-badge', `og-cards-due-badge--${status}`)}
+      data-testid={detailed ? 'card-detail-due-badge' : 'card-due-badge'}
+      data-due-status={status}
+      data-recurring={card.recurrence ? 'true' : 'false'}
+      title={`${statusTitle}: ${formatLocalDateTimeWithZone(card.dueAt, timezone)}${recTitle}${remTitle}`}
+    >
+      {status === 'complete' ? (
+        <CheckCircle2 className="og-cards-icon-xs" aria-hidden />
+      ) : (
+        <Clock className="og-cards-icon-xs" aria-hidden />
+      )}
+      <span>{dueText}</span>
+      {card.recurrence && <Repeat className="og-cards-icon-xs" aria-hidden />}
+      {!detailed && card.reminders.length > 0 && (
+        <span className="og-cards-due-badge__rem">
+          <Bell className="og-cards-icon-xs" aria-hidden />
+          <span>{card.reminders.length}</span>
+        </span>
+      )}
+    </span>
+  )
+}
+
 export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => void }) {
   const allBots = useBots((state) => state.bots)
   const degraded = useBots((state) => Boolean(state.degraded))
   const cardsRevision = useBots((state) => state.teamCardsRevisionByTeam[bot.id] ?? 0)
+  const userTimezone = useApp((state) => state.settings.userContext.timezone)
+  const timezone = safeRoutineTimezone(userTimezone)
 
   const teamMembers = useMemo(
     () =>
@@ -246,6 +318,13 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
   const [cardDescDraft, setCardDescDraft] = useState('')
   const [cardLabelIdsDraft, setCardLabelIdsDraft] = useState<string[]>([])
   const [cardAssigneesDraft, setCardAssigneesDraft] = useState<string[]>([])
+  const [cardDueLocalDraft, setCardDueLocalDraft] = useState('')
+  const [cardDueCompleteDraft, setCardDueCompleteDraft] = useState(false)
+  const [cardRecurrenceFreqDraft, setCardRecurrenceFreqDraft] = useState<'' | BotCardRecurrenceFrequency>('')
+  const [cardRecurrenceIntervalDraft, setCardRecurrenceIntervalDraft] = useState('1')
+  const [cardRemindersDraft, setCardRemindersDraft] = useState<number[]>([])
+  const [reminderPresetDraft, setReminderPresetDraft] = useState<number>(10)
+  const [reminderCustomDraft, setReminderCustomDraft] = useState('')
   const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null)
   const [remoteChangedWhileEditing, setRemoteChangedWhileEditing] = useState(false)
   const [cardSaving, setCardSaving] = useState(false)
@@ -276,12 +355,22 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     description: cardDescDraft,
     labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
+    dueLocalInput: cardDueLocalDraft,
+    dueComplete: cardDueCompleteDraft,
+    recurrenceFrequency: cardRecurrenceFreqDraft,
+    recurrenceInterval: cardRecurrenceIntervalDraft,
+    reminders: cardRemindersDraft,
   })
   cardDraftRef.current = {
     title: cardTitleDraft,
     description: cardDescDraft,
     labelIds: cardLabelIdsDraft,
     assigneeBotIds: cardAssigneesDraft,
+    dueLocalInput: cardDueLocalDraft,
+    dueComplete: cardDueCompleteDraft,
+    recurrenceFrequency: cardRecurrenceFreqDraft,
+    recurrenceInterval: cardRecurrenceIntervalDraft,
+    reminders: cardRemindersDraft,
   }
   const lastHandledCardsRevisionRef = useRef(cardsRevision)
 
@@ -346,6 +435,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
           currentDraft: cardDraftRef.current,
           editBaseVersion: editBaseVersionRef.current,
           validBoardLabelIds,
+          timezone,
         })
         setCardDetail(reconciled.cardDetail)
         if (!opts?.isLiveRefresh || !cardEditingRef.current) {
@@ -353,6 +443,11 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
           setCardDescDraft(reconciled.draft.description)
           setCardLabelIdsDraft(reconciled.draft.labelIds)
           setCardAssigneesDraft(reconciled.draft.assigneeBotIds)
+          setCardDueLocalDraft(reconciled.draft.dueLocalInput)
+          setCardDueCompleteDraft(reconciled.draft.dueComplete)
+          setCardRecurrenceFreqDraft(reconciled.draft.recurrenceFrequency)
+          setCardRecurrenceIntervalDraft(reconciled.draft.recurrenceInterval)
+          setCardRemindersDraft(reconciled.draft.reminders)
         } else {
           // Prune live-deleted board label IDs even while editing without clobbering other unsaved fields.
           setCardLabelIdsDraft(reconciled.draft.labelIds)
@@ -372,7 +467,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
         setCardLoading(false)
       }
     },
-    [bot.id],
+    [bot.id, timezone],
   )
 
   const loadBoardsAndSelectedRef = useRef(loadBoardsAndSelected)
@@ -874,6 +969,58 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
     }
   }
 
+  const addReminderOffsetToDraft = (offsetMinutes: number) => {
+    if (
+      !Number.isInteger(offsetMinutes) ||
+      offsetMinutes < 0 ||
+      offsetMinutes > BOT_CARD_REMINDER_MAX_OFFSET_MINUTES
+    ) {
+      toast(
+        'error',
+        `Reminder offset must be an integer between 0 and ${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES} minutes.`,
+      )
+      return
+    }
+    setCardRemindersDraft((prev) => {
+      if (prev.includes(offsetMinutes)) return prev
+      if (prev.length >= BOT_CARD_MAX_REMINDERS) {
+        toast('error', `A card may have at most ${BOT_CARD_MAX_REMINDERS} reminders.`)
+        return prev
+      }
+      return [...prev, offsetMinutes].sort((a, b) => a - b)
+    })
+  }
+
+  const removeReminderOffsetFromDraft = (offsetMinutes: number) => {
+    setCardRemindersDraft((prev) => prev.filter((item) => item !== offsetMinutes))
+  }
+
+  const handleToggleDueComplete = async (detail: BotTeamCardDetail) => {
+    if (degraded || cardSaving || detail.dueAt === null) return
+    setCardSaving(true)
+    try {
+      const nextComplete = detail.recurrence ? true : !detail.dueComplete
+      const updated = await api.bots.updateTeamCard(bot.id, detail.id, {
+        dueComplete: nextComplete,
+        expectedVersion: detail.version,
+      })
+      setCardDetail(updated)
+      const syncedDraft = cardDetailToEditDraft(updated, timezone)
+      setCardDueLocalDraft(syncedDraft.dueLocalInput)
+      setCardDueCompleteDraft(syncedDraft.dueComplete)
+      setCardRecurrenceFreqDraft(syncedDraft.recurrenceFrequency)
+      setCardRecurrenceIntervalDraft(syncedDraft.recurrenceInterval)
+      setCardRemindersDraft(syncedDraft.reminders)
+      const hist = await api.bots.getTeamCardHistory(bot.id, updated.id, { limit: 50 })
+      setCardHistory(hist)
+      await loadBoardsAndSelected({ preferredBoardId: updated.boardId, silent: true })
+    } catch (err) {
+      toast('error', errorMessage(err))
+    } finally {
+      setCardSaving(false)
+    }
+  }
+
   const handleSaveCardEdits = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!cardDetail || cardSaving) return
@@ -882,21 +1029,52 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
       toast('error', 'Card title cannot be empty.')
       return
     }
+    const trimmedDue = cardDueLocalDraft.trim()
+    let recurrencePatch: { frequency: BotCardRecurrenceFrequency; interval: number } | null = null
+    if (trimmedDue && cardRecurrenceFreqDraft) {
+      const parsedInterval = Number.parseInt(cardRecurrenceIntervalDraft, 10)
+      if (
+        !Number.isInteger(parsedInterval) ||
+        parsedInterval < 1 ||
+        parsedInterval > BOT_CARD_RECURRENCE_MAX_INTERVAL
+      ) {
+        toast('error', `Recurrence interval must be an integer between 1 and ${BOT_CARD_RECURRENCE_MAX_INTERVAL}.`)
+        return
+      }
+      recurrencePatch = { frequency: cardRecurrenceFreqDraft, interval: parsedInterval }
+    }
+
     setCardSaving(true)
     try {
+      const schedulingPatch = trimmedDue
+        ? {
+            dueAt: trimmedDue,
+            dueComplete: recurrencePatch ? false : cardDueCompleteDraft,
+            recurrence: recurrencePatch,
+            reminders: cardRemindersDraft,
+          }
+        : {
+            dueAt: null,
+          }
       const updated = await api.bots.updateTeamCard(bot.id, cardDetail.id, {
         title: trimmedTitle,
         description: cardDescDraft,
         labelIds: cardLabelIdsDraft,
         assigneeBotIds: cardAssigneesDraft,
+        ...schedulingPatch,
         expectedVersion: editBaseVersion ?? cardDetail.version,
       })
       setCardDetail(updated)
-      const syncedDraft = cardDetailToEditDraft(updated)
+      const syncedDraft = cardDetailToEditDraft(updated, timezone)
       setCardTitleDraft(syncedDraft.title)
       setCardDescDraft(syncedDraft.description)
       setCardLabelIdsDraft(syncedDraft.labelIds)
       setCardAssigneesDraft(syncedDraft.assigneeBotIds)
+      setCardDueLocalDraft(syncedDraft.dueLocalInput)
+      setCardDueCompleteDraft(syncedDraft.dueComplete)
+      setCardRecurrenceFreqDraft(syncedDraft.recurrenceFrequency)
+      setCardRecurrenceIntervalDraft(syncedDraft.recurrenceInterval)
+      setCardRemindersDraft(syncedDraft.reminders)
       setCardEditing(false)
       setEditBaseVersion(null)
       setRemoteChangedWhileEditing(false)
@@ -1329,6 +1507,7 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                             )}
                             <div className="og-cards-card__title">{card.title}</div>
                             <div className="og-cards-card__meta">
+                              <DueBadge card={card} timezone={timezone} />
                               {card.hasDescription && (
                                 <span className="og-cards-meta-item" title="Has description">
                                   <AlignLeft className="og-cards-icon-xs" aria-hidden />
@@ -1744,11 +1923,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                     variant="default"
                     disabled={degraded}
                     onClick={() => {
-                      const draft = cardDetailToEditDraft(cardDetail)
+                      const draft = cardDetailToEditDraft(cardDetail, timezone)
                       setCardTitleDraft(draft.title)
                       setCardDescDraft(draft.description)
                       setCardLabelIdsDraft(draft.labelIds)
                       setCardAssigneesDraft(draft.assigneeBotIds)
+                      setCardDueLocalDraft(draft.dueLocalInput)
+                      setCardDueCompleteDraft(draft.dueComplete)
+                      setCardRecurrenceFreqDraft(draft.recurrenceFrequency)
+                      setCardRecurrenceIntervalDraft(draft.recurrenceInterval)
+                      setCardRemindersDraft(draft.reminders)
                       setEditBaseVersion(cardDetail.version)
                       setRemoteChangedWhileEditing(false)
                       setCardEditing(true)
@@ -1908,6 +2092,193 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                           ))}
                       </div>
                     </div>
+                    <div className="og-cards-field">
+                      <div className="og-cards-field__head">
+                        <span>Due date &amp; scheduling ({timezone})</span>
+                        {cardDueLocalDraft && (
+                          <button
+                            type="button"
+                            className="og-cards-link-btn"
+                            onClick={() => {
+                              setCardDueLocalDraft('')
+                              setCardDueCompleteDraft(false)
+                              setCardRecurrenceFreqDraft('')
+                              setCardRecurrenceIntervalDraft('1')
+                              setCardRemindersDraft([])
+                            }}
+                            data-testid="card-edit-due-clear-btn"
+                          >
+                            Clear due date
+                          </button>
+                        )}
+                      </div>
+                      <div className="og-cards-schedule-edit-grid">
+                        <input
+                          type="datetime-local"
+                          className="og-cards-input"
+                          aria-label="Due date and time"
+                          value={cardDueLocalDraft}
+                          onChange={(e) => {
+                            const nextVal = e.target.value
+                            setCardDueLocalDraft(nextVal)
+                            if (!nextVal.trim()) {
+                              setCardDueCompleteDraft(false)
+                              setCardRecurrenceFreqDraft('')
+                              setCardRecurrenceIntervalDraft('1')
+                              setCardRemindersDraft([])
+                            }
+                          }}
+                          data-testid="card-edit-due-input"
+                        />
+                        <label className="og-cards-assignee-option">
+                          <input
+                            type="checkbox"
+                            checked={cardDueCompleteDraft}
+                            disabled={!cardDueLocalDraft.trim() || Boolean(cardRecurrenceFreqDraft)}
+                            onChange={(e) => setCardDueCompleteDraft(e.target.checked)}
+                            data-testid="card-edit-due-complete-checkbox"
+                          />
+                          <span>Complete</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="og-cards-field">
+                      <span>Recurrence</span>
+                      <div className="og-cards-schedule-edit-grid">
+                        <select
+                          className="og-cards-select og-cards-select--sm"
+                          aria-label="Recurrence frequency"
+                          disabled={!cardDueLocalDraft.trim()}
+                          value={cardRecurrenceFreqDraft}
+                          onChange={(e) => {
+                            const val = e.target.value as '' | BotCardRecurrenceFrequency
+                            setCardRecurrenceFreqDraft(val)
+                            if (val) setCardDueCompleteDraft(false)
+                          }}
+                          data-testid="card-edit-recurrence-frequency"
+                        >
+                          <option value="">Does not repeat</option>
+                          {BOT_CARD_RECURRENCE_FREQUENCIES.map((freq) => (
+                            <option key={freq} value={freq}>
+                              {freq.charAt(0).toUpperCase() + freq.slice(1)}
+                            </option>
+                          ))}
+                        </select>
+                        {cardRecurrenceFreqDraft && (
+                          <label className="og-cards-recurrence-interval">
+                            <span>Every</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={BOT_CARD_RECURRENCE_MAX_INTERVAL}
+                              className="og-cards-input og-cards-input--narrow"
+                              aria-label="Recurrence interval"
+                              value={cardRecurrenceIntervalDraft}
+                              onChange={(e) => setCardRecurrenceIntervalDraft(e.target.value)}
+                              data-testid="card-edit-recurrence-interval"
+                            />
+                          </label>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="og-cards-field" data-testid="card-edit-reminders-editor">
+                      <span>
+                        Reminders ({cardRemindersDraft.length}/{BOT_CARD_MAX_REMINDERS})
+                      </span>
+                      {cardRemindersDraft.length > 0 && (
+                        <div className="og-cards-reminder-chips">
+                          {cardRemindersDraft.map((offset) => (
+                            <span
+                              key={offset}
+                              className="og-cards-reminder-chip"
+                              data-testid="card-edit-reminder-chip"
+                              data-offset-minutes={offset}
+                            >
+                              <Bell className="og-cards-icon-xs" aria-hidden />
+                              <span>{formatCardReminderOffsetLabel(offset)}</span>
+                              <button
+                                type="button"
+                                className="og-cards-clear-btn"
+                                aria-label={`Remove reminder ${formatCardReminderOffsetLabel(offset)}`}
+                                onClick={() => removeReminderOffsetFromDraft(offset)}
+                                data-testid={`card-edit-reminder-remove-${offset}`}
+                              >
+                                <X className="og-cards-icon-xs" aria-hidden />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="og-cards-reminder-controls">
+                        <select
+                          className="og-cards-select og-cards-select--sm"
+                          aria-label="Reminder preset"
+                          disabled={
+                            !cardDueLocalDraft.trim() ||
+                            cardRemindersDraft.length >= BOT_CARD_MAX_REMINDERS
+                          }
+                          value={String(reminderPresetDraft)}
+                          onChange={(e) => setReminderPresetDraft(Number(e.target.value))}
+                          data-testid="card-edit-reminder-preset"
+                        >
+                          {BOT_CARD_REMINDER_PRESETS.map((p) => (
+                            <option key={p.offsetMinutes} value={p.offsetMinutes}>
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          disabled={
+                            !cardDueLocalDraft.trim() ||
+                            cardRemindersDraft.length >= BOT_CARD_MAX_REMINDERS ||
+                            cardRemindersDraft.includes(reminderPresetDraft)
+                          }
+                          onClick={() => addReminderOffsetToDraft(reminderPresetDraft)}
+                          data-testid="card-edit-reminder-add-preset-btn"
+                        >
+                          Add reminder
+                        </Button>
+                        <input
+                          type="number"
+                          min={0}
+                          max={BOT_CARD_REMINDER_MAX_OFFSET_MINUTES}
+                          placeholder="Custom min"
+                          aria-label="Custom reminder offset in minutes"
+                          className="og-cards-input og-cards-input--narrow"
+                          disabled={
+                            !cardDueLocalDraft.trim() ||
+                            cardRemindersDraft.length >= BOT_CARD_MAX_REMINDERS
+                          }
+                          value={reminderCustomDraft}
+                          onChange={(e) => setReminderCustomDraft(e.target.value)}
+                          data-testid="card-edit-reminder-custom-input"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={
+                            !cardDueLocalDraft.trim() ||
+                            cardRemindersDraft.length >= BOT_CARD_MAX_REMINDERS ||
+                            !reminderCustomDraft.trim()
+                          }
+                          onClick={() => {
+                            const parsed = Number.parseInt(reminderCustomDraft.trim(), 10)
+                            addReminderOffsetToDraft(parsed)
+                            setReminderCustomDraft('')
+                          }}
+                          data-testid="card-edit-reminder-add-custom-btn"
+                        >
+                          Add min
+                        </Button>
+                      </div>
+                    </div>
+
                     <div className="og-cards-edit-actions">
                       <Button
                         type="submit"
@@ -1926,10 +2297,16 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                           setCardEditing(false)
                           setEditBaseVersion(null)
                           setRemoteChangedWhileEditing(false)
-                          setCardTitleDraft(cardDetail.title)
-                          setCardDescDraft(cardDetail.description)
-                          setCardLabelIdsDraft(cardDetail.labels.map((l) => l.id))
-                          setCardAssigneesDraft(cardDetail.assignees.map((a) => a.botId))
+                          const resetDraft = cardDetailToEditDraft(cardDetail, timezone)
+                          setCardTitleDraft(resetDraft.title)
+                          setCardDescDraft(resetDraft.description)
+                          setCardLabelIdsDraft(resetDraft.labelIds)
+                          setCardAssigneesDraft(resetDraft.assigneeBotIds)
+                          setCardDueLocalDraft(resetDraft.dueLocalInput)
+                          setCardDueCompleteDraft(resetDraft.dueComplete)
+                          setCardRecurrenceFreqDraft(resetDraft.recurrenceFrequency)
+                          setCardRecurrenceIntervalDraft(resetDraft.recurrenceInterval)
+                          setCardRemindersDraft(resetDraft.reminders)
                         }}
                       >
                         Cancel
@@ -2039,6 +2416,61 @@ export function BotBoardsView({ bot, onBack }: { bot: BotSummary; onBack: () => 
                             <AssigneePill key={a.botId} assignee={a} />
                           ))}
                         </div>
+                      )}
+                    </div>
+
+                    {/* Due date, completion toggle, recurrence & reminders */}
+                    <div className="og-cards-schedule-section" data-testid="card-detail-schedule">
+                      {cardDetail.dueAt !== null ? (
+                        <>
+                          <div className="og-cards-schedule-row">
+                            <Button
+                              size="sm"
+                              variant={cardDetail.dueComplete ? 'default' : 'primary'}
+                              disabled={degraded || cardSaving}
+                              onClick={() => void handleToggleDueComplete(cardDetail)}
+                              data-testid="card-due-complete-toggle"
+                            >
+                              <CheckCircle2 className="og-cards-icon-xs" aria-hidden />
+                              <span>
+                                {cardDetail.recurrence
+                                  ? 'Complete & advance'
+                                  : cardDetail.dueComplete
+                                    ? 'Mark incomplete'
+                                    : 'Mark complete'}
+                              </span>
+                            </Button>
+                            <DueBadge card={cardDetail} timezone={timezone} detailed />
+                            {cardDetail.recurrence && (
+                              <span
+                                className="og-cards-recurrence-pill"
+                                data-testid="card-detail-recurrence"
+                              >
+                                <Repeat className="og-cards-icon-xs" aria-hidden />
+                                <span>{formatCardRecurrenceLabel(cardDetail.recurrence)}</span>
+                              </span>
+                            )}
+                          </div>
+                          {cardDetail.reminders.length > 0 && (
+                            <div className="og-cards-reminders-row" data-testid="card-detail-reminders">
+                              <Bell className="og-cards-icon-xs" aria-hidden />
+                              <span>
+                                Reminders:{' '}
+                                {cardDetail.reminders.map(formatCardReminderOffsetLabel).join(', ')}
+                              </span>
+                              {cardDetail.nextReminderAt !== null && (
+                                <span
+                                  className="og-cards-muted"
+                                  data-testid="card-detail-next-reminder"
+                                >
+                                  (next: {formatLocalDateTimeWithZone(cardDetail.nextReminderAt, timezone)})
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <span className="og-cards-muted">No due date set</span>
                       )}
                     </div>
 

@@ -20,6 +20,8 @@ import {
   BOT_CARD_TITLE_MAX_CHARS,
   BOT_COLUMN_NAME_MAX_CHARS,
   BotTeamCardError,
+  areCardRecurrencesEqual,
+  deriveCardDueStatus,
   formatTeamCardEventSummary,
   projectTeamCardActor,
   projectTeamCardAssignee,
@@ -27,12 +29,15 @@ import {
   projectTeamCardWatcher,
   validateCardLabelIds,
   validateCardLabels,
+  validateCardRecurrence,
+  validateCardReminders,
   validateMarkdownBoundedText,
   validateOptionalColorToken,
   validateRequiredColorToken,
   validateSingleLineBoundedText,
   type AddTeamCardCommentInput,
   type BotCardColorToken,
+  type BotCardRecurrence,
   type BotTeamBoardColumnRecord,
   type BotTeamBoardColumnView,
   type BotTeamBoardDetail,
@@ -47,11 +52,13 @@ import {
   type BotTeamCardHistoryItem,
   type BotTeamCardHistoryPage,
   type BotTeamCardLabelSnapshot,
+  type BotTeamCardRecord,
   type BotTeamCardSummary,
   type BotTeamCardWatcherRecord,
   type BotTeamCardsListPage,
   type BotTeamCardsLiveEventPayload,
   type BotTeamBoardsListResult,
+  type CardRecurrenceCompletedInfo,
   type CreateTeamBoardInput,
   type CreateTeamCardInput,
   type CreateTeamColumnInput,
@@ -73,6 +80,8 @@ import {
   type UpdateTeamColumnInput,
   type UpdateTeamLabelInput,
 } from '../shared/botCards'
+import { safeRoutineTimezone } from '../shared/routines'
+import { computeNextRecurringDueAt, parseZonedDateTimeInput } from '../shared/zonedSchedule'
 import type { BotTurnLineage } from '../shared/botMetrics'
 import {
   matchBotCandidatesByRef,
@@ -106,8 +115,12 @@ export interface BotTeamCardsServiceOptions {
   getDb: () => BotsDb | null
   /** Optional clock override for deterministic tests. */
   now?: () => number
+  /** Active profile IANA timezone provider used for local due-date parsing and recurrence advancement. */
+  getTimezone?: () => string
   /** Optional live-event callback emitted after committed mutations. */
   onEvent?: (payload: BotTeamCardsLiveEventPayload) => void
+  /** Optional callback triggered after commit when card/board reminder schedules changed. */
+  onScheduleChanged?: () => void
   /** Optional live turn context lookup for bot callers (Pi & CLI MCP). */
   getBotTurnContext?: (botId: string) => BotTeamCardsTurnContext | null
   /** Optional budget-free chain/hop/cycle evaluator for bot-caused watcher notifications. */
@@ -215,6 +228,7 @@ export function createBotTeamCardsService(
   options: BotTeamCardsServiceOptions,
 ): BotTeamCardsService {
   const now = options.now ?? (() => Date.now())
+  const activeTimezone = (): string => safeRoutineTimezone(options.getTimezone?.())
 
   function requireDbForWrite(): BotsDb {
     const db = options.getDb()
@@ -370,26 +384,15 @@ export function createBotTeamCardsService(
   }
 
   function toCardSummary(
-    card: {
-      id: string
-      teamId: string
-      boardId: string
-      columnId: string
-      rank: number
-      title: string
-      description: string
-      archived: boolean
-      version: number
-      createdAt: number
-      updatedAt: number
-      archivedAt: number | null
-    },
+    card: BotTeamCardRecord,
     labels: BotTeamCardLabelSnapshot[],
     assignees: BotTeamCardAssigneeRecord[],
     watchers: BotTeamCardWatcherRecord[],
     commentCount: number,
+    nextReminderAt: number | null,
     currentNameById: ReadonlyMap<string, string>,
     viewerBotId: string | null,
+    nowMs: number,
   ): BotTeamCardSummary {
     const projectedWatchers = watchers.map((w) =>
       projectTeamCardWatcher(w.botId, w.nameAtWatch, currentNameById),
@@ -408,6 +411,12 @@ export function createBotTeamCardsService(
       ),
       watchers: projectedWatchers,
       isWatching: viewerBotId ? projectedWatchers.some((w) => w.botId === viewerBotId) : false,
+      dueAt: card.dueAt,
+      dueComplete: card.dueComplete,
+      dueStatus: deriveCardDueStatus(card.dueAt, card.dueComplete, nowMs),
+      recurrence: card.recurrence ? { ...card.recurrence } : null,
+      reminders: [...card.reminders],
+      nextReminderAt,
       commentCount,
       archived: card.archived,
       version: card.version,
@@ -439,6 +448,7 @@ export function createBotTeamCardsService(
     const archivedCards: BotTeamCardSummary[] = []
 
     const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
+    const nowMs = now()
     for (const row of allCards) {
       allCardCountByCol.set(
         row.card.columnId,
@@ -450,8 +460,10 @@ export function createBotTeamCardsService(
         row.assignees,
         row.watchers,
         row.commentCount,
+        row.nextReminderAt,
         ctx.currentNameById,
         viewerBotId,
+        nowMs,
       )
       if (row.card.archived) {
         archivedCards.push(summary)
@@ -497,10 +509,12 @@ export function createBotTeamCardsService(
     const assignees = ctx.db.teamCards.getCardAssignees(ctx.teamId, card.id)
     const watchers = ctx.db.teamCards.getCardWatchers(ctx.teamId, card.id)
     const comments = ctx.db.teamCards.listCardComments(ctx.teamId, card.id)
+    const nextReminderAt = ctx.db.teamCards.getCardNextReminderAt(ctx.teamId, card.id)
     const projectedWatchers = watchers.map((w) =>
       projectTeamCardWatcher(w.botId, w.nameAtWatch, ctx.currentNameById),
     )
     const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
+    const nowMs = now()
     return {
       id: card.id,
       teamId: card.teamId,
@@ -517,6 +531,12 @@ export function createBotTeamCardsService(
       ),
       watchers: projectedWatchers,
       isWatching: viewerBotId ? projectedWatchers.some((w) => w.botId === viewerBotId) : false,
+      dueAt: card.dueAt,
+      dueComplete: card.dueComplete,
+      dueStatus: deriveCardDueStatus(card.dueAt, card.dueComplete, nowMs),
+      recurrence: card.recurrence ? { ...card.recurrence } : null,
+      reminders: [...card.reminders],
+      nextReminderAt,
       comments: comments.map((c) => ({
         id: c.id,
         teamId: c.teamId,
@@ -742,6 +762,7 @@ export function createBotTeamCardsService(
       })
 
       const viewerBotId = ctx.actor.actorKind === 'bot' ? ctx.actor.actorBotId : null
+      const nowMs = now()
       return {
         teamId: ctx.teamId,
         cards: page.rows.map((r) =>
@@ -751,8 +772,10 @@ export function createBotTeamCardsService(
             r.assignees,
             r.watchers,
             r.commentCount,
+            r.nextReminderAt,
             ctx.currentNameById,
             viewerBotId,
+            nowMs,
           ),
         ),
         total: page.total,
@@ -808,6 +831,7 @@ export function createBotTeamCardsService(
         summary: formatTeamCardEventSummary(ev, {
           columnNameById,
           currentNameById: ctx.currentNameById,
+          timezone: activeTimezone(),
         }),
         at: ev.at,
       }))
@@ -896,6 +920,7 @@ export function createBotTeamCardsService(
       })
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
+        options.onScheduleChanged?.()
       }
       const refreshed = ctx.db.teamCards.getBoardWithCounts(ctx.teamId, trimmedId)
       if (!refreshed) {
@@ -923,6 +948,7 @@ export function createBotTeamCardsService(
       })
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
+        options.onScheduleChanged?.()
       }
       const refreshed = ctx.db.teamCards.getBoardWithCounts(ctx.teamId, trimmedId)
       if (!refreshed) {
@@ -1219,6 +1245,62 @@ export function createBotTeamCardsService(
 
       const assignees = resolveAssigneeListForCreate(input?.assigneeBotIds, ctx.teamMembers)
       const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const tz = activeTimezone()
+
+      let dueAt: number | null = null
+      if (input?.dueAt !== undefined && input.dueAt !== null) {
+        const parsedDue = parseZonedDateTimeInput(input.dueAt, tz, 'dueAt')
+        if (!parsedDue.ok) throw new BotTeamCardError('invalid_input', parsedDue.error)
+        dueAt = parsedDue.epochMs
+      }
+
+      let dueComplete = false
+      if (input?.dueComplete !== undefined) {
+        if (typeof input.dueComplete !== 'boolean') {
+          throw new BotTeamCardError('invalid_input', 'dueComplete must be a boolean.')
+        }
+        dueComplete = input.dueComplete
+      }
+
+      let recurrence: BotCardRecurrence | null = null
+      if (input?.recurrence !== undefined) {
+        const recCheck = validateCardRecurrence(input.recurrence)
+        if (!recCheck.ok) throw new BotTeamCardError('invalid_input', recCheck.error)
+        recurrence = recCheck.value
+      }
+
+      let reminders: number[] = []
+      if (input?.reminders !== undefined) {
+        const remCheck = validateCardReminders(input.reminders)
+        if (!remCheck.ok) throw new BotTeamCardError('invalid_input', remCheck.error)
+        reminders = remCheck.value
+      }
+
+      if (dueAt === null) {
+        if (dueComplete) {
+          throw new BotTeamCardError(
+            'invalid_input',
+            'dueComplete cannot be true without a non-null dueAt.',
+          )
+        }
+        if (recurrence !== null) {
+          throw new BotTeamCardError(
+            'invalid_input',
+            'recurrence requires a non-null dueAt.',
+          )
+        }
+        if (reminders.length > 0) {
+          throw new BotTeamCardError(
+            'invalid_input',
+            'reminders require a non-null dueAt.',
+          )
+        }
+      } else if (dueComplete && recurrence !== null) {
+        throw new BotTeamCardError(
+          'invalid_input',
+          'Cannot create a recurring card with dueComplete: true; create it incomplete and mark complete to advance.',
+        )
+      }
 
       const result = ctx.db.teamCards.createCard({
         teamId: ctx.teamId,
@@ -1230,6 +1312,11 @@ export function createBotTeamCardsService(
         labelIds,
         labelNames,
         assignees,
+        dueAt,
+        dueComplete,
+        recurrence,
+        dueAnchorAt: dueAt,
+        reminders,
         anchor: {
           beforeId: input?.beforeId,
           afterId: input?.afterId,
@@ -1239,6 +1326,9 @@ export function createBotTeamCardsService(
         at: now(),
       })
       emitLiveEvent(result.event)
+      if (dueAt !== null && reminders.length > 0) {
+        options.onScheduleChanged?.()
+      }
       return buildCardDetail(ctx, result.data.card.id)
     },
 
@@ -1413,6 +1503,169 @@ export function createBotTeamCardsService(
       }
 
       const expectedVersion = validateExpectedVersionParam(input?.expectedVersion)
+      const tz = activeTimezone()
+      const at = now()
+
+      const hasSchedulingInput =
+        input?.dueAt !== undefined ||
+        input?.dueComplete !== undefined ||
+        input?.recurrence !== undefined ||
+        input?.reminders !== undefined
+
+      let parsedDueAt: number | null | undefined = undefined
+      if (input?.dueAt !== undefined) {
+        if (input.dueAt === null) {
+          parsedDueAt = null
+        } else {
+          const parsed = parseZonedDateTimeInput(input.dueAt, tz, 'dueAt')
+          if (!parsed.ok) throw new BotTeamCardError('invalid_input', parsed.error)
+          parsedDueAt = parsed.epochMs
+        }
+      }
+
+      let parsedDueComplete: boolean | undefined = undefined
+      if (input?.dueComplete !== undefined) {
+        if (typeof input.dueComplete !== 'boolean') {
+          throw new BotTeamCardError('invalid_input', 'dueComplete must be a boolean.')
+        }
+        parsedDueComplete = input.dueComplete
+      }
+
+      let parsedRecurrence: BotCardRecurrence | null | undefined = undefined
+      if (input?.recurrence !== undefined) {
+        const recCheck = validateCardRecurrence(input.recurrence)
+        if (!recCheck.ok) throw new BotTeamCardError('invalid_input', recCheck.error)
+        parsedRecurrence = recCheck.value
+      }
+
+      let parsedReminders: number[] | undefined = undefined
+      if (input?.reminders !== undefined) {
+        const remCheck = validateCardReminders(input.reminders)
+        if (!remCheck.ok) throw new BotTeamCardError('invalid_input', remCheck.error)
+        parsedReminders = remCheck.value
+      }
+
+      let nextDueAt: number | null | undefined = undefined
+      let nextDueComplete: boolean | undefined = undefined
+      let nextRecurrence: BotCardRecurrence | null | undefined = undefined
+      let nextDueAnchorAt: number | null | undefined = undefined
+      let nextReminders: number[] | undefined = undefined
+      let recurrenceCompleted: CardRecurrenceCompletedInfo | undefined = undefined
+
+      if (hasSchedulingInput) {
+        if (parsedDueAt === null) {
+          if (parsedDueComplete === true) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              'Cannot set dueComplete: true while clearing dueAt.',
+            )
+          }
+          if (parsedRecurrence !== undefined && parsedRecurrence !== null) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              'Cannot set recurrence while clearing dueAt.',
+            )
+          }
+          if (parsedReminders !== undefined && parsedReminders.length > 0) {
+            throw new BotTeamCardError(
+              'invalid_input',
+              'Cannot set reminders while clearing dueAt.',
+            )
+          }
+          nextDueAt = null
+          nextDueComplete = false
+          nextRecurrence = null
+          nextDueAnchorAt = null
+          nextReminders = []
+        } else {
+          const effDueAt = parsedDueAt !== undefined ? parsedDueAt : existingCard.dueAt
+          const effRecurrence =
+            parsedRecurrence !== undefined ? parsedRecurrence : existingCard.recurrence
+          const effReminders =
+            parsedReminders !== undefined ? parsedReminders : existingCard.reminders
+          const effDueComplete =
+            parsedDueComplete !== undefined ? parsedDueComplete : existingCard.dueComplete
+
+          if (effDueAt === null) {
+            if (effDueComplete) {
+              throw new BotTeamCardError(
+                'invalid_input',
+                'dueComplete cannot be true without a non-null dueAt.',
+              )
+            }
+            if (effRecurrence !== null) {
+              throw new BotTeamCardError(
+                'invalid_input',
+                'recurrence requires a non-null dueAt.',
+              )
+            }
+            if (effReminders.length > 0) {
+              throw new BotTeamCardError(
+                'invalid_input',
+                'reminders require a non-null dueAt.',
+              )
+            }
+            nextDueAt = null
+            nextDueComplete = false
+            nextRecurrence = null
+            nextDueAnchorAt = null
+            nextReminders = []
+          } else {
+            const dueManuallyChanged = parsedDueAt !== undefined && parsedDueAt !== existingCard.dueAt
+            const recurrenceChanged =
+              parsedRecurrence !== undefined &&
+              !areCardRecurrencesEqual(existingCard.recurrence, effRecurrence)
+            const effAnchorAt =
+              dueManuallyChanged || recurrenceChanged
+                ? effDueAt
+                : (existingCard.dueAnchorAt ?? effDueAt)
+
+            if (effRecurrence !== null && effDueComplete) {
+              if (parsedDueComplete === true) {
+                // Completion-driven recurrence advancement: atomically advance dueAt past
+                // max(currentDueAt, completedAt), reset dueComplete: false, and keep wall-clock anchor!
+                let advancedDueAt: number
+                try {
+                  advancedDueAt = computeNextRecurringDueAt({
+                    currentDueAt: effDueAt,
+                    anchorAt: effAnchorAt,
+                    recurrence: effRecurrence,
+                    timezone: tz,
+                    completedAt: at,
+                  })
+                } catch (err) {
+                  throw new BotTeamCardError(
+                    'invalid_input',
+                    err instanceof Error ? err.message : 'Failed to advance recurring due date.',
+                  )
+                }
+                nextDueAt = advancedDueAt
+                nextDueComplete = false
+                nextRecurrence = effRecurrence
+                nextDueAnchorAt = effAnchorAt
+                nextReminders = effReminders
+                recurrenceCompleted = {
+                  completedDueAt: effDueAt,
+                  nextDueAt: advancedDueAt,
+                  recurrence: effRecurrence,
+                }
+              } else {
+                throw new BotTeamCardError(
+                  'invalid_input',
+                  'Cannot add recurrence to an already-completed card; set dueComplete: false first.',
+                )
+              }
+            } else {
+              nextDueAt = effDueAt
+              nextDueComplete = effDueComplete
+              nextRecurrence = effRecurrence
+              nextDueAnchorAt = effAnchorAt
+              nextReminders = effReminders
+            }
+          }
+        }
+      }
+
       const result = ctx.db.teamCards.updateCard({
         teamId: ctx.teamId,
         cardId: trimmedId,
@@ -1422,13 +1675,24 @@ export function createBotTeamCardsService(
         labelIds,
         labelNames,
         nextAssignees,
+        nextDueAt,
+        nextDueComplete,
+        nextRecurrence,
+        nextDueAnchorAt,
+        nextReminders,
+        recurrenceCompleted,
+        schedulingChanged: hasSchedulingInput,
+        timezone: tz,
         expectedVersion,
         notificationContext: buildNotificationContext(ctx),
-        at: now(),
+        at,
       })
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
         dispatchPostCommitNotifications(result)
+        if (hasSchedulingInput) {
+          options.onScheduleChanged?.()
+        }
       }
       return buildCardDetail(ctx, trimmedId)
     },
@@ -1494,6 +1758,7 @@ export function createBotTeamCardsService(
       if (!('unchanged' in result)) {
         emitLiveEvent(result.event)
         dispatchPostCommitNotifications(result)
+        options.onScheduleChanged?.()
       }
       return buildCardDetail(ctx, trimmedId)
     },

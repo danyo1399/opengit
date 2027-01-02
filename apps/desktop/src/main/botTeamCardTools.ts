@@ -21,10 +21,19 @@ import {
   BOT_CARD_LIST_MAX_LIMIT,
   BOT_CARD_MAX_ASSIGNEES,
   BOT_CARD_MAX_LABELS,
+  BOT_CARD_MAX_REMINDERS,
+  BOT_CARD_RECURRENCE_FREQUENCIES,
+  BOT_CARD_RECURRENCE_MAX_INTERVAL,
+  BOT_CARD_RECURRENCE_MIN_INTERVAL,
+  BOT_CARD_REMINDER_MAX_OFFSET_MINUTES,
+  BOT_CARD_REMINDER_MIN_OFFSET_MINUTES,
   BOT_CARD_TITLE_MAX_CHARS,
   BOT_COLUMN_NAME_MAX_CHARS,
   BotTeamCardError,
+  formatCardRecurrenceLabel,
+  formatCardReminderOffsetLabel,
   type BotCardColorToken,
+  type BotCardRecurrence,
   type BotTeamBoardDetail,
   type BotTeamBoardSummary,
   type BotTeamCardDetail,
@@ -109,6 +118,12 @@ function formatCardSummaryLine(card: BotTeamCardSummary): string {
       `${card.watchers.length} watcher${card.watchers.length === 1 ? '' : 's'}${card.isWatching ? ' (watching)' : ''}`,
     )
   }
+  if (card.dueAt !== null) {
+    const dueStr = new Date(card.dueAt).toISOString()
+    const statusStr = card.dueStatus ? ` (${card.dueStatus})` : ''
+    const recStr = card.recurrence ? `, ${formatCardRecurrenceLabel(card.recurrence)}` : ''
+    parts.push(`due: ${dueStr}${statusStr}${recStr}`)
+  }
   if (card.commentCount > 0) {
     parts.push(`${card.commentCount} comment${card.commentCount === 1 ? '' : 's'}`)
   }
@@ -185,6 +200,22 @@ function formatCardDetailText(card: BotTeamCardDetail): string {
     lines.push(
       `Watchers (${card.watchers.length}${card.isWatching ? ', you are watching' : ''}): ${card.watchers.map((w) => `${formatWatcherChip(w)} [${w.botId}]`).join(', ')}`,
     )
+  }
+  if (card.dueAt !== null) {
+    const statusTag = card.dueStatus ? ` [${card.dueStatus}]` : ''
+    lines.push(`Due: ${new Date(card.dueAt).toISOString()}${statusTag}`)
+    if (card.recurrence) {
+      lines.push(`Recurrence: ${formatCardRecurrenceLabel(card.recurrence)}`)
+    }
+    if (card.reminders.length > 0) {
+      const nextStr =
+        card.nextReminderAt !== null
+          ? ` (next: ${new Date(card.nextReminderAt).toISOString()})`
+          : ''
+      lines.push(
+        `Reminders: ${card.reminders.map(formatCardReminderOffsetLabel).join(', ')}${nextStr}`,
+      )
+    }
   }
   if (card.description) {
     lines.push('', 'Description:', card.description)
@@ -1155,7 +1186,7 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     workflowEligible: false,
     promptSnippet: 'Create a card in an active board column',
     description:
-      `Create a card in an active column of a board in your team’s Cards app. Title ≤${BOT_CARD_TITLE_MAX_CHARS} chars, Markdown description ≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes, up to ${BOT_CARD_MAX_LABELS} board labels via canonical labelIds (or legacy labels names matching existing board labels; never auto-created, cannot supply both), up to ${BOT_CARD_MAX_ASSIGNEES} active team-member assignees (canonical botId or @<slug>). Optional relative anchor (beforeId / afterId / position) and expectedVersion (column version).`,
+      `Create a card in an active column of a board in your team’s Cards app. Title ≤${BOT_CARD_TITLE_MAX_CHARS} chars, Markdown description ≤${BOT_CARD_DESCRIPTION_MAX_BYTES} bytes, up to ${BOT_CARD_MAX_LABELS} board labels via canonical labelIds (or legacy labels names matching existing board labels; never auto-created, cannot supply both), up to ${BOT_CARD_MAX_ASSIGNEES} active team-member assignees (canonical botId or @<slug>), and optional scheduling (dueAt as ISO-8601 with offset/Z or profile-local YYYY-MM-DDTHH:mm[:ss], dueComplete, structured recurrence {frequency, interval 1..${BOT_CARD_RECURRENCE_MAX_INTERVAL}}, and up to ${BOT_CARD_MAX_REMINDERS} reminder offsets ${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES}..${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES} min; recurrence/reminders/dueComplete:true require non-null dueAt). Optional relative anchor (beforeId / afterId / position) and expectedVersion (column version).`,
     parameters: {
       type: 'object',
       properties: {
@@ -1180,6 +1211,41 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           type: 'array',
           items: { type: 'string' },
           description: `Optional active team-member botIds or @<slug> handles (≤${BOT_CARD_MAX_ASSIGNEES}).`,
+        },
+        dueAt: {
+          type: ['string', 'number', 'null'],
+          description:
+            'Optional due date/time: ISO-8601 timestamp with offset/Z, profile-local YYYY-MM-DDTHH:mm[:ss], UTC epoch ms, or null.',
+        },
+        dueComplete: {
+          type: 'boolean',
+          description: 'Optional due completion flag (requires non-null dueAt; cannot be true when recurrence is set).',
+        },
+        recurrence: {
+          type: ['object', 'null'],
+          properties: {
+            frequency: {
+              type: 'string',
+              enum: [...BOT_CARD_RECURRENCE_FREQUENCIES],
+            },
+            interval: {
+              type: 'integer',
+              minimum: BOT_CARD_RECURRENCE_MIN_INTERVAL,
+              maximum: BOT_CARD_RECURRENCE_MAX_INTERVAL,
+            },
+          },
+          required: ['frequency', 'interval'],
+          additionalProperties: false,
+          description: `Optional recurring cadence { frequency, interval (${BOT_CARD_RECURRENCE_MIN_INTERVAL}..${BOT_CARD_RECURRENCE_MAX_INTERVAL}) } or null (requires non-null dueAt).`,
+        },
+        reminders: {
+          type: 'array',
+          items: {
+            type: 'integer',
+            minimum: BOT_CARD_REMINDER_MIN_OFFSET_MINUTES,
+            maximum: BOT_CARD_REMINDER_MAX_OFFSET_MINUTES,
+          },
+          description: `Optional up to ${BOT_CARD_MAX_REMINDERS} reminder offsets in minutes before due (${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES}..${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES}; requires non-null dueAt).`,
         },
         beforeId: { type: 'string', description: 'Optional sibling card ID to place before.' },
         afterId: { type: 'string', description: 'Optional sibling card ID to place after.' },
@@ -1211,6 +1277,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           'labelIds',
           'labels',
           'assigneeBotIds',
+          'dueAt',
+          'dueComplete',
+          'recurrence',
+          'reminders',
           'beforeId',
           'afterId',
           'position',
@@ -1224,6 +1294,12 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           labelIds: passOptionalStringArray(p, 'labelIds'),
           labels: passOptionalStringArray(p, 'labels'),
           assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
+          ...(p.dueAt !== undefined ? { dueAt: p.dueAt as string | number | null } : {}),
+          ...(p.dueComplete !== undefined ? { dueComplete: p.dueComplete as boolean } : {}),
+          ...(p.recurrence !== undefined
+            ? { recurrence: p.recurrence as BotCardRecurrence | null }
+            : {}),
+          ...(p.reminders !== undefined ? { reminders: p.reminders as number[] } : {}),
           beforeId: passOptionalString(p, 'beforeId'),
           afterId: passOptionalString(p, 'afterId'),
           position: passOptionalPosition(p, 'position'),
@@ -1247,9 +1323,9 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
     mutating: true,
     botEligible: true,
     workflowEligible: false,
-    promptSnippet: 'Edit a card’s title, Markdown description, labels, or assignees',
+    promptSnippet: 'Edit a card’s title, description, labels, assignees, due date, recurrence, or reminders',
     description:
-      'Update a team card’s title, Markdown description, board labels (canonical labelIds or legacy labels matching existing board labels; pass [] to clear; cannot supply both), or assignees (either replace with assigneeBotIds or modify incrementally with addAssigneeBotIds/removeAssigneeBotIds). Accepts optional expectedVersion (card version).',
+      `Update a team card’s title, Markdown description, board labels (canonical labelIds or legacy labels matching existing board labels; pass [] to clear; cannot supply both), assignees (replace with assigneeBotIds or delta with addAssigneeBotIds/removeAssigneeBotIds), or scheduling (dueAt ISO-8601/profile-local/epoch ms or null to clear due/complete/recurrence/reminders; dueComplete toggling completion or advancing recurring dueAt; recurrence {frequency, interval 1..${BOT_CARD_RECURRENCE_MAX_INTERVAL}} or null; reminders array of up to ${BOT_CARD_MAX_REMINDERS} offsets ${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES}..${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES} min, [] clears). Accepts optional expectedVersion (card version).`,
     parameters: {
       type: 'object',
       properties: {
@@ -1284,6 +1360,42 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           items: { type: 'string' },
           description: 'Assignee botIds or @<slug> handles to remove.',
         },
+        dueAt: {
+          type: ['string', 'number', 'null'],
+          description:
+            'Updated due date/time (ISO-8601 with offset/Z, profile-local YYYY-MM-DDTHH:mm[:ss], UTC epoch ms) or null to clear due date, completion, recurrence, and reminders.',
+        },
+        dueComplete: {
+          type: 'boolean',
+          description:
+            'Mark due complete (true) or incomplete (false). Marking a recurring card complete atomically advances dueAt to the next occurrence and resets dueComplete to false.',
+        },
+        recurrence: {
+          type: ['object', 'null'],
+          properties: {
+            frequency: {
+              type: 'string',
+              enum: [...BOT_CARD_RECURRENCE_FREQUENCIES],
+            },
+            interval: {
+              type: 'integer',
+              minimum: BOT_CARD_RECURRENCE_MIN_INTERVAL,
+              maximum: BOT_CARD_RECURRENCE_MAX_INTERVAL,
+            },
+          },
+          required: ['frequency', 'interval'],
+          additionalProperties: false,
+          description: `Updated recurrence rule { frequency, interval (${BOT_CARD_RECURRENCE_MIN_INTERVAL}..${BOT_CARD_RECURRENCE_MAX_INTERVAL}) } or null to clear (requires non-null dueAt).`,
+        },
+        reminders: {
+          type: 'array',
+          items: {
+            type: 'integer',
+            minimum: BOT_CARD_REMINDER_MIN_OFFSET_MINUTES,
+            maximum: BOT_CARD_REMINDER_MAX_OFFSET_MINUTES,
+          },
+          description: `Replacement array of up to ${BOT_CARD_MAX_REMINDERS} reminder offsets in minutes (${BOT_CARD_REMINDER_MIN_OFFSET_MINUTES}..${BOT_CARD_REMINDER_MAX_OFFSET_MINUTES}; [] clears; requires non-null dueAt).`,
+        },
         expectedVersion: {
           type: 'integer',
           minimum: 1,
@@ -1308,6 +1420,10 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           'assigneeBotIds',
           'addAssigneeBotIds',
           'removeAssigneeBotIds',
+          'dueAt',
+          'dueComplete',
+          'recurrence',
+          'reminders',
           'expectedVersion',
         ])
         const card = teamCards.updateCard(botCaller(ctx), requireStringArg(p, 'cardId'), {
@@ -1318,6 +1434,12 @@ export function createTeamCardBotTools(options: RegisterTeamCardBotToolsOptions)
           assigneeBotIds: passOptionalStringArray(p, 'assigneeBotIds'),
           addAssigneeBotIds: passOptionalStringArray(p, 'addAssigneeBotIds'),
           removeAssigneeBotIds: passOptionalStringArray(p, 'removeAssigneeBotIds'),
+          ...(p.dueAt !== undefined ? { dueAt: p.dueAt as string | number | null } : {}),
+          ...(p.dueComplete !== undefined ? { dueComplete: p.dueComplete as boolean } : {}),
+          ...(p.recurrence !== undefined
+            ? { recurrence: p.recurrence as BotCardRecurrence | null }
+            : {}),
+          ...(p.reminders !== undefined ? { reminders: p.reminders as number[] } : {}),
           expectedVersion: passOptionalNumber(p, 'expectedVersion'),
         })
         return {

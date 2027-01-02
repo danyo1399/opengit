@@ -68,7 +68,7 @@ export type MessageOrigin =
     }
   | {
       kind: 'system'
-      /** Well-known sources include `'routine'`, `'background-job'`, `'cli-agent-watch'`, `'team-card-watch'`, `'team-card-mention'`, `'team-settle'`, and `'sub-bot-settle'`. */
+      /** Well-known sources include `'routine'`, `'background-job'`, `'cli-agent-watch'`, `'team-card-watch'`, `'team-card-mention'`, `'team-card-reminder'`, `'team-settle'`, and `'sub-bot-settle'`. */
       source?: string
       label?: string
       teamId?: string

@@ -39,6 +39,8 @@ export function PushNotificationSheet({
   const [supportedOnServer, setSupportedOnServer] = useState(false)
   const [vapidPublicKey, setVapidPublicKey] = useState<string | null>(null)
   const [device, setDevice] = useState<RemoteWebPushDeviceSummary | null>(null)
+  const [cardRemindersEnabled, setCardRemindersEnabled] = useState(true)
+  const [prefBusy, setPrefBusy] = useState(false)
   const [browserHasSub, setBrowserHasSub] = useState(false)
   const [capability, setCapability] = useState<PushCapabilityStatus>(() => detectPushCapabilities())
 
@@ -60,6 +62,16 @@ export function PushNotificationSheet({
       setSupportedOnServer(serverState.supported)
       setVapidPublicKey(serverState.vapidPublicKey)
       setDevice(serverState.device)
+      if (typeof serverState.cardReminders === 'boolean') {
+        setCardRemindersEnabled(serverState.cardReminders)
+      } else {
+        try {
+          const prefs = await remoteApi.getPushPreferences()
+          setCardRemindersEnabled(prefs.cardReminders)
+        } catch {
+          // Keep current default when server doesn't expose preferences.
+        }
+      }
       setBrowserHasSub(Boolean(browserSub))
       onDeviceChange?.(serverState.device)
       if (serverState.device) {
@@ -161,6 +173,26 @@ export function PushNotificationSheet({
       setError(remoteErrorMessage(cause))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleToggleCardReminders = async (next: boolean) => {
+    const prev = cardRemindersEnabled
+    setCardRemindersEnabled(next)
+    setPrefBusy(true)
+    setError(null)
+    try {
+      const updated = await remoteApi.updatePushPreferences({ cardReminders: next })
+      setCardRemindersEnabled(updated.cardReminders)
+      pushToast(
+        'info',
+        updated.cardReminders ? 'Card due reminders enabled' : 'Card due reminders muted',
+      )
+    } catch (cause) {
+      setCardRemindersEnabled(prev)
+      setError(remoteErrorMessage(cause))
+    } finally {
+      setPrefBusy(false)
     }
   }
 
@@ -443,6 +475,24 @@ export function PushNotificationSheet({
                   </button>
                 </form>
               )}
+
+              <div className="rw-push-prefs" data-testid="remote-push-preferences">
+                <label className="rw-push-pref-row">
+                  <span className="rw-push-pref-row__copy">
+                    <strong>Card due reminders</strong>
+                    <span className="rw-push-sheet__hint">
+                      Receive reminders for upcoming or overdue team cards across Desktop and Remote Web push.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={cardRemindersEnabled}
+                    disabled={prefBusy}
+                    data-testid="remote-push-card-reminders-toggle"
+                    onChange={(e) => void handleToggleCardReminders(e.target.checked)}
+                  />
+                </label>
+              </div>
             </>
           )}
         </div>

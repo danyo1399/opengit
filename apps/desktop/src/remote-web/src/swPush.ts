@@ -29,6 +29,7 @@ export interface SwPushDataReader {
 }
 
 export interface SwParsedPushPayload {
+  type: 'bot_notification' | 'team_card_reminder'
   notificationId: string
   tag: string
   botId: string | null
@@ -39,6 +40,11 @@ export interface SwParsedPushPayload {
   icon: string
   badge: string
   at: number | null
+  teamId?: string | null
+  boardId?: string | null
+  cardId?: string | null
+  dueAt?: number | null
+  missed?: boolean
 }
 
 export interface SwWindowClientLike {
@@ -165,12 +171,29 @@ export function parsePushEventPayload(
     }
   }
 
-  const botIdRaw = typeof obj?.botId === 'string' ? obj.botId.trim() : ''
+  const type: 'bot_notification' | 'team_card_reminder' =
+    obj?.type === 'team_card_reminder' ? 'team_card_reminder' : 'bot_notification'
+  const botIdRaw =
+    typeof obj?.botId === 'string'
+      ? obj.botId.trim()
+      : typeof obj?.teamId === 'string'
+        ? obj.teamId.trim()
+        : ''
   const botId = botIdRaw && /^[a-z0-9_-]{1,80}$/i.test(botIdRaw) ? botIdRaw : null
+  const teamIdRaw = typeof obj?.teamId === 'string' ? obj.teamId.trim() : ''
+  const teamId = teamIdRaw && /^[a-z0-9_-]{1,80}$/i.test(teamIdRaw) ? teamIdRaw : null
+  const boardId = typeof obj?.boardId === 'string' && obj.boardId.trim() ? obj.boardId.trim().slice(0, 80) : null
+  const cardId = typeof obj?.cardId === 'string' && obj.cardId.trim() ? obj.cardId.trim().slice(0, 80) : null
+  const dueAt = typeof obj?.dueAt === 'number' && Number.isFinite(obj.dueAt) ? obj.dueAt : null
+  const missed = obj?.missed === true
   const botName = clampString(obj?.botName, 80) || 'OpenGit Bot'
   const notificationId = clampString(obj?.notificationId, 120) || `notif-${Date.now()}`
   const rawTag = clampString(obj?.tag, 160)
-  const tag = rawTag || `opengit-bot-notif:${notificationId}`
+  const tag =
+    rawTag ||
+    (type === 'team_card_reminder'
+      ? `opengit-card-rem:${notificationId}`
+      : `opengit-bot-notif:${notificationId}`)
   const title = clampString(obj?.title, MAX_TITLE_CHARS) || botName
   const body = clampString(obj?.body ?? obj?.message ?? fallbackBody, MAX_BODY_CHARS) || 'New notification'
   const url = normalizeNotificationTargetUrl(obj?.url, botId, origin)
@@ -179,6 +202,7 @@ export function parsePushEventPayload(
   const at = typeof obj?.at === 'number' && Number.isFinite(obj.at) ? obj.at : null
 
   return {
+    type,
     notificationId,
     tag,
     botId,
@@ -189,6 +213,15 @@ export function parsePushEventPayload(
     icon,
     badge,
     at,
+    ...(type === 'team_card_reminder'
+      ? {
+          teamId: teamId ?? botId,
+          boardId,
+          cardId,
+          dueAt,
+          missed,
+        }
+      : {}),
   }
 }
 
@@ -234,7 +267,7 @@ export async function handlePushNotification(
     clients = []
   }
 
-  if (isFocusedOnTargetChat(clients, payload.url, origin)) {
+  if (payload.type === 'bot_notification' && isFocusedOnTargetChat(clients, payload.url, origin)) {
     return { shown: false, suppressedReason: 'focused-same-chat', payload }
   }
 
@@ -248,6 +281,10 @@ export async function handlePushNotification(
       url: payload.url,
       botId: payload.botId,
       notificationId: payload.notificationId,
+      ...(payload.type === 'team_card_reminder' ? { type: payload.type } : {}),
+      ...(payload.teamId ? { teamId: payload.teamId } : {}),
+      ...(payload.boardId ? { boardId: payload.boardId } : {}),
+      ...(payload.cardId ? { cardId: payload.cardId } : {}),
     },
   })
 

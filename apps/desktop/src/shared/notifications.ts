@@ -11,11 +11,13 @@ export type NotificationKind =
   | 'agent-chat-complete'
   | 'bot-message'
   | 'bot-notification'
+  | 'team-card-reminder'
   | 'database'
 
 export type NotificationCategory =
   | 'user-initiated'
   | 'bot-notification'
+  | 'team-card-reminder'
   | 'system-warning-error'
   | 'routine-success'
   | 'automated-completion'
@@ -24,14 +26,16 @@ export type NotificationCategory =
 export interface NotificationCategorySettings {
   userInitiated: boolean
   botNotifications: boolean
+  cardReminders: boolean
   routineSuccess: boolean
   automatedCompletions: boolean
 }
 
-/** Default notification category policy: user-initiated replies and explicit bot notifications on; routine/automated successes off. */
+/** Default notification category policy: user-initiated replies, explicit bot notifications, and card due reminders on; routine/automated successes off. */
 export const DEFAULT_NOTIFICATION_CATEGORY_SETTINGS: NotificationCategorySettings = {
   userInitiated: true,
   botNotifications: true,
+  cardReminders: true,
   routineSuccess: false,
   automatedCompletions: false,
 }
@@ -48,6 +52,7 @@ export function normalizeNotificationCategorySettings(
   return {
     userInitiated: typeof obj.userInitiated === 'boolean' ? obj.userInitiated : base.userInitiated,
     botNotifications: typeof obj.botNotifications === 'boolean' ? obj.botNotifications : base.botNotifications,
+    cardReminders: typeof obj.cardReminders === 'boolean' ? obj.cardReminders : base.cardReminders,
     routineSuccess: typeof obj.routineSuccess === 'boolean' ? obj.routineSuccess : base.routineSuccess,
     automatedCompletions:
       typeof obj.automatedCompletions === 'boolean' ? obj.automatedCompletions : base.automatedCompletions,
@@ -66,6 +71,8 @@ export function isNotificationCategoryEnabled(
       return effective.userInitiated
     case 'bot-notification':
       return effective.botNotifications
+    case 'team-card-reminder':
+      return effective.cardReminders
     case 'routine-success':
       return effective.routineSuccess
     case 'automated-completion':
@@ -107,6 +114,7 @@ export function defaultNotificationCategoryForKind(
 ): NotificationCategory {
   if (failed || kind === 'database') return 'system-warning-error'
   if (kind === 'bot-notification') return 'bot-notification'
+  if (kind === 'team-card-reminder') return 'team-card-reminder'
   return 'user-initiated'
 }
 
@@ -114,6 +122,7 @@ export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId?: string }
   | { kind: 'bot'; botId: string }
+  | { kind: 'team-card'; teamId: string; boardId: string; cardId: string }
   | { kind: 'database'; database: string }
 
 export type DatabaseAlertKind = 'restored' | 'newer-version' | 'degraded'

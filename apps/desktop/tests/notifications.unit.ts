@@ -325,6 +325,7 @@ describe('notifications helpers', () => {
     expect(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS).toEqual({
       userInitiated: true,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: false,
       automatedCompletions: false,
     })
@@ -342,6 +343,7 @@ describe('notifications helpers', () => {
     ).toEqual({
       userInitiated: false,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })
@@ -349,6 +351,7 @@ describe('notifications helpers', () => {
     // Default eligibility
     expect(isNotificationCategoryEnabled('user-initiated')).toBe(true)
     expect(isNotificationCategoryEnabled('bot-notification')).toBe(true)
+    expect(isNotificationCategoryEnabled('team-card-reminder')).toBe(true)
     expect(isNotificationCategoryEnabled('system-warning-error')).toBe(true)
     expect(isNotificationCategoryEnabled('routine-success')).toBe(false)
     expect(isNotificationCategoryEnabled('automated-completion')).toBe(false)
@@ -357,12 +360,14 @@ describe('notifications helpers', () => {
     const allOff = {
       userInitiated: false,
       botNotifications: false,
+      cardReminders: false,
       routineSuccess: false,
       automatedCompletions: false,
     }
     expect(isNotificationCategoryEnabled('system-warning-error', allOff)).toBe(true)
     expect(isNotificationCategoryEnabled('user-initiated', allOff)).toBe(false)
     expect(isNotificationCategoryEnabled('bot-notification', allOff)).toBe(false)
+    expect(isNotificationCategoryEnabled('team-card-reminder', allOff)).toBe(false)
     expect(isNotificationCategoryEnabled('routine-success', allOff)).toBe(false)
     expect(isNotificationCategoryEnabled('automated-completion', allOff)).toBe(false)
   })

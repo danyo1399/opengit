@@ -30,6 +30,10 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { BotNotificationPushSummary } from '../shared/agentChat'
 import {
+  formatCardReminderOffsetLabel,
+  type TeamCardOwnerReminderNotification,
+} from '../shared/botCards'
+import {
   DEFAULT_VAPID_SUBJECT,
   PUSH_UA_MAX_CHARS,
   VAPID_SUBJECT_ENV_VAR,
@@ -113,7 +117,7 @@ export interface StoredPushDeviceRow {
 }
 
 export interface WebPushNotificationPayload {
-  type: 'bot_notification'
+  type: 'bot_notification' | 'team_card_reminder'
   notificationId: string
   tag: string
   botId: string
@@ -124,6 +128,11 @@ export interface WebPushNotificationPayload {
   icon: string
   badge: string
   at: number
+  teamId?: string
+  boardId?: string
+  cardId?: string
+  dueAt?: number
+  missed?: boolean
 }
 
 export interface DispatchPushNotificationInput {
@@ -212,6 +221,8 @@ export interface WebPushService {
   removeAllDevices(): number
   /** Dispatch a `notify_user` notification to all active devices (non-throwing, bounded timeout). */
   dispatchNotification(input: DispatchPushNotificationInput): Promise<BotNotificationPushSummary>
+  /** Dispatch a Team Card due reminder notification to all active devices (non-throwing, bounded timeout). */
+  dispatchTeamCardReminder(input: TeamCardOwnerReminderNotification): Promise<BotNotificationPushSummary>
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +418,40 @@ export function buildNotificationPushPayload(input: DispatchPushNotificationInpu
     icon: '/icons/icon-192.png',
     badge: '/icons/icon-192.png',
     at: input.at,
+  }
+}
+
+/** Build a bounded, safe JSON payload for Web Push delivery of a Team Card due reminder. */
+export function buildTeamCardReminderPushPayload(
+  input: TeamCardOwnerReminderNotification,
+): WebPushNotificationPayload {
+  const teamName = truncateText(input.teamName || 'Team', PUSH_BOT_NAME_MAX_CHARS)
+  const cardTitle = truncateText(input.cardTitle || 'Card reminder', PUSH_TITLE_MAX_CHARS)
+  const prefix = input.missed ? 'Missed reminder' : 'Card reminder'
+  const title = truncateText(`${prefix} · ${cardTitle}`, PUSH_TITLE_MAX_CHARS)
+  const offsetLabel = formatCardReminderOffsetLabel(input.offsetMinutes)
+  const body = truncateText(
+    `${input.boardName} › ${input.columnName} — ${offsetLabel} (due ${input.dueFormatted})`,
+    PUSH_BODY_MAX_CHARS,
+  )
+  const url = `/b/${encodeURIComponent(input.teamId)}`
+  return {
+    type: 'team_card_reminder',
+    notificationId: input.notificationId,
+    tag: `opengit-card-rem:${input.notificationId}`,
+    botId: input.teamId,
+    botName: teamName,
+    title,
+    body,
+    url,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    at: input.firedAt,
+    teamId: input.teamId,
+    boardId: input.boardId,
+    cardId: input.cardId,
+    dueAt: input.occurrenceDueAt,
+    missed: input.missed,
   }
 }
 
@@ -1042,8 +1087,8 @@ export function createWebPushService(options: CreateWebPushServiceOptions): WebP
     return removed
   }
 
-  const dispatchNotification = async (
-    input: DispatchPushNotificationInput,
+  const dispatchPayload = async (
+    payload: WebPushNotificationPayload,
   ): Promise<BotNotificationPushSummary> => {
     try {
       const db = tryOpenDb()
@@ -1066,7 +1111,6 @@ export function createWebPushService(options: CreateWebPushServiceOptions): WebP
         return { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'unconfigured' }
       }
 
-      const payload = buildNotificationPushPayload(input)
       const plaintext = Buffer.from(JSON.stringify(payload), 'utf8')
 
       let delivered = 0
@@ -1204,6 +1248,7 @@ export function createWebPushService(options: CreateWebPushServiceOptions): WebP
     removeDevicesForSession,
     removeDeviceById,
     removeAllDevices,
-    dispatchNotification,
+    dispatchNotification: (input) => dispatchPayload(buildNotificationPushPayload(input)),
+    dispatchTeamCardReminder: (input) => dispatchPayload(buildTeamCardReminderPushPayload(input)),
   }
 }

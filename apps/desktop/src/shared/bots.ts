@@ -3941,6 +3941,15 @@ export function renderBotTurnInstructions(
           'Reply on the card with `add_team_card_comment` or act on the request if appropriate, or finish normally without unnecessary follow-up edits or team chat messages.',
         ].join('\n'),
       )
+    } else if (bot.activeSystemOrigin.source === 'team-card-reminder') {
+      sections.push(
+        [
+          '## Active turn: team card due reminder (informational)',
+          'This is an informational scheduled team card reminder with NO `respond_to_team_message` obligation.',
+          'Review the card due date, reminder details (including any late/missed indicator), labels, and any coalesced updates in the wake message. Call `get_team_card` or `get_team_card_history` only if you need full description, comments, or history.',
+          'Take action on the card (such as updating progress, marking due complete, or commenting) if needed, or finish normally without unnecessary edits or team chat messages.',
+        ].join('\n'),
+      )
     } else if (bot.activeSystemOrigin.source === 'team-card-watch') {
       sections.push(
         [

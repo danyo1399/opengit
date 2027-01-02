@@ -201,6 +201,7 @@ describe('main/settings persistence isolation and write serialization', () => {
     expect(loaded.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: false,
       automatedCompletions: false,
     })
@@ -211,6 +212,7 @@ describe('main/settings persistence isolation and write serialization', () => {
     expect(patched.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: false,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })
@@ -220,6 +222,7 @@ describe('main/settings persistence isolation and write serialization', () => {
     expect(rawDisk.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: false,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })
@@ -237,6 +240,7 @@ describe('main/settings persistence isolation and write serialization', () => {
     expect(reloaded.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: false,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })

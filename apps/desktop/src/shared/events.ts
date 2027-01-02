@@ -5,7 +5,7 @@
  * dot-namespaced `EventMap`, wildcard pattern matching (`repo.*`, `bot.*`, `*`),
  * durable stream naming conventions, and default retention bounds.
  */
-import type { BotAttachmentRecord, BotKnowledgeItem } from './bots'
+import type { BotAttachmentRecord, BotKnowledgeItem, TeamCardOwnerReminderNotification } from './bots'
 import type { JobChangeEvent, JobsChangedPayload } from './jobs'
 import type { QueueMessageChangeEvent } from './queues'
 import type { AppEvents } from './types'
@@ -129,6 +129,7 @@ export interface EventMap {
   'bot.cliTerminalState': AppEvents['bots:cli-terminal-state']
   'bot.team': AppEvents['bots:team']
   'bot.teamCards': AppEvents['bots:team-cards']
+  'bot.teamCardReminder': TeamCardOwnerReminderNotification
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']

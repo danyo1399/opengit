@@ -661,6 +661,7 @@ describe('notificationsStore engagement suppression', () => {
         notificationCategories: {
           userInitiated: false,
           botNotifications: false,
+          cardReminders: false,
           routineSuccess: false,
           automatedCompletions: false,
         },
@@ -816,6 +817,7 @@ describe('notificationsStore engagement suppression', () => {
           notificationCategories: {
             userInitiated: false,
             botNotifications: false,
+            cardReminders: false,
             routineSuccess: false,
             automatedCompletions: false,
           },
@@ -841,6 +843,7 @@ describe('notificationsStore engagement suppression', () => {
           notificationCategories: {
             userInitiated: true,
             botNotifications: false,
+            cardReminders: true,
             routineSuccess: false,
             automatedCompletions: false,
           },

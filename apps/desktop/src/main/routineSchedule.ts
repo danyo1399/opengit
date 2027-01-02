@@ -6,116 +6,30 @@ import {
   safeRoutineTimezone,
   type RoutineSchedule,
 } from '../shared/routines'
+import {
+  LOCAL_DATETIME_RE,
+  OFFSET_DATETIME_RE,
+  daysInMonth,
+  getZonedWallClock,
+  isValidWallClock,
+  resolveLocalWallClockInZone,
+  wallClockMatches,
+  wallClockMinuteMatches,
+  zoneOffsetMsAt,
+  type ZonedWallClock,
+} from '../shared/zonedSchedule'
 
-const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/
-const OFFSET_DATETIME_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|z|[+-]\d{2}:?\d{2})$/
-
-interface ZonedWallClock {
-  year: number
-  month: number
-  day: number
-  hour: number
-  minute: number
-  second: number
-}
-
-function daysInMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate()
-}
-
-function isValidWallClock(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
-  if (year < 1970 || year > 2999) return false
-  if (month < 1 || month > 12) return false
-  if (day < 1 || day > daysInMonth(year, month)) return false
-  if (hour < 0 || hour > 23) return false
-  if (minute < 0 || minute > 59) return false
-  if (second < 0 || second > 59) return false
-  return true
-}
-
-function getZonedWallClock(epochMs: number, timezone: string): ZonedWallClock {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  })
-  const parts = formatter.formatToParts(new Date(epochMs))
-  const get = (type: Intl.DateTimeFormatPartTypes): number =>
-    Number.parseInt(parts.find((part) => part.type === type)?.value ?? '0', 10)
-  return {
-    year: get('year'),
-    month: get('month'),
-    day: get('day'),
-    hour: get('hour') % 24,
-    minute: get('minute'),
-    second: get('second'),
-  }
-}
-
-function wallClockMatches(a: ZonedWallClock, b: ZonedWallClock): boolean {
-  return (
-    a.year === b.year &&
-    a.month === b.month &&
-    a.day === b.day &&
-    a.hour === b.hour &&
-    a.minute === b.minute &&
-    a.second === b.second
-  )
-}
-
-function wallClockMinuteMatches(a: ZonedWallClock, b: ZonedWallClock): boolean {
-  return (
-    a.year === b.year &&
-    a.month === b.month &&
-    a.day === b.day &&
-    a.hour === b.hour &&
-    a.minute === b.minute
-  )
-}
-
-function zoneOffsetMsAt(epochMs: number, timezone: string): number {
-  const w = getZonedWallClock(epochMs, timezone)
-  const asUtc = Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second)
-  const truncatedEpoch = Math.floor(epochMs / 1000) * 1000
-  return asUtc - truncatedEpoch
-}
-
-/**
- * Resolve a local wall-clock timestamp in `timezone` into a UTC epoch ms instant.
- * - Rejects nonexistent spring-forward DST gap times (`kind: 'dst-gap'`).
- * - Deterministically selects the earlier instant for ambiguous fall-back times.
- */
-function resolveLocalWallClockInZone(
-  target: ZonedWallClock,
-  timezone: string,
-): { ok: true; epochMs: number } | { ok: false; kind: 'dst-gap' } {
-  const utcGuess = Date.UTC(target.year, target.month - 1, target.day, target.hour, target.minute, target.second)
-  const sampleOffsets = new Set<number>([
-    zoneOffsetMsAt(utcGuess - 24 * 60 * 60 * 1000, timezone),
-    zoneOffsetMsAt(utcGuess - 6 * 60 * 60 * 1000, timezone),
-    zoneOffsetMsAt(utcGuess, timezone),
-    zoneOffsetMsAt(utcGuess + 6 * 60 * 60 * 1000, timezone),
-    zoneOffsetMsAt(utcGuess + 24 * 60 * 60 * 1000, timezone),
-  ])
-
-  const matches: number[] = []
-  for (const offsetMs of sampleOffsets) {
-    const candidate = utcGuess - offsetMs
-    if (wallClockMatches(getZonedWallClock(candidate, timezone), target)) {
-      matches.push(candidate)
-    }
-  }
-  if (matches.length === 0) {
-    return { ok: false, kind: 'dst-gap' }
-  }
-  matches.sort((a, b) => a - b)
-  return { ok: true, epochMs: matches[0]! }
+export {
+  LOCAL_DATETIME_RE,
+  OFFSET_DATETIME_RE,
+  daysInMonth,
+  getZonedWallClock,
+  isValidWallClock,
+  resolveLocalWallClockInZone,
+  wallClockMatches,
+  wallClockMinuteMatches,
+  zoneOffsetMsAt,
+  type ZonedWallClock,
 }
 
 export type OneOffParseResult =

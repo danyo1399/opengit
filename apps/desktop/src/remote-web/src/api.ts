@@ -79,6 +79,7 @@ import {
   type RemoteWebExternalSkillSourceRecord,
   type RemoteWebPushDeviceStateResponse,
   type RemoteWebPushDeviceSummary,
+  type RemoteWebPushPreferencesResponse,
   type RemoteWebPushSubscriptionInput,
   type RemoteWebSessionResponse,
   type RemoteWebSkillLibraryDetailResponse,
@@ -254,6 +255,17 @@ export const remoteApi = {
   removePushDevice(): Promise<{ ok: boolean; removed: boolean }> {
     return requestJson<{ ok: boolean; removed: boolean }>('/api/push/device', {
       method: 'DELETE',
+    })
+  },
+
+  getPushPreferences(): Promise<RemoteWebPushPreferencesResponse> {
+    return requestJson<RemoteWebPushPreferencesResponse>('/api/push/preferences')
+  },
+
+  updatePushPreferences(patch: { cardReminders: boolean }): Promise<RemoteWebPushPreferencesResponse> {
+    return requestJson<RemoteWebPushPreferencesResponse>('/api/push/preferences', {
+      method: 'PATCH',
+      body: patch,
     })
   },
 

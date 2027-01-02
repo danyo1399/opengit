@@ -1199,9 +1199,11 @@ function classifyOriginFromMessageAndMeta(
     const lower = rawLabel.toLowerCase()
     const originKind = lower.startsWith('card mention')
       ? 'team-card-mention'
-      : lower.startsWith('card watch')
-        ? 'team-card-watch'
-        : lower.includes('background job')
+      : lower.startsWith('card reminder')
+        ? 'team-card-reminder'
+        : lower.startsWith('card watch')
+          ? 'team-card-watch'
+          : lower.includes('background job')
           ? 'background-job'
           : lower.includes('cli agent')
             ? 'cli-agent-watch'
@@ -1262,8 +1264,10 @@ function classifyOriginFromMessageAndMeta(
             ? 'CLI agent'
             : originKind === 'team-card-mention'
               ? 'Card mention'
-              : originKind === 'team-card-watch'
-                ? 'Card watch'
+              : originKind === 'team-card-reminder'
+                ? 'Card reminder'
+                : originKind === 'team-card-watch'
+                  ? 'Card watch'
                 : originKind === 'team-settle'
                 ? 'Team settle'
                 : originKind === 'sub-bot-settle'
@@ -1289,6 +1293,8 @@ function formatSystemTriggerLabel(originKind?: string): string {
       return 'CLI agent watch wake'
     case 'team-card-mention':
       return 'Card mention wake'
+    case 'team-card-reminder':
+      return 'Card reminder wake'
     case 'team-card-watch':
       return 'Card watch wake'
     case 'team-settle':

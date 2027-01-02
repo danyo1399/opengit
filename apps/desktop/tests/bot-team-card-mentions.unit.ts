@@ -598,8 +598,8 @@ describe('Schema v41->v42 migration, atomic validation, replay parity & rename-s
 
       const upgraded = openBotsDb(dbPath)
       closeables.push(() => upgraded.close())
-      expect(upgraded.getSchemaVersion()).toBe(42)
-      expect(BOTS_SCHEMA_VERSION).toBe(42)
+      expect(upgraded.getSchemaVersion()).toBe(43)
+      expect(BOTS_SCHEMA_VERSION).toBe(43)
 
       const comments = upgraded.teamCards.listCardComments('ldr-mig', 'crd-1')
       expect(comments).toHaveLength(1)

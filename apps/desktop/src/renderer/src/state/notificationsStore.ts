@@ -82,7 +82,7 @@ export function clearTerminalInteraction(terminalId: string): void {
 }
 
 function lastInteractionForSource(source: NotificationSource): number | undefined {
-  if (source.kind === 'database') return undefined
+  if (source.kind === 'database' || source.kind === 'team-card') return undefined
   if (source.kind === 'agent-terminal') return lastInteractionAt.get(terminalInteractionKey(source.terminalId))
   if (source.kind === 'bot') return lastInteractionAt.get(botInteractionKey(source.botId))
   if (!source.sessionId) return undefined
@@ -166,7 +166,7 @@ function activeRepoState(): { repoPath: string; store: StoreApi<RepoState>; stat
 
 /** Whether `source` is currently visible in the active repository tab's open chat or terminal. */
 export function isNotificationSourceVisible(source: NotificationSource): boolean {
-  if (source.kind === 'database' || source.kind === 'bot') return false
+  if (source.kind === 'database' || source.kind === 'bot' || source.kind === 'team-card') return false
   const active = activeRepoState()
   if (!active) return false
   const { repoPath, state } = active
@@ -383,6 +383,10 @@ export async function navigateToNotification(notification: AppNotification): Pro
   }
   if (notification.source.kind === 'bot') {
     await openBotsWindow({ botId: notification.source.botId })
+    return
+  }
+  if (notification.source.kind === 'team-card') {
+    await openBotsWindow({ botId: notification.source.teamId, subView: 'boards' })
     return
   }
 

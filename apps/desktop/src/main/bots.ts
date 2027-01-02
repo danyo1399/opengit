@@ -302,6 +302,7 @@ import {
 } from '../shared/cliAgentWatches'
 import {
   TEAM_CARD_MENTION_ORIGIN_SOURCE,
+  TEAM_CARD_REMINDER_ORIGIN_SOURCE,
   TEAM_CARD_WATCH_ORIGIN_SOURCE,
   compareBinaryString,
   formatTeamCardWakeOriginLabel,
@@ -310,6 +311,7 @@ import {
   resolveTeamCardWakeMeta,
   selectStrictestChainMeta,
   type BotTeamCardWakeItem,
+  type TeamCardOwnerReminderNotification,
 } from '../shared/botCards'
 import {
   formatBackgroundJobWakeMessage,
@@ -339,6 +341,8 @@ import {
   type TeamDeliveryRecord,
 } from './botCommunication'
 import { createBotTeamCardsService } from './botTeamCards'
+import { createBotTeamCardRemindersService } from './botTeamCardReminders'
+import type { FireDueTeamCardRemindersResult } from './botTeamCardsDb'
 import { registerTeamCardBotTools } from './botTeamCardTools'
 import {
   canBotRespondToDirectSender,
@@ -789,6 +793,10 @@ export interface CreateBotsApiOptions {
   maxLiveSessions?: number
   /** Optional Web Push dispatcher invoked after durable `notify_user` persistence (failure must never fail chat notification). */
   dispatchPushNotification?: (input: DispatchPushNotificationInput) => Promise<BotNotificationPushSummary>
+  /** Optional Web Push dispatcher invoked when a Team Card reminder fires for the profile owner. */
+  dispatchTeamCardReminderPush?: (notification: TeamCardOwnerReminderNotification) => Promise<BotNotificationPushSummary>
+  /** Optional observer invoked when a Team Card reminder fires for the profile owner (in addition to eventBus). */
+  onTeamCardReminderOwnerNotification?: (notification: TeamCardOwnerReminderNotification) => void
   /** Optional CLI-agent bot backend registry override (defaults to Antigravity CLI adapter). */
   cliBotBackendRegistry?: CliBotBackendRegistry
   /** Optional Antigravity CLI executable override for deterministic unit/E2E testing (`null` simulates unavailable). */
@@ -981,6 +989,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     delivered: number
     dropped: number
   }>
+  /** Reconcile and fire any due Team Card reminders immediately (used on startup and deterministic tests). */
+  reconcileTeamCardReminders: (options?: { startup?: boolean }) => FireDueTeamCardRemindersResult
   /** Read the current profile-level user context (`{ name, timezone, aboutMe }`). */
   getUserContext: () => UserContextSettings
   /** Read the current profile-level bot message collapse line threshold (`0` = unlimited). */
@@ -2186,8 +2196,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return store
   }
 
+  const teamCardRemindersService = createBotTeamCardRemindersService({
+    getDb: () => (closed ? null : tryEnsureDb()),
+    getTimezone: () => safeRoutineTimezone(userContext.timezone),
+    now,
+    onBotNotificationsEnqueued: (recipientBotIds) => {
+      scheduleTeamCardOutboxDrain(recipientBotIds)
+    },
+    onOwnerReminderNotification: (notification) => {
+      options.onTeamCardReminderOwnerNotification?.(notification)
+      options.eventBus?.publish('bot.teamCardReminder', notification)
+      if (notificationCategories.cardReminders && options.dispatchTeamCardReminderPush) {
+        void trackBackgroundTask(
+          options.dispatchTeamCardReminderPush(notification).catch((error: unknown) => {
+            log.warn('team card reminder web push dispatch failed', {
+              cardId: notification.cardId,
+              error,
+            })
+          }),
+          notification.teamId,
+        )
+      }
+    },
+    onLog: (message, meta) => log.warn(message, meta),
+  })
+
   const teamCardsService = createBotTeamCardsService({
     getDb: () => (closed ? null : tryEnsureDb()),
+    getTimezone: () => safeRoutineTimezone(userContext.timezone),
     now,
     onEvent: (payload) => {
       try {
@@ -2199,6 +2235,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           error,
         })
       }
+    },
+    onScheduleChanged: () => {
+      teamCardRemindersService.refreshSchedule()
     },
     getBotTurnContext: (botId) => {
       const live = resolvedLive.get(botId.trim())
@@ -4528,6 +4567,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const firstCardEvent = item.teamCardWatchEvents?.[0]
       if (firstCardEvent) {
         fallbackRef = `card:${firstCardEvent.cardId}/evt:${firstCardEvent.teamEventSeq ?? firstCardEvent.sourceKey}`
+      }
+    } else if (item.kind === 'team-card-reminder' || origin.source === TEAM_CARD_REMINDER_ORIGIN_SOURCE) {
+      fallbackCause = 'team_card_reminder'
+      fallbackTrigger = 'team_card_reminder'
+      const firstCardReminder = item.teamCardWatchEvents?.[0]
+      if (firstCardReminder) {
+        fallbackRef = `card:${firstCardReminder.cardId}/${firstCardReminder.sourceKey}`
       }
     } else if (item.kind === 'team-card-watch' || origin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE) {
       fallbackCause = 'team_card_watch'
@@ -8116,7 +8162,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           isBotInboxItem(msg.payload) &&
           (msg.payload.kind === 'team-card-watch' ||
             msg.payload.kind === 'team-card-mention' ||
-            (msg.payload.kind as string) === 'team-card-reminder') &&
+            msg.payload.kind === 'team-card-reminder') &&
           Array.isArray(msg.payload.teamCardWatchEvents),
       )
 
@@ -8146,6 +8192,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ])
         const mergedLineage =
           merged.find((item) => item.reasons.includes('mention') && item.lineage)?.lineage ??
+          merged.find((item) => item.reasons.includes('reminder') && item.lineage)?.lineage ??
           current.payload.lineage ??
           merged.find((item) => item.lineage)?.lineage
         return {
@@ -8272,6 +8319,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const strictestChain = selectStrictestChainMeta(items.map((item) => item.chain))
         const primaryLineage =
           items.find((item) => item.reasons.includes('mention') && item.lineage)?.lineage ??
+          items.find((item) => item.reasons.includes('reminder') && item.lineage)?.lineage ??
           items.find((item) => item.lineage)?.lineage
         const wakeLineage: BotQueuedLineage | undefined = primaryLineage
           ? {
@@ -10819,7 +10867,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         (session.activeOrigin.source === 'routine' ||
           session.activeOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE ||
           session.activeOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE ||
-          session.activeOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE)
+          session.activeOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE ||
+          session.activeOrigin.source === TEAM_CARD_REMINDER_ORIGIN_SOURCE)
       const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
       const deliveredExternal = delivered.item.origin?.kind === 'bot' || delivered.item.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
@@ -10953,7 +11002,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const isTeamCardWatchOrigin =
         settledOrigin?.kind === 'system' &&
         (settledOrigin.source === TEAM_CARD_WATCH_ORIGIN_SOURCE ||
-          settledOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE)
+          settledOrigin.source === TEAM_CARD_MENTION_ORIGIN_SOURCE ||
+          settledOrigin.source === TEAM_CARD_REMINDER_ORIGIN_SOURCE)
       if (
         (settledOrigin?.kind === 'bot' ||
           (settledOrigin?.kind === 'system' && !isRoutineOrigin && !isWatchOrigin && !isTeamCardWatchOrigin)) &&
@@ -16111,6 +16161,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       log.warn('startup AGENTS.md refresh failed', { error })
     })
     .then(async () => {
+      teamCardRemindersService.reconcileOnStartup()
       await reconcileTeamCardNotifications()
     })
     .catch((error: unknown) => {
@@ -16191,6 +16242,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     cancelWaitTarget,
     reconcileWaitTasksOnStartup,
     reconcileTeamCardNotifications,
+    reconcileTeamCardReminders: (opts?: { startup?: boolean }) =>
+      teamCardRemindersService.reconcileNow(opts),
     getUserContext: () => ({ ...userContext }),
     getMessageCollapseMaxLines: () => botsSettings.messageCollapseMaxLines,
     getActiveShellTool: activeShellTool,
@@ -16315,6 +16368,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed) return
       if (timezoneChanged) {
         options.getRoutineService?.()?.onTimezoneChanged(normalized.timezone)
+        teamCardRemindersService.onTimezoneChanged(normalized.timezone)
       }
       await startupRefresh
       if (closed) return
@@ -16325,6 +16379,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botEventCoalescer.flush()
       botEventCoalescer.clearAll()
       closed = true
+      teamCardRemindersService.stop()
       skillLibraryService.close()
       if (metricsPruneTimer !== null) {
         clearInterval(metricsPruneTimer)

@@ -180,6 +180,12 @@ export interface RemoteWebPushDeviceStateResponse {
   supported: boolean
   vapidPublicKey: string | null
   device: RemoteWebPushDeviceSummary | null
+  cardReminders?: boolean
+}
+
+/** Authenticated Remote Web response for `GET` / `PATCH /api/push/preferences`. */
+export interface RemoteWebPushPreferencesResponse {
+  cardReminders: boolean
 }
 
 /** Profile-level configuration persisted in `settings.json` (never holds secrets or sessions). */

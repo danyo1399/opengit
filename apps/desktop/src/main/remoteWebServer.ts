@@ -97,6 +97,7 @@ import {
   type RemoteWebPushDeviceStateResponse,
   type RemoteWebPushDeviceSummary,
   type RemoteWebPushDevicesListResult,
+  type RemoteWebPushPreferencesResponse,
   type RemoteWebSessionResponse,
   type RemoteWebSettings,
   type RemoteWebSkillLibraryDetailResponse,
@@ -116,6 +117,8 @@ import { isBotTaskKind, isBotTaskStatus, type BotTaskKind, type BotTaskStatus } 
 import { safeRoutineTimezone } from '../shared/routines'
 import { MESSAGE_COLLAPSE_MAX_LINES, normalizeMessageCollapseMaxLines } from '../shared/messageCollapse'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
+import type { BotCardRecurrence } from '../shared/botCards'
+import type { NotificationCategorySettings } from '../shared/notifications'
 import type { AiModelRef, ThemeId } from '../shared/types'
 import type { WorkflowRunRecord, WorkflowsApi } from '../shared/workflows'
 import { recordActivity, recordActivityError } from './activity'
@@ -321,6 +324,12 @@ export interface CreateRemoteWebServerOptions {
   allowEphemeralPort?: boolean
   /** Optional profile-scoped Web Push service for device subscriptions and delivery. */
   webPush?: WebPushService
+  /** Read current profile notification category settings (for `/api/push/preferences`). */
+  getNotificationCategories?: () => NotificationCategorySettings
+  /** Persist updated profile notification category settings synced live with `settings.json`. */
+  updateNotificationCategories?: (
+    patch: Partial<NotificationCategorySettings>,
+  ) => Promise<NotificationCategorySettings> | NotificationCategorySettings
 }
 
 export interface RemoteWebServerHandle {
@@ -1433,6 +1442,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             supported: false,
             vapidPublicKey: null,
             device: null,
+            cardReminders: options.getNotificationCategories?.().cardReminders ?? true,
           }
           sendJson(res, 200, empty, responseHeaders)
           return
@@ -1449,6 +1459,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           supported: Boolean(vapidPublicKey),
           vapidPublicKey,
           device,
+          cardReminders: options.getNotificationCategories?.().cardReminders ?? true,
         }
         sendJson(res, 200, payload, responseHeaders)
         return
@@ -1493,6 +1504,37 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       }
 
       sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST, PATCH, DELETE' })
+      return
+    }
+
+    // 3c. Profile notification category preferences synced live with settings.json (CSRF-protected on PATCH)
+    if (pathname === '/api/push/preferences') {
+      if (method === 'GET') {
+        const categories = options.getNotificationCategories?.()
+        const payload: RemoteWebPushPreferencesResponse = {
+          cardReminders: categories ? categories.cardReminders : true,
+        }
+        sendJson(res, 200, payload, responseHeaders)
+        return
+      }
+      if (method === 'PATCH') {
+        if (!options.updateNotificationCategories) {
+          throw new HttpError(501, 'Notification preferences are not configurable on this server.')
+        }
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || typeof body.cardReminders !== 'boolean') {
+          throw new HttpError(400, 'Expected JSON object with boolean "cardReminders".')
+        }
+        const updated = await options.updateNotificationCategories({
+          cardReminders: body.cardReminders,
+        })
+        const payload: RemoteWebPushPreferencesResponse = {
+          cardReminders: updated.cardReminders,
+        }
+        sendJson(res, 200, payload, responseHeaders)
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, PATCH' })
       return
     }
 
@@ -2600,6 +2642,10 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               ...(body?.labelIds !== undefined ? { labelIds: body.labelIds as string[] } : {}),
               ...(body?.labels !== undefined ? { labels: body.labels as string[] } : {}),
               ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
+              ...(body?.dueAt !== undefined ? { dueAt: body.dueAt as string | number | null } : {}),
+              ...(body?.dueComplete !== undefined ? { dueComplete: body.dueComplete as boolean } : {}),
+              ...(body?.recurrence !== undefined ? { recurrence: body.recurrence as BotCardRecurrence | null } : {}),
+              ...(body?.reminders !== undefined ? { reminders: body.reminders as number[] } : {}),
               ...(body?.beforeId !== undefined ? { beforeId: body.beforeId as string | null } : {}),
               ...(body?.afterId !== undefined ? { afterId: body.afterId as string | null } : {}),
               ...(body?.position !== undefined ? { position: body.position as 'start' | 'end' | null } : {}),
@@ -2633,6 +2679,10 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               ...(body?.assigneeBotIds !== undefined ? { assigneeBotIds: body.assigneeBotIds as string[] } : {}),
               ...(body?.addAssigneeBotIds !== undefined ? { addAssigneeBotIds: body.addAssigneeBotIds as string[] } : {}),
               ...(body?.removeAssigneeBotIds !== undefined ? { removeAssigneeBotIds: body.removeAssigneeBotIds as string[] } : {}),
+              ...(body?.dueAt !== undefined ? { dueAt: body.dueAt as string | number | null } : {}),
+              ...(body?.dueComplete !== undefined ? { dueComplete: body.dueComplete as boolean } : {}),
+              ...(body?.recurrence !== undefined ? { recurrence: body.recurrence as BotCardRecurrence | null } : {}),
+              ...(body?.reminders !== undefined ? { reminders: body.reminders as number[] } : {}),
               ...(body?.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion as number } : {}),
             })
             sendJson(res, 200, updated, responseHeaders)

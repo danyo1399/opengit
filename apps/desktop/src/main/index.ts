@@ -150,6 +150,10 @@ async function main(): Promise<void> {
       await windowManager.openBotsWindow({ botId: source.botId })
       return
     }
+    if (source?.kind === 'team-card') {
+      await windowManager.openBotsWindow({ botId: source.teamId, subView: 'boards' })
+      return
+    }
     if (source?.kind === 'database' && source.database === 'bots') {
       await windowManager.openBotsWindow()
       return

@@ -26,6 +26,10 @@ import {
   type NotificationCategorySettings,
   type SystemNotificationInput,
 } from '../shared/notifications'
+import {
+  formatCardReminderOffsetLabel,
+  type TeamCardOwnerReminderNotification,
+} from '../shared/botCards'
 import type { BotRoutineFailureNotification } from '../shared/routines'
 
 export interface BotNotificationServiceDeps {
@@ -42,6 +46,7 @@ export interface BotNotificationServiceDeps {
 export interface BotNotificationService {
   handleBotEvent(botId: string, event: AgentChatEvent): void
   handleRoutineFailure(payload: BotRoutineFailureNotification): void
+  handleTeamCardReminder(payload: TeamCardOwnerReminderNotification): void
   handlePresenceChanged(presence: BotsWindowPresenceState, update?: BotsWindowPresenceUpdate): void
   flushPendingToPrimary(): void
   getLastInteractionAt(botId: string): number | undefined
@@ -186,6 +191,32 @@ export function createBotNotificationService(deps: BotNotificationServiceDeps): 
           source: { kind: 'bot', botId: payload.botId },
         },
         { failed: true, botId: payload.botId },
+      )
+    },
+
+    handleTeamCardReminder(payload) {
+      const offsetLabel = formatCardReminderOffsetLabel(payload.offsetMinutes)
+      const missedPrefix = payload.missed ? 'Missed reminder · ' : ''
+      const title = `${missedPrefix}${payload.cardTitle}`
+      const context = `${payload.teamName} · ${payload.boardName} › ${payload.columnName}`
+      const body = payload.missed
+        ? `Late reminder (${offsetLabel}) — was due ${payload.dueFormatted}`
+        : `Reminder (${offsetLabel}) — due ${payload.dueFormatted}`
+      emitNotification(
+        {
+          kind: 'team-card-reminder',
+          category: 'team-card-reminder',
+          title,
+          body,
+          context,
+          source: {
+            kind: 'team-card',
+            teamId: payload.teamId,
+            boardId: payload.boardId,
+            cardId: payload.cardId,
+          },
+        },
+        { failed: false, botId: payload.teamId },
       )
     },
 

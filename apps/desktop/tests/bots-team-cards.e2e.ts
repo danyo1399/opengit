@@ -464,6 +464,65 @@ describe('Desktop Team Cards / Boards E2E (issue #240)', () => {
       const unwatchedFace = botsPage.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
       await expect.poll(async () => await unwatchedFace.getByTestId('card-watcher-count').count()).toBe(0)
       expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
+
+      // 7. Card due dates, recurring cadences, reminders, and completion/advance (#248)
+      const fmtLocalInput = (ms: number) => {
+        const d = new Date(ms)
+        const pad = (n: number) => String(n).padStart(2, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+      }
+      const futureDueMs = Date.now() + 48 * 60 * 60_000
+      const overdueDueMs = Date.now() - 24 * 60 * 60_000
+
+      await unwatchedFace.getByTestId('boards-card-open-btn').click()
+      const schedDialog = botsPage.getByTestId('card-detail-dialog')
+      await schedDialog.waitFor()
+      await schedDialog.getByTestId('card-detail-edit-btn').click()
+
+      await schedDialog.getByTestId('card-edit-due-input').fill(fmtLocalInput(futureDueMs))
+      await schedDialog.getByTestId('card-edit-recurrence-frequency').selectOption('daily')
+      await schedDialog.getByTestId('card-edit-reminder-preset').selectOption('10')
+      await schedDialog.getByTestId('card-edit-reminder-add-preset-btn').click()
+      await schedDialog.getByTestId('card-edit-reminder-custom-input').fill('45')
+      await schedDialog.getByTestId('card-edit-reminder-add-custom-btn').click()
+      await expect.poll(async () => await schedDialog.getByTestId('card-edit-reminder-chip').count()).toBe(2)
+      await schedDialog.getByTestId('card-edit-save-btn').click()
+
+      await schedDialog.getByTestId('card-detail-due-badge').waitFor()
+      expect(await schedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status')).toBe('future')
+      await schedDialog.getByTestId('card-detail-recurrence').filter({ hasText: 'Daily' }).waitFor()
+      await schedDialog.getByTestId('card-detail-reminders').filter({ hasText: '10 minutes before' }).waitFor()
+      await schedDialog.getByTestId('card-detail-reminders').filter({ hasText: '45 minutes before' }).waitFor()
+      await schedDialog.getByTestId('card-detail-next-reminder').waitFor()
+
+      const dueBeforeAdvance = await schedDialog.getByTestId('card-detail-due-badge').textContent()
+      await schedDialog.getByTestId('card-due-complete-toggle').click()
+      await expect
+        .poll(async () => await schedDialog.getByTestId('card-detail-due-badge').textContent())
+        .not.toBe(dueBeforeAdvance)
+      expect(await schedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status')).toBe('future')
+
+      await schedDialog.getByTestId('card-tab-history').click()
+      await schedDialog.getByTestId('card-history-item').filter({ hasText: /completed recurring due/i }).waitFor()
+
+      // Switch to non-recurring overdue card -> mark complete -> verify overdue -> complete badge transitions
+      await schedDialog.getByTestId('card-detail-edit-btn').click()
+      await schedDialog.getByTestId('card-edit-recurrence-frequency').selectOption('')
+      await schedDialog.getByTestId('card-edit-due-input').fill(fmtLocalInput(overdueDueMs))
+      await schedDialog.getByTestId('card-edit-save-btn').click()
+      await expect
+        .poll(async () => await schedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status'))
+        .toBe('overdue')
+
+      await schedDialog.getByTestId('card-due-complete-toggle').click()
+      await expect
+        .poll(async () => await schedDialog.getByTestId('card-detail-due-badge').getAttribute('data-due-status'))
+        .toBe('complete')
+      await schedDialog.getByTestId('card-detail-close-btn').click()
+
+      const scheduledFace = botsPage.getByTestId('boards-card').filter({ hasText: 'Ship Boards UI' })
+      expect(await scheduledFace.getByTestId('card-due-badge').getAttribute('data-due-status')).toBe('complete')
+      expect(await botsPage.locator('[data-testid="bot-boards-view"] [style]').count()).toBe(0)
     },
   )
 })

@@ -623,6 +623,7 @@ describe('notification category settings', () => {
     expect(DEFAULT_NOTIFICATION_CATEGORY_SETTINGS).toEqual({
       userInitiated: true,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: false,
       automatedCompletions: false,
     })
@@ -636,6 +637,7 @@ describe('notification category settings', () => {
     expect(enabledRoutines.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })
@@ -654,6 +656,7 @@ describe('notification category settings', () => {
     expect(mixed.notificationCategories).toEqual({
       userInitiated: true,
       botNotifications: false,
+      cardReminders: true,
       routineSuccess: true,
       automatedCompletions: false,
     })
@@ -663,6 +666,7 @@ describe('notification category settings', () => {
     ).toEqual({
       userInitiated: true,
       botNotifications: true,
+      cardReminders: true,
       routineSuccess: false,
       automatedCompletions: true,
     })

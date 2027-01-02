@@ -240,6 +240,24 @@ export function NotificationPreferences() {
 
         <div className="og-pref__row">
           <div className="og-pref__label">
+            <div>Card due reminders</div>
+            <div className="og-hint">
+              Due-date reminders on team cards. Controls Notification Center entries, desktop notifications, and Remote
+              Web push alerts.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Toggle
+              checked={categories.cardReminders}
+              label="Card due reminders"
+              testId="preferences-notif-category-card-reminders"
+              onChange={(cardReminders) => void updateSettings({ notificationCategories: { cardReminders } })}
+            />
+          </div>
+        </div>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
             <div>Successful routine completions</div>
             <div className="og-hint">
               Completed scheduled routine runs. Off by default while routine history and bot transcripts remain

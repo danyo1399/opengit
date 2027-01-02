@@ -19,11 +19,14 @@ import {
   BOT_CARD_RANK_STEP,
   BOT_TEAM_MAX_BOARDS,
   BotTeamCardError,
+  areCardRecurrencesEqual,
+  areCardRemindersEqual,
   boundTeamCardWakePreview,
   clampTeamCardsHistoryLimit,
   clampTeamCardsListLimit,
   compareBinaryString,
   computeRelativeRank,
+  formatCardReminderOffsetLabel,
   formatTeamCardEventSummary,
   isValidBotCardColorToken,
   isValidBotTeamCardEventType,
@@ -34,8 +37,11 @@ import {
   projectTeamCardMention,
   replayTeamCardEvents,
   resolveTeamCardWakeMeta,
+  validateCardRecurrence,
+  validateCardReminders,
   type BotCardColorToken,
   type BotCardMoveAnchor,
+  type BotCardRecurrence,
   type BotTeamBoardColumnRecord,
   type BotTeamBoardLabelRecord,
   type BotTeamBoardRecord,
@@ -51,14 +57,19 @@ import {
   type BotTeamCardNotificationStatus,
   type BotTeamCardPayloadMap,
   type BotTeamCardRecord,
+  type BotTeamCardReminderOccurrenceRecord,
   type BotTeamCardWakeChangeDetail,
+  type BotTeamCardWakeEventType,
   type BotTeamCardWakeItem,
   type BotTeamCardWatcherRecord,
+  type CardRecurrenceCompletedInfo,
   type InitialBoardColumnSpec,
   type ListTeamCardsOptions,
   type ReplayedTeamCardsState,
   type StoredCardAssigneeSnapshot,
+  type TeamCardOwnerReminderNotification,
 } from '../shared/botCards'
+import { formatLocalDateTimeWithZone, safeRoutineTimezone } from '../shared/routines'
 import {
   projectTeamMessageText,
   type BotTeamMention,
@@ -97,6 +108,25 @@ export interface RawCardListRow {
   assignees: BotTeamCardAssigneeRecord[]
   watchers: BotTeamCardWatcherRecord[]
   commentCount: number
+  nextReminderAt: number | null
+}
+
+export interface BotTeamCardReminderDeliveryRecord {
+  teamId: string
+  cardId: string
+  occurrenceDueAt: number
+  offsetMinutes: number
+  recipientKind: 'bot' | 'user'
+  recipientId: string
+  missed: boolean
+  deliveredAt: number
+}
+
+export interface FireDueTeamCardRemindersResult {
+  firedCount: number
+  cancelledCount: number
+  enqueuedRecipientBotIds: string[]
+  ownerNotifications: TeamCardOwnerReminderNotification[]
 }
 
 export interface TeamCardNotificationGuardDecision {
@@ -163,6 +193,7 @@ export interface BotTeamCardsDb {
     options?: ListTeamCardsOptions,
   ): { rows: RawCardListRow[]; total: number; offset: number; limit: number; hasMore: boolean }
   getCard(teamId: string, cardId: string): BotTeamCardRecord | null
+  getCardNextReminderAt(teamId: string, cardId: string): number | null
   getCardLabels(teamId: string, cardId: string): BotTeamCardLabelSnapshot[]
   getCardAssignees(teamId: string, cardId: string): BotTeamCardAssigneeRecord[]
   getCardWatchers(teamId: string, cardId: string): BotTeamCardWatcherRecord[]
@@ -280,6 +311,11 @@ export interface BotTeamCardsDb {
     labelIds?: string[]
     labelNames?: string[]
     assignees: StoredCardAssigneeSnapshot[]
+    dueAt?: number | null
+    dueComplete?: boolean
+    recurrence?: BotCardRecurrence | null
+    dueAnchorAt?: number | null
+    reminders?: number[]
     anchor?: BotCardMoveAnchor
     expectedVersion?: number
     at: number
@@ -294,6 +330,14 @@ export interface BotTeamCardsDb {
     labelIds?: string[]
     labelNames?: string[]
     nextAssignees?: StoredCardAssigneeSnapshot[]
+    nextDueAt?: number | null
+    nextDueComplete?: boolean
+    nextRecurrence?: BotCardRecurrence | null
+    nextDueAnchorAt?: number | null
+    nextReminders?: number[]
+    recurrenceCompleted?: CardRecurrenceCompletedInfo
+    schedulingChanged?: boolean
+    timezone?: string
     expectedVersion?: number
     notificationContext?: TeamCardNotificationTxContext
     at: number
@@ -366,6 +410,17 @@ export interface BotTeamCardsDb {
   markNotificationsDelivered(ids: readonly number[], inboxMessageId: string, deliveredAt: number): number
   markNotificationsDropped(ids: readonly number[], reason: string, droppedAt: number): number
   deletePendingNotificationsForRecipient(recipientBotId: string): number
+
+  getNextPendingReminderFireAt(): number | null
+  listCardReminders(teamId: string, cardId: string): BotTeamCardReminderOccurrenceRecord[]
+  listCardReminderDeliveries(teamId: string, cardId: string): BotTeamCardReminderDeliveryRecord[]
+  fireDueReminders(input: {
+    nowMs: number
+    timezone: string
+    missedGraceMs: number
+    startup?: boolean
+    limit?: number
+  }): FireDueTeamCardRemindersResult
 }
 
 export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
@@ -463,8 +518,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
   const stmtInsertCard = db.prepare(`
     INSERT INTO bot_team_cards (
       id, team_id, board_id, column_id, rank, title, description,
+      due_at, due_complete, recurrence_json, due_anchor_at, reminders_json,
       archived, version, created_at, updated_at, archived_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetCard = db.prepare(
     'SELECT * FROM bot_team_cards WHERE team_id = ? AND id = ?',
@@ -478,6 +534,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
   const stmtUpdateCard = db.prepare(`
     UPDATE bot_team_cards
     SET column_id = ?, rank = ?, title = ?, description = ?,
+        due_at = ?, due_complete = ?, recurrence_json = ?, due_anchor_at = ?, reminders_json = ?,
         archived = ?, version = ?, updated_at = ?, archived_at = ?
     WHERE team_id = ? AND id = ?
   `)
@@ -566,12 +623,94 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     SELECT *
     FROM bot_team_card_notifications
     WHERE status = 'pending' AND recipient_bot_id = ?
-    ORDER BY COALESCE(team_event_seq, 0) ASC, created_at ASC, id ASC
+    ORDER BY CASE WHEN team_event_seq IS NULL THEN 1 ELSE 0 END ASC,
+             team_event_seq ASC,
+             created_at ASC,
+             id ASC
     LIMIT ?
   `)
   const stmtDeletePendingForRecipient = db.prepare(
     `DELETE FROM bot_team_card_notifications WHERE recipient_bot_id = ? AND status = 'pending'`,
   )
+
+  const stmtListCardReminders = db.prepare(`
+    SELECT * FROM bot_team_card_reminders
+    WHERE team_id = ? AND card_id = ?
+    ORDER BY occurrence_due_at ASC, offset_minutes DESC, id ASC
+  `)
+  const stmtGetCardNextPendingReminder = db.prepare(`
+    SELECT MIN(fire_at) AS next_fire_at
+    FROM bot_team_card_reminders
+    WHERE team_id = ? AND card_id = ? AND status = 'pending'
+  `)
+  const stmtGetGlobalNextPendingReminder = db.prepare(`
+    SELECT MIN(fire_at) AS next_fire_at
+    FROM bot_team_card_reminders
+    WHERE status = 'pending'
+  `)
+  const stmtGetReminderByOccurrence = db.prepare(`
+    SELECT * FROM bot_team_card_reminders
+    WHERE card_id = ? AND occurrence_due_at = ? AND offset_minutes = ?
+  `)
+  const stmtInsertReminder = db.prepare(`
+    INSERT INTO bot_team_card_reminders (
+      team_id, board_id, card_id, occurrence_due_at, offset_minutes,
+      fire_at, status, missed, created_at, updated_at, fired_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL)
+  `)
+  const stmtRearmReminder = db.prepare(`
+    UPDATE bot_team_card_reminders
+    SET fire_at = ?, status = 'pending', missed = 0, updated_at = ?, fired_at = NULL
+    WHERE id = ? AND status = 'cancelled'
+  `)
+  const stmtCancelPendingRemindersForCard = db.prepare(`
+    UPDATE bot_team_card_reminders
+    SET status = 'cancelled', updated_at = ?
+    WHERE card_id = ? AND status = 'pending'
+  `)
+  const stmtCancelPendingRemindersForBoard = db.prepare(`
+    UPDATE bot_team_card_reminders
+    SET status = 'cancelled', updated_at = ?
+    WHERE team_id = ? AND board_id = ? AND status = 'pending'
+  `)
+  const stmtListPendingRemindersForCard = db.prepare(`
+    SELECT * FROM bot_team_card_reminders
+    WHERE card_id = ? AND status = 'pending'
+  `)
+  const stmtCancelReminderById = db.prepare(`
+    UPDATE bot_team_card_reminders
+    SET status = 'cancelled', updated_at = ?
+    WHERE id = ? AND status = 'pending'
+  `)
+  const stmtMarkReminderFired = db.prepare(`
+    UPDATE bot_team_card_reminders
+    SET status = 'fired', missed = ?, fired_at = ?, updated_at = ?
+    WHERE id = ? AND status = 'pending'
+  `)
+  const stmtListDuePendingReminders = db.prepare(`
+    SELECT * FROM bot_team_card_reminders
+    WHERE status = 'pending' AND fire_at <= ?
+    ORDER BY fire_at ASC, id ASC
+    LIMIT ?
+  `)
+  const stmtInsertReminderDelivery = db.prepare(`
+    INSERT OR IGNORE INTO bot_team_card_reminder_deliveries (
+      team_id, card_id, occurrence_due_at, offset_minutes,
+      recipient_kind, recipient_id, missed, delivered_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtListCardReminderDeliveries = db.prepare(`
+    SELECT * FROM bot_team_card_reminder_deliveries
+    WHERE team_id = ? AND card_id = ?
+    ORDER BY delivered_at ASC, occurrence_due_at ASC, offset_minutes ASC, recipient_kind ASC, recipient_id ASC
+  `)
+  const stmtListActiveCardsWithDueOnBoard = db.prepare(`
+    SELECT * FROM bot_team_cards
+    WHERE team_id = ? AND board_id = ? AND archived = 0 AND due_complete = 0 AND due_at IS NOT NULL
+  `)
+  const stmtListTeamBots = db.prepare(`
+    SELECT id, name, parent_bot_id FROM bots WHERE id = ? OR parent_bot_id = ?
+  `)
 
   const stmtInsertComment = db.prepare(`
     INSERT INTO bot_team_card_comments (
@@ -670,7 +809,39 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     }
   }
 
+  function parseStoredRecurrence(raw: unknown): BotCardRecurrence | null {
+    if (typeof raw !== 'string' || !raw.trim()) return null
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      const checked = validateCardRecurrence(parsed)
+      return checked.ok ? checked.value : null
+    } catch {
+      return null
+    }
+  }
+
+  function parseStoredReminders(raw: unknown): number[] {
+    if (typeof raw !== 'string' || !raw.trim()) return []
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      const checked = validateCardReminders(parsed)
+      return checked.ok ? checked.value : []
+    } catch {
+      return []
+    }
+  }
+
   function rowToCard(row: Record<string, unknown>): BotTeamCardRecord {
+    const dueAt = row.due_at != null && Number.isFinite(Number(row.due_at)) ? Number(row.due_at) : null
+    const dueComplete = dueAt !== null && Number(row.due_complete ?? 0) !== 0
+    const recurrence = dueAt !== null ? parseStoredRecurrence(row.recurrence_json) : null
+    const dueAnchorAt =
+      dueAt !== null
+        ? row.due_anchor_at != null && Number.isFinite(Number(row.due_anchor_at))
+          ? Number(row.due_anchor_at)
+          : dueAt
+        : null
+    const reminders = dueAt !== null ? parseStoredReminders(row.reminders_json) : []
     return {
       id: String(row.id),
       teamId: String(row.team_id),
@@ -679,11 +850,107 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       rank: Number(row.rank),
       title: String(row.title),
       description: String(row.description ?? ''),
+      dueAt,
+      dueComplete,
+      recurrence,
+      dueAnchorAt,
+      reminders,
       archived: Number(row.archived ?? 0) !== 0,
       version: Number(row.version ?? 1),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       archivedAt: row.archived_at != null ? Number(row.archived_at) : null,
+    }
+  }
+
+  function rowToReminderOccurrence(row: Record<string, unknown>): BotTeamCardReminderOccurrenceRecord {
+    const rawStatus = String(row.status ?? 'pending')
+    const status: 'pending' | 'fired' | 'cancelled' =
+      rawStatus === 'fired' || rawStatus === 'cancelled' ? rawStatus : 'pending'
+    return {
+      id: Number(row.id),
+      teamId: String(row.team_id),
+      boardId: String(row.board_id),
+      cardId: String(row.card_id),
+      occurrenceDueAt: Number(row.occurrence_due_at),
+      offsetMinutes: Number(row.offset_minutes),
+      fireAt: Number(row.fire_at),
+      status,
+      missed: Number(row.missed ?? 0) !== 0,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      firedAt: row.fired_at != null ? Number(row.fired_at) : null,
+    }
+  }
+
+  function rowToReminderDelivery(row: Record<string, unknown>): BotTeamCardReminderDeliveryRecord {
+    return {
+      teamId: String(row.team_id),
+      cardId: String(row.card_id),
+      occurrenceDueAt: Number(row.occurrence_due_at),
+      offsetMinutes: Number(row.offset_minutes),
+      recipientKind: row.recipient_kind === 'user' ? 'user' : 'bot',
+      recipientId: String(row.recipient_id),
+      missed: Number(row.missed ?? 0) !== 0,
+      deliveredAt: Number(row.delivered_at),
+    }
+  }
+
+  /**
+   * Reconcile `bot_team_card_reminders` rows for a single card inside an active transaction:
+   * - Cancels all pending rows when the card/board is archived, complete, has no `dueAt`,
+   *   or has no reminder offsets.
+   * - Cancels pending rows whose `(occurrence_due_at, offset_minutes)` no longer matches
+   *   the card's current due occurrence and offsets.
+   * - Arms only strictly future offsets (`fireAt > at`) that have not already been `'fired'`,
+   *   re-arming previously `'cancelled'` future rows on uncomplete/restore while never
+   *   replaying elapsed reminders.
+   */
+  function syncCardRemindersInTx(
+    card: BotTeamCardRecord,
+    boardArchived: boolean,
+    at: number,
+  ): void {
+    if (
+      boardArchived ||
+      card.archived ||
+      card.dueComplete ||
+      card.dueAt === null ||
+      card.reminders.length === 0
+    ) {
+      stmtCancelPendingRemindersForCard.run(at, card.id)
+      return
+    }
+
+    const offsetSet = new Set<number>(card.reminders)
+    const existingPending = stmtListPendingRemindersForCard.all(card.id).map(rowToReminderOccurrence)
+    for (const row of existingPending) {
+      if (row.occurrenceDueAt !== card.dueAt || !offsetSet.has(row.offsetMinutes)) {
+        stmtCancelReminderById.run(at, row.id)
+      }
+    }
+
+    for (const offsetMinutes of card.reminders) {
+      const fireAt = card.dueAt - offsetMinutes * 60_000
+      if (fireAt <= at) continue
+      const existingRow = stmtGetReminderByOccurrence.get(card.id, card.dueAt, offsetMinutes)
+      if (!existingRow) {
+        stmtInsertReminder.run(
+          card.teamId,
+          card.boardId,
+          card.id,
+          card.dueAt,
+          offsetMinutes,
+          fireAt,
+          at,
+          at,
+        )
+      } else {
+        const existing = rowToReminderOccurrence(existingRow)
+        if (existing.status === 'cancelled') {
+          stmtRearmReminder.run(fireAt, at, existing.id)
+        }
+      }
     }
   }
 
@@ -707,6 +974,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     }
   }
 
+  function parseWakeEventType(raw: unknown): BotTeamCardWakeEventType {
+    if (raw === 'card.reminder') return 'card.reminder'
+    return isValidBotTeamCardEventType(raw) ? raw : 'card.updated'
+  }
+
   function rowToNotification(row: Record<string, unknown>): BotTeamCardNotificationRecord {
     let reasons: BotTeamCardNotificationReason[] = ['watch']
     try {
@@ -719,6 +991,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       reasons = ['watch']
     }
 
+    const parsedEventType = parseWakeEventType(row.event_type)
     let payload: BotTeamCardWakeItem
     try {
       payload = JSON.parse(String(row.payload_json ?? '{}')) as BotTeamCardWakeItem
@@ -733,7 +1006,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         cardId: String(row.card_id),
         cardTitle: String(row.card_id),
         teamEventSeq: row.team_event_seq != null ? Number(row.team_event_seq) : null,
-        eventType: isValidBotTeamCardEventType(row.event_type) ? row.event_type : 'card.updated',
+        eventType: parsedEventType,
         reasons,
         at: Number(row.created_at),
         actor: { kind: 'user', botId: null, displayName: 'You', mention: null, deleted: false },
@@ -786,7 +1059,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       recipientBotId: String(row.recipient_bot_id),
       sourceKey: String(row.source_key),
       teamEventSeq: row.team_event_seq != null ? Number(row.team_event_seq) : null,
-      eventType: isValidBotTeamCardEventType(row.event_type) ? row.event_type : 'card.updated',
+      eventType: parsedEventType,
       reasons,
       payload: {
         ...payload,
@@ -935,6 +1208,9 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           columnName: input.columnName,
           labels: input.labels.map((l) => ({ ...l })),
           assignees: projectedAssignees,
+          dueAt: input.card.dueAt,
+          dueComplete: input.card.dueComplete,
+          recurrence: input.card.recurrence,
           archived: input.card.archived,
           version: input.card.version,
         },
@@ -1208,12 +1484,28 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
       commentCountByCard.set(String(row.card_id), Number(row.count ?? 0))
     }
 
+    const nextReminderRows = db
+      .prepare(
+        `SELECT card_id, MIN(fire_at) AS next_fire_at
+         FROM bot_team_card_reminders
+         WHERE team_id = ? AND status = 'pending' AND card_id IN (${placeholders})
+         GROUP BY card_id`,
+      )
+      .all(teamId, ...cardIds)
+    const nextReminderByCard = new Map<string, number>()
+    for (const row of nextReminderRows) {
+      if (row.next_fire_at != null && Number.isFinite(Number(row.next_fire_at))) {
+        nextReminderByCard.set(String(row.card_id), Number(row.next_fire_at))
+      }
+    }
+
     return cards.map((card) => ({
       card,
       labels: labelsByCard.get(card.id) ?? [],
       assignees: assigneesByCard.get(card.id) ?? [],
       watchers: watchersByCard.get(card.id) ?? [],
       commentCount: commentCountByCard.get(card.id) ?? 0,
+      nextReminderAt: nextReminderByCard.get(card.id) ?? null,
     }))
   }
 
@@ -1433,6 +1725,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               card.rank,
               card.title,
               card.description,
+              card.dueAt,
+              card.dueComplete ? 1 : 0,
+              card.recurrence ? JSON.stringify(card.recurrence) : null,
+              card.dueAnchorAt,
+              JSON.stringify(card.reminders),
               card.archived ? 1 : 0,
               card.version,
               card.createdAt,
@@ -1645,6 +1942,13 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     getCard(teamId, cardId) {
       const row = stmtGetCard.get(teamId, cardId)
       return row ? rowToCard(row) : null
+    },
+
+    getCardNextReminderAt(teamId, cardId) {
+      const row = stmtGetCardNextPendingReminder.get(teamId, cardId)
+      return row?.next_fire_at != null && Number.isFinite(Number(row.next_fire_at))
+        ? Number(row.next_fire_at)
+        : null
     },
 
     getCardLabels(teamId, cardId) {
@@ -1907,6 +2211,16 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             input.teamId,
             current.id,
           )
+          if (input.archived) {
+            stmtCancelPendingRemindersForBoard.run(input.at, input.teamId, current.id)
+          } else {
+            const activeCardsWithDue = stmtListActiveCardsWithDueOnBoard
+              .all(input.teamId, current.id)
+              .map(rowToCard)
+            for (const c of activeCardsWithDue) {
+              syncCardRemindersInTx(c, false, input.at)
+            }
+          }
           return {
             event,
             data: {
@@ -2754,6 +3068,18 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             throw new BotTeamCardError(placement.code, placement.error)
           }
 
+          const createdDueAt =
+            typeof input.dueAt === 'number' && Number.isFinite(input.dueAt) ? input.dueAt : null
+          const createdDueComplete = createdDueAt !== null && input.dueComplete === true
+          const createdRecurrence = createdDueAt !== null ? (input.recurrence ?? null) : null
+          const createdDueAnchorAt =
+            createdDueAt !== null
+              ? typeof input.dueAnchorAt === 'number' && Number.isFinite(input.dueAnchorAt)
+                ? input.dueAnchorAt
+                : createdDueAt
+              : null
+          const createdReminders = createdDueAt !== null ? [...(input.reminders ?? [])] : []
+
           const cardId = generateEntityId('crd')
           const event = appendEventInTx({
             teamId: input.teamId,
@@ -2771,6 +3097,13 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 botId: a.botId,
                 nameAtAssign: a.nameAtAssign,
               })),
+              ...(createdDueAt !== null ? { dueAt: createdDueAt } : {}),
+              ...(createdDueComplete ? { dueComplete: true } : {}),
+              ...(createdRecurrence ? { recurrence: createdRecurrence } : {}),
+              ...(createdDueAnchorAt !== null && createdDueAnchorAt !== createdDueAt
+                ? { dueAnchorAt: createdDueAnchorAt }
+                : {}),
+              ...(createdReminders.length > 0 ? { reminders: createdReminders } : {}),
               rank: placement.rank,
               anchor: placement.resolvedAnchor,
               ...(placement.rebalancedRanks ? { rebalancedRanks: placement.rebalancedRanks } : {}),
@@ -2792,6 +3125,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             input.title,
             input.description,
+            createdDueAt,
+            createdDueComplete ? 1 : 0,
+            createdRecurrence ? JSON.stringify(createdRecurrence) : null,
+            createdDueAnchorAt,
+            JSON.stringify(createdReminders),
             0,
             1,
             input.at,
@@ -2825,12 +3163,18 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             rank: placement.rank,
             title: input.title,
             description: input.description,
+            dueAt: createdDueAt,
+            dueComplete: createdDueComplete,
+            recurrence: createdRecurrence,
+            dueAnchorAt: createdDueAnchorAt,
+            reminders: createdReminders,
             archived: false,
             version: 1,
             createdAt: input.at,
             updatedAt: input.at,
             archivedAt: null,
           }
+          syncCardRemindersInTx(card, board.archived, input.at)
           return { event, data: { card, labels: resolvedLabels, assignees: assigneeRecords } }
         },
         'IMMEDIATE',
@@ -2861,6 +3205,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             labels: currentLabels,
             labelIds: currentLabels.map((l) => l.id),
             assigneeBotIds: currentAssignees.map((a) => a.botId),
+            dueAt: current.dueAt,
+            dueComplete: current.dueComplete,
+            recurrence: current.recurrence,
+            reminders: current.reminders,
             archived: current.archived,
             version: current.version,
           })
@@ -2869,10 +3217,37 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
           const nextTitle = input.title !== undefined ? input.title : current.title
           const nextDescription =
             input.description !== undefined ? input.description : current.description
+          const nextDueAt = input.nextDueAt !== undefined ? input.nextDueAt : current.dueAt
+          const nextDueComplete =
+            input.nextDueComplete !== undefined ? input.nextDueComplete : current.dueComplete
+          const nextRecurrence =
+            input.nextRecurrence !== undefined ? input.nextRecurrence : current.recurrence
+          const nextDueAnchorAt =
+            input.nextDueAnchorAt !== undefined ? input.nextDueAnchorAt : current.dueAnchorAt
+          const nextReminders =
+            input.nextReminders !== undefined ? [...input.nextReminders] : [...current.reminders]
 
           if (nextTitle !== current.title) changes.title = { old: current.title, new: nextTitle }
           if (nextDescription !== current.description) {
             changes.description = { old: current.description, new: nextDescription }
+          }
+          if (nextDueAt !== current.dueAt) {
+            changes.dueAt = { old: current.dueAt, new: nextDueAt }
+          }
+          if (nextDueComplete !== current.dueComplete) {
+            changes.dueComplete = { old: current.dueComplete, new: nextDueComplete }
+          }
+          if (!areCardRecurrencesEqual(current.recurrence, nextRecurrence)) {
+            changes.recurrence = { old: current.recurrence, new: nextRecurrence }
+          }
+          if (nextDueAnchorAt !== current.dueAnchorAt) {
+            changes.dueAnchorAt = { old: current.dueAnchorAt, new: nextDueAnchorAt }
+          }
+          if (!areCardRemindersEqual(current.reminders, nextReminders)) {
+            changes.reminders = { old: current.reminders, new: nextReminders }
+          }
+          if (input.recurrenceCompleted) {
+            changes.recurrenceCompleted = input.recurrenceCompleted
           }
 
           let nextLabels = currentLabels
@@ -2950,6 +3325,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             current.rank,
             nextTitle,
             nextDescription,
+            nextDueAt,
+            nextDueComplete ? 1 : 0,
+            nextRecurrence ? JSON.stringify(nextRecurrence) : null,
+            nextDueAnchorAt,
+            JSON.stringify(nextReminders),
             current.archived ? 1 : 0,
             nextVersion,
             input.at,
@@ -2978,6 +3358,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             ...current,
             title: nextTitle,
             description: nextDescription,
+            dueAt: nextDueAt,
+            dueComplete: nextDueComplete,
+            recurrence: nextRecurrence,
+            dueAnchorAt: nextDueAnchorAt,
+            reminders: nextReminders,
             version: nextVersion,
             updatedAt: input.at,
           }
@@ -2997,12 +3382,24 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 updatedAt: input.at,
                 archivedAt: null,
               } satisfies BotTeamBoardRecord)
+          const schedulingMutated = Boolean(
+            input.schedulingChanged ||
+              changes.dueAt ||
+              changes.dueComplete ||
+              changes.recurrence ||
+              changes.reminders ||
+              changes.recurrenceCompleted,
+          )
+          if (schedulingMutated) {
+            syncCardRemindersInTx(updatedCard, boardForNotify.archived, input.at)
+          }
           const colNameForNotify = colRowForNotify ? rowToColumn(colRowForNotify).name : current.columnId
           const currentNameMap = input.notificationContext?.currentNameById ?? new Map<string, string>()
           const changeDetail: BotTeamCardWakeChangeDetail = {
             summary: formatTeamCardEventSummary(event, {
               columnNameById: new Map([[current.columnId, colNameForNotify]]),
               currentNameById: currentNameMap,
+              timezone: input.timezone,
             }),
           }
           if (changes.title) {
@@ -3034,6 +3431,21 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 return { botId: p.botId, displayName: p.displayName, mention: p.mention, deleted: p.deleted }
               }),
             }
+          }
+          if (changes.dueAt) {
+            changeDetail.dueDiff = { old: changes.dueAt.old, new: changes.dueAt.new }
+          }
+          if (changes.dueComplete) {
+            changeDetail.dueCompleteDiff = { old: changes.dueComplete.old, new: changes.dueComplete.new }
+          }
+          if (changes.recurrence) {
+            changeDetail.recurrenceDiff = { old: changes.recurrence.old, new: changes.recurrence.new }
+          }
+          if (changes.reminders) {
+            changeDetail.remindersDiff = { old: [...changes.reminders.old], new: [...changes.reminders.new] }
+          }
+          if (changes.recurrenceCompleted) {
+            changeDetail.recurrenceCompleted = changes.recurrenceCompleted
           }
           const notifyRes = enqueueWatcherNotificationsInTx({
             event,
@@ -3176,6 +3588,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             current.title,
             current.description,
+            current.dueAt,
+            current.dueComplete ? 1 : 0,
+            current.recurrence ? JSON.stringify(current.recurrence) : null,
+            current.dueAnchorAt,
+            JSON.stringify(current.reminders),
             0,
             nextVersion,
             input.at,
@@ -3283,6 +3700,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               current.rank,
               current.title,
               current.description,
+              current.dueAt,
+              current.dueComplete ? 1 : 0,
+              current.recurrence ? JSON.stringify(current.recurrence) : null,
+              current.dueAnchorAt,
+              JSON.stringify(current.reminders),
               1,
               nextVersion,
               input.at,
@@ -3290,6 +3712,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
               input.teamId,
               current.id,
             )
+            stmtCancelPendingRemindersForCard.run(input.at, current.id)
             stmtBumpColumnVersion.run(input.at, input.teamId, current.columnId)
             stmtTouchBoardUpdatedAt.run(input.at, input.teamId, current.boardId)
             const archivedCard: BotTeamCardRecord = {
@@ -3412,6 +3835,11 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
             placement.rank,
             current.title,
             current.description,
+            current.dueAt,
+            current.dueComplete ? 1 : 0,
+            current.recurrence ? JSON.stringify(current.recurrence) : null,
+            current.dueAnchorAt,
+            JSON.stringify(current.reminders),
             0,
             nextVersion,
             input.at,
@@ -3445,6 +3873,7 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
                 updatedAt: input.at,
                 archivedAt: null,
               } satisfies BotTeamBoardRecord)
+          syncCardRemindersInTx(restoredCard, boardObj.archived, input.at)
           const cardLabels = stmtListCardLabelsResolved
             .all(input.teamId, current.id)
             .map(rowToCardLabelSnapshot)
@@ -3770,7 +4199,10 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
         .prepare(
           `SELECT * FROM bot_team_card_notifications
            WHERE ${clauses.join(' AND ')}
-           ORDER BY COALESCE(team_event_seq, 0) ASC, created_at ASC, id ASC`,
+           ORDER BY CASE WHEN team_event_seq IS NULL THEN 1 ELSE 0 END ASC,
+                    team_event_seq ASC,
+                    created_at ASC,
+                    id ASC`,
         )
         .all(...params)
         .map(rowToNotification)
@@ -3805,6 +4237,247 @@ export function createBotTeamCardsDb(db: SqliteDatabase): BotTeamCardsDb {
     deletePendingNotificationsForRecipient(recipientBotId) {
       const res = stmtDeletePendingForRecipient.run(recipientBotId)
       return Number(res.changes ?? 0)
+    },
+
+    getNextPendingReminderFireAt() {
+      const row = stmtGetGlobalNextPendingReminder.get()
+      return row?.next_fire_at != null && Number.isFinite(Number(row.next_fire_at))
+        ? Number(row.next_fire_at)
+        : null
+    },
+
+    listCardReminders(teamId, cardId) {
+      return stmtListCardReminders.all(teamId, cardId).map(rowToReminderOccurrence)
+    },
+
+    listCardReminderDeliveries(teamId, cardId) {
+      return stmtListCardReminderDeliveries.all(teamId, cardId).map(rowToReminderDelivery)
+    },
+
+    fireDueReminders(input) {
+      const tz = safeRoutineTimezone(input.timezone)
+      const limit = Math.max(1, Math.min(500, Math.floor(input.limit ?? 100)))
+      const graceMs = Math.max(0, Math.floor(input.missedGraceMs))
+      return withTransaction(
+        db,
+        () => {
+          const dueRows = stmtListDuePendingReminders
+            .all(input.nowMs, limit)
+            .map(rowToReminderOccurrence)
+          let firedCount = 0
+          let cancelledCount = 0
+          const enqueuedBotSet = new Set<string>()
+          const ownerNotifications: TeamCardOwnerReminderNotification[] = []
+
+          for (const rem of dueRows) {
+            const cardRow = stmtGetCard.get(rem.teamId, rem.cardId)
+            const boardRow = cardRow ? stmtGetBoard.get(rem.teamId, rem.boardId) : undefined
+            if (!cardRow || !boardRow) {
+              stmtCancelReminderById.run(input.nowMs, rem.id)
+              cancelledCount += 1
+              continue
+            }
+            const card = rowToCard(cardRow)
+            const board = rowToBoard(boardRow)
+            if (
+              card.archived ||
+              board.archived ||
+              card.dueComplete ||
+              card.dueAt !== rem.occurrenceDueAt ||
+              !card.reminders.includes(rem.offsetMinutes)
+            ) {
+              stmtCancelReminderById.run(input.nowMs, rem.id)
+              cancelledCount += 1
+              continue
+            }
+
+            const missed =
+              input.nowMs - rem.fireAt >= graceMs || (Boolean(input.startup) && rem.fireAt < input.nowMs)
+            const firedRes = stmtMarkReminderFired.run(
+              missed ? 1 : 0,
+              input.nowMs,
+              input.nowMs,
+              rem.id,
+            )
+            if (Number(firedRes.changes ?? 0) === 0) continue
+            firedCount += 1
+
+            const colRow = stmtGetColumn.get(rem.teamId, card.columnId)
+            const colName = colRow ? rowToColumn(colRow).name : card.columnId
+            const labels = stmtListCardLabelsResolved
+              .all(rem.teamId, card.id)
+              .map(rowToCardLabelSnapshot)
+            const assignees = stmtListCardAssignees.all(rem.teamId, card.id).map(rowToAssignee)
+            const watchers = stmtListCardWatchers.all(rem.teamId, card.id).map(rowToWatcher)
+
+            const teamBotRows = stmtListTeamBots.all(rem.teamId, rem.teamId)
+            const activeTeamBotIds = new Set<string>()
+            const currentNameById = new Map<string, string>()
+            let teamName = rem.teamId
+            for (const bRow of teamBotRows) {
+              const id = String(bRow.id)
+              const name = String(bRow.name ?? id)
+              activeTeamBotIds.add(id)
+              currentNameById.set(id, name)
+              if (id === rem.teamId) teamName = name
+            }
+
+            const projectedAssignees = assignees.map((a) => {
+              const p = projectTeamCardAssignee(a.botId, a.nameAtAssign, currentNameById)
+              return {
+                botId: p.botId,
+                displayName: p.displayName,
+                mention: p.mention,
+                deleted: p.deleted,
+              }
+            })
+
+            const dueFormatted = formatLocalDateTimeWithZone(rem.occurrenceDueAt, tz)
+            const offsetLabel = formatCardReminderOffsetLabel(rem.offsetMinutes)
+            const summary = missed
+              ? `Missed reminder (${offsetLabel}) for due ${dueFormatted}`
+              : `Reminder (${offsetLabel}) for due ${dueFormatted}`
+
+            // Deduplicated active bot recipients: watchers U assignees
+            const botRecipientSet = new Set<string>()
+            for (const w of watchers) {
+              if (activeTeamBotIds.has(w.botId)) botRecipientSet.add(w.botId)
+            }
+            for (const a of assignees) {
+              if (activeTeamBotIds.has(a.botId)) botRecipientSet.add(a.botId)
+            }
+            const botRecipients = [...botRecipientSet].sort(compareBinaryString)
+            const sourceKey = `rem:${card.id}:${rem.occurrenceDueAt}:${rem.offsetMinutes}`
+
+            for (const recipientBotId of botRecipients) {
+              const deliveryRes = stmtInsertReminderDelivery.run(
+                rem.teamId,
+                card.id,
+                rem.occurrenceDueAt,
+                rem.offsetMinutes,
+                'bot',
+                recipientBotId,
+                missed ? 1 : 0,
+                input.nowMs,
+              )
+              if (Number(deliveryRes.changes ?? 0) === 0) continue
+
+              const wakeItem: BotTeamCardWakeItem = {
+                sourceKey,
+                teamId: rem.teamId,
+                boardId: board.id,
+                boardName: board.name,
+                columnId: card.columnId,
+                columnName: colName,
+                cardId: card.id,
+                cardTitle: card.title,
+                teamEventSeq: null,
+                eventType: 'card.reminder',
+                reasons: ['reminder'],
+                at: input.nowMs,
+                actor: {
+                  kind: 'system',
+                  botId: null,
+                  displayName: 'Card reminder',
+                  mention: null,
+                  deleted: false,
+                },
+                card: {
+                  cardId: card.id,
+                  title: card.title,
+                  boardId: board.id,
+                  boardName: board.name,
+                  columnId: card.columnId,
+                  columnName: colName,
+                  labels: labels.map((l) => ({ ...l })),
+                  assignees: projectedAssignees,
+                  dueAt: card.dueAt,
+                  dueComplete: card.dueComplete,
+                  recurrence: card.recurrence,
+                  archived: card.archived,
+                  version: card.version,
+                },
+                change: {
+                  summary,
+                  reminder: {
+                    occurrenceDueAt: rem.occurrenceDueAt,
+                    offsetMinutes: rem.offsetMinutes,
+                    fireAt: rem.fireAt,
+                    missed,
+                    dueFormatted,
+                    timezone: tz,
+                    recurrence: card.recurrence,
+                  },
+                },
+              }
+
+              const existingNotif = stmtGetNotificationByKey.get(
+                rem.teamId,
+                recipientBotId,
+                sourceKey,
+              )
+              if (!existingNotif) {
+                stmtInsertNotification.run(
+                  rem.teamId,
+                  board.id,
+                  card.id,
+                  recipientBotId,
+                  sourceKey,
+                  null,
+                  'card.reminder',
+                  JSON.stringify(['reminder']),
+                  JSON.stringify(wakeItem),
+                  null,
+                  null,
+                  input.nowMs,
+                )
+                enqueuedBotSet.add(recipientBotId)
+              }
+            }
+
+            // Owner recipient exact-once delivery
+            const ownerRes = stmtInsertReminderDelivery.run(
+              rem.teamId,
+              card.id,
+              rem.occurrenceDueAt,
+              rem.offsetMinutes,
+              'user',
+              'owner',
+              missed ? 1 : 0,
+              input.nowMs,
+            )
+            if (Number(ownerRes.changes ?? 0) > 0) {
+              ownerNotifications.push({
+                notificationId: `card-rem:${card.id}:${rem.occurrenceDueAt}:${rem.offsetMinutes}`,
+                teamId: rem.teamId,
+                teamName,
+                boardId: board.id,
+                boardName: board.name,
+                columnId: card.columnId,
+                columnName: colName,
+                cardId: card.id,
+                cardTitle: card.title,
+                occurrenceDueAt: rem.occurrenceDueAt,
+                offsetMinutes: rem.offsetMinutes,
+                fireAt: rem.fireAt,
+                firedAt: input.nowMs,
+                missed,
+                dueFormatted,
+                timezone: tz,
+                recurrence: card.recurrence,
+              })
+            }
+          }
+
+          return {
+            firedCount,
+            cancelledCount,
+            enqueuedRecipientBotIds: [...enqueuedBotSet].sort(compareBinaryString),
+            ownerNotifications,
+          }
+        },
+        'IMMEDIATE',
+      )
     },
   }
 }
