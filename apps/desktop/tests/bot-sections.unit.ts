@@ -927,15 +927,19 @@ describe('Desktop BotListView renderer output', () => {
       expect(collapsedParentHtml.match(/data-testid="bot-group-menu"/g)?.length).toBe(1)
       expect(collapsedParentHtml.match(/data-testid="bot-group-drag-handle"/g)?.length).toBe(1)
 
-      // 4. Expanding the parent group reveals Work Sub as sibling of parent bot-row with Team member badge and hides collapsed-only sub-bot activity
+      // 4. Expanding the parent group reveals Work Sub as sibling of parent bot-row with Team member badge,
+      // keeps existing class names / data-testids intact with zero inline styles, and hides collapsed-only sub-bot activity
       storeState.expandedParentIds = { 'bot-work': true }
       const expandedParentHtml = renderToStaticMarkup(createElement(BotListView))
+      expect(expandedParentHtml).toContain('og-bots__parent-group--expanded')
+      expect(expandedParentHtml).toContain('og-bots__list-item--sub-bot')
       expect(expandedParentHtml).toContain('data-testid="bot-sublist"')
       expect(expandedParentHtml).toContain('id="og-bot-sublist-bot-work"')
       expect(expandedParentHtml).toContain('Work Sub')
       expect(expandedParentHtml).toContain('Team member of Work Bot')
       expect(expandedParentHtml).toContain('data-sub-bot="true"')
       expect(expandedParentHtml).not.toContain('data-testid="bot-row-subbot-activity"')
+      expect(expandedParentHtml).not.toContain('style="')
 
       // 5. Degraded mode disables bot-new-section
       Object.assign(storeState, {

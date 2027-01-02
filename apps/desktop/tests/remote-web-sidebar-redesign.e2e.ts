@@ -1090,7 +1090,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
   )
 
   test(
-    'expandable sub-bot groups (#227) pass width (220/320/560) x zoom (80/100/150) matrix in both collapsed and expanded states with zero indentation, zero overlaps, zero overflow, and zero CSP violations',
+    'expandable sub-bot groups (#227, #253) pass width (220/320/560) x zoom (80/100/150) matrix in both collapsed and expanded states with plain expanded groups, flush full-width rows, parent-avatar-aligned sub-bot avatars (20px narrow / 32px default), zero overlaps, zero overflow, and zero CSP violations',
     async () => {
       const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-227-matrix-'))
       cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
@@ -1237,8 +1237,14 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
                   return { x: r.x, y: r.y, width: r.width, height: r.height }
                 }
                 const sidebar = document.querySelector('.rw-sidebar') as HTMLElement
+                const parentGroup = document.querySelector(
+                  '[data-testid="bot-parent-group"][data-parent-bot-id="bot-lead"]',
+                ) as HTMLElement
+                const parentGroupStyle = getComputedStyle(parentGroup)
                 const rows = Array.from(document.querySelectorAll('[data-testid="bot-row"]')).map((rowEl) => {
                   const row = rowEl as HTMLElement
+                  const btnEl = row.querySelector('.rw-bot-row__btn') as HTMLElement
+                  const avatarEl = row.querySelector('.rw-avatar') as HTMLElement
                   const expandEl = row.querySelector('[data-testid="bot-row-expand-toggle"]') as HTMLElement | null
                   const nameEl = row.querySelector('.rw-bot-row__name') as HTMLElement
                   const cliEl = row.querySelector('[data-testid="bot-cli-badge"]') as HTMLElement | null
@@ -1246,17 +1252,24 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
                   const previewEl = row.querySelector('.rw-bot-row__preview') as HTMLElement
                   const badgesEl = row.querySelector('.rw-bot-row__badges') as HTMLElement | null
                   const rowMenuEl = row.querySelector('[data-testid="bot-row-menu-btn"]') as HTMLElement | null
+                  const avatarRect = avatarEl.getBoundingClientRect()
+                  const rowRect = row.getBoundingClientRect()
                   return {
                     id: row.getAttribute('data-bot-id'),
                     isSub: row.getAttribute('data-sub-bot') === 'true',
                     paddingLeft: parseFloat(getComputedStyle(row).paddingLeft),
-                    rowX: row.getBoundingClientRect().x,
+                    btnPaddingLeft: parseFloat(getComputedStyle(btnEl).paddingLeft),
+                    rowX: rowRect.x,
+                    rowWidth: rowRect.width,
+                    avatarX: avatarRect.x,
+                    avatarCenter: avatarRect.x + avatarRect.width / 2,
                     scrollWidth: row.scrollWidth,
                     clientWidth: row.clientWidth,
                     nameWidth: nameEl.getBoundingClientRect().width,
                     previewWidth: previewEl.getBoundingClientRect().width,
                     boxes: {
                       expand: rectOf(expandEl),
+                      avatar: rectOf(avatarEl),
                       name: rectOf(nameEl),
                       cli: rectOf(cliEl),
                       time: rectOf(timeEl),
@@ -1269,23 +1282,46 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
                 return {
                   sidebarScrollW: sidebar.scrollWidth,
                   sidebarClientW: sidebar.clientWidth,
+                  parentGroupBg: parentGroupStyle.backgroundColor,
+                  parentGroupBoxShadow: parentGroupStyle.boxShadow,
                   rows,
                 }
               })
 
               expect(layout.sidebarScrollW, `${tag}: sidebar overflow`).toBeLessThanOrEqual(layout.sidebarClientW + 1)
+              expect(layout.parentGroupBg, `${tag}: plain expanded/collapsed parent group bg`).toBe('rgba(0, 0, 0, 0)')
+              expect(layout.parentGroupBoxShadow, `${tag}: no parent group inset accent bar`).toBe('none')
               const leadRow = layout.rows.find((r) => r.id === 'bot-lead')!
+              const expectedSubBtnPaddingLeft = width <= 280 ? 20 : 32
               for (const row of layout.rows) {
                 expect(row.scrollWidth, `${tag} ${row.id}: row overflow`).toBeLessThanOrEqual(row.clientWidth + 1)
                 expect(row.nameWidth, `${tag} ${row.id}: name readable`).toBeGreaterThan(20)
                 expect(row.previewWidth, `${tag} ${row.id}: preview readable`).toBeGreaterThan(12)
                 if (row.isSub) {
-                  expect(row.paddingLeft, `${tag} ${row.id}: zero left padding`).toBe(0)
+                  expect(row.paddingLeft, `${tag} ${row.id}: flush list-item zero left padding`).toBe(0)
+                  expect(row.btnPaddingLeft, `${tag} ${row.id}: responsive chevron-gutter btn padding-left`).toBe(
+                    expectedSubBtnPaddingLeft,
+                  )
                   expect(Math.abs(row.rowX - leadRow.rowX), `${tag} ${row.id}: flush X with parent`).toBeLessThanOrEqual(1)
+                  expect(
+                    Math.abs(row.rowWidth - leadRow.rowWidth),
+                    `${tag} ${row.id}: full-width row matching parent`,
+                  ).toBeLessThanOrEqual(1)
+                  expect(
+                    Math.abs(row.avatarX - leadRow.avatarX),
+                    `${tag} ${row.id}: avatar X aligns with parent avatar`,
+                  ).toBeLessThanOrEqual(1)
+                  expect(
+                    Math.abs(row.avatarCenter - leadRow.avatarCenter),
+                    `${tag} ${row.id}: avatar center aligns with parent avatar`,
+                  ).toBeLessThanOrEqual(1)
                 }
                 const pairs: Array<[string, Box | null, string, Box | null]> = [
+                  ['expand', row.boxes.expand, 'avatar', row.boxes.avatar],
                   ['expand', row.boxes.expand, 'name', row.boxes.name],
                   ['expand', row.boxes.expand, 'preview', row.boxes.preview],
+                  ['avatar', row.boxes.avatar, 'name', row.boxes.name],
+                  ['avatar', row.boxes.avatar, 'preview', row.boxes.preview],
                   ['name', row.boxes.name, 'cli', row.boxes.cli],
                   ['name', row.boxes.name, 'time', row.boxes.time],
                   ['name', row.boxes.name, 'menu', row.boxes.menu],

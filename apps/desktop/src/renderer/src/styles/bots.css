@@ -532,6 +532,9 @@
 }
 
 .og-bots__list-item {
+  --og-bots-expand-margin-left: 4px;
+  --og-bots-expand-width: 22px;
+  --og-bots-parent-row-padding-left: 4px;
   position: relative;
   display: flex;
   align-items: center;
@@ -743,15 +746,19 @@
   pointer-events: auto;
 }
 
-.og-bots__list-item--sub-bot {
-  padding-left: 0;
-}
-
+.og-bots__list-item--sub-bot,
 .og-bots__list-item--sub-bot-deep {
   padding-left: 0;
 }
 
-/* Expandable parent-group container and non-indented sub-bot rows */
+.og-bots__list-item--sub-bot .og-bots__row-btn,
+.og-bots__list-item--sub-bot-deep .og-bots__row-btn {
+  padding-left: calc(
+    var(--og-bots-expand-margin-left) + var(--og-bots-expand-width) + var(--og-bots-parent-row-padding-left)
+  );
+}
+
+/* Expandable parent-group container and parent-avatar-aligned sub-bot rows */
 .og-bots__parent-group {
   display: flex;
   flex-direction: column;
@@ -760,9 +767,8 @@
 }
 
 .og-bots__parent-group--expanded {
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg-raised));
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
-  padding-bottom: 2px;
+  background-color: transparent;
+  box-shadow: none;
 }
 
 .og-bots__expand-btn {
@@ -770,9 +776,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
+  width: var(--og-bots-expand-width);
   height: 26px;
-  margin-left: 4px;
+  margin-left: var(--og-bots-expand-margin-left);
   padding: 0;
   border: 0;
   border-radius: var(--radius);
@@ -799,7 +805,7 @@
 }
 
 .og-bots__list-item--parent .og-bots__row-btn {
-  padding-left: 4px;
+  padding-left: var(--og-bots-parent-row-padding-left);
 }
 
 .og-bots__sublist {

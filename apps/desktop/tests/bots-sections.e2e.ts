@@ -174,10 +174,28 @@ describe('Bots collapsible, reorderable sections E2E', () => {
     expect(await botsPage.locator(workSel).getAttribute('data-bot-count')).toBe('1')
     expect(await botsPage.locator(workSel).getByTestId('bot-group-count').textContent()).toBe('1')
     expect(await botsPage.locator(workSel).getByTestId('bot-group-unread').textContent()).toBe('3')
-    // Expanding Alpha inside Work reveals bot-child flush inside Work while keeping section top-level count=1
+    // Expanding Alpha inside Work reveals bot-child flush inside Work with plain expanded group styling and parent-aligned avatar while keeping section top-level count=1
     await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getByTestId('bot-row-expand-toggle').click()
     await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha', 'bot-child'])
     expect(await botsPage.locator(workSel).getByTestId('bot-group-count').textContent()).toBe('1')
+    const sectionSubGroupGeom = await botsPage.evaluate(() => {
+      const group = document.querySelector('[data-testid="bot-parent-group"][data-parent-bot-id="bot-alpha"]') as HTMLElement
+      const parentAvatar = document
+        .querySelector('[data-testid="bot-row"][data-bot-id="bot-alpha"] .og-bot-avatar')!
+        .getBoundingClientRect()
+      const childRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-child"]') as HTMLElement
+      const childAvatar = childRow.querySelector('.og-bot-avatar')!.getBoundingClientRect()
+      return {
+        groupBg: getComputedStyle(group).backgroundColor,
+        groupBoxShadow: getComputedStyle(group).boxShadow,
+        childPaddingLeft: parseFloat(getComputedStyle(childRow).paddingLeft),
+        avatarDeltaX: Math.abs(childAvatar.x - parentAvatar.x),
+      }
+    })
+    expect(sectionSubGroupGeom.groupBg).toBe('rgba(0, 0, 0, 0)')
+    expect(sectionSubGroupGeom.groupBoxShadow).toBe('none')
+    expect(sectionSubGroupGeom.childPaddingLeft).toBe(0)
+    expect(sectionSubGroupGeom.avatarDeltaX).toBeLessThanOrEqual(0.5)
     // Collapse Alpha back before continuing drag/pin assertions
     await botsPage.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]').getByTestId('bot-row-expand-toggle').click()
     await expect.poll(() => botIdsInSection(botsPage, workSel)).toEqual(['bot-alpha'])

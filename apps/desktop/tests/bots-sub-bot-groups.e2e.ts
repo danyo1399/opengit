@@ -107,9 +107,9 @@ function makeFakeBackend(): AiBackend {
   }
 }
 
-describe('Bots: expandable sub-bot groups (#227)', () => {
+describe('Bots: expandable sub-bot groups (#227, #253)', () => {
   test(
-    'Desktop Electron (wide & narrow): default collapse, independent toggle/keyboard/ARIA, non-indented flush rows, collapsed activity, sub-bot actions, auto-expand without fighting manual collapse, origin-aware narrow Back, and restart reset',
+    'Desktop Electron (wide & narrow): default collapse, independent toggle/keyboard/ARIA, plain expanded groups, parent-avatar-aligned sub-bot avatars on flush full-width rows, collapsed activity, sub-bot actions, auto-expand without fighting manual collapse, origin-aware narrow Back, and restart reset',
     { timeout: 90_000 },
     async () => {
       const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-227-desktop-e2e-'))
@@ -178,42 +178,97 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
       expect(await leadRow.getAttribute('data-unread')).toBe('1')
       expect(await leadRow.getByTestId('bot-row-team-indicator').count()).toBe(1)
 
-      // 3. Keyboard Space on toggle expands without opening parent chat; sub-bot rows align flush, sorted by recency, no nested button/bot-row
+      // 3. Keyboard Space on toggle expands without opening parent chat; expanded group has no tint/accent box-shadow,
+      // sub-bot list items stay flush full-width while sub-bot avatars align vertically with parent avatar (30px inset), sorted by recency, no nested button/bot-row
       await leadToggle.focus()
       await botsPage.keyboard.press('Space')
       await expect.poll(() => leadToggle.getAttribute('aria-expanded')).toBe('true')
       expect(await botsPage.getByTestId('bot-chat-view').count()).toBe(0)
       expect(await leadRow.getByTestId('bot-row-subbot-activity').count()).toBe(0)
 
-      const geometry = await botsPage.evaluate((ids) => {
-        const parentEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.leadId}"]`) as HTMLElement
-        const subNewEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subNewId}"]`) as HTMLElement
-        const subOldEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subOldId}"]`) as HTMLElement
-        const sublist = document.getElementById(`og-bot-sublist-${ids.leadId}`)!
-        const childOrder = Array.from(sublist.querySelectorAll('[data-testid="bot-row"]')).map((el) =>
-          el.getAttribute('data-bot-id'),
-        )
-        const nestedButtons = document.querySelectorAll('button button').length
-        const nestedRows = parentEl.querySelectorAll('[data-testid="bot-row"]').length
-        return {
-          parentX: parentEl.getBoundingClientRect().x,
-          subNewX: subNewEl.getBoundingClientRect().x,
-          subNewPaddingLeft: parseFloat(getComputedStyle(subNewEl).paddingLeft),
-          subOldPaddingLeft: parseFloat(getComputedStyle(subOldEl).paddingLeft),
-          subNewDraggable: subNewEl.getAttribute('draggable'),
-          childOrder,
-          nestedButtons,
-          nestedRows,
-        }
-      }, { leadId: lead.id, subNewId: subNew.id, subOldId: subOld.id })
+      const measureDesktopGroupGeometry = () =>
+        botsPage.evaluate((ids) => {
+          const groupEl = document.querySelector(
+            `[data-testid="bot-parent-group"][data-parent-bot-id="${ids.leadId}"]`,
+          ) as HTMLElement
+          const parentEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.leadId}"]`) as HTMLElement
+          const soloEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.soloId}"]`) as HTMLElement
+          const subNewEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subNewId}"]`) as HTMLElement
+          const subOldEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subOldId}"]`) as HTMLElement
+          const sublist = document.getElementById(`og-bot-sublist-${ids.leadId}`)!
+          const childOrder = Array.from(sublist.querySelectorAll('[data-testid="bot-row"]')).map((el) =>
+            el.getAttribute('data-bot-id'),
+          )
+          const groupStyle = getComputedStyle(groupEl)
+          const expandRect = (
+            parentEl.querySelector('[data-testid="bot-row-expand-toggle"]') as HTMLElement
+          ).getBoundingClientRect()
+          const parentAvatarRect = (parentEl.querySelector('.og-bot-avatar') as HTMLElement).getBoundingClientRect()
+          const soloBtn = soloEl.querySelector('.og-bots__row-btn') as HTMLElement
+          const soloAvatarRect = (soloEl.querySelector('.og-bot-avatar') as HTMLElement).getBoundingClientRect()
+          const subNewBtn = subNewEl.querySelector('.og-bots__row-btn') as HTMLElement
+          const subOldBtn = subOldEl.querySelector('.og-bots__row-btn') as HTMLElement
+          const subNewAvatarRect = (subNewEl.querySelector('.og-bot-avatar') as HTMLElement).getBoundingClientRect()
+          const subOldAvatarRect = (subOldEl.querySelector('.og-bot-avatar') as HTMLElement).getBoundingClientRect()
+          const parentRect = parentEl.getBoundingClientRect()
+          const subNewRect = subNewEl.getBoundingClientRect()
+          const subNewBtnRect = subNewBtn.getBoundingClientRect()
+          const nestedButtons = document.querySelectorAll('button button').length
+          const nestedRows = parentEl.querySelectorAll('[data-testid="bot-row"]').length
+          const inlineStyles = document.querySelectorAll('[data-testid="bots-list"] [style]').length
+          return {
+            groupBg: groupStyle.backgroundColor,
+            groupBoxShadow: groupStyle.boxShadow,
+            parentX: parentRect.x,
+            parentWidth: parentRect.width,
+            subNewX: subNewRect.x,
+            subNewWidth: subNewRect.width,
+            subNewBtnX: subNewBtnRect.x,
+            subNewBtnWidth: subNewBtnRect.width,
+            subNewPaddingLeft: parseFloat(getComputedStyle(subNewEl).paddingLeft),
+            subOldPaddingLeft: parseFloat(getComputedStyle(subOldEl).paddingLeft),
+            subNewBtnPaddingLeft: parseFloat(getComputedStyle(subNewBtn).paddingLeft),
+            subOldBtnPaddingLeft: parseFloat(getComputedStyle(subOldBtn).paddingLeft),
+            soloBtnPaddingLeft: parseFloat(getComputedStyle(soloBtn).paddingLeft),
+            expandRight: expandRect.x + expandRect.width,
+            parentAvatarX: parentAvatarRect.x,
+            parentAvatarCenter: parentAvatarRect.x + parentAvatarRect.width / 2,
+            soloAvatarX: soloAvatarRect.x,
+            subNewAvatarX: subNewAvatarRect.x,
+            subNewAvatarCenter: subNewAvatarRect.x + subNewAvatarRect.width / 2,
+            subOldAvatarX: subOldAvatarRect.x,
+            subOldAvatarCenter: subOldAvatarRect.x + subOldAvatarRect.width / 2,
+            subNewDraggable: subNewEl.getAttribute('draggable'),
+            childOrder,
+            nestedButtons,
+            nestedRows,
+            inlineStyles,
+          }
+        }, { leadId: lead.id, soloId: solo.id, subNewId: subNew.id, subOldId: subOld.id })
 
+      const geometry = await measureDesktopGroupGeometry()
+      expect(geometry.groupBg).toBe('rgba(0, 0, 0, 0)')
+      expect(geometry.groupBoxShadow).toBe('none')
       expect(geometry.childOrder).toEqual([subNew.id, subOld.id])
       expect(geometry.subNewPaddingLeft).toBe(0)
       expect(geometry.subOldPaddingLeft).toBe(0)
+      expect(geometry.subNewBtnPaddingLeft).toBe(30)
+      expect(geometry.subOldBtnPaddingLeft).toBe(30)
+      expect(geometry.soloBtnPaddingLeft).toBe(10)
       expect(Math.abs(geometry.subNewX - geometry.parentX)).toBeLessThanOrEqual(1)
+      expect(Math.abs(geometry.subNewWidth - geometry.parentWidth)).toBeLessThanOrEqual(1)
+      expect(Math.abs(geometry.subNewBtnX - geometry.subNewX)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(geometry.subNewBtnWidth - geometry.subNewWidth)).toBeLessThanOrEqual(0.5)
+      expect(geometry.expandRight).toBeLessThanOrEqual(geometry.parentAvatarX + 0.5)
+      expect(Math.abs(geometry.subNewAvatarX - geometry.parentAvatarX)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(geometry.subNewAvatarCenter - geometry.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(geometry.subOldAvatarX - geometry.parentAvatarX)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(geometry.subOldAvatarCenter - geometry.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+      expect(geometry.soloAvatarX).toBeLessThan(geometry.parentAvatarX)
       expect(geometry.subNewDraggable).toBe('false')
       expect(geometry.nestedButtons).toBe(0)
       expect(geometry.nestedRows).toBe(0)
+      expect(geometry.inlineStyles).toBe(0)
 
       // 4. Sub-bot row displays Team member badge, omits Pin/Team/Members hover & context actions, and uses Edit/Delete team member copy
       const subNewRow = botsPage.locator(`[data-testid="bot-row"][data-bot-id="${subNew.id}"]`)
@@ -232,9 +287,22 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
       expect(await botsPage.getByRole('menuitem', { name: 'Members' }).count()).toBe(0)
       await botsPage.keyboard.press('Escape')
 
-      // 5. Clicking sub-bot row opens its chat; manually collapsing parent while sub-bot is open is NOT overridden by live bots:list updates
+      // 5. Clicking sub-bot row opens its chat with full-width active styling; manually collapsing parent while sub-bot is open is NOT overridden by live bots:list updates
       await subNewRow.locator('.og-bots__row-btn').click()
       await botsPage.getByTestId('bot-chat-title').getByText('Sub Newer').waitFor()
+      const activeSubRowCheck = await botsPage.evaluate((subId) => {
+        const subEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${subId}"]`) as HTMLElement
+        const subBtn = subEl.querySelector('.og-bots__row-btn') as HTMLElement
+        return {
+          rowRect: subEl.getBoundingClientRect().toJSON(),
+          btnRect: subBtn.getBoundingClientRect().toJSON(),
+          btnBg: getComputedStyle(subBtn).backgroundColor,
+        }
+      }, subNew.id)
+      expect(Math.abs(activeSubRowCheck.btnRect.x - activeSubRowCheck.rowRect.x)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(activeSubRowCheck.btnRect.width - activeSubRowCheck.rowRect.width)).toBeLessThanOrEqual(0.5)
+      expect(activeSubRowCheck.btnBg).not.toBe('rgba(0, 0, 0, 0)')
+
       await leadToggle.click()
       await expect.poll(() => leadToggle.getAttribute('aria-expanded')).toBe('false')
 
@@ -268,11 +336,20 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
       await botsPage.getByTestId('bot-back').click()
       await botsPage.getByTestId('bot-list-view').waitFor()
 
-      // Lead Alpha stayed expanded across narrow list <-> detail navigation!
+      // Lead Alpha stayed expanded across narrow list <-> detail navigation; verify narrow-viewport alignment & plain group styling
       const narrowLeadToggle = botsPage
         .locator(`[data-testid="bot-row"][data-bot-id="${lead.id}"]`)
         .getByTestId('bot-row-expand-toggle')
       expect(await narrowLeadToggle.getAttribute('aria-expanded')).toBe('true')
+      const narrowGeometry = await measureDesktopGroupGeometry()
+      expect(narrowGeometry.groupBg).toBe('rgba(0, 0, 0, 0)')
+      expect(narrowGeometry.groupBoxShadow).toBe('none')
+      expect(narrowGeometry.subNewPaddingLeft).toBe(0)
+      expect(narrowGeometry.subNewBtnPaddingLeft).toBe(30)
+      expect(Math.abs(narrowGeometry.subNewAvatarX - narrowGeometry.parentAvatarX)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(narrowGeometry.subNewAvatarCenter - narrowGeometry.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(narrowGeometry.subOldAvatarX - narrowGeometry.parentAvatarX)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(narrowGeometry.subOldAvatarCenter - narrowGeometry.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
 
       // Open Sub Older directly from main Bots list -> bot-back returns to Bots list (NOT Members), preserving expansion!
       await botsPage.locator(`[data-testid="bot-row"][data-bot-id="${subOld.id}"] .og-bots__row-btn`).click()
@@ -312,7 +389,7 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
   )
 
   test(
-    'Remote Web (desktop & mobile 390x844): collapsed-by-default groups, deep-link auto-expand, manual collapse across live SSE, origin-aware mobile Back vs parent banner, sub-bot row menu, reload reset, and zero CSP violations',
+    'Remote Web (desktop 1280x800, touch/coarse 768x1024, & mobile 390x844): collapsed-by-default groups, plain expanded styling, responsive parent/sub-bot avatar alignment (32px/38px/40px), deep-link auto-expand, manual collapse across live SSE, origin-aware mobile Back vs parent banner, sub-bot row menu, reload reset, and zero CSP violations',
     { timeout: 90_000 },
     async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-227-rw-e2e-'))
@@ -379,11 +456,78 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
         expect(await leadRow.getByTestId('bot-unread-badge').textContent()).toBe('1')
         expect(await leadRow.getByTestId('bot-row-subbot-activity').getAttribute('data-child-unread')).toBe('6')
 
-        // 2. Expand via keyboard Enter -> subB before subA (recency), flush alignment, sub-bot row menu omits Pin/Move/Team/Members
+        // 2. Expand via keyboard Enter -> subB before subA (recency), plain expanded group (no tint/accent box-shadow),
+        // flush full-width rows with parent-avatar-aligned sub-bot avatars (32px default desktop), sub-bot row menu omits Pin/Move/Team/Members
         await leadToggle.focus()
         await page.keyboard.press('Enter')
         await expect.poll(() => leadToggle.getAttribute('aria-expanded')).toBe('true')
         expect(await leadRow.getByTestId('bot-row-subbot-activity').count()).toBe(0)
+
+        const measureRemoteGroupGeometry = (targetPage: typeof page) =>
+          targetPage.evaluate((ids) => {
+            const groupEl = document.querySelector(
+              `[data-testid="bot-parent-group"][data-parent-bot-id="${ids.leadId}"]`,
+            ) as HTMLElement
+            const parentEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.leadId}"]`) as HTMLElement
+            const soloEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.soloId}"]`) as HTMLElement
+            const subBEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subBId}"]`) as HTMLElement
+            const subAEl = document.querySelector(`[data-testid="bot-row"][data-bot-id="${ids.subAId}"]`) as HTMLElement
+            const groupStyle = getComputedStyle(groupEl)
+            const expandRect = (
+              parentEl.querySelector('[data-testid="bot-row-expand-toggle"]') as HTMLElement
+            ).getBoundingClientRect()
+            const parentRect = parentEl.getBoundingClientRect()
+            const subBRect = subBEl.getBoundingClientRect()
+            const subBBtn = subBEl.querySelector('.rw-bot-row__btn') as HTMLElement
+            const subABtn = subAEl.querySelector('.rw-bot-row__btn') as HTMLElement
+            const soloBtn = soloEl.querySelector('.rw-bot-row__btn') as HTMLElement
+            const parentAvatarRect = (parentEl.querySelector('.rw-avatar') as HTMLElement).getBoundingClientRect()
+            const subBAvatarRect = (subBEl.querySelector('.rw-avatar') as HTMLElement).getBoundingClientRect()
+            const subAAvatarRect = (subAEl.querySelector('.rw-avatar') as HTMLElement).getBoundingClientRect()
+            const soloAvatarRect = (soloEl.querySelector('.rw-avatar') as HTMLElement).getBoundingClientRect()
+            return {
+              groupBg: groupStyle.backgroundColor,
+              groupBoxShadow: groupStyle.boxShadow,
+              parentX: parentRect.x,
+              parentWidth: parentRect.width,
+              subBX: subBRect.x,
+              subBWidth: subBRect.width,
+              subBBtnX: subBBtn.getBoundingClientRect().x,
+              subBPaddingLeft: parseFloat(getComputedStyle(subBEl).paddingLeft),
+              subAPaddingLeft: parseFloat(getComputedStyle(subAEl).paddingLeft),
+              subBBtnPaddingLeft: parseFloat(getComputedStyle(subBBtn).paddingLeft),
+              subABtnPaddingLeft: parseFloat(getComputedStyle(subABtn).paddingLeft),
+              soloBtnPaddingLeft: parseFloat(getComputedStyle(soloBtn).paddingLeft),
+              expandRight: expandRect.x + expandRect.width,
+              parentAvatarX: parentAvatarRect.x,
+              parentAvatarCenter: parentAvatarRect.x + parentAvatarRect.width / 2,
+              subBAvatarX: subBAvatarRect.x,
+              subBAvatarCenter: subBAvatarRect.x + subBAvatarRect.width / 2,
+              subAAvatarX: subAAvatarRect.x,
+              subAAvatarCenter: subAAvatarRect.x + subAAvatarRect.width / 2,
+              soloAvatarX: soloAvatarRect.x,
+              inlineStyles: document.querySelectorAll('[data-testid="remote-bot-list-view"] [style]').length,
+            }
+          }, { leadId: lead.id, soloId: solo.id, subBId: subB.id, subAId: subA.id })
+
+        const rwDesktopGeom = await measureRemoteGroupGeometry(page)
+        expect(rwDesktopGeom.groupBg).toBe('rgba(0, 0, 0, 0)')
+        expect(rwDesktopGeom.groupBoxShadow).toBe('none')
+        expect(rwDesktopGeom.subBPaddingLeft).toBe(0)
+        expect(rwDesktopGeom.subAPaddingLeft).toBe(0)
+        expect(rwDesktopGeom.subBBtnPaddingLeft).toBe(32)
+        expect(rwDesktopGeom.subABtnPaddingLeft).toBe(32)
+        expect(rwDesktopGeom.soloBtnPaddingLeft).toBe(10)
+        expect(Math.abs(rwDesktopGeom.subBX - rwDesktopGeom.parentX)).toBeLessThanOrEqual(1)
+        expect(Math.abs(rwDesktopGeom.subBWidth - rwDesktopGeom.parentWidth)).toBeLessThanOrEqual(1)
+        expect(Math.abs(rwDesktopGeom.subBBtnX - rwDesktopGeom.subBX)).toBeLessThanOrEqual(0.5)
+        expect(rwDesktopGeom.expandRight).toBeLessThanOrEqual(rwDesktopGeom.parentAvatarX + 0.5)
+        expect(Math.abs(rwDesktopGeom.subBAvatarX - rwDesktopGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwDesktopGeom.subBAvatarCenter - rwDesktopGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwDesktopGeom.subAAvatarX - rwDesktopGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwDesktopGeom.subAAvatarCenter - rwDesktopGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+        expect(rwDesktopGeom.soloAvatarX).toBeLessThan(rwDesktopGeom.parentAvatarX)
+        expect(rwDesktopGeom.inlineStyles).toBe(0)
 
         const subOrder = await page
           .locator(`[data-testid="bot-sublist"][data-parent-bot-id="${lead.id}"] [data-testid="bot-row"]`)
@@ -430,12 +574,27 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
         await page.getByTestId('bot-back').click()
         await page.getByTestId('remote-bot-list-view').waitFor()
 
-        // Expand lead on mobile, open subB from list -> bot-back returns to Bots list with lead still expanded!
+        // Expand lead on mobile, verify plain expanded group + 40px mobile avatar alignment, open subB from list -> bot-back returns to Bots list with lead still expanded!
         const mobileLeadToggle = page
           .locator(`[data-testid="bot-row"][data-bot-id="${lead.id}"]`)
           .getByTestId('bot-row-expand-toggle')
         await mobileLeadToggle.click()
         await expect.poll(() => mobileLeadToggle.getAttribute('aria-expanded')).toBe('true')
+
+        const rwMobileGeom = await measureRemoteGroupGeometry(page)
+        expect(rwMobileGeom.groupBg).toBe('rgba(0, 0, 0, 0)')
+        expect(rwMobileGeom.groupBoxShadow).toBe('none')
+        expect(rwMobileGeom.subBPaddingLeft).toBe(0)
+        expect(rwMobileGeom.subBBtnPaddingLeft).toBe(40)
+        expect(rwMobileGeom.subABtnPaddingLeft).toBe(40)
+        expect(Math.abs(rwMobileGeom.subBX - rwMobileGeom.parentX)).toBeLessThanOrEqual(1)
+        expect(Math.abs(rwMobileGeom.subBWidth - rwMobileGeom.parentWidth)).toBeLessThanOrEqual(1)
+        expect(rwMobileGeom.expandRight).toBeLessThanOrEqual(rwMobileGeom.parentAvatarX + 0.5)
+        expect(Math.abs(rwMobileGeom.subBAvatarX - rwMobileGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwMobileGeom.subBAvatarCenter - rwMobileGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwMobileGeom.subAAvatarX - rwMobileGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(rwMobileGeom.subAAvatarCenter - rwMobileGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+
         await page.locator(`[data-testid="bot-row"][data-bot-id="${subB.id}"] .rw-bot-row__btn`).click()
         await page.getByTestId('bot-chat-title').getByText('RW Sub B').waitFor()
         await page.getByTestId('bot-back').click()
@@ -464,6 +623,48 @@ describe('Bots: expandable sub-bot groups (#227)', () => {
         expect(mobileCheck.csp).toEqual([])
         expect(mobileCheck.nestedButtons).toBe(0)
         expect(cspViolations).toEqual([])
+
+        // 5. Touch / coarse-pointer tablet viewport (768x1024, @media (hover: none), (pointer: coarse)): 38px parent/sub-bot avatar alignment
+        const touchContext = await browser.newContext({
+          viewport: { width: 768, height: 1024 },
+          hasTouch: true,
+          isMobile: true,
+        })
+        const touchPage = await touchContext.newPage()
+        try {
+          await touchPage.goto(baseUrl)
+          await touchPage.getByTestId('remote-login-key').fill(apiKey)
+          await touchPage.getByTestId('remote-login-submit').click()
+          await touchPage.getByTestId('bots-list').waitFor()
+          const touchToggle = touchPage
+            .locator(`[data-testid="bot-row"][data-bot-id="${lead.id}"]`)
+            .getByTestId('bot-row-expand-toggle')
+          await touchToggle.tap()
+          await expect.poll(() => touchToggle.getAttribute('aria-expanded')).toBe('true')
+
+          const coarseMatched = await touchPage.evaluate(() => ({
+            coarse: window.matchMedia('(hover: none), (pointer: coarse)').matches,
+            mobileMax: window.matchMedia('(max-width: 767px)').matches,
+          }))
+          expect(coarseMatched).toEqual({ coarse: true, mobileMax: false })
+
+          const rwTouchGeom = await measureRemoteGroupGeometry(touchPage)
+          expect(rwTouchGeom.groupBg).toBe('rgba(0, 0, 0, 0)')
+          expect(rwTouchGeom.groupBoxShadow).toBe('none')
+          expect(rwTouchGeom.subBPaddingLeft).toBe(0)
+          expect(rwTouchGeom.subBBtnPaddingLeft).toBe(38)
+          expect(rwTouchGeom.subABtnPaddingLeft).toBe(38)
+          expect(Math.abs(rwTouchGeom.subBX - rwTouchGeom.parentX)).toBeLessThanOrEqual(1)
+          expect(Math.abs(rwTouchGeom.subBWidth - rwTouchGeom.parentWidth)).toBeLessThanOrEqual(1)
+          expect(rwTouchGeom.expandRight).toBeLessThanOrEqual(rwTouchGeom.parentAvatarX + 0.5)
+          expect(Math.abs(rwTouchGeom.subBAvatarX - rwTouchGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(rwTouchGeom.subBAvatarCenter - rwTouchGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(rwTouchGeom.subAAvatarX - rwTouchGeom.parentAvatarX)).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(rwTouchGeom.subAAvatarCenter - rwTouchGeom.parentAvatarCenter)).toBeLessThanOrEqual(0.5)
+          expect(rwTouchGeom.inlineStyles).toBe(0)
+        } finally {
+          await touchContext.close()
+        }
       } finally {
         await context.close()
       }
